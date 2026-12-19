@@ -65,7 +65,7 @@ REQUIRED = {
     "TIER2ANE", "M6LATENCY", "M6THERMAL", "GB10DENSEVERIFY", "GB10VETO32",
     "GB10VETO14", "DFLASH25060", "DFLASH25060ROWS", "VROWS3090",
     "STRATAWIN", "STRATAWIN3090", "STRATAK1", "STRATAK2", "STRATAK3", "PLACE5060",
-    "MLXQ4MTP",
+    "MLXQ4MTP", "CONDUCTORV2", "CONDUCTORV2PANEL",
 }
 
 
@@ -1815,8 +1815,15 @@ def render(root, pins):
     out.tables["tier2"] = tier2_table(
         get("TIER2ANE"), get("M6LATENCY"), get("M6THERMAL"), get("MARGINVETO"), out
     )
-    for key, value in get("DFLASH2GB10").items():
-        out.put(key, value)
+    for pin in ("DFLASH2GB10", "CONDUCTORV2"):
+        for key, value in get(pin).items():
+            out.put(key, value)
+    panel = get("CONDUCTORV2PANEL")
+    if panel.get("gate_caught") is not True or len(panel["rows"]) != 200:
+        raise ValueError("Conductor needs the full panel and the rejected token mutation")
+    for arm, rates in panel["score"]["arms"].items():
+        out.put(f"conductor.m1.{arm}.decode", f"{rates['decode_tps']:.3f}")
+        out.put(f"conductor.m1.{arm}.wall", f"{rates['end_to_end_tps']:.3f}")
     out.tables["summary"] = summary_table(out)
     abl_path = root / ABLATIONS
     if abl_path.exists():

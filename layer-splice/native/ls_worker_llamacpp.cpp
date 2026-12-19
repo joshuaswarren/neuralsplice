@@ -25,6 +25,7 @@
 #include "ls_managed.h"
 #include "chonk.h"
 #include "econ_gate.h"
+#include "conductor.h"
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -452,8 +453,6 @@ int main(int argc, char ** argv) {
     // (LS_Q4_SPLIT_VERIFY=1): with history lookup, held-out coding and reasoning ran 0.98-0.99x plain
     // (RTX 5060 Ti), and plain decode pays ~2% for the ring. Admission also needs a passing calibration.
     bool q4_ring = false;
-    // Vulkan attention reduces over the padded KV length: its VERIFY never crosses a 256-cell pad block (kv_blocks).
-    bool q4_vulkan = false;
 #ifdef HAVE_LLAMA_RS_SEQ
     {
         const bool want = q4_split_wanted(getenv("LS_Q4_SPLIT_VERIFY"), !draft_spec.empty() || !draft_model.empty());
@@ -462,7 +461,7 @@ int main(int argc, char ** argv) {
         auto reg = ggml_backend_reg_by_name("CUDA");
         bool split = reg && ggml_backend_reg_get_proc_address(reg, "ggml_cuda_splice_q4_v1");
         if (!split && (reg = ggml_backend_reg_by_name("Vulkan")))
-            split = q4_vulkan = ggml_backend_reg_get_proc_address(reg, "ggml_vk_splice_q4_v1") != nullptr;
+            split = ggml_backend_reg_get_proc_address(reg, "ggml_vk_splice_q4_v1") != nullptr;
         const int n_layer = llama_model_n_layer(model);
         q4_ring = want && !strcmp(arch, "qwen4exp") && split &&
                   first && last && !hop_mode && !parts && lo <= 0 && (hi < 0 || hi == n_layer) &&
@@ -507,9 +506,8 @@ int main(int argc, char ** argv) {
             if (llama_n_rs_seq(c) == CUDA_VERIFY_ROWS - 1) {
                 llama_batch_ext * b = llama_batch_ext_init(c);
                 const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
-                // Submit as VERIFY does. On Vulkan the deepest ring probe is the last whole block before the pad.
-                rows = cuda_verify_failures(c, b, vocab, {48, 255}, CUDA_VERIFY_ROWS, q4_vulkan);
-                if (rows == 0) rolls = cuda_rollback_failures(c, b, vocab, {48, q4_vulkan ? 252 : 255});
+                rows = cuda_verify_failures(c, b, vocab, {48, 255}, CUDA_VERIFY_ROWS, true);
+                if (rows == 0) rolls = cuda_rollback_failures(c, b, vocab, {48, 256 - CUDA_VERIFY_ROWS});
                 llama_batch_ext_free(b);
             }
             llama_free(c);
@@ -659,6 +657,19 @@ int main(int argc, char ** argv) {
 #endif
     fprintf(stderr, "ls-worker-llamacpp: verify_limit=%d\n", verify_limit);
 
+    std::unique_ptr<conductor::Sidecar> side;
+    std::unique_ptr<conductor::Index> index;
+    const char * control = getenv("LS_CONDUCTOR");
+    if (draft_spec == "draft-dflash2" && q4_ring && snap_state && control && !strcmp(control, "1")) {
+        try {
+            index = std::make_unique<conductor::Index>();
+            side = std::make_unique<conductor::Sidecar>();
+            fprintf(stderr, "ls-worker-llamacpp: conductor active\n");
+        } catch (const std::exception & e) {
+            index.reset();
+            fprintf(stderr, "ls-worker-llamacpp: conductor unavailable: %s\n", e.what());
+        }
+    }
     std::unique_ptr<LsDrafter> drafter;
 #ifdef HAVE_LLAMA_COMMON
     if (!draft_spec.empty() || !draft_model.empty()) {
@@ -669,8 +680,10 @@ int main(int argc, char ** argv) {
         const int width = verify_limit ? verify_limit : draft_n_max + 1;
         const auto before = drafter_probe(ctx, batch, n_vocab, width, prompt_all_rows, nullptr);
         try {
+            // An extra verify row cost 12.7 ms against 28.7 ms per emitted token on the M1 Max.
+            const float p_min = side ? 0.45f : 0.0f;
             drafter = std::make_unique<LsSpecDrafter>(model, ctx, draft_spec, draft_model, draft_n_max,
-                                                      n_gpu_layers, chonk_gpu);
+                                                      n_gpu_layers, chonk_gpu, p_min);
         } catch (const std::exception & e) {
             die(e.what());
         }
@@ -759,6 +772,7 @@ int main(int argc, char ** argv) {
        prompt can reuse the deepest matching prefix. */
     bool lcp_pending = false;
     const bool dbg = getenv("LS_DEBUG") != nullptr;
+    unsigned advised = 0, copies = 0, ngrams = 0, skipped = 0, model_rounds = 0;
 #ifndef HAVE_LLAMA_LS
     (void) hop_mode;
 #endif
@@ -853,11 +867,12 @@ int main(int argc, char ** argv) {
         return e ? (size_t) atoll(e) : (size_t) 3 << 30;
     }();
     auto lcp_capture = [&](llama_pos at) {
+        const size_t snapshot_limit = side ? conductor::snapshot_budget(lcp_max_bytes, at) : lcp_max_bytes;
         /* Only recurrent/hybrid state needs host checkpoints: dense KV
            position-trims with seq_rm and never touches the ring. */
-        if (!lcp_ok || !snap_state || at <= 0) return;
+        if (!lcp_ok || !snap_state || at <= 0 || !snapshot_limit) return;
         size_t need = llama_state_seq_get_size(ctx, 0);
-        if (!need) return;
+        if (!need || need > snapshot_limit) return;
         lcp_ring.erase(std::remove_if(lcp_ring.begin(), lcp_ring.end(),
             [&](const LcpSnap & s) {
                 if (s.pos != at) return false;
@@ -877,7 +892,7 @@ int main(int argc, char ** argv) {
         lcp_bytes += wr;
         // Evict the shallowest entries first: deep prefixes cost the most
         // to recompute, and short prefixes are cheap to re-prefill anyway.
-        while (lcp_bytes > lcp_max_bytes && !lcp_ring.empty()) {
+        while (lcp_bytes > snapshot_limit && !lcp_ring.empty()) {
             size_t mi = 0;
             for (size_t i = 1; i < lcp_ring.size(); i++)
                 if (lcp_ring[i].pos < lcp_ring[mi].pos) mi = i;
@@ -993,7 +1008,7 @@ int main(int argc, char ** argv) {
     // Managed-decode economics gate - the decision rules live in econ_gate.h.
     // LS_ECON_OFF=1 leaves drafting always on (gate bypassed).
     EconGate econ;
-    const bool econ_bypass = getenv("LS_ECON_OFF") != nullptr;
+    const bool econ_bypass = side || getenv("LS_ECON_OFF") != nullptr;
 
     // (the drafter is built and admitted before readiness, above)
     // One COMMIT for the wire op and for a managed round: drop the last n_trim rows.
@@ -1082,9 +1097,8 @@ int main(int argc, char ** argv) {
 #ifdef HAVE_LLAMA_TOP2
     // The top-2 tie fallback rewinds a whole 4-row submit, one row deeper than the ring keeps.
     bool compact = verify_limit == CUDA_VERIFY_DENSE_ROWS && !q4_ring;
-    // Dense CUDA VERIFY was calibrated one KV pad block at a time; the Qwen4 ring needs its whole last batch,
-    // so on Vulkan a managed round stops its draft at the pad block instead.
-    const bool kv_blocks = chonk_mtp || (cuda && !q4_ring) || (q4_ring && q4_vulkan);
+    // Crossing a KV pad changes the reduction even on CUDA (35/35 rows at prefix 4095).
+    const bool kv_blocks = chonk_mtp || cuda || q4_ring;
     // A managed round may verify more proposals than one ring block holds, in chained blocks.
     const bool chain = q4_ring && draft_chain;
     llama_sampler * sampler = nullptr;
@@ -1227,6 +1241,13 @@ int main(int argc, char ** argv) {
             const uint32_t n_trim = *(const uint32_t *) buf.data();
             root_live = false; /* RESET and COMMIT both move the live seq off the image */
             if ((flags & LSP1_RESET) || n_trim == UINT32_MAX) {
+                if (side) {
+                    if (getenv("LS_CONDUCTOR_TRACE"))
+                        fprintf(stderr, "conductor: advised=%u prompt=%u ngram=%u skip=%u model=%u\n",
+                                advised, copies, ngrams, skipped, model_rounds);
+                    advised = copies = ngrams = skipped = model_rounds = 0;
+                    side->reset();
+                }
                 /* LCP-eligible worker: RESET becomes a soft request boundary.
                    The seq, token history and checkpoint ring stay alive so the
                    next prompt ingest can restore the deepest matching prefix
@@ -1275,6 +1296,12 @@ int main(int argc, char ** argv) {
             if (lcp_pending) { lcp_pending = false; lcp_wipe(); }
             if (n_trim > (uint32_t) pos) die("commit trim underflow");
             commit_trim(n_trim);
+#ifdef HAVE_LLAMA_STATE_SEQ
+            if (side && n_trim) {
+                side->reset();
+                index->prefill(history);
+            }
+#endif
             if (!last && !hop_mode && !lsp1_produce(out, buf.data(), 4, shape, flags, pending_end))
                 die("forward commit failed");
             if (dbg) fprintf(stderr, "hop %d COMMIT trim=%u pos=%d %.2fms\n",
@@ -1297,6 +1324,7 @@ int main(int argc, char ** argv) {
         // A managed round is the VERIFY of [anchor, proposals] and its COMMIT, both run here
         // by the code the wire ops use: the reply holds target argmaxes and nothing else.
         const bool managed = flags & LSP1_MANAGED;
+        bool copied = false, filtered = false;
         std::vector<uint32_t> proposed;
         uint32_t stats[LSP1_MANAGED_STATS] = {};
         if (managed) {
@@ -1315,9 +1343,29 @@ int main(int argc, char ** argv) {
             // the rows the rollback ring holds and the drafter's accept() indexes.
             int cap = (int) std::min<uint32_t>(K, verify_limit > 1 && !chain ? verify_limit - 1 : K);
             if (!econ_bypass && !econ.drafting()) cap = 0;   // losing or calibrating: anchor row only
-            if (kv_blocks && !chain) cap = kv_block_rows(pos, cap + 1) - 1;   // one submit, so one ring block
+            if (kv_blocks) cap = kv_block_rows(pos, cap + 1) - 1;
             proposed.resize(cap);
-            int n = drafter && cap ? drafter->propose((int32_t) anchor, pos, cap, (int32_t *) proposed.data()) : 0;
+            int n = 0;
+#ifdef HAVE_LLAMA_STATE_SEQ
+            if (side && cap) {
+                const auto plan = side->read();
+                advised += plan.fresh;
+                const auto path = index->find(history, anchor, plan.width, cap);
+                if (path.n) {
+                    copied = true;
+                    n = path.n;
+                    std::copy_n(history.data() + path.start, n, proposed.data());
+                    if (path.start < index->prompt) ++copies; else ++ngrams;
+                } else {
+                    cap = std::min(cap, int(plan.k));
+                    if (!cap) ++skipped; else ++model_rounds;
+                }
+            }
+#endif
+            if (drafter && cap && !copied) {
+                n = drafter->propose((int32_t) anchor, pos, cap, (int32_t *) proposed.data());
+                filtered = !n;
+            }
             n = std::clamp(n, 0, cap);
             // A proposal outside the vocabulary ends the draft before it reaches the target.
             for (int i = 0; i < n; i++)
@@ -1683,6 +1731,7 @@ int main(int argc, char ** argv) {
            replay regardless of eligibility. */
         if (is_tok && (snap_state || lcp_ok))
             history.insert(history.end(), ids, ids + S);
+        if (side && !verify && is_tok && (prefill || !pos || lcp_tail)) index->prefill(history);
 #endif
         if (pad) {
             if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, pos + S, -1))
@@ -1706,8 +1755,11 @@ int main(int argc, char ** argv) {
                 const auto r = managed_resolve(proposed.data(), (uint32_t) proposed.size(), vtoks.data(), (uint32_t) S,
                                                prefix ? 1u : chain ? (uint32_t) width : 0u);
                 if (!r.ok) die("managed verify left no correction row");
-                if (drafter) drafter->accept((int) r.accepted);
+                if (drafter && !copied && stats[0]) drafter->accept((int) r.accepted);
                 commit_trim(r.trim, true);
+#ifdef HAVE_LLAMA_STATE_SEQ
+                if (side) index->append(history, history.size() - r.emit);
+#endif
                 const auto us = [](auto d) {
                     return (uint32_t) std::chrono::duration_cast<std::chrono::microseconds>(d).count();
                 };
@@ -1715,6 +1767,8 @@ int main(int argc, char ** argv) {
                 stats[2] = (uint32_t) S;
                 stats[4] = us(t1 - _t0);
                 stats[5] = us(std::chrono::steady_clock::now() - t1);
+                if (side) side->push({vtoks[r.emit - 1], stats[0], stats[1], stats[3] + stats[4] + stats[5],
+                                      copied, filtered});
                 if (!econ_bypass) {
                     const bool was_off = econ.off;
                     econ.observe(stats[2], stats[4], stats[3], stats[5], r.emit, stats[0]);

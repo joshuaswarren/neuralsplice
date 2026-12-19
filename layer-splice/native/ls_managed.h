@@ -85,12 +85,14 @@ struct LsSpecDrafter final : LsDrafter {
 
     // Throws when llama.cpp refuses the combination.
     LsSpecDrafter(llama_model * model, llama_context * tgt, const std::string & types,
-                  const std::string & draft_model, int n_max, int n_gpu_layers, ggml_backend_dev_t device) : seen(tgt) {
+                  const std::string & draft_model, int n_max, int n_gpu_layers, ggml_backend_dev_t device,
+                  float p_min) : seen(tgt) {
         auto & sp = base.speculative;
         sp.types = types.empty() ? common_speculative_types_from_gguf(draft_model)
                                  : common_speculative_types_from_names(string_split<std::string>(types, ','));
         sp.draft.mparams.path = draft_model;
         sp.draft.n_max = n_max;
+        sp.draft.p_min = p_min;
         sp.draft.n_gpu_layers = n_gpu_layers;
         if (device) sp.draft.devices = { device, nullptr };
         base.n_ctx = (int32_t) llama_n_ctx(tgt);

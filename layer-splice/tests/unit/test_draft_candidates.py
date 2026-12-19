@@ -39,7 +39,14 @@ def test_invalid_candidate_never_reaches_server(tmp_path, monkeypatch, spec, pat
 
 def _launch(monkeypatch, profiles):
     launch = Mock(core="core", args=Namespace(ready_wait=10), draft_candidates=list(profiles))
-    launch.managed.side_effect = lambda spec, path: (spec, path)
+
+    def managed(spec, path, conductor=False):
+        if not conductor:
+            return spec, path
+        key = spec, path, "conductor"
+        return key if key in profiles else None
+
+    launch.managed.side_effect = managed
     launch.probe_managed.side_effect = profiles.get
     launch.probe_door.return_value = BASE
     monkeypatch.setattr(splice_cli, "probe_native", lambda *_: BASE)
@@ -62,6 +69,25 @@ def test_fastest_verified_wins_and_replays_only_while_offered(tmp_path, monkeypa
     replayed, reason = splice_cli.replay(launch, saved, [NATIVE])
     assert not reason and replayed is not None and replayed["managed"] == decision["managed"]
     launch.draft_candidates.remove(winner)
+    assert splice_cli.replay(launch, saved, [NATIVE]) == (None, "its managed arm is no longer offered")
+
+
+def test_conductor_replays_only_with_the_admitted_drafter(tmp_path, monkeypatch):
+    pair = ("draft-dflash2", "d.gguf")
+    profiles = {pair: FAST}
+    launch = _launch(monkeypatch, profiles)
+    profiles[(*pair, "conductor")] = _profile(68)
+    decision = splice_cli.admit(launch, [NATIVE])
+    assert decision["managed"] == {"spec": pair[0], "path": pair[1], "conductor": True}
+    path = tmp_path / "record.json"
+    admission.save(path, decision, signature="device", state=admission.run_state(""), files={})
+    saved, reason = admission.load(path, signature="device", files={})
+    assert not reason
+    replayed, reason = splice_cli.replay(launch, saved, [NATIVE])
+    assert not reason and replayed["winner"]["us_per_token"] == 68
+    profiles[pair] = _profile(65)
+    assert splice_cli.replay(launch, saved, [NATIVE]) == (None, "Conductor lost its margin over native or Reflex")
+    del profiles[(*pair, "conductor")]
     assert splice_cli.replay(launch, saved, [NATIVE]) == (None, "its managed arm is no longer offered")
 
 

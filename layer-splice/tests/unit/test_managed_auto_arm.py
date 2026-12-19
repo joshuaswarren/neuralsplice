@@ -35,15 +35,20 @@ def served(tmp_path, monkeypatch):
     monkeypatch.delenv("LS_DFLASH2_DRAFT", raising=False)
     calls = {"probes": [], "served": [], "native": []}
 
-    def run(native=BASE, managed=FAST, online=SLOW):
+    monkeypatch.delenv("LS_CONDUCTOR", raising=False)
+
+    def run(native=BASE, managed=FAST, online=SLOW, conductor=SLOW):
         monkeypatch.setattr(splice_cli, "fastest_native", lambda *_: native and (native, NATIVE))
 
         def run_plan(_args, _p, _r, plan, door_cmd, _env, _tok_port, _tok_bin, _tok_kind, probe=0):
             argv = plan["stages"][0]["argv"]
             kind = "managed" if "--managed-decode" in door_cmd else "online"
+            if kind == "managed" and plan["stages"][0]["env"]["LS_CONDUCTOR"] == "1":
+                assert _env["LS_CONDUCTOR"] == "1"
+                kind = "conductor"
             if probe:
                 calls["probes"].append(kind)
-                return managed if kind == "managed" else online
+                return {"managed": managed, "conductor": conductor, "online": online}[kind]
             calls["served"].append((kind, door_cmd, argv))
             return 0
 
@@ -65,7 +70,7 @@ def _flag(cmd, name):
 def test_a_faster_token_identical_managed_arm_serves(served):
     serve, drafter = served
     calls = serve()
-    assert calls["probes"] == ["managed"]
+    assert calls["probes"] == ["managed", "conductor"]
     ((kind, door, argv),) = calls["served"]
     assert kind == "managed" and calls["native"] == []
     assert (_flag(argv, "--draft-spec"), _flag(argv, "--draft-model")) == ("draft-dflash2", drafter)
@@ -77,16 +82,36 @@ def test_a_faster_token_identical_managed_arm_serves(served):
 
 def test_a_managed_arm_that_changes_a_token_never_serves(served):
     calls = served[0](managed=_profile(50, ids=[*IDS[:-1], 7]))
-    assert calls["probes"] == ["managed", "online"]
+    assert calls["probes"] == ["managed", "conductor", "online"]
     assert calls["served"] == [] and calls["native"] == [NATIVE]
 
 
 def test_a_slower_managed_arm_leaves_the_existing_choice(served):
     calls = served[0](managed=_profile(110), online=_profile(90))
-    assert calls["probes"] == ["managed", "online"]
+    assert calls["probes"] == ["managed", "conductor", "online"]
     ((kind, door, argv),) = calls["served"]
     assert kind == "online" and "--draft-spec" not in argv
     assert _flag(door, "--metacontroller") == "on"
+
+
+def test_conductor_must_beat_native_and_reflex_with_identical_ids(served):
+    calls = served[0](conductor=_profile(70))
+    ((kind, door, argv),) = calls["served"]
+    assert kind == "conductor" and _flag(door, "--spec-k") == "7"
+    assert _flag(argv, "--draft-n-max") == "7"
+
+
+@pytest.mark.parametrize("candidate", [_profile(79), _profile(69, [*IDS[:-1], 1]), None])
+def test_conductor_cannot_displace_reflex_on_noise_drift_or_failed_measurement(served, candidate):
+    calls = served[0](conductor=candidate)
+    assert calls["served"][0][0] == "managed"
+
+
+def test_explicit_opt_out_never_launches_the_sidecar(served, monkeypatch):
+    monkeypatch.setenv("LS_CONDUCTOR", "0")
+    calls = served[0](conductor=_profile(50))
+    assert calls["probes"] == ["managed"]
+    assert calls["served"][0][0] == "managed"
 
 
 def test_without_a_native_baseline_managed_decode_is_not_started_unmeasured(served):

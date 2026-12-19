@@ -7,8 +7,9 @@ every start. The record kept here is what the Conductor learned from it: which
 arm won, the native reference token IDs it was verified against, and the
 measured speeds. A decision is recorded only when every arm was measured.
 
-On the next start only the recorded native reference and the recorded arm are
-measured. The arm is replayed when both still produce the recorded token IDs
+On the next start the launcher measures the native reference and the recorded
+arm. A Conductor winner must also beat Reflex by 10% again with the same drafter.
+The arm is replayed when both still produce the recorded token IDs
 exactly (100% token parity), a door or managed arm still beats the native
 reference measured now, and the arm is not slower than recorded by more than
 `REGRESSION_TOLERANCE`. Anything else rolls the decision back: the record moves
@@ -86,6 +87,7 @@ def _record_ok(data: dict) -> bool:
     if choice == "managed" and not (
         isinstance(managed, dict) and isinstance(managed.get("spec"), str)
         and managed["spec"] in MANAGED_SPECS and isinstance(managed.get("path"), str) and managed["path"]
+        and managed.keys() <= {"spec", "path", "conductor"} and isinstance(managed.get("conductor", False), bool)
     ):
         return False
     return (choice in CHOICES and _profile_ok(data.get("native")) and _profile_ok(data.get("winner"))

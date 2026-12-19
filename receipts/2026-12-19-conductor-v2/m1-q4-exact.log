@@ -1,0 +1,4 @@
+advisory mean 0.76 ns (1000000 valid reads)
+48/48 rollbacks bit-identical
+210/210 rows bit-identical (248320 logits/row)
+llama_prepare_model_devices: using device Vulkan0 (Apple M1 Max (G13C C0)) (unknown id) - 31884 MiB free

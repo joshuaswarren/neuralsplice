@@ -1,5 +1,18 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1681,9 +1681,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
++            const int32_t n_draft = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+             for (int32_t i = 0; i < n_block_tokens; ++i) {
+                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
+             }
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 08b0d07..fb1c661 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
 @@ -1365,6 +1365,8 @@ struct ggml_cuda_device_info {
@@ -12,7 +25,6 @@ index 08b0d07..fb1c661 100644
  void ggml_cuda_set_device(int device);
  int ggml_cuda_get_device();
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index f19ed62..a98941b 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -595,6 +595,16 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
@@ -56,7 +68,6 @@ index f19ed62..a98941b 100644
          case BEST_FATTN_KERNEL_NONE:
              GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index fbac41f..28887d3 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -160,6 +160,22 @@ static bool ggml_cuda_env_set(const char * name) {
@@ -128,7 +139,6 @@ index fbac41f..28887d3 100644
          return (void *)ggml_backend_cuda_comm_init;
      }
 diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
-index 632ce4b..799c80b 100644
 --- a/ggml/src/ggml-cuda/mmq-few.cu
 +++ b/ggml/src/ggml-cuda/mmq-few.cu
 @@ -1543,6 +1543,10 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
@@ -143,7 +153,6 @@ index 632ce4b..799c80b 100644
      // NVFP4: src1 precisions that MMQ does not take (e.g. F16 without GGML_CUDA_MMQ_PREC) stay with MMVQ and MMQ, like without few-row
      if (src0->type == GGML_TYPE_NVFP4 && !ggml_cuda_mmq_prec_src1_supported(prec_requested)) {
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 5a4a610..c7759d2 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -297,6 +297,12 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
@@ -361,7 +370,6 @@ index 5a4a610..c7759d2 100644
  
  void ggml_cuda_op_mul_mat_vec_q(
 diff --git a/ggml/src/ggml-cuda/rope.cu b/ggml/src/ggml-cuda/rope.cu
-index 09891d0..4e0b3cd 100644
 --- a/ggml/src/ggml-cuda/rope.cu
 +++ b/ggml/src/ggml-cuda/rope.cu
 @@ -910,15 +910,17 @@ static void rms_norm_mul_rope_cuda(
@@ -386,7 +394,6 @@ index 09891d0..4e0b3cd 100644
          } else {
              launch_block(std::integral_constant<int, 2 * WARP_SIZE>{}, std::true_type{});
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index bc9d80a..d8f7b77 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -276,6 +276,28 @@ size_t vk_tensor_offset(const ggml_tensor * tensor) {
@@ -649,7 +656,6 @@ index bc9d80a..d8f7b77 100644
      if (strcmp(name, "ggml_backend_comm_init") == 0) {
          return (void *) ggml_backend_vk_comm_init;
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm_partials.comp b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm_partials.comp
-index cf7ab21..65bcf0f 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm_partials.comp
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm_partials.comp
 @@ -30,9 +30,10 @@ void main() {
@@ -676,7 +682,6 @@ index cf7ab21..65bcf0f 100644
      sum = subgroupAdd(sum);
  
 diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
-index b13a81a..f50f330 100644
 --- a/src/llama-batch.cpp
 +++ b/src/llama-batch.cpp
 @@ -722,6 +722,11 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
@@ -692,7 +697,6 @@ index b13a81a..f50f330 100644
          LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 54b30f8..3fccf3b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1826,7 +1826,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
@@ -768,7 +772,6 @@ index 54b30f8..3fccf3b 100644
              const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
  
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e7ababe..9dca7c0 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -290,7 +290,7 @@ public:
@@ -793,7 +796,6 @@ index e7ababe..9dca7c0 100644
  
      llm_graph_result * gf_res_prev_active = nullptr;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index e14fd2a..e43932d 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -586,20 +586,25 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
@@ -877,7 +879,6 @@ index e14fd2a..e43932d 100644
          // the widest conv window of the model: the delta-net conv, or the PLE n-gram conv (qwen4exp)
          const int64_t n_conv_r = hparams.ssm_d_conv - 1;
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 4406399..7318e82 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -338,6 +338,7 @@ public:
@@ -889,7 +890,6 @@ index 4406399..7318e82 100644
      int64_t       n_pend   = 0;       // pending slots per seq
      ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
 diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
-index a93e256..b1f079c 100644
 --- a/src/llama-memory-hybrid.cpp
 +++ b/src/llama-memory-hybrid.cpp
 @@ -281,6 +281,10 @@ const llama_kv_cache_context * llama_memory_hybrid_context::get_attn() const {
@@ -904,7 +904,6 @@ index a93e256..b1f079c 100644
      return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
  }
 diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
-index b4df21f..afff5ae 100644
 --- a/src/llama-memory-hybrid.h
 +++ b/src/llama-memory-hybrid.h
 @@ -128,6 +128,8 @@ public:
@@ -917,7 +916,6 @@ index b4df21f..afff5ae 100644
      // the index of the next ubatch to process
      size_t i_next = 0;
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 0af0557..190ebd2 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
 @@ -1514,6 +1514,19 @@ bool llama_memory_recurrent_context::get_rs_snapshots() const {
@@ -941,7 +939,6 @@ index 0af0557..190ebd2 100644
      return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
  }
 diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
-index f444b9b..c6f6650 100644
 --- a/src/llama-memory-recurrent.h
 +++ b/src/llama-memory-recurrent.h
 @@ -206,6 +206,7 @@ public:
@@ -953,7 +950,6 @@ index f444b9b..c6f6650 100644
  private:
      const llama_memory_status status;
 diff --git a/src/llama-memory.h b/src/llama-memory.h
-index 37d01ed..b8bf3db 100644
 --- a/src/llama-memory.h
 +++ b/src/llama-memory.h
 @@ -95,6 +95,9 @@ struct llama_memory_context_i {
@@ -967,7 +963,6 @@ index 37d01ed..b8bf3db 100644
  
  using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
 diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
-index 4ea6fb7..ff0fa7b 100644
 --- a/src/models/delta-net-base.cpp
 +++ b/src/models/delta-net-base.cpp
 @@ -223,6 +223,17 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(

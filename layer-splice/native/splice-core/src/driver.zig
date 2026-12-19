@@ -2692,6 +2692,19 @@ test "managed reflex leaves a draft that pays alone" {
     }
 }
 
+test "conductor may shorten a managed draft or skip but cannot exceed the request or emit unverified tokens" {
+    var reflex = ManagedReflex{};
+    for ([_]u32{ 2, 3, 0, 0, 7, 1 }) |k| {
+        const cap = reflex.pick(7);
+        const st = ManagedStats{ .offered = k, .accepted = k, .rows = k + 1, .draft_us = 0, .verify_us = 9000, .commit_us = 0 };
+        try st.check(cap, k + 1);
+        try std.testing.expectError(error.ProtocolViolation, st.check(cap, k + 2));
+        if (k > 0) try std.testing.expectError(error.ProtocolViolation, st.check(k - 1, k + 1));
+        reflex.observe(st);
+    }
+    try std.testing.expectEqual(@as(usize, 7), reflex.pick(7));
+}
+
 test "managed reflex skips a draft that keeps losing and tries it again" {
     // Nothing lands: four rounds a proposal short, a plain step to price (round 4), four more losing rounds,
     // then the draft is tried once after 4, 8, 16 and from there every 32 plain rounds.

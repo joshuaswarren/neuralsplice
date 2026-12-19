@@ -7,12 +7,14 @@ ROOT = Path(__file__).resolve().parents[2]
 PINS = {
     "xkv-bridge/xkv/wire.py": "4e4b03bb45eea834ec90e2bb56990367ef4f7bd469b5f10e77146bd8535eccb7",
     "layer-splice/layersplice/spec_verify_batch.py": "77269b06a0eb7c80a4e5ea39a41f5e419de454b740d17b76788976fe0b0db7ff",
-    "layer-splice/native/splice-core/src/driver.zig": "9c669917c915b696d3fa3c8f2a7c02cde8b1f9b1e253e5111c6601b7aaa1e6be",
+    "layer-splice/native/splice-core/src/driver.zig": "d127a17666aa6302794f8987e35b21f11e4cf92082d8dcf29c98e600f1cdc288",
     "layer-splice/layersplice/ls_bench.py": "9253dea0f2e8ac726cda138402f74b3abec49a40432c5efa4b31ac08eed12d1b",
-    "layer-splice/native/ls_worker_llamacpp.cpp": "0b43b315aa4db57c4d56552cf39d790aa3d71c159f1b13a3bc8c758be2846612",
+    "layer-splice/native/ls_worker_llamacpp.cpp": "4c5598e0b210b46ce1830cb3ec696ec74aec8995debb4e65457d53a8a24f7626",
+    "layer-splice/native/ls_managed.h": "7d0e3a8be76f78cbae09235ace7cf18ae65791b9918bc1bffc852a57bc8938ee",
+    "layer-splice/native/conductor.h": "2d9cc726381cdbe6153fc17e36e02f0e27f0011d8642169f35b4d28538f65aec",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "8e2fe9ea7982cd218452a55cd5282bdf346ce469ffaa7fa23a8152120b021f8a",
-    "layer-splice/native/llama-cuda-verify.patch": "ab28e3b06a02ea80cc09b21504fc66d0f28661208631dbccdf41d7429e63e3c1",
+    "layer-splice/native/llama-cuda-verify.patch": "21f2a3ae1df843e488a28eb81fa660d859177e51bad44f4ced8d81e8c18c8861",
 }
 
 if __name__ == "__main__":

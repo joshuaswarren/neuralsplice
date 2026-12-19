@@ -1,0 +1,46 @@
+load_tensors: offloaded 42/42 layers to GPU
+llama_context: n_ctx                 = 8192
+llama_context: n_batch               = 8192
+FAIL prefix=4095 width=2 row=0 logit=0 0x1.fb2f5ap+1 vs 0x1.efeb62p+1
+FAIL prefix=4095 width=2 row=1 logit=0 0x1.102d22p+2 vs 0x1.08b92p+2
+FAIL prefix=4095 width=3 row=0 logit=0 0x1.fb2f5ap+1 vs 0x1.efeb62p+1
+FAIL prefix=4095 width=3 row=1 logit=0 0x1.102d22p+2 vs 0x1.08b92p+2
+FAIL prefix=4095 width=3 row=2 logit=0 0x1.61d0ap+1 vs 0x1.4d4178p+1
+FAIL prefix=4095 width=4 row=0 logit=0 0x1.fb2f5ap+1 vs 0x1.efeb62p+1
+FAIL prefix=4095 width=4 row=1 logit=0 0x1.102d22p+2 vs 0x1.08b92p+2
+FAIL prefix=4095 width=4 row=2 logit=0 0x1.61d0ap+1 vs 0x1.4d4178p+1
+FAIL prefix=4095 width=4 row=3 logit=0 0x1.f6bdp+1 vs 0x1.f4e02p+1
+FAIL prefix=4095 width=5 row=0 logit=0 0x1.fb2f5ap+1 vs 0x1.efeb62p+1
+FAIL prefix=4095 width=5 row=1 logit=0 0x1.102d22p+2 vs 0x1.08b92p+2
+FAIL prefix=4095 width=5 row=2 logit=0 0x1.61d0ap+1 vs 0x1.4d4178p+1
+FAIL prefix=4095 width=5 row=3 logit=0 0x1.f6bdp+1 vs 0x1.f4e02p+1
+FAIL prefix=4095 width=5 row=4 logit=0 0x1.394354p+2 vs 0x1.39a8ep+2
+FAIL prefix=4095 width=6 row=0 logit=0 0x1.fb2f5ap+1 vs 0x1.efeb62p+1
+FAIL prefix=4095 width=6 row=1 logit=0 0x1.102d22p+2 vs 0x1.08b92p+2
+FAIL prefix=4095 width=6 row=2 logit=0 0x1.61d0ap+1 vs 0x1.4d4178p+1
+FAIL prefix=4095 width=6 row=3 logit=0 0x1.f6bdp+1 vs 0x1.f4e02p+1
+FAIL prefix=4095 width=6 row=4 logit=0 0x1.394354p+2 vs 0x1.39a8ep+2
+FAIL prefix=4095 width=6 row=5 logit=0 0x1.2cd584p+2 vs 0x1.2597a2p+2
+FAIL prefix=4095 width=7 row=0 logit=0 0x1.fb2f5ap+1 vs 0x1.efeb62p+1
+FAIL prefix=4095 width=7 row=1 logit=0 0x1.102d22p+2 vs 0x1.08b92p+2
+FAIL prefix=4095 width=7 row=2 logit=0 0x1.61d0ap+1 vs 0x1.4d4178p+1
+FAIL prefix=4095 width=7 row=3 logit=0 0x1.f6bdp+1 vs 0x1.f4e02p+1
+FAIL prefix=4095 width=7 row=4 logit=0 0x1.394354p+2 vs 0x1.39a8ep+2
+FAIL prefix=4095 width=7 row=5 logit=0 0x1.2cd584p+2 vs 0x1.2597a2p+2
+FAIL prefix=4095 width=7 row=6 logit=0 0x1.3af048p+2 vs 0x1.3de58cp+2
+FAIL prefix=4095 width=8 row=0 logit=0 0x1.fb2f5ap+1 vs 0x1.efeb62p+1
+FAIL prefix=4095 width=8 row=1 logit=0 0x1.102d22p+2 vs 0x1.08b92p+2
+FAIL prefix=4095 width=8 row=2 logit=0 0x1.61d0ap+1 vs 0x1.4d4178p+1
+FAIL prefix=4095 width=8 row=3 logit=0 0x1.f6bdp+1 vs 0x1.f4e02p+1
+FAIL prefix=4095 width=8 row=4 logit=0 0x1.394354p+2 vs 0x1.39a8ep+2
+FAIL prefix=4095 width=8 row=5 logit=0 0x1.2cd584p+2 vs 0x1.2597a2p+2
+FAIL prefix=4095 width=8 row=6 logit=0 0x1.3af048p+2 vs 0x1.3de58cp+2
+FAIL prefix=4095 width=8 row=7 logit=0 0x1.14effep+2 vs 0x1.189d48p+2
+FAIL rollback prefix=4095 trim=0 logit=0 0x1.3a9398p+2 vs 0x1.3ac376p+2
+FAIL rollback prefix=4095 trim=1 logit=0 0x1.14effep+2 vs 0x1.189d48p+2
+FAIL rollback prefix=4095 trim=2 logit=0 0x1.3af048p+2 vs 0x1.3de58cp+2
+FAIL rollback prefix=4095 trim=3 logit=0 0x1.2cd584p+2 vs 0x1.2597a2p+2
+FAIL rollback prefix=4095 trim=4 logit=0 0x1.394354p+2 vs 0x1.39a8ep+2
+FAIL rollback prefix=4095 trim=5 logit=0 0x1.f6bdp+1 vs 0x1.f4e02p+1
+FAIL rollback prefix=4095 trim=6 logit=0 0x1.61d0ap+1 vs 0x1.4d4178p+1
+FAIL rollback prefix=4095 trim=7 logit=0 0x1.102d22p+2 vs 0x1.08b92p+2

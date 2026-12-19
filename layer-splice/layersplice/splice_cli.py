@@ -1052,6 +1052,11 @@ def splice_wins(native, candidate):
     return outputs(native) == outputs(candidate) and total(candidate) < total(native)
 
 
+def _conductor_wins(native, reflex, candidate):
+    return all(isinstance(ref, dict) and splice_wins(ref, candidate)
+               and 11 * candidate["us_per_token"] <= 10 * ref["us_per_token"] for ref in (native, reflex))
+
+
 def managed_arm(args, r, plan, spec: str, path: str):
     """(args, plan) for in-worker managed decode with one admitted drafter, or None."""
     if r.mode != "monolith" or r.engine not in LLAMA_TARGETS or not r.verify:
@@ -1077,19 +1082,28 @@ class Launch:
     tok: tuple
     draft_candidates: list[tuple[str, str]]
 
-    def managed(self, spec: str, path: str):
-        """(args, plan, door command) of one managed arm, or None."""
+    def managed(self, spec: str, path: str, conductor=False):
+        """Keep the measured controller on the initial worker and door-owned respawns."""
+        if conductor and (self.args.spec_k or self.r.engine != "llamacpp" or self.p.arch != "qwen4exp"
+                          or spec != "draft-dflash2" or os.getenv("LS_CONDUCTOR") == "0"):
+            return None
         arm = managed_arm(self.args, self.r, self.plan, spec, path)
         if not arm:
             return None
         arm_args, arm_plan = arm
-        return arm_args, arm_plan, build_door_cmd(self.core, arm_plan, self.r, arm_args, self.tok[0],
-                                                  self.p.params_total)
+        stage = arm_plan["stages"][0]
+        env = {"LS_CONDUCTOR": "1" if conductor else "0"}
+        stage["env"] = (stage.get("env") or {}) | env
+        if conductor:
+            arm_args.spec_k = 7
+            stage["argv"] += ["--draft-n-max", str(arm_args.spec_k)]
+        cmd = build_door_cmd(self.core, arm_plan, self.r, arm_args, self.tok[0], self.p.params_total)
+        return arm_args, arm_plan, cmd, self.door_env | env
 
     def probe_managed(self, arm):
-        arm_args, arm_plan, arm_cmd = arm
+        arm_args, arm_plan, arm_cmd, env = arm
         port = probe_port()
-        return run_plan(arm_args, self.p, self.r, arm_plan, listen_on(arm_cmd, port), self.door_env, *self.tok, port)
+        return run_plan(arm_args, self.p, self.r, arm_plan, listen_on(arm_cmd, port), env, *self.tok, port)
 
     def probe_door(self):
         port = probe_port()
@@ -1113,9 +1127,8 @@ class Launch:
             return exec_native(decision["native_cmd"], args.port)
         pace = ["--native-us-per-token", str(native["us_per_token"])] if native else []
         if choice == "managed":
-            managed = decision["managed"]
-            arm_args, arm_plan, arm_cmd = self.managed(managed["spec"], managed["path"])
-            rc = run_plan(arm_args, self.p, self.r, arm_plan, arm_cmd + pace, self.door_env, *self.tok)
+            arm_args, arm_plan, arm_cmd, env = self.managed(**decision["managed"])
+            rc = run_plan(arm_args, self.p, self.r, arm_plan, arm_cmd + pace, env, *self.tok)
         else:
             self.door_cmd += pace
             rc = run_plan(args, self.p, self.r, self.plan, self.door_cmd, self.door_env, *self.tok)
@@ -1144,19 +1157,28 @@ def admit(launch, commands):
         if not isinstance(measured, dict):
             failed.append(f"managed {spec}")
             continue
+        managed = {"spec": spec, "path": path}
+        if adaptive := launch.managed(spec, path, conductor=True):
+            candidate = launch.probe_managed(adaptive)
+            if not isinstance(candidate, dict):
+                failed.append("conductor")
+            elif _conductor_wins(baseline, measured, candidate):
+                managed["conductor"] = True
+                measured = candidate
         if splice_wins(baseline, measured):
             if not best_managed or measured["us_per_token"] < best_managed[0]["us_per_token"]:
-                best_managed = (measured, spec, path)
+                best_managed = (measured, managed)
         else:
             print(f"[splice] managed decode ({spec} {os.path.basename(path)}): "
                   "not token-identical and faster than native; not used", file=sys.stderr)
     if best_managed:
-        measured, spec, path = best_managed
-        print(f"[splice] managed decode (in-worker {spec} {os.path.basename(path)}): "
+        measured, managed = best_managed
+        policy = "Conductor" if managed.get("conductor") else "in-worker"
+        print(f"[splice] managed decode ({policy} {managed['spec']} {os.path.basename(managed['path'])}): "
               f"{measured['us_per_token']} vs native {baseline['us_per_token']} us/token, "
               "token-identical", file=sys.stderr)
         return {**decided, "choice": "managed", "winner": measured, "complete": not failed,
-                "managed": {"spec": spec, "path": path}}
+                "managed": managed}
     measured = launch.probe_door()
     if not isinstance(measured, dict):
         failed.append("the door")
@@ -1168,8 +1190,8 @@ def admit(launch, commands):
 def replay(launch, record, commands):
     """(decision, '') when the recorded arm still holds, measured now; else (None, why not).
 
-    The recorded native reference and the recorded arm are measured, nothing
-    else. Both must reproduce the recorded token IDs exactly, a door or managed
+    Conductor must also beat Reflex again. Both the native reference and
+    the recorded arm must reproduce the recorded token IDs exactly. A door or managed
     arm must beat the native reference measured now, and the arm may not be
     slower than its record by more than the regression tolerance.
     """
@@ -1185,10 +1207,14 @@ def replay(launch, record, commands):
         measured = native
     elif choice == "managed":
         spec, path = record["managed"]["spec"], record["managed"]["path"]
-        arm = launch.managed(spec, path) if (spec, path) in launch.draft_candidates else None
+        arm = launch.managed(**record["managed"]) if (spec, path) in launch.draft_candidates else None
         if arm is None:
             return None, "its managed arm is no longer offered"
         measured = launch.probe_managed(arm)
+        if record["managed"].get("conductor"):
+            reflex = launch.probe_managed(launch.managed(spec, path))
+            if not _conductor_wins(native, reflex, measured):
+                return None, "Conductor lost its margin over native or Reflex"
     else:
         measured = launch.probe_door()
     if not isinstance(measured, dict):
@@ -1275,6 +1301,8 @@ def report_decision(decision, record_file) -> int:
     print(f"  serves:       {decision['choice']} arm")
     if decision["choice"] == "managed":
         print(f"  drafter:      {decision['managed']['spec']} {decision['managed']['path']}")
+        if decision["managed"].get("conductor"):
+            print("  controller:   Neural Conductor")
     print(f"  native:       {native['us_per_token']} us/token ({shlex.join(decision['native_cmd'])})")
     print(f"  chosen:       {winner['us_per_token']} us/token, "
           f"{native['us_per_token'] / winner['us_per_token']:.2f}x native, token-identical")
@@ -1584,7 +1612,12 @@ def run_plan(args, p, r, plan, door_cmd, door_env, tok_port, tok_bin, tok_kind, 
         for i in range(len(plan["stages"])):
             kids.wait_ready(f"stage{i}", deadline - time.monotonic())
         if probe:
-            return profile_http(door_cmd[0], probe, args.ready_wait, r.mode)
+            result = profile_http(door_cmd[0], probe, args.ready_wait, r.mode)
+            if door_env.get("LS_CONDUCTOR") == "1":
+                with open(log_path("stage0"), "rb") as log:
+                    if not any(b"ls-worker-llamacpp: conductor active" in line for line in log):
+                        return None
+            return result
         banner(args, p, r, session, tok_port, tok_kind)
 
         # Live adaptation. The door reads its host profile once at launch, so a

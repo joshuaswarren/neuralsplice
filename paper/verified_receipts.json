@@ -3,6 +3,21 @@
     "path": "layer-splice/receipts/2026-12-13-public-cuda-14b.json",
     "sha256": "1bb53e73c0f862f540442e95874e95ce65adba7f830d0449f031d0404b83d2b9"
   },
+  "CONDUCTORV2": {
+    "note": "M1 Max Q4_K_M, split VERIFY probe. Rollbacks stay inside a KV block. Read cost measures a stable advisory.",
+    "path": "receipts/2026-12-19-conductor-v2/m1-q4-exact.log",
+    "sha256": "246e302cd36d5f246c70ddf997bd49061805f121a548ad019f44ab0a54454750",
+    "values": {
+      "conductor.m1.read.ns": ["0.76", "advisory mean 0.76 ns (1000000 valid reads)"],
+      "conductor.m1.rollbacks": ["48/48", "48/48 rollbacks bit-identical"],
+      "conductor.m1.rows": ["210/210", "210/210 rows bit-identical (248320 logits/row)"]
+    }
+  },
+  "CONDUCTORV2PANEL": {
+    "note": "M1 Max Vulkan Q4_K_M. All 20 legs matched. Decode missed the 10% threshold against K=1 and Reflex.",
+    "path": "receipts/2026-12-19-conductor-v2/panel.json",
+    "sha256": "10b7ef1fd51cb5d8f7b818b2db7d596bc3fa96df664d7fd12b21f6d603371ddc"
+  },
   "COST5060": {
     "note": "RTX 5060 Ti VERIFY cost by width and exactness harness output",
     "path": "receipts/2026-12-14-rtx5060ti-qwen4-split-verify/exactness-and-cost.log",

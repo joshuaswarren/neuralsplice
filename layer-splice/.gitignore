@@ -10,6 +10,7 @@ native/test_cuda_verify
 native/test_draft_pick
 native/test_reflex_price
 native/test_managed
+native/test_conductor
 native/test_tqllm_worker
 native/test_tqllm_fake_worker
 native/ls-worker-*
