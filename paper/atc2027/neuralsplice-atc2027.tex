@@ -1,0 +1,598 @@
+% Working draft, adapted from paper/neuralsplice.tex. Not a submission copy.
+% Build from the repository root: python3 paper/atc2027/build.py
+% ATC requires the registration ID and anonymization of publicly known names before submission.
+\documentclass[sigplan,10pt,anonymous,nonacm]{acmart}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\settopmatter{printfolios=true,printacmref=false}
+\setcopyright{none}
+\acmConference[ATC '27]{ACM SIGOPS Annual Technical Conference}{June 28--July 1, 2027}{Rennes, France}
+\acmYear{2027}
+\acmDOI{}
+\acmISBN{}
+\usepackage{tabularx}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\sys}{NeuralSplice}
+\newcommand{\const}[1]{#1}
+\newcommand{\smallmodel}{Qwen3-\const{0.6}B}
+\newcommand{\hybrid}{Qwen\const{3.5}}
+\input{receipts}
+
+\title{NeuralSplice: A Cross-Engine Inference Compositor for Heterogeneous Local AI}
+\subtitle{ACM SIGOPS ATC 2027 working draft}
+\begin{document}
+\pagestyle{plain}
+\raggedbottom
+
+\begin{abstract}
+A workstation can read a prompt fastest in one engine and generate its answer in another.
+The second engine needs the state the first computed, not its text output.
+NeuralSplice is an Inference Compositor that divides a request among local engines and checks the result against
+one pinned greedy execution. OECP-1, the Open Engine Composition Protocol, specifies what crosses each boundary.
+The xkv-bridge translates cached state. Within a decode loop, Neural Reflex chooses how many drafts to check.
+Neural Conductor can veto speculation. Only the target selects tokens in that loop.
+We evaluate engine composition on a laptop with an external GPU.
+On a 64K prompt, the split completes prefill and generation
+$\rv{xkv.64k.speedup}\times$ faster than the receiving engine alone, with identical output token IDs.
+Separate experiments on an RTX 3090 and an Apple M6 isolate work within a decoder.
+They distinguish the benefit of checking several candidates together from the cost of proposing them.
+\end{abstract}
+\maketitle
+
+\section{Introduction}
+\label{sec:intro}
+A developer asks a local model a question about a long source file. The workstation has a discrete GPU and
+an integrated GPU. The user wants the answer from a particular decoder. Can the discrete GPU read the file
+on that decoder's behalf? Sending a second request with the same text makes the decoder read the file again.
+Sending the first engine's answer changes the question. The useful object to send is the state of an unfinished
+inference, at a position both engines understand.
+
+A similar problem arises on a much shorter time scale. A draft model guesses how a line of code ends.
+A target checks the guesses together. If the first guess is wrong, none of the later guesses can affect the
+answer. But the target may already have written their effects into its recurrent state. Returning the right
+next token does not repair that state. A later token can still differ.
+
+These examples suggest one interface for engine composition. Specify the prefix that each participant has
+consumed, the state it owes the next participant, and who can extend the visible answer. A handoff transfers
+responsibility for a prefix. A speculative round temporarily extends a prefix and gives back the part the
+target did not accept. Both operations need a way to establish that the next step will start at the right place.
+
+\sys{} is an \emph{Inference Compositor}. It constructs and executes a plan inside a request. Engines own
+model execution, memory layouts and numerical kernels. The compositor chooses where to divide the work,
+coordinates state transfer and decides which speculative work survives. A request router can select a server
+without doing any of these things. We count neither whole-request forwarding nor an engine running on its own
+as evidence of composition.
+
+\paragraph{Prior work.}
+A system can divide a request into prefill and generation~\cite{zhong2024distserve,patel2024splitwise}.
+Speculative decoding separates proposal from verification~\cite{leviathan2023speculative,chen2023speculative}.
+Our question is what these divisions require when independently built engines on one machine participate in
+the same request. The engines may agree on the checkpoint but disagree on the order of attention channels,
+the meaning of a cache position or the arithmetic used for a batch. A working connection is insufficient.
+The pairing must also reproduce the reference answer and save enough work to pay for the connection.
+
+\paragraph{What we built.}
+We specify those obligations in OECP-1, the Open Engine Composition Protocol. The xkv-bridge translates live
+state between a prefill engine and a decoder. A separate round protocol lets a target evaluate proposed tokens
+and discard rejected work. On adaptive paths Neural Reflex sets the depth of the next round. Neural Conductor
+can veto a round without blocking the target. Neither policy supplies an answer. A native execution remains a
+valid plan when the proposed division cannot meet the contract.
+
+\begin{table*}[t]
+\caption{What each experiment establishes. Only the first row transfers a request between independent engines.
+The remaining rows isolate mechanisms available to a compositor. The denominators differ.}
+\label{tab:summary}
+\begin{tabularx}{\textwidth}{@{}lYYl@{}}
+\toprule
+Experiment & Intervention & Matched control & Observed result \\
+\midrule
+64K on one laptop & CUDA prefill, xkv-bridge, MLX generation & MLX reads the same prompt and generates locally
+& $\rv{xkv.64k.speedup}\times$ by elapsed time \\
+RTX 3090 & Strata Q4Lite with in-worker DFlash2 & Same worker without drafts
+& \rv{engines.strata3090.managed} decode tok/s \\
+M6, copy prompt & ANE proposals, exact multi-row verification & Plain greedy decode
+& $+\rv{m6.copy.gain}\%$ in decode rate \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\paragraph{Attribution.}
+Only the first experiment in Table~\ref{tab:summary} moves state between engines.
+On an M1 Max laptop, llama.cpp reads a 64K prompt on an external RTX 5060 Ti. MLX on the integrated GPU
+continues from that state. The split takes \rv{xkv.64k.remote} seconds, against \rv{xkv.64k.local} seconds
+for MLX to do both jobs. Every audited continuation matches. This answers the developer's question when the
+receiver is fixed. It does not rank the split against running the entire request on the external GPU.
+
+The distinction matters within a round as well. On the M6, comparing a neural proposer and a multi-row verifier
+with plain decode changes two things. We also hold the verifier fixed and replace the neural proposer with a
+CPU lookup. The lookup retains the benefit. The useful scheduling decision in this experiment is to share work
+across verification rows. The choice of proposal device is a separate question.
+
+\paragraph{Contributions.}
+We give a contract for transferring and retracting work inside one request (Sections~\ref{sec:problem}
+through~\ref{sec:rounds}). We show how the implementation restores the prefix after a speculative rejection
+and distinguish protocol invariants from numerical tests (Section~\ref{sec:safety}). Finally, we derive the
+break-even conditions for both cuts and evaluate them with matched controls and recorded token sequences
+(Sections~\ref{sec:cost} and~\ref{sec:eval}).
+
+\section{Problem statement}
+\label{sec:problem}
+Let $x$ be the input token IDs. A configuration $c$ pins the model bytes, tokenizer, template, engine build,
+precision, cache mode, placement, context limit, greedy tie rule and stop condition. Let $R_c(x)$ be the
+complete continuation from the designated reference. We compare arrays of token IDs. Two arrays that decode
+to the same displayed text need not place the next token at the same position.
+
+For a plan $p$, let $Y_p(x)$ be its continuation and $T_p(x)$ its elapsed time. Let $M_{p,d}$ denote peak
+memory on device $d$ and $C_d$ its budget. Given a matched set $D$ of requests, the objective is
+\begin{equation}
+\begin{aligned}
+  \min_{p \in \mathcal P(c)}\quad & \operatorname{median}_{x\in D} T_p(x) \\
+  \text{subject to}\quad &Y_p(x)=R_c(x) && (x\in D),\\
+  &M_{p,d}(x)\leq C_d && (x\in D,\ \text{all }d).
+\end{aligned}
+\label{eq:objective}
+\end{equation}
+Here $\mathcal P(c)$ includes the native route. A candidate needs compatible operations at every boundary.
+Equation~\ref{eq:objective} states the selection problem. The implementation probes candidates rather than
+solving a global placement problem. A fixed-route experiment tests one comparison, not the optimality of the
+selector. In particular, the decoder throughput measurements below do not estimate the request-time objective.
+
+\subsection{Three kinds of agreement}
+\emph{Identity} answers whether the participants mean the same thing by a token and a tensor. A tokenizer
+fingerprint can identify a mismatch before either engine allocates a large cache. It cannot establish that
+the two engines implement the same arithmetic.
+
+\emph{State agreement} asks whether the consumer can take the next step. At a cut after $n$ inputs, the
+consumer needs the logical history and position $n$, plus the state of each relevant layer. A transposition
+can change the byte layout without changing the state. Conversely, matching sequence lengths can conceal a
+recurrent state that includes a rejected input.
+
+\emph{Output agreement} asks whether the candidate returned $R_c(x)$. A logit tie can explain a discrepancy,
+but does not make the IDs equal. The measured claims in this paper cover the audited inputs and output
+budgets only. They do not imply agreement for all prompts, for longer continuations or for sampling.
+
+\subsection{The unit of admission}
+An adapter advertises its capabilities for the loaded model. A plan names an operation, a device and the
+state that crosses each boundary. Discovery filters out incompatible pairs. For example, a worker that can
+consume an entire prompt need not know how to import its attention state. A worker that can evaluate a batch
+need not be able to undo it. The planner must check both operations before letting the worker speculate.
+
+On routes with automatic selection, the startup comparison checks complete greedy output and cost against a
+native control. An incompatible or divergent candidate cannot win that comparison. A configured worker can
+also run a fixed plan. The RTX 3090 experiment uses this second path, with the control selected explicitly.
+The distinction prevents a fixed fast result from becoming an unsupported claim about automatic selection.
+
+\section{The composition interface}
+\label{sec:interface}
+OECP-1 is a proposed open standard for cooperation between engines. It separates the operations necessary
+for a plan from the transport that carries them. Table~\ref{tab:oecp} shows the adoption levels. A whole-model
+engine can expose a useful execution boundary without exposing arbitrary layer activations.
+
+\begin{table}[t]
+\caption{OECP-1 adoption levels. A capability describes the loaded model, not every model the binary can open.}
+\label{tab:oecp}
+\begin{tabularx}{\columnwidth}{@{}lYY@{}}
+\toprule
+Level & Operation & Required agreement \\
+\midrule
+L0 & Discover the engine & Model, vocabulary, topology and exactness limits \\
+L1 & Step, verify and rewind & Session position, verified width and restore range \\
+L2 & Export and import & Layer map, encodings and complete sequence state \\
+L3 & Split components & Tensor layout, residual streams and feature taps \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Contract and implementation.}
+The L0 reference adapter exposes a discovery document and runtime statistics. It refuses operations it does
+not advertise. Its HTTP conformance tool checks discovery, tokenizer consistency, reference determinism and
+refusal. That tool skips binary L1 tests. An L0 result therefore cannot certify a working verifier or a
+cache import. We exercise those operations through native workers and the state bridge. The existence of a
+protocol operation is distinct from its implementation in any particular engine.
+
+\paragraph{Three paths for data.}
+The control path carries model identity, capabilities and statistics. The decode path carries small,
+ordered messages at every step. The bulk path carries tensors. A user may send a request over HTTP, but a
+verification round need not serialize its activations as JSON. In particular, a drafter that needs the target's
+hidden states can run in the target worker. The compositor supplies a depth budget and gets a verdict without
+copying those activations across processes.
+
+The Zig request front end admits configured plans. The splice core drives local workers through LSP1, a C99
+single-producer, single-consumer shared-memory channel. A producer writes a typed payload and releases a
+sequence word. The consumer acquires that word, reads the payload and acknowledges it. The producer cannot
+overwrite the slot until the acknowledgment arrives. Separate cache lines hold the publication and
+acknowledgment words. After a bounded spin the endpoints can park on a Linux futex or a macOS ulock.
+
+\paragraph{Failure semantics.}
+The point of failure matters. Before execution, the compositor can reject an unsupported operation and choose
+a different plan. After a failed restore, the worker may no longer represent the visible prefix.
+It must recover from sufficient history or refuse the operation. Starting another engine on the original
+prompt and appending its answer to a partially delivered stream would not preserve the contract. Our
+failure model assumes cooperating local processes. Frame checks catch corruption, not a malicious peer.
+
+\section{Moving a prefix across engines}
+\label{sec:bridge}
+Prefill computes state for the prompt and produces a distribution for the first output token. Decode
+repeatedly consumes the most recent token to produce the next distribution. The xkv-bridge exploits this
+boundary. The engine that reads the prompt need not share an allocator, execution graph or kernel library
+with the engine that continues it.
+
+\begin{figure*}[t]
+\centering
+\begin{tabularx}{\textwidth}{@{}lYYY@{}}
+\toprule
+ & Prefill engine & xkv-bridge & Receiving engine \\
+\midrule
+Identity & Load the checkpoint and prompt IDs & Describe layer map, positions and encoding & Check the
+model and supported layouts \\
+Prompt & Consume $x_0,\ldots,x_{n-1}$ & Move keys, values and required recurrent state & Install a cache
+for $[0,n)$ \\
+First choice & Select $y_0$ after $x_{n-1}$ & Carry $y_0$ and the next position & Feed $y_0$ at position $n$ \\
+Continuation & No further decode work & No token selection & Select $y_1$ and continue locally \\
+\bottomrule
+\end{tabularx}
+\caption{A phase cut, in logical order. The prefill engine selects the first token. The receiver does not
+feed the final prompt token twice. A layer can travel while other layers are still in progress.}
+\Description{A trace of prefix ownership from the prefill engine through the bridge to the receiver.}
+\label{fig:handoff}
+\end{figure*}
+
+\subsection{Translating the cache}
+The descriptor records the layer mapping, head geometry, positions, rotation convention and tensor format.
+For each attention layer, a key or value tensor has logical axes for KV head, token and head dimension.
+The wire format names the source order. Requiring a single physical order on the wire would force some
+senders to break up quantization blocks and round values again before transmission.
+
+Consider a key that already includes a rotary position embedding. One implementation interleaves the two
+halves of a head. Another stores them separately. For head width $D$, component $2j+h$ in the interleaved
+representation corresponds to $hD/2+j$ in the split representation, with $h\in\{0,1\}$. The receiver can
+permute those components. Applying the positional rotation again would change the key. New keys must also
+use the same rotation parameters as the imported ones.
+
+Other conversions have different numerical properties. An inverse orthogonal transform can undo the
+orientation of a rotated cache, but it cannot recover precision discarded before export. A lower-precision
+destination can introduce further rounding. We distinguish an invertible index change from numerical
+agreement, and both from identical output tokens. The 64K result uses an FP16 transfer and claims the last
+property on the measured continuation.
+
+\subsection{Completeness and position}
+Each frame has a sequence number, length and checksum. The receiver checks the advertised bounds and
+requires the chunks of each key and value to cover the requested interval without overlap or gaps.
+A correct checksum on every frame would still allow an incomplete layer if the receiver did not check
+coverage. The end marker closes the stream only after all required tensors and state records arrive.
+
+A hybrid model can alternate attention with gated delta networks~\cite{yang2025gateddeltanet}.
+The latter maintain a convolution history and a recurrent state rather than an array of attention keys.
+The descriptor maps attention slots to model layers and names the additional state shapes. The receiver
+reorders heads where necessary and installs the recurrent records at the same boundary as the attention
+cache. A missing record prevents a valid handoff even when every attention tensor arrived.
+
+Figure~\ref{fig:handoff} shows a less obvious part of the interface. The prefill engine has already selected
+$y_0$, but the cache ends just before that token. The receiver consumes $y_0$ at the next position.
+The token visible to the client and the last token represented in the cache can therefore differ. The
+same distinction determines how much to rewind after speculation.
+
+\subsection{Reusing an installed prefix}
+The XKV reader also accepts a caller-owned prefix cache. A hit identifies a previously completed prefix and
+a tail offset. The incoming chunks must cover exactly the tail. On a miss they must cover the full interval.
+The reader checks positions, formats, layer mapping and shapes. The sender supplies the prefix hash. Only a
+complete stream can publish a new prefix for reuse.
+
+This optimization changes the amount of state transferred. It is distinct from keeping a worker's prompt
+state for a later HTTP request. The latter must restore all worker state at the boundary, including any
+history used by the drafter. A hit in one mechanism is not evidence of a hit in the other.
+
+\section{Retracting speculative work}
+\label{sec:rounds}
+\subsection{A round as a transaction}
+Let $a$ be the last committed token, still to be consumed. A proposer offers $K$ tokens
+$d_1,\ldots,d_K$. A target evaluates $W=K+1$ inputs: $a$ and the proposals. Output $t_i$ is the target's
+choice after row $i-1$, with rows numbered from zero. Let $m$ be the longest prefix on which $d_i=t_i$.
+In a complete round, the compositor emits those $m$ tokens and $t_{m+1}$, subject to the stop rule.
+Only the matching prefix licenses the use of a later row. Once a proposal differs, the remaining outputs
+condition on a history the target never chose.
+
+\begin{figure}[t]
+\centering
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Input row & $a$ & $d_1$ & $d_2$ & $d_3$ \\
+Target choice & $t_1$ & $t_2$ & $t_3$ & $t_4$ \\
+Comparison & $d_1=t_1$ & $d_2=t_2$ & $d_3\ne t_3$ & --- \\
+\midrule
+Retain input? & yes & yes & yes & no \\
+Emit choice? & yes & yes & yes & no \\
+\bottomrule
+\end{tabular}
+\caption{A worked rejection. The target emits $t_3$ instead of $d_3$. It has consumed $d_2$, not $t_3$.
+The next round starts with $t_3$ as its anchor.}
+\Description{Four input rows show a mismatch on the third guess and removal of the last input row.}
+\label{fig:round}
+\end{figure}
+
+The worker retains the anchor and the accepted inputs, then trims $W-1-m$ rows
+(Figure~\ref{fig:round}). If no proposal matches, the target still advances by one token. If all match,
+it has also computed the next token after the last draft. This accounting applies to a linear proposal.
+A worker can evaluate a tree internally, but the proof for a linear batch does not establish that an arbitrary
+tree implementation restores each branch correctly.
+
+\subsection{Restoring a hybrid model}
+An attention cache can often retract a suffix by shortening a logical length. A recurrence overwrites its
+previous value. Decrementing a position counter leaves the state of the rejected suffix in the worker.
+The worker instead keeps a short ring of pre-batch states. A trim within the ring's budget restores a
+snapshot. A larger trim needs complete history for replay. Without either resource the operation fails.
+A nonzero trim consumes the ring's rollback budget. Reusing a snapshot from an earlier submit would mix
+states from different histories.
+
+\paragraph{A near tie changes the rewind rule.}
+The arithmetic used for a batch can differ from that for a single row. A guard can send an uncertain row
+back through the serial path. Suppose the guard fires at zero-based row $j$. The worker must keep only the
+$j$ inputs before it, trim $W-j$ rows and submit input $j$ once. The ordinary rejection rule would retain
+the guarded input and feed it again. At $j=0$ that error duplicates the anchor. A guard therefore changes
+both the source of the decision and the state from which that decision is made.
+
+\subsection{Control without token authority}
+Neural Reflex runs on the CPU. It uses feasibility checks and recent observations, including acceptance and
+round latency, to select the next depth. Depth zero asks the target for an ordinary step. An online policy
+scores work by committed tokens per unit time, rather than by the fraction of proposals accepted. Increasing
+depth can improve the latter while reducing the former.
+
+Neural Conductor is an optional asynchronous adviser. It reads a window of telemetry and publishes a
+step-scoped recommendation. A sequence counter brackets publication. The reader samples the counter before
+and after the payload and rejects an incomplete update, an expired advisory or one from an earlier request.
+On failure the local policy stands. The decoder does not wait for a prediction. A valid veto can remove a
+speculative round, but the recommendation has no field that can replace a target token.
+
+The M6 experiment in Section~\ref{sec:m6} uses a neural accelerator to propose candidates. That is a
+different role from advising a depth policy. The RTX 3090 experiment disables the metacontroller entirely.
+Neither experiment measures the benefit of an adaptive veto.
+
+\section{What the protocol guarantees}
+\label{sec:safety}
+Let $v$ be the committed continuation and $r$ the reference stream. Assume $v$ is a prefix of $r$.
+Suppose the target's verified choices agree with serial execution on the matching draft prefix, including
+the first choice after it. The first $m$ accepted tokens then extend $v$ by the corresponding slice of $r$.
+The next target choice extends it by one more reference token, if the stop rule permits. If the worker
+restores precisely the inputs it retained, the next round starts with the same premise. This is an induction
+over rounds, conditional on the target's numerical behavior and the worker's restore operation.
+
+The Lean~4 models~\cite{demoura2021lean4} separate those obligations. The rollback model establishes
+prefix preservation and agreement at equal length. It also models repeated delivery of a step: a cached
+verdict answers a retransmission without applying the transition twice. The ring model relates a retained
+state to a fold of a deterministic transition over the retained inputs. Its guarded replay result covers
+the anchor case above. The advisory model checks that a successful read returns one publication under
+ordered accesses and no counter wrap during a read.
+
+A bounded TLA+ model~\cite{lamport2002specifying} explores proposal, verification, verdict delivery and
+retransmission. It checks committed prefixes and agreement of the two contexts when no message is pending.
+This complements the induction: the induction states what a valid verdict preserves, while the bounded
+model explores which verdicts a particular exchange can deliver.
+
+Neither model proves that a compiled kernel preserves the serial reduction order. Nor does a proof for a
+deterministic transition imply that two implementations of that transition agree in floating point.
+For this reason we retain separate evidence for the verifier's raw rows, state after a cut and complete
+output IDs. Where only the last check exists, we make only that claim.
+
+\section{When does a cut pay?}
+\label{sec:cost}
+\paragraph{Phase cuts.}
+For a fixed prompt and output length $N\geq 1$, write the time as $F+(N-1)d$. Here $F$ covers the first
+token and $d$ is the average cost of the remaining tokens. Charge state transfer and installation to the
+part of the critical path where they delay progress. If work overlaps, summing individual service times
+would count some time twice. Relative to a chosen control a split saves time when
+\begin{equation}
+  \Delta F + (N-1)\Delta d < 0.
+  \label{eq:phase}
+\end{equation}
+With the same decoder and equal subsequent step costs, the prompt work saved must exceed exposed transfer
+and conversion time. If the alternative instead keeps the prompt on the source GPU for generation, $d$ can
+change. A comparison with the receiver alone cannot answer that second question.
+
+\paragraph{Speculative rounds.}
+Take one ordinary target step as the unit of work. Let $c_W$ be the cost of verification at width $W$,
+$\delta$ the proposal cost and $b$ the remaining control and restore cost, all measured on the critical path.
+For a complete linear round that accepts $m$ guesses, the control would have paid $m+1$ steps. The expected
+saving is positive when
+\begin{equation}
+  \mathbb E[m] > \mathbb E[c_W + \delta + b] - 1.
+  \label{eq:round}
+\end{equation}
+This assumes a stable unit cost and excludes a final round truncated by a stop. With purely serial
+verification, $c_W=W$ and $m\leq W-1$. Even a perfect proposer cannot save work in that case. Sharing weight
+loads across rows can lower $c_W$ without changing $m$. In contrast, a different proposer can change both
+$\delta$ and $m$. This is why a comparison with plain decode needs an additional control that keeps the
+verifier fixed.
+
+\paragraph{Repeated prompts.}
+For a follow-up that shares a prefix, a fresh request pays to process the whole prompt. A hit pays for a
+lookup, a restore and processing the unshared suffix. Both still generate the answer. If the experiment
+changes the suffix or the requested output, the difference can include a change in generation work. If it
+compares a hit with the initial prompt, the two requests need not even contain the same tokens. We therefore
+require the same follow-up with and without the checkpoint.
+
+\section{Evaluation}
+\label{sec:eval}
+We ask three questions. Does a decoder benefit from accepting another engine's state? How much of a fixed
+worker's decode rate survives at the client? Does the choice of proposal device explain a gain from
+multi-row verification? Each comparison uses its own model, control and timing boundary. We do not average
+rates across machines or multiply the reported gains.
+
+\subsection{Can a fixed receiver benefit from a handoff?}
+\label{sec:xkv}
+The host is an M1 Max laptop running Linux with an external RTX 5060 Ti. Both engines use matched
+\smallmodel{} BF16 weights. On route R, llama.cpp~\cite{gerganov2023llamacpp} processes the prompt on
+CUDA and exports FP16 state over loopback. MLX~\cite{hannun2023mlx} decodes on the Apple integrated GPU
+through Vulkan. On route L, the same MLX receiver starts with an empty cache, processes the prompt in chunks
+and generates the continuation. Both routes process the same 64K input and produce \rv{xkv.64k.tokens}
+greedy tokens. The control uses chunks that fit the receiver's allocation limit.
+
+\begin{table}[t]
+\caption{Elapsed seconds for the 64K prompt and continuation. The run order was R, L, L, R.
+The ratio uses unrounded means.}
+\label{tab:xkv}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Route & First run & Second run & Mean \\
+\midrule
+R: split & \rv{xkv.r1} & \rv{xkv.r2} & \rv{xkv.64k.remote} \\
+L: receiver & \rv{xkv.l1} & \rv{xkv.l2} & \rv{xkv.64k.local} \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Table~\ref{tab:xkv} includes prefill, the handoff where applicable and generation. Dividing the receiver's
+mean time by the split's mean gives $\rv{xkv.64k.speedup}\times$. All \rv{xkv.64k.pairs} cross-route
+comparisons match on every token. No run records a top-logit tie. In this experiment, the bridge is lossless
+in the sense of output IDs. We did not compare every intermediate cache value for equality.
+
+There are two important limits. First, the four comparisons reuse the same runs; they are not four
+independent prompts. After the initial output token, the continuation repeats the same ID. This is a useful
+check of long-prefix installation but a weak test of diverse continuations. Second, the control is the
+receiving engine. This receipt contains no standalone CUDA timing for that request. The result establishes
+that the handoff pays relative to repeating prefill on the receiver, not that this plan wins on every host.
+
+\subsection{What does the RTX 3090 rate measure?}
+\label{sec:rtx}
+The model is Qwen4-35B-A3B Compact. Both arms use the same Strata Q4Lite worker and HTTP front end on a
+single RTX 3090. The expert weights reside on the GPU. The host keeps the PLE-Q8 table warm and locked in
+RAM. Arm A disables drafting. Arm B uses DFlash2 in the worker at $K=\rv{engines.strata3090.spec-k}$.
+The worker records both offered and accepted proposals. Keeping the server and worker fixed removes the
+change of serving stack as an explanation for the difference.
+
+After a discarded warmup the harness runs A, B, B, A. Each pass requests \rv{rtx.tokens} greedy output tokens
+for each of \rv{rtx.prompts} prompts. It compares each sequence with the first A sequence for that prompt.
+All \rv{engines.strata3090.parity} sequences agree. We pool tokens and elapsed time within each arm, rather
+than averaging prompt rates. The latter would give a short, fast completion the same weight as a long one.
+
+\begin{table}[t]
+\caption{RTX 3090 pooled tokens per second. The rows use different clocks on the same buffered requests.
+The middle row excludes the first output from the numerator only.}
+\label{tab:rtx}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrr@{}}
+\toprule
+Clock & No drafts & DFlash2 \\
+\midrule
+Worker decode & \rv{engines.strata3090.plain} & \rv{engines.strata3090.managed} \\
+After first token & \rv{engines.strata3090.pure-plain} & \rv{engines.strata3090.pure} \\
+Buffered HTTP & \rv{engines.strata3090.wall-plain} & \rv{engines.strata3090.wall} \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The first row in Table~\ref{tab:rtx} uses all outputs and the worker's decode interval. The second counts
+only outputs after the first over that same interval. The client clock starts before prefill and includes
+HTTP handling. The client sees less throughput because some of its wait lies outside the optimized interval.
+The comparison credits Strata and DFlash2 for work inside the worker. No cache crosses engines in this test.
+It is neither a measurement of the xkv-bridge nor a comparison against the fastest standalone binary.
+
+\subsection{What accounts for the M6 gain?}
+\label{sec:m6}
+The M6 experiment uses a local affine-quantized \hybrid{} target in MLX on macOS. It uses one Apple Neural
+Engine (ANE) request stream. One prompt asks for a copy of a piece of text. The other presents the Rust task
+in that text directly. These are related inputs, not a sample of independent applications. The harness warms
+the proposal bank, runs the arms in forward and reverse order and repeats the pair three times per prompt.
+Each timed run generates \rv{m6.tokens} tokens. The decode interval excludes setup, prefill, warmup and the
+final cache digest.
+
+\begin{table}[t]
+\caption{M6 median decode tok/s by prompt. The last two rows share the exact verifier.
+CPU lookup is the control for the choice of proposal device.}
+\label{tab:m6}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}llrr@{}}
+\toprule
+Proposal & Verification & Copy & Rust \\
+\midrule
+None & Plain step & \rv{m6.copy.plain} & \rv{m6.code.plain} \\
+ANE & Serial & \rv{m6.copy.serial} & \rv{m6.code.serial} \\
+ANE & Multi-row & \rv{m6.copy.ane} & \rv{m6.code.ane} \\
+CPU lookup & Multi-row & \rv{m6.copy.cpu} & \rv{m6.code.cpu} \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The Metal verifier shares weight loads across rows while retaining each row's single-step reduction order.
+It advances recurrent, convolution and attention state in input order. The experiment compares raw verifier
+rows with the serial path, checks cache cuts and requires greedy IDs and logical cache digests to agree.
+The saved trace records a common final cache digest across arms for each prompt.
+
+On the copy prompt, ANE proposals with exact multi-row verification raise the median decode rate by
+$+\rv{m6.copy.gain}\%$ over plain execution. This comparison changes the proposal and verification paths
+together. With the proposer fixed, replacing serial verification with the multi-row implementation accounts
+for most of the difference (Table~\ref{tab:m6}). With the verifier fixed, CPU lookup reaches a slightly
+higher median on both prompts. The results support sharing verification work. They do not show an advantage
+for the ANE over CPU lookup, a gain for all prompts or an end-to-end serving gain.
+
+\subsection{Decisions that the evidence does not support}
+\label{sec:routing-ablation}
+The component experiments illustrate how a selector can make a poor choice even after a successful parity
+test. A selector that prizes accelerator use alone would choose the ANE over CPU lookup on the M6.
+A selector that ranks only decode throughput cannot price a long prompt. And a selector that has timed only
+the receiver has no basis for excluding the source as a complete solution. These are limits on what the
+measurements establish. They are not observations of a live selector making those mistakes.
+
+\paragraph{240K prefix reuse and decode.}
+For the 240K comparison, the unit of work is the same follow-up after a retained prefix and after forced
+eviction. The evidence must identify the reused token count, preserve the suffix and output budget, and
+compare all output IDs. Report elapsed time for the complete follow-up separately from matched decode rates.
+We withhold both the prefix-reuse ratio and the long-context decode comparison pending merged run records.
+
+\paragraph{[TBD: 240K cold prefill]}
+Measure the first request with no reusable prompt state. Record prompt processing separately from first-token
+latency and subsequent decode. A follow-up that hits a checkpoint cannot supply this measurement.
+
+\paragraph{[TBD: ANE v4]}
+Compare the new proposer with CPU lookup under the same verifier. Preserve the serial target control,
+check cache state after rejection and charge proposal setup separately. The M6 measurements above concern
+the earlier verifier experiment only.
+
+\section{Related work}
+\label{sec:related}
+\paragraph{Serving and state reuse.}
+PagedAttention in vLLM~\cite{kwon2023vllm} manages KV allocation. SGLang~\cite{zheng2024sglang} indexes
+shared prefixes so requests can reuse work. CacheGen~\cite{liu2024cachegen} addresses compression and
+streaming of cached state. These mechanisms concern which state to keep and how to move it efficiently.
+Our handoff also needs a statement of what that state means to a different implementation. For example,
+retaining a page does not tell the next engine whether the keys already include a rotation or where the
+convolution history belongs.
+
+\paragraph{Placement.}
+DistServe~\cite{zhong2024distserve} and Splitwise~\cite{patel2024splitwise} exploit different resource
+demands during prefill and generation. We retain that division but ask a narrower question about the
+interface between two local engines. A receiver can be fixed by the application, so the relevant alternative
+can be recomputation on that receiver. If the application can change decoders, the experiment needs a
+standalone source control as well. The choice of control follows from which decisions the application delegates.
+
+\paragraph{Proposal and verification.}
+Speculative decoding~\cite{leviathan2023speculative,chen2023speculative} uses a target to validate work by
+a cheaper proposer. SpecInfer~\cite{miao2024specinfer} extends this approach to a tree of candidates.
+Our contribution concerns the boundary around those mechanisms: a declared verification width, a restore
+operation with a finite range and a way to decline a cut. We require the reference's greedy IDs for the
+inputs under test. This differs from preserving a sampling distribution.
+
+\section{Scope and reproducibility}
+The measurements concern one request at a time. They do not characterize queueing under concurrent clients,
+energy use or application quality. Counterbalanced order reduces sensitivity to drift but cannot eliminate
+thermal effects or activity elsewhere on a shared machine. Different models and prompt distributions prevent
+a ranking of hardware from these tables. A new model build, cache encoding or verifier width requires a new
+comparison.
+
+The artifact separates the source records from the typeset values. For the bridge it records the input
+length, run order, elapsed times, individual output IDs and margins. For Strata it records the request panel,
+worker mode, speculation counters, output arrays and clocks. For the M6 it records the timed arms, serial
+checks and cache digests. The build checks pinned inputs and derives the table entries from these records.
+This is an offline check of reported measurements. It does not rerun inference or attest to the hardware.
+
+\section{Conclusion}
+The useful boundary between engines is the state of an unfinished request. A compositor can move that state
+at a phase boundary or retract it after a rejected guess. Both operations require the next engine step to
+start from the right prefix. The 64K experiment shows when a fixed receiver can benefit from a handoff.
+The worker and verifier experiments show why the compositor must price the work that each participant
+actually replaces. The target's token sequence defines the result. The control and the clock define the gain.
+
+\label{end:body}
+\clearpage
+\begingroup
+\raggedright
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+\endgroup
+\end{document}
