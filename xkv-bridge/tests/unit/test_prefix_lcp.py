@@ -22,6 +22,21 @@ L, H, D = 2, 2, 8  # small layer geometry; the token axis is what is under test
 TAIL = 256
 
 
+@pytest.mark.parametrize(("stored", "request_ids", "cap", "expected"), [
+    ([1, 2, 3], [1, 2, 3], 3, 3),  # no mismatch and a mismatch at zero both yield argmax 0
+    ([1, 2, 3], [4, 5, 6], 3, 0),
+    ([1, 2, 3], [1, 4, 5], 3, 1),
+    ([1, 2, 3], [1, 2, 4], 3, 2),
+    ([1, 2, 3], [1, 2, 4], 1, 1),
+    ([1, 2], [1, 2, 3], 3, 2),
+    ([1, 2, 3], [1, 2], 3, 2),
+    ([1], [1], 0, 0),
+])
+def test_lcp_first_mismatch(stored, request_ids, cap, expected):
+    snapshot = np.asarray(stored, dtype="<u4").tobytes()
+    assert node._lcp_tokens(snapshot, np.asarray(request_ids, dtype="<u4"), cap) == expected
+
+
 class PositionalPrefill:
     """A prefill engine whose KV depends on token position only.
 

@@ -266,8 +266,10 @@ def _lcp_tokens(a: bytes, ids: np.ndarray, cap: int) -> int:
     n = min(len(a) // 4, len(ids), cap)
     if n <= 0:
         return 0
-    neq = np.nonzero(np.frombuffer(a, "<u4", n) != ids[:n])[0]
-    return int(neq[0]) if len(neq) else n
+    # Only the first mismatch matters. Avoid materializing every differing index.
+    mismatch = np.frombuffer(a, "<u4", n) != ids[:n]
+    first = int(mismatch.argmax())
+    return first if mismatch[first] else n  # argmax also returns 0 for an all-False mask
 
 
 def _advertise(entries, ids, claim: int, block: int = PREFIX_BLOCK_TOKENS):
