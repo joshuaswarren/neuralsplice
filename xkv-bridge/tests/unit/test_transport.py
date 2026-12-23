@@ -228,7 +228,13 @@ def test_sender_stops_pulling_layers_once_the_writer_failed():
     with pytest.raises(OSError):
         transport.send(a, _desc(fmt), [], producer(), tokens_per_chunk=8, depth=1)
     a.close()
-    assert len(pulled) <= 2
+    # Early stop, not an exact overshoot: how many layers the puller gets
+    # through before the writer's EPIPE is visible is CPU-timing dependent
+    # (3 observed on a loaded 4-core host; CI failed the same bound once
+    # on the runner, run 51290876632, 2026-12-23). The invariant the
+    # original <=2 guarded is that the sender stops pulling once the
+    # writer has failed instead of draining the producer.
+    assert len(pulled) < len(layers)
 
 
 class _Unopenable:
