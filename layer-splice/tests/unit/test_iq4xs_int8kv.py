@@ -638,6 +638,34 @@ def test_zero_flag_iq4_xs_serves_a_240k_context(tmp_path, monkeypatch, capsys):
     assert said in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("argv", [(), ("--n-ctx", "262144")])
+def test_iq4_xs_serves_no_unchecked_native_speculation(tmp_path, monkeypatch, argv):
+    """RTX 3090 retest, 2026-12-23: ngram-simple passed the 128-token trial and was served, then matched plain
+    llama-server on 6 of 9 requests at 240K tokens. Plain is the only native arm a recurrent model gets."""
+    draft = str(tmp_path / "dflash2.gguf")
+    for candidates in ((), [("draft-dflash2", draft)]):
+        doc = _dry_run(tmp_path, monkeypatch, *argv, candidates=candidates)[1]
+        assert len(doc["native_candidates"]) == 1
+        assert "--spec-type" not in doc["native_candidates"][0]
+        # The in-worker drafter is still offered: its worker verifies one row at a time.
+        assert doc["draft_candidates"] == [{"method": m, "path": p} for m, p in candidates]
+
+
+def test_a_drafter_takes_no_layers_from_a_native_arm_that_loads_none(tmp_path, monkeypatch):
+    """The same retest: 0.4 GB of drafter put full offload 169 MiB over the budget and moved two layers to the CPU."""
+    draft = tmp_path / "dflash2.gguf"
+    draft.write_bytes(b"\0" * 1024)
+    seen = []
+    real = splice_cli.gpu_budget.layers_for
+    monkeypatch.setattr(splice_cli.gpu_budget, "file_size", lambda path: 431_124_512 if path else 0)
+    monkeypatch.setattr(splice_cli.gpu_budget, "layers_for",
+                        lambda p, **kw: seen.append(kw["draft_bytes"]) or real(p, **kw))
+    doc = _dry_run(tmp_path, monkeypatch, "--n-ctx", "262144", candidates=[("draft-dflash2", str(draft))])[1]
+    plain, = doc["native_candidates"]
+    assert int(plain[plain.index("--n-gpu-layers") + 1]) >= 99
+    assert seen[0] == 0
+
+
 # This architecture keeps KV on 10 of its 40 layers. At 262,144 tokens that is 2.7 GiB in q8_0 and 5.0 GiB in f16,
 # plus 2 GiB of headroom.
 def test_zero_flag_context_follows_what_is_free_not_what_the_card_has(tmp_path, monkeypatch):

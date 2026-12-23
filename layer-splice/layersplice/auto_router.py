@@ -102,6 +102,12 @@ class ModelProfile:
     context_length: int = 0        # tokens a GGUF was trained for; 0 = unknown
 
     @property
+    def is_recurrent(self) -> bool:
+        """Some layers keep a running state instead of a K/V cache (Qwen4-exp, Qwen3-Next, Nemotron-style hybrids)."""
+        cached = self.attention_layers + self.sliding_layers
+        return self.recurrent_layers > 0 or (not self.is_looped and 0 < cached < self.n_layers)
+
+    @property
     def is_looped(self) -> bool:
         return self.loop_count > 1 and self.loop_end > self.loop_start
 

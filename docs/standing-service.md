@@ -106,6 +106,16 @@ including all 128 token IDs on the holdout, and beat the reference timings.
 Use `--retune` to repeat the comparison. To choose a specific drafter
 instead, pass `--draft-spec draft-dflash2 --draft-model DRAFT.gguf`.
 
+On recurrent models such as Qwen4, the native server runs without speculation.
+llama-server checks a whole draft in one pass, and that pass rounds differently
+from plain one-token decode. The comparison is too short to catch this: an IQ4_XS
+Qwen4 that passed it on an RTX 3090 later gave different answers at 240K tokens.
+
+A request may take up to 300 seconds. While the llama.cpp worker is still reading
+a long prompt on a recurrent model, that limit restarts with each batch it finishes,
+so a 240K-token prompt does not end in a 504. A worker that stops making progress
+is still cut off, within 600 seconds.
+
 ### Serve Qwen4 Compact on an RTX 3090
 
 Set `STRATA` to a clean Strata checkout at `5a08db6123e230a898198923ce5bdb55b9fc3b84`.

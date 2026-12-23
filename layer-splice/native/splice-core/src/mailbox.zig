@@ -18,6 +18,7 @@ const OFF_CAP: usize = 16;
 const OFF_NAME: usize = 24;
 const OFF_W_WAITERS: usize = 48;
 const OFF_R_WAITERS: usize = 52;
+const OFF_PROGRESS: usize = 56;
 const OFF_WSEQ: usize = 64;
 const OFF_RSEQ: usize = 128;
 const OFF_SHAPE: usize = 192;
@@ -152,6 +153,7 @@ pub const Channel = struct {
         wr32(&ch, OFF_NDIM, ndim);
         @memset(ch.mm[OFF_NAME..][0..24], 0);
         @memcpy(ch.mm[OFF_NAME..][0..@min(name.len, 23)], name[0..@min(name.len, 23)]);
+        wr32(&ch, OFF_PROGRESS, 0);
         wr32(&ch, OFF_W_WAITERS, 0);
         wr32(&ch, OFF_R_WAITERS, 0);
         std.mem.writeInt(u64, ch.mm[OFF_CAP..][0..8], capacity, .little);
@@ -253,6 +255,20 @@ pub const Channel = struct {
 
     pub fn ack(ch: *Channel) void {
         ch.events.publishAndWake(false, rseq(ch), rWaiters(ch), ch.seen);
+    }
+
+    fn progressWord(ch: *const Channel) *std.atomic.Value(u32) {
+        return @ptrCast(@alignCast(ch.mm.ptr + OFF_PROGRESS));
+    }
+
+    /// Prompt batches the producer has finished so far; stays 0 for one that does not report.
+    pub fn progress(ch: *const Channel) u32 {
+        return ch.progressWord().load(.acquire);
+    }
+
+    /// Producer side: say that a long prompt is still being read.
+    pub fn noteProgress(ch: *Channel) void {
+        _ = ch.progressWord().fetchAdd(1, .release);
     }
 };
 

@@ -210,6 +210,36 @@ pub const Cancel = struct {
     gone: *const fn (ctx: *anyopaque) bool,
 };
 
+/// A request deadline that waits for the prompt. `--timeout` is meant to catch a worker that stopped
+/// working, but a 240K-token prompt can take longer than that to read. The worker bumps its output
+/// channel's progress word after each prompt batch (ABI.md §2). A wait that runs out renews the
+/// deadline if the word has moved since the last renewal, and so does the end of the prompt, so the
+/// answer gets the full budget. A stalled worker is caught within two budgets. A worker that never
+/// reports keeps the fixed deadline.
+pub const Lease = struct {
+    deadline_us: i128,
+    budget_us: i128,
+    out: *const Channel,
+    /// Input channels whose produces share this deadline.
+    inputs: [3]?*Channel = @splat(null),
+    seen: u32,
+
+    pub fn init(deadline_us: i128, budget_us: i128, out: *const Channel) Lease {
+        return .{ .deadline_us = deadline_us, .budget_us = budget_us, .out = out, .seen = out.progress() };
+    }
+
+    fn renew(self: *Lease) bool {
+        const now = self.out.progress();
+        if (now == self.seen) return false;
+        self.seen = now;
+        self.deadline_us = nowUs() + self.budget_us;
+        for (self.inputs) |input| if (input) |ch| {
+            ch.produce_deadline_us = self.deadline_us;
+        };
+        return true;
+    }
+};
+
 /// Optional pipeline behavior knobs. Zero-valued = current behavior.
 pub const Hooks = struct {
     suffix: ?*component_router.ComponentRouter = null,
@@ -221,6 +251,8 @@ pub const Hooks = struct {
     intervene: bool = false,
     /// MONOTONIC µs deadline; the loop stops early past it.
     deadline_us: ?i128 = null,
+    /// Replaces `deadline_us` with one the worker's prompt progress renews.
+    lease: ?*Lease = null,
     /// In-process stage schedule. Null keeps the single-slot channel interleave.
     chunk_pipe: ?*ChunkPipe = null,
     /// Optional stamps for the channel interleave. Null keeps the hot path quiet.
@@ -230,6 +262,15 @@ pub const Hooks = struct {
 
     fn pieceFlag(self: *const Hooks) u32 {
         return if (self.sink != null) mailbox.lsp1.LSP1_WANT_PIECES else 0;
+    }
+
+    fn deadline(self: *const Hooks) ?i128 {
+        return if (self.lease) |l| l.deadline_us else self.deadline_us;
+    }
+
+    /// The prompt is read: the answer gets the full budget if reading it took long enough to report.
+    fn promptDone(self: *const Hooks) void {
+        if (self.lease) |l| _ = l.renew();
     }
 };
 
@@ -306,7 +347,7 @@ const Step = struct {
 /// Remaining channel-wait budget from the request deadline, capped at
 /// the wire default. 0 = already past deadline.
 pub fn waitBudget(hooks: *const Hooks) f64 {
-    const dl = hooks.deadline_us orelse return 600.0;
+    const dl = hooks.deadline() orelse return 600.0;
     const rem = dl - nowUs();
     if (rem <= 0) return 0;
     return @min(600.0, @as(f64, @floatFromInt(rem)) / 1e6);
@@ -370,9 +411,14 @@ fn applyExpertHeat(alloc: std.mem.Allocator, mc: *metacontroller.MetaController,
 }
 
 fn waitFor(ch: *Channel, hooks: *const Hooks) !void {
-    const w = waitBudget(hooks);
-    if (w <= 0) return error.Deadline;
-    try ch.wait(w);
+    while (true) {
+        const w = waitBudget(hooks);
+        if (w > 0) {
+            if (ch.wait(w)) |_| return else |_| {}
+        }
+        const lease = hooks.lease orelse return if (w > 0) error.Timeout else error.Deadline;
+        if (!lease.renew()) return if (w > 0) error.Timeout else error.Deadline;
+    }
 }
 
 fn hidden(ch: *Channel) !mailbox.Rec {
@@ -403,7 +449,7 @@ fn routeSuffix(r: *component_router.ComponentRouter, source: *Channel, hooks: *c
         const companion = role == .moe_routed and prev != source;
         const flags = frame.flags | (if (companion) FLAG.FLAG_NEXT_COMPANION else 0);
         const start = nowUs();
-        input.produce_deadline_us = hooks.deadline_us orelse start + 600 * std.time.us_per_s;
+        input.produce_deadline_us = hooks.deadline() orelse start + 600 * std.time.us_per_s;
         _ = try input.produce(frame.payload[0..@intCast(frame.nbytes)], frame.shape, flags, false);
         if (prev != source) prev.ack();
         if (companion) _ = try input.produce(original.payload[0..@intCast(original.nbytes)], original.shape, 0, false);
@@ -541,7 +587,7 @@ pub fn rootSeed(alloc: std.mem.Allocator, scratch: *std.ArrayList(u32), drv_in: 
 }
 
 fn deadlineHit(hooks: *const Hooks) bool {
-    if (hooks.deadline_us) |dl| return nowUs() > dl;
+    if (hooks.deadline()) |dl| return nowUs() > dl;
     return false;
 }
 
@@ -955,7 +1001,7 @@ fn prefill(alloc: std.mem.Allocator, scratch: *std.ArrayList(u32), drv_in: *Chan
         try tokens.append(alloc, pipe.committed());
         return;
     }
-    if (drafter) |d| d.deadline_us = hooks.deadline_us;
+    if (drafter) |d| d.deadline_us = hooks.deadline();
     try noteAdmit(hooks, 0, 0);
     try feed(drv_in, chunks[0], hooks.pieceFlag(), false);
     if (drafter) |d| try d.prefillSend(chunks[0]);
@@ -970,6 +1016,8 @@ fn prefill(alloc: std.mem.Allocator, scratch: *std.ArrayList(u32), drv_in: *Chan
         try noteCommit(hooks, @intCast(i), 0);
         if (i + 1 == chunks.len) _ = try emitBatch(alloc, hooks, stats, tokens, limit, st, 1, 0);
     }
+    hooks.promptDone();
+    if (drafter) |d| d.deadline_us = hooks.deadline();
 }
 
 /// run_pipeline port: chunk-interleaved prefill, then single-token decode.
@@ -1055,6 +1103,7 @@ pub fn runSampledPipeline(alloc: std.mem.Allocator, drv_in: *Channel, stage_out:
             stage_out.ack();
         }
     }
+    hooks.promptDone();
     const t1 = nowUs();
     const managed = can_sample and req.managed_k > 0 and drv_in.capacity >= 9 * 4;
     var batch: []const u32 = (&tok)[0..1];
@@ -1586,7 +1635,7 @@ pub fn runSteeredSpecPipeline(
     const t1 = nowUs();
 
     while (tokens.items.len < n_decode) {
-        if (hooks.deadline_us) |dl| {
+        if (hooks.deadline()) |dl| {
             if (nowUs() >= dl) {
                 if (!end_last) return error.Deadline;
                 stats.stopped_early = true;
@@ -2039,6 +2088,99 @@ test "checkpoint protects a verified prefix when a loop straddles its boundary" 
     try std.testing.expectEqual(1, try emitBatch(alloc, &hooks, &stats, &tokens, 3, step, 1, 0));
     try std.testing.expectEqualSlices(u32, &.{9, 9}, tokens.items);
     try std.testing.expectEqual(2, w.filled);
+}
+
+/// Reads its prompt in 20 ms batches, then answers every frame with token 7 after 10 ms.
+const SlowPrompt = struct {
+    in_ch: *Channel,
+    out_ch: *Channel,
+    batches: u32,
+    reports: bool,
+    stalls: bool,
+
+    fn loop(self: *SlowPrompt) void {
+        var prompt = true;
+        while (true) {
+            self.in_ch.wait(2) catch return;
+            const flags = self.in_ch.peek().flags;
+            self.in_ch.ack();
+            if (flags & mailbox.FLAG_END != 0) return;
+            if (prompt) {
+                for (0..self.batches) |_| {
+                    os.sleepNs(20 * std.time.ns_per_ms);
+                    if (self.reports) self.out_ch.noteProgress();
+                }
+                if (self.stalls) return;
+                prompt = false;
+            } else os.sleepNs(10 * std.time.ns_per_ms);
+            const tok = [_]u32{7};
+            _ = self.out_ch.produce(std.mem.sliceAsBytes(&tok), .{ 1, 1, 0 }, 0, false) catch return;
+        }
+    }
+};
+
+/// Asks that worker for eight tokens under a 150 ms budget; returns how many came back.
+fn runSlowPrompt(name: []const u8, batches: u32, reports: bool, stalls: bool, elapsed_us: *i128) !usize {
+    const alloc = std.testing.allocator;
+    var inn = try openLiveChan(alloc, name, "in");
+    defer {
+        inn.ch.close();
+        os.unlink(inn.path);
+        alloc.free(inn.path);
+    }
+    var out = try openLiveChan(alloc, name, "out");
+    defer {
+        out.ch.close();
+        os.unlink(out.path);
+        alloc.free(out.path);
+    }
+    // The worker holds its own view of each channel, as a second process would.
+    var worker_in = try Channel.open(inn.path, false, 1);
+    defer worker_in.close();
+    var worker_out = try Channel.open(out.path, false, 1);
+    defer worker_out.close();
+    var stage = SlowPrompt{ .in_ch = &worker_in, .out_ch = &worker_out, .batches = batches, .reports = reports, .stalls = stalls };
+    const budget = 150 * std.time.us_per_ms;
+    const start = nowUs();
+    var lease = Lease.init(start + budget, budget, &out.ch);
+    lease.inputs[0] = &inn.ch;
+    inn.ch.produce_deadline_us = start + budget;
+    const thread = try std.Thread.spawn(.{}, SlowPrompt.loop, .{&stage});
+    const chunks = [_][]const u32{&.{ 1, 2, 3 }};
+    const res = runPipeline(alloc, &inn.ch, &out.ch, &chunks, 8, false, false, .{ .deadline_us = start + budget, .lease = &lease });
+    elapsed_us.* = nowUs() - start;
+    inn.ch.produce_deadline_us = nowUs() + 2 * std.time.us_per_s;
+    _ = inn.ch.produce(&.{ 0, 0, 0, 0 }, .{ 1, 1, 0 }, FLAG.FLAG_COMMIT | FLAG.FLAG_END, true) catch {};
+    thread.join();
+    const got = try res;
+    defer alloc.free(got.tokens);
+    return got.tokens.len;
+}
+
+test "a prompt that outlasts the deadline finishes while the worker reports progress" {
+    var us: i128 = 0;
+    // 25 batches take 500 ms, more than three budgets.
+    try std.testing.expectEqual(8, try runSlowPrompt("lease-long", 25, true, false, &us));
+    try std.testing.expect(us > 450 * std.time.us_per_ms);
+}
+
+test "an answer gets the full budget after a prompt that nearly used it up" {
+    var us: i128 = 0;
+    // 120 ms of prompt, then 70 ms of answer: past a deadline fixed when the request started.
+    try std.testing.expectEqual(8, try runSlowPrompt("lease-answer", 6, true, false, &us));
+    try std.testing.expect(us > 150 * std.time.us_per_ms);
+}
+
+test "a worker that reports no progress keeps the fixed deadline" {
+    var us: i128 = 0;
+    try std.testing.expectError(error.Timeout, runSlowPrompt("lease-silent", 25, false, false, &us));
+    try std.testing.expect(us < 300 * std.time.us_per_ms);
+}
+
+test "a worker that stalls in the middle of a prompt is still caught" {
+    var us: i128 = 0;
+    try std.testing.expectError(error.Timeout, runSlowPrompt("lease-stall", 4, true, true, &us));
+    try std.testing.expect(us < 450 * std.time.us_per_ms);
 }
 
 test "waitBudget honors the remaining deadline" {

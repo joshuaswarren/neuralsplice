@@ -1303,9 +1303,20 @@ def find_dflash2_draft(model, roots):
     return ""
 
 
+# --n-gpu-layers is already sized to the card, so llama.cpp's own fit can only warn that it gives up.
+# An environment variable, because a llama-server from before --fit refuses to start on the flag.
+NATIVE_ENV = {"LLAMA_ARG_FIT": "off"}
+
+
 def native_commands(args, draft="", *, embedded_mtp=False, candidates=(), kv_flags=(),
-                    stock_gguf=True, n_gpu_layers: int = 99):
-    """Only interchangeable local OpenAI servers. Explicit door contracts stay on LSP1."""
+                    stock_gguf=True, n_gpu_layers: int = 99, recurrent=False):
+    """Only interchangeable local OpenAI servers. Explicit door contracts stay on LSP1.
+
+    A recurrent model gets no llama-server speculation. The server checks a whole draft in one pass,
+    whose logits differ from the one-token passes of plain decode, and it has no check for that. The
+    128-token trial can pass and a long prompt still diverge: Qwen4-35B IQ4_XS on an RTX 3090 matched
+    plain on 6 of 9 requests at 240K tokens. ls-worker-llamacpp verifies such models one row at a time.
+    """
     if (getattr(args, "splice_only", False) or args.no_tokenizer or args.tokenizer_url
             or args.meta_trace or getattr(args, "tier2_shm", "") or getattr(args, "hot_experts", 0)
             or args.metacontroller not in ("on", "online", "adaptive") or not stock_gguf):
@@ -1331,7 +1342,10 @@ def native_commands(args, draft="", *, embedded_mtp=False, candidates=(), kv_fla
         for server in filter(None, servers):
             plain = [server, "--ctx-size", str(args.n_ctx), "--n-gpu-layers", str(n_gpu_layers),
                      "--parallel", "1", "--temp", "0", *kv_flags, *base]
-            commands.extend([plain, [*plain, "--spec-type", "ngram-simple"]])
+            commands.append(plain)
+            if recurrent:
+                continue
+            commands.append([*plain, "--spec-type", "ngram-simple"])
             if embedded_mtp:
                 commands.append([*plain, "--spec-type", "draft-mtp"])
             if draft.endswith(".gguf"):
@@ -1425,7 +1439,7 @@ def probe_native(core, cmd, timeout):
     kids = Children()
     port = probe_port()
     try:
-        p = kids.spawn("baseline", [*cmd, "--port", str(port)], supervise=False)
+        p = kids.spawn("baseline", [*cmd, "--port", str(port)], NATIVE_ENV, supervise=False)
         if not http_ok(f"http://127.0.0.1:{port}/v1/models", timeout, p):
             raise RuntimeError("standalone did not become ready")
         result = profile_http(core, port, timeout, f"{cmd[0]} {_variant(cmd)}", native=True)
@@ -1719,7 +1733,7 @@ def listen_on(door_cmd, port):
 def exec_native(cmd, port):
     argv = [*cmd, "--port", str(port)]
     print(f"[splice] direct: {shlex.join(argv)}", file=sys.stderr, flush=True)
-    os.execvp(argv[0], argv)
+    os.execvpe(argv[0], argv, os.environ | NATIVE_ENV)
 
 
 def serve(args) -> int:
@@ -1858,9 +1872,10 @@ def serve(args) -> int:
     vram_bytes = gpu_budget.probe_vram_bytes()
     draft_bytes = max(gpu_budget.file_size(r.draft_model),
                       gpu_budget.file_size(getattr(args, "draft_model", "")))
-    native_draft_bytes = draft_bytes
-    for _spec, _gguf in candidates:
-        native_draft_bytes = max(native_draft_bytes, gpu_budget.file_size(_gguf))
+    recurrent = getattr(p, "is_recurrent", False)
+    # The only native arm of a recurrent model loads no drafter, so it keeps the room one would take.
+    native_draft_bytes = 0 if recurrent else max(
+        [draft_bytes, *(gpu_budget.file_size(gguf) for _spec, gguf in candidates)])
     if zero_flag_ctx and vram_bytes and not (managed or candidates or draft or embedded_mtp):
         args.n_ctx = _iq4_xs_context(p, r, args, kv_meta)
     if vram_bytes and r.engine != "llamacpp-cpu":
@@ -1875,7 +1890,7 @@ def serve(args) -> int:
                                stock_gguf=not (getattr(p, "fmt", "") == "gguf" and
                                                getattr(p, "file_type", 0)
                                                in adapters.SPECIAL_GGUF_FILE_TYPES),
-                               n_gpu_layers=native_ngl)
+                               n_gpu_layers=native_ngl, recurrent=recurrent)
     if r.engine and not r.verify:
         # The door must never send drafts to a worker that cannot verify them.
         args.metacontroller = "off"
@@ -2184,7 +2199,8 @@ def main(argv=None) -> int:
                     help="SPLM checkpoint for Neural Reflex")
     sv.add_argument("--meta-trace", default="",
                     help="write Neural Reflex trace episodes (JSONL) here")
-    sv.add_argument("--timeout", type=float, default=300)
+    sv.add_argument("--timeout", type=float, default=300,
+                    help="seconds a request may take; restarts while the worker reports progress on a long prompt")
     sv.add_argument("--respawn-wait", type=float,
                     help="max wait for a replacement worker's ready file (s); default --ready-wait")
     sv.add_argument("--ready-wait", type=float, default=None,
