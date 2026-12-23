@@ -6,6 +6,7 @@ const driver = @import("driver.zig");
 const coherence = @import("coherence.zig");
 const telemetry = @import("telemetry.zig");
 const metacontroller = @import("metacontroller.zig");
+const adaptive_k = @import("adaptive_k.zig");
 const component_router = @import("component_router.zig");
 
 test {
@@ -47,18 +48,73 @@ fn draftNextToken(kv: []const u32, pos_idx: usize, prompt_len: usize) u32 {
     return truth;
 }
 
+/// A request whose every token is a hash of the whole KV before it, so one stale, missing or
+/// misplaced row changes the output from there on. The regime world above looks back two tokens.
+const World = struct {
+    /// Which decode positions the drafter gets wrong: `wrong_eighths` of the three-token blocks.
+    seed: u64 = 0,
+    wrong_eighths: u8 = 0,
+    /// The target reports a non-finite margin over these decode positions. Three such rounds in
+    /// a row make the adaptive controller clamp to plain rounds until the margins recover.
+    nan_from: usize = 0,
+    nan_len: usize = 0,
+    /// What the controller has learned before the request. `.parked`: drafting never pays, so
+    /// the request opens with plain rounds and its first drafted round is the controller's
+    /// probe. `.eager`: drafting always pays, so every round drafts unless something clamps it.
+    /// Both prices are far enough apart that no measured round can reverse them.
+    open: enum { fresh, parked, eager } = .fresh,
+
+    fn target(kv: []const u32) u32 {
+        return @intCast(std.hash.Wyhash.hash(0x5eed, std.mem.sliceAsBytes(kv)) % 997 + 1);
+    }
+
+    fn drafterWrong(self: World, dec_idx: usize) bool {
+        const block: u64 = dec_idx / 3;
+        return std.hash.Wyhash.hash(self.seed, std.mem.asBytes(&block)) % 8 < self.wrong_eighths;
+    }
+
+    /// Plain decode, with no pipeline in between.
+    fn plain(alloc: std.mem.Allocator, prompt: []const u32, n: usize) ![]u32 {
+        const kv = try alloc.alloc(u32, prompt.len + n);
+        @memcpy(kv[0..prompt.len], prompt);
+        for (prompt.len..kv.len) |i| kv[i] = target(kv[0..i]);
+        return kv[prompt.len..];
+    }
+};
+
 const MockWorkerCtx = struct {
     in_ch: *Channel,
     out_ch: *Channel,
     is_drafter: bool,
     prompt_len: usize,
     base_step_us: u64,
+    world: ?World = null,
+    /// Rows in each VERIFY batch a world's target received: 1 is a plain round.
+    rows: [256]u8 = @splat(0),
+    rounds: usize = 0,
     kv_history: [512]u32 = @splat(0),
     kv_len: usize = 0,
     draft_rows: usize = 0,
     resets: usize = 0,
     corrupt_verify: bool = false,
     failed: bool = false,
+
+    fn decIdx(ctx: *const MockWorkerCtx) usize {
+        return ctx.kv_len -| ctx.prompt_len;
+    }
+
+    fn next(ctx: *const MockWorkerCtx) u32 {
+        const kv = ctx.kv_history[0..ctx.kv_len];
+        const w = ctx.world orelse return if (ctx.is_drafter) draftNextToken(kv, kv.len, ctx.prompt_len) else targetNextToken(kv, kv.len);
+        const truth = World.target(kv);
+        return if (ctx.is_drafter and w.drafterWrong(ctx.decIdx())) truth + 1000 else truth;
+    }
+
+    fn gap(ctx: *const MockWorkerCtx) f32 {
+        const at = ctx.decIdx();
+        if (ctx.world) |w| return if (at >= w.nan_from and at < w.nan_from + w.nan_len) std.math.nan(f32) else 4.2;
+        return if (at >= 24 and at < 44) 0.25 else 4.2;
+    }
 };
 
 fn mockWorkerLoop(ctx: *MockWorkerCtx) void {
@@ -105,7 +161,7 @@ fn mockWorkerLoop(ctx: *MockWorkerCtx) void {
             for (0..k) |di| {
                 ctx.kv_history[ctx.kv_len] = cur;
                 ctx.kv_len += 1;
-                cur = draftNextToken(ctx.kv_history[0..ctx.kv_len], ctx.kv_len, ctx.prompt_len);
+                cur = ctx.next();
                 out_toks[di] = cur;
                 sleepUs(ctx.base_step_us);
             }
@@ -127,18 +183,16 @@ fn mockWorkerLoop(ctx: *MockWorkerCtx) void {
         for (0..s) |i| {
             ctx.kv_history[ctx.kv_len] = u32_in[i];
             ctx.kv_len += 1;
-            const nxt = if (ctx.is_drafter)
-                draftNextToken(ctx.kv_history[0..ctx.kv_len], ctx.kv_len, ctx.prompt_len)
-            else
-                targetNextToken(ctx.kv_history[0..ctx.kv_len], ctx.kv_len);
-            out_toks[i] = nxt;
-            const dec_idx = if (ctx.kv_len >= ctx.prompt_len) ctx.kv_len - ctx.prompt_len else 0;
-            const gap_f: f32 = if (dec_idx >= 24 and dec_idx < 44) 0.25 else 4.2;
-            out_gaps[i] = @bitCast(@as(f16, @floatCast(gap_f)));
+            out_toks[i] = ctx.next();
+            out_gaps[i] = @bitCast(@as(f16, @floatCast(ctx.gap())));
             sleepUs(ctx.base_step_us);
         }
 
         if ((flags & mailbox.FLAG_VERIFY) != 0) {
+            if (ctx.world != null and ctx.rounds < ctx.rows.len) {
+                ctx.rows[ctx.rounds] = @intCast(@min(s, 255));
+                ctx.rounds += 1;
+            }
             if (ctx.corrupt_verify) out_toks[0] += 1;
             _ = ctx.out_ch.produce(
                 std.mem.sliceAsBytes(out_toks[0..s]),
@@ -216,16 +270,41 @@ fn injectFailoverSpike(ctx: *anyopaque, _: u32, _: ?[]const u8) !bool {
     return true;
 }
 
+const Scenario = enum { monolith, static_k4, meta_shadow, meta_on, meta_on_failover, pressure, rollback, bad_verify, adaptive, budget };
+const Run = struct {
+    tokens: []u32,
+    decode_s: f64,
+    offered: usize,
+    accepted: usize,
+    stats: metacontroller.ControllerStats,
+    /// Rows per VERIFY batch, for a world only.
+    rows: []const u8 = &.{},
+};
+
 fn runScenario(
     alloc: std.mem.Allocator,
     session_tag: []const u8,
     prompt: []const u32,
     n_decode: usize,
-    mode: enum { monolith, static_k4, meta_shadow, meta_on, meta_on_failover, pressure, rollback, bad_verify },
+    mode: Scenario,
     target_us: u64,
     draft_us: u64,
     trace_path: ?[]const u8,
-) !struct { tokens: []u32, decode_s: f64, offered: usize, accepted: usize, stats: metacontroller.ControllerStats } {
+) !Run {
+    return runWorld(alloc, session_tag, prompt, n_decode, mode, target_us, draft_us, trace_path, null);
+}
+
+fn runWorld(
+    alloc: std.mem.Allocator,
+    session_tag: []const u8,
+    prompt: []const u32,
+    n_decode: usize,
+    mode: Scenario,
+    target_us: u64,
+    draft_us: u64,
+    trace_path: ?[]const u8,
+    world: ?World,
+) !Run {
     var tgt_pair = try ChanPair.create(alloc, session_tag, "drv2a", "b2drv");
     defer tgt_pair.destroy(alloc);
     var drf_pair = try ChanPair.create(alloc, session_tag, "d2w", "w2d");
@@ -255,6 +334,7 @@ fn runScenario(
         .prompt_len = prompt.len,
         .base_step_us = target_us,
         .corrupt_verify = mode == .bad_verify,
+        .world = world,
     };
     var drf_ctx = MockWorkerCtx{
         .in_ch = &w_drf_in,
@@ -262,6 +342,7 @@ fn runScenario(
         .is_drafter = true,
         .prompt_len = prompt.len,
         .base_step_us = draft_us,
+        .world = world,
     };
     var alt_ctx = MockWorkerCtx{
         .in_ch = &w_alt_in,
@@ -281,7 +362,7 @@ fn runScenario(
         t_alt = try std.Thread.spawn(.{}, mockWorkerLoop, .{&alt_ctx});
     }
 
-    var drf = driver.Drafter{ .inp = &drf_pair.a, .out = &drf_pair.b, .draft_op = mode == .static_k4 or mode == .meta_on, .alloc = alloc };
+    var drf = driver.Drafter{ .inp = &drf_pair.a, .out = &drf_pair.b, .draft_op = mode == .static_k4 or mode == .meta_on or mode == .adaptive or mode == .budget, .alloc = alloc };
     const chunks = [_][]const u32{prompt};
     var res: driver.PipeResult = undefined;
     var mc_stats = metacontroller.ControllerStats{};
@@ -324,6 +405,27 @@ fn runScenario(
             try std.testing.expectEqual(n_decode, watch.step_n);
             try std.testing.expect(watch.accept_rounds > 0);
             try std.testing.expectEqual(watch.events.items.len, res.stats.watch_events);
+            mc_stats = mc.stats;
+        },
+        .adaptive, .budget => {
+            var mc = metacontroller.MetaController.init(alloc, .{
+                .mode = .adaptive,
+                .base_k = 4,
+                .max_k = 6,
+                .has_drafter = true,
+                .draft_budget = mode == .budget,
+            });
+            defer mc.deinit();
+            if (world != null and world.?.open != .fresh) {
+                const parked = world.?.open == .parked;
+                var learned = mc.adaptive.state();
+                learned.acc_hits = if (parked) 0 else 1000;
+                learned.acc_trials = 1000;
+                learned.cost_ms = @splat(if (parked) 1e9 else 1);
+                learned.cost_ms[0] = if (parked) 1 else 1e12;
+                mc.adaptive = adaptive_k.AdaptiveK.fromState(learned) orelse return error.TestUnexpectedResult;
+            }
+            res = try driver.runSteeredSpecPipeline(alloc, &tgt_pair.a, &tgt_pair.b, &chunks, prompt, n_decode, &drf, null, null, &mc, true, .{});
             mc_stats = mc.stats;
         },
         .meta_on_failover, .pressure => {
@@ -389,6 +491,7 @@ fn runScenario(
         .offered = res.stats.offered,
         .accepted = res.stats.accepted,
         .stats = mc_stats,
+        .rows = if (world != null) try alloc.dupe(u8, tgt_ctx.rows[0..tgt_ctx.rounds]) else &.{},
     };
 }
 
@@ -419,6 +522,96 @@ test "fixed and steered workers do not draft past the remaining token budget" {
                 try std.testing.expectEqual(n - 1 - (n + 3) / 5, result.offered);
                 try std.testing.expectEqual(result.offered, result.accepted);
             }
+        }
+    }
+}
+
+/// One world through adaptive depth, without and with the draft budget; every token is checked
+/// against plain decode. Returns both runs for the caller's schedule checks.
+fn runLearned(alloc: std.mem.Allocator, kind: []const u8, id: usize, prompt: []const u32, n: usize, world: World) ![2]Run {
+    const want = try World.plain(alloc, prompt, n);
+    var runs: [2]Run = undefined;
+    for ([_]Scenario{ .adaptive, .budget }, &runs, "ab") |mode, *run, letter| {
+        var buf: [48]u8 = undefined;
+        const session = try std.fmt.bufPrint(&buf, "lw{d}{s}{d}{c}", .{ std.c.getpid(), kind, id, letter });
+        run.* = try runWorld(alloc, session, prompt, n, mode, 0, 0, null, world);
+        try std.testing.expectEqualSlices(u32, want, run.tokens);
+        // This drafter is right whenever its KV is, so a refused draft means its KV was not.
+        if (world.wrong_eighths == 0) try std.testing.expectEqual(run.offered, run.accepted);
+    }
+    return runs;
+}
+
+/// The first round at or after `from` that carries drafts (`wide`) or is plain.
+fn firstRound(rows: []const u8, from: usize, wide: bool) ?usize {
+    const start = @min(from, rows.len);
+    for (rows[start..], start..) |r, i| if ((r > 1) == wide) return i;
+    return null;
+}
+
+const world_prompt = [_]u32{ 11, 22, 33, 44, 55, 66 };
+
+test "adaptive depth and the draft budget match plain decode whatever the drafter gets wrong" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const n: usize = 48;
+    // The pipeline's own plain decode returns the whole-KV target too.
+    var buf: [48]u8 = undefined;
+    const session = try std.fmt.bufPrint(&buf, "lw{d}plain", .{std.c.getpid()});
+    const mono = try runWorld(alloc, session, &world_prompt, n, .monolith, 0, 0, null, .{});
+    try std.testing.expectEqualSlices(u32, try World.plain(alloc, &world_prompt, n), mono.tokens);
+
+    var id: usize = 0;
+    for ([_]u8{ 0, 2, 4, 8 }) |wrong| {
+        for (1..4) |seed| {
+            const runs = try runLearned(alloc, "mix", id, &world_prompt, n, .{ .seed = seed, .wrong_eighths = wrong });
+            id += 1;
+            for (runs) |r| {
+                try std.testing.expect(r.offered > 0);
+                if (wrong == 8) try std.testing.expectEqual(0, r.accepted);
+            }
+        }
+    }
+}
+
+test "a request that opens with plain rounds drafts from the right position afterwards" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var id: usize = 0;
+    for ([_]u8{ 0, 2 }) |wrong| {
+        for (1..3) |seed| {
+            const runs = try runLearned(alloc, "park", id, &world_prompt, 40, .{ .seed = seed, .wrong_eighths = wrong, .open = .parked });
+            id += 1;
+            // Fifteen plain rounds, then the probe: the request's first draft starts fifteen
+            // tokens after the prompt, on a drafter that has seen none of them.
+            for (runs) |r| try std.testing.expectEqual(15, firstRound(r.rows, 0, true));
+        }
+    }
+}
+
+test "plain rounds forced in mid-request leave no stale draft or look-ahead behind" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var id: usize = 0;
+    for ([_]u8{ 0, 2 }) |wrong| {
+        // Every alignment of the clamp against the rounds before it, look-ahead pending or not.
+        for (3..15) |from| {
+            const runs = try runLearned(alloc, "clamp", id, &world_prompt, 64, .{ .seed = from, .wrong_eighths = wrong, .nan_from = from, .nan_len = 24, .open = .eager });
+            id += 1;
+            if (wrong != 0) continue;
+            for (runs) |r| {
+                // Three rounds of at most seven tokens fit inside the 24 bad positions, so the
+                // clamp always lands, and this controller drafts again as soon as it lifts.
+                const plain = firstRound(r.rows, 0, false) orelse return error.TestUnexpectedResult;
+                try std.testing.expect(plain > 0);
+                try std.testing.expect(firstRound(r.rows, plain, true) != null);
+            }
+            // Until it has a price the budget looks ahead two rounds in four, whatever it plans.
+            try std.testing.expect(runs[1].stats.prefetch_on_steps > 0);
+            try std.testing.expect(runs[1].stats.prefetch_off_steps > 0);
         }
     }
 }
