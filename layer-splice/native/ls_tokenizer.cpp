@@ -21,7 +21,8 @@
 //   POST /apply-template  {"messages":[{role,content,...}],
 //                          "tools":[...],"tool_choice":str,
 //                          "add_generation_prompt":bool,
-//                          "enable_thinking":bool}
+//                          "enable_thinking":bool,
+//                          "chat_template_kwargs":{"enable_thinking":bool}}
 //                      -> {"prompt":str}
 //   POST /parse-chat      the /apply-template body plus {"content":str},
 //                         the text the model generated for that prompt
@@ -45,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 
@@ -67,6 +69,19 @@ static common_chat_templates_inputs chat_inputs(const common_json & body) {
         inputs.messages = common_chat_msgs_parse_oaicompat(body.at("messages"));
     inputs.add_generation_prompt = body.value("add_generation_prompt", true);
     inputs.enable_thinking = body.value("enable_thinking", true);
+    // The door forwards OpenAI-style chat_template_kwargs as the client sent
+    // them; that spelling wins, as in llama-server.
+    if (body.contains("chat_template_kwargs") && !body.at("chat_template_kwargs").is_null()) {
+        const common_json & kwargs = body.at("chat_template_kwargs");
+        if (!kwargs.is_object())
+            throw std::invalid_argument("chat_template_kwargs must be an object");
+        if (kwargs.contains("enable_thinking")) {
+            const common_json & v = kwargs.at("enable_thinking");
+            if (!v.is_boolean())
+                throw std::invalid_argument("chat_template_kwargs.enable_thinking must be true or false");
+            inputs.enable_thinking = v.get<bool>();
+        }
+    }
     if (body.contains("tools"))
         inputs.tools = common_chat_tools_parse_oaicompat(body.at("tools"));
     if (body.contains("tool_choice")) {
