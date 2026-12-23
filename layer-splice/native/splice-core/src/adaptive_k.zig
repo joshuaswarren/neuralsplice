@@ -256,7 +256,7 @@ pub const AdaptiveK = struct {
             }
             const a = self.alpha();
             const depth = self.bestDepth(a, max_k);
-            if (in.budget) |b| return self.choose(self.planned(a, depth.rate, max_k, b));
+            if (in.budget) |b| return self.choose(self.planned(a, depth.k, depth.rate, max_k, b));
             const keep = self.cur_k > 0 and self.rate(a, self.cur_k) >= depth.rate * (1 - DEPTH_MARGIN);
             const k = if (keep) self.cur_k else depth.k;
             return self.choose(.{ .k = @intCast(k), .route = .model });
@@ -286,7 +286,7 @@ pub const AdaptiveK = struct {
     /// The depth and look-ahead that gain the most over this request's best measured rate. At
     /// that rate no depth alone scores above zero and the best one scores zero, so without a
     /// look-ahead this is the measured-rate choice, hysteresis included.
-    fn planned(self: *AdaptiveK, a: f32, rate_per_ms: f32, max_k: usize, b: Budget) Choice {
+    fn planned(self: *AdaptiveK, a: f32, best_k: usize, rate_per_ms: f32, max_k: usize, b: Budget) Choice {
         const accept: [MAX_K]f32 = @splat(a);
         var row_cost: [MAX_K + 1]f32 = undefined;
         for (&row_cost, self.cost_ms) |*c, ms| c.* = if (ms > 0) ms * rate_per_ms else std.math.inf(f32);
@@ -301,6 +301,9 @@ pub const AdaptiveK = struct {
             .max_branches = @intFromBool(b.lookahead),
             .concurrency = b.concurrency,
         });
+        // Every width is ruled out: a state file can hold a price so small that its rate is
+        // infinite. The measured rate still names a depth, and running it re-prices it.
+        if (plan.rows < 2) return .{ .k = @intCast(best_k), .route = if (best_k > 0) .model else .mono };
         var ahead = plan.branches > 0;
         if (b.lookahead and b.concurrency <= 1) {
             self.budget_rounds +%= 1;
@@ -495,6 +498,172 @@ test "the look-ahead stops when drafting ahead turns out to cost more than it sa
         }
         // What is left of the losing choice is the one round in 32 that re-prices it.
         try std.testing.expectEqual(@as(u32, if (phase == 0) 124 else 4), ahead);
+    }
+}
+
+test "a look-ahead is worth the time it saves only as often as it hits" {
+    // Two drafts at 0.8 each are both accepted 0.64 of the time, and the look-ahead has to guess
+    // the target's own token after them as well: it is usable 0.512 of the time. A hit saves
+    // 6 ms, so the look-ahead is worth 3.07 ms a round, not 3.84.
+    for ([_]f32{ 2.8, 3.4 }, [_]bool{ true, false }) |adds_ms, pays| {
+        var ak = AdaptiveK{};
+        for ([_]f32{ 7.3, 9, 10 }, 0..) |ms, k| ak.cost_ms[k] = ms;
+        ak.ahead_ms = .{ .ms = adds_ms, .pairs = draft_budget.Marginal.WARMUP };
+        ak.resume_ms = .{ .ms = -6, .pairs = draft_budget.Marginal.WARMUP };
+        const depth = ak.bestDepth(0.8, 2);
+        const c = ak.planned(0.8, depth.k, depth.rate, 2, .{ .lookahead = true });
+        try std.testing.expectEqual(@as(u8, 2), c.k);
+        try std.testing.expectEqual(pays, c.lookahead);
+    }
+}
+
+/// A box whose round costs do not grow smoothly with depth: steps, plateaus and dips.
+fn randomBox(rnd: std.Random) [MAX_K + 1]f32 {
+    var real: [MAX_K + 1]f32 = undefined;
+    real[0] = 4 + 8 * rnd.float(f32);
+    for (1..MAX_K + 1) |k| real[k] = @max(real[0], real[k - 1] + 8 * (rnd.float(f32) - 0.25));
+    return real;
+}
+
+test "on any box, without a look-ahead the draft budget decides exactly as the measured rate does" {
+    var decisions: usize = 0;
+    for (0..200) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rnd = prng.random();
+        const real = randomBox(rnd);
+        const max_k: u8 = 1 + rnd.uintLessThan(u8, MAX_K);
+        const base_k = rnd.uintLessThan(u8, max_k + 1);
+        const b: Budget = if (seed % 2 == 0) .{ .lookahead = false } else .{ .lookahead = true, .concurrency = 2 + rnd.uintLessThan(u32, 3) };
+        var ak = [2]AdaptiveK{ .{}, .{} };
+        for (0..8) |_| {
+            for (&ak) |*x| x.beginRequest();
+            const p = rnd.float(f32);
+            var rem = 20 + rnd.uintLessThan(usize, 300);
+            while (rem > 0) {
+                const in = Input{ .max_k = max_k, .base_k = base_k, .mono_fallback_ms = real[0], .max_drafts = rem - 1 };
+                var budgeted = in;
+                budgeted.budget = b;
+                const c = ak[0].decide(in);
+                try std.testing.expectEqual(c, ak[1].decide(budgeted));
+                if (c.route == .model and !c.probe) decisions += 1;
+                const k = @min(c.k, rem - 1);
+                var m: usize = 0;
+                while (m < k and rnd.float(f32) < p) m += 1;
+                const ms = real[k] * (0.97 + 0.06 * rnd.float(f32));
+                for (&ak) |*x| x.observe(.{ .route = c.route, .offered = k, .matched = m, .emitted = m + 1, .round_ms = ms, .context = rem });
+                rem -= m + 1;
+            }
+        }
+        try std.testing.expectEqual(ak[0].cost_ms, ak[1].cost_ms);
+    }
+    // Not vacuous: most of these were speculative depth choices.
+    try std.testing.expect(decisions > 50_000);
+}
+
+test "under a budget every choice is one the driver can run, whatever the rounds report" {
+    const inf = std.math.inf(f32);
+    const odd_ms = [_]f32{ std.math.nan(f32), inf, -inf, -1, 0, 1e-30, 1e30 };
+    for (0..200) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rnd = prng.random();
+        const real = randomBox(rnd);
+        const max_k: u8 = rnd.uintLessThan(u8, MAX_K + 4); // past MAX_K too
+        const base_k = rnd.uintLessThan(u8, MAX_K + 4);
+        const lim = @min(max_k, MAX_K);
+        var ak = AdaptiveK{};
+        for (0..6) |_| {
+            ak.beginRequest();
+            const p = rnd.float(f32);
+            var resumed = false;
+            for (0..300) |_| {
+                const b: ?Budget = if (rnd.uintLessThan(u8, 16) == 0) null else .{ .lookahead = rnd.uintLessThan(u8, 8) != 0, .concurrency = rnd.uintLessThan(u32, 3) };
+                const c = ak.decide(.{ .max_k = max_k, .base_k = base_k, .mono_fallback_ms = real[0], .budget = b });
+                try std.testing.expect(c.k <= lim);
+                try std.testing.expect(c.k > 0 or c.route == .mono);
+                if (c.lookahead) {
+                    // Only a priced model round drafts ahead, and only alone on a drafter of its own.
+                    try std.testing.expect(c.route == .model and !c.probe and ak.cost_ms[c.k] > 0);
+                    try std.testing.expect(b.?.lookahead and b.?.concurrency <= 1);
+                }
+                var m: usize = 0;
+                while (m < c.k and rnd.float(f32) < p) m += 1;
+                const hit = c.lookahead and m == c.k and rnd.float(f32) < p;
+                var ms = real[c.k] + @as(f32, if (c.lookahead) 2 else 0) - @as(f32, if (resumed) 3 else 0);
+                var o = Outcome{ .route = c.route, .offered = c.k, .matched = m, .emitted = m + 1, .round_ms = ms, .lookahead = c.lookahead, .lookahead_hit = hit, .context = rnd.uintLessThan(usize, 9000), .shared = rnd.uintLessThan(u8, 10) == 0 };
+                // One round in eight reports something no round should.
+                switch (rnd.uintLessThan(u8, 40)) {
+                    0 => ms = odd_ms[rnd.uintLessThan(usize, odd_ms.len)],
+                    1 => o.matched = c.k + 5,
+                    2 => o.emitted = 0,
+                    3 => o.offered = MAX_K + 9,
+                    4 => o.context = std.math.maxInt(usize),
+                    else => {},
+                }
+                o.round_ms = ms;
+                ak.observe(o);
+                resumed = hit;
+                for (ak.cost_ms) |cost| try std.testing.expect(std.math.isFinite(cost) and cost >= 0);
+                try std.testing.expect(std.math.isFinite(ak.ahead_ms.ms) and std.math.isFinite(ak.resume_ms.ms));
+                const a = ak.alpha();
+                try std.testing.expect(a >= 0 and a <= MAX_ALPHA);
+            }
+        }
+        // What it learned is still a state the next start accepts.
+        try std.testing.expect(AdaptiveK.fromState(ak.state()) != null);
+    }
+}
+
+test "a round that stalls now and then leaves the look-ahead on where it pays and off where it costs" {
+    // Every draft is accepted, so a look-ahead always hits and saves 6 ms. It is free on the
+    // first box and adds 30 ms to its round on the second. One round in 50 loses a quarter of
+    // a second to something else.
+    const real = [_]f32{ 7.3, 15, 17, 18, 20 };
+    for ([_]f32{ 0, 30 }) |extra| for (0..3) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rnd = prng.random();
+        var ak = AdaptiveK{ .acc_hits = 240, .acc_trials = 250 };
+        for (real, 0..) |ms, k| ak.cost_ms[k] = ms;
+        var ahead: f32 = 0;
+        var rounds: f32 = 0;
+        for (0..16) |_| {
+            ak.beginRequest();
+            var resumed = false;
+            for (0..256) |_| {
+                const c = ak.decide(.{ .max_k = 4, .base_k = 4, .budget = .{ .lookahead = true } });
+                const stall: f32 = if (rnd.uintLessThan(u32, 50) == 0) 250 else 0;
+                const ms = real[c.k] + (if (c.lookahead) extra else 0) - @as(f32, if (resumed) 6 else 0) + stall;
+                ak.observe(.{ .route = c.route, .offered = c.k, .matched = c.k, .emitted = c.k + 1, .round_ms = ms, .lookahead = c.lookahead, .lookahead_hit = c.lookahead, .context = 1000 });
+                resumed = c.lookahead;
+                if (c.lookahead) ahead += 1;
+                rounds += 1;
+            }
+        }
+        // What is left of the losing choice is the round in 32 that re-prices it, and a few more.
+        if (extra == 0) try std.testing.expect(ahead / rounds > 0.9) else try std.testing.expect(ahead / rounds < 0.1);
+    };
+}
+
+test "a price too small to be a round's is run and re-priced, not left as a model round without drafts" {
+    // The state file takes any finite price that is not negative. At this one the rate is
+    // infinite, and that rules every width out of the budget.
+    var cost: [MAX_K + 1]f32 = @splat(0);
+    cost[0] = 7.3;
+    cost[1] = 14;
+    cost[2] = 1e-44;
+    cost[3] = 21;
+    const real = [_]f32{ 7.3, 14, 16, 21 };
+    for ([_]?Budget{ null, .{ .lookahead = false }, .{ .lookahead = true } }) |budget| {
+        var ak = AdaptiveK.fromState(.{ .kind = STATE_KIND, .version = 1, .rounds = 10, .acc_hits = 210, .acc_trials = 250, .cost_ms = cost, .copy_cost_ms = @splat(0) }).?;
+        ak.beginRequest();
+        var speculative: u32 = 0;
+        for (0..400) |_| {
+            const c = ak.decide(.{ .max_k = 3, .base_k = 3, .budget = budget });
+            try std.testing.expect(c.k > 0 or c.route == .mono);
+            if (c.k > 0) speculative += 1;
+            ak.observe(.{ .route = c.route, .offered = c.k, .matched = c.k, .emitted = c.k + 1, .round_ms = real[c.k], .lookahead = c.lookahead, .lookahead_hit = c.lookahead });
+        }
+        try std.testing.expectEqual(@as(u32, 400), speculative);
+        try std.testing.expectApproxEqAbs(@as(f32, 16), ak.cost_ms[2], 0.5);
     }
 }
 

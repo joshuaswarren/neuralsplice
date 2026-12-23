@@ -83,13 +83,20 @@ acceptance thresholds. No NeuralSplice worker runs several next-round drafts, so
 | Verified rows | free | each depth at its measured cost |
 | A right guess | one token | the drafting time it saves, measured |
 | Latency penalty | 0.5 tokens per ms, relearned per request | this request's best measured rate, kept across requests |
+| Latency estimate | mean of the first four pairs of rounds, then a 1/8 moving average | median of the last five pairs |
 | Second request live | not covered | no look-ahead, and its rounds teach nothing about latency |
 
 The look-ahead needs a drafter on its own device. With `--shared-gpu`, or with a second request running or
 waiting, the budget picks the depth that `adaptive` picks without it.
 
 The flag is off by default and has no hardware receipt. In the simulation that ships as a test (8 cost shapes,
-4 acceptance mixes) it runs from 1.9% slower to 17.5% faster than the thresholds, 5.2% faster on average.
+4 acceptance mixes) it runs from 1.8% slower to 17.5% faster than the thresholds, 5.1% faster on average.
+
+The median is there for rounds that stall. A stalled round puts its whole stall into one pair; averaged in at
+1/8, 250 ms moves the estimate by 30 ms and takes some 25 more pairs to fade, and the look-ahead choice is
+wrong until then. In the same simulation with one round in 100 losing 250 ms, the budget is 3.7% faster than
+the thresholds on average with the paper's average and 9.2% faster with the median; its worst case goes from
+6.3% slower to 4.4% slower.
 
 ## Strata, same card (receipts/2026-12-17-strata-qwen4-compact-5060ti)
 
