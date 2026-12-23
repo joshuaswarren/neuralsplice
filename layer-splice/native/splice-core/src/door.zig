@@ -147,6 +147,12 @@ fn toolCalls(message: std.json.Value) usize {
     return if (calls == .array) calls.array.items.len else 0;
 }
 
+fn hasReasoning(message: std.json.Value) bool {
+    if (message != .object) return false;
+    const text = message.object.get("reasoning_content") orelse return false;
+    return text == .string and text.string.len != 0;
+}
+
 /// A complete reply that carries tool calls ends with "tool_calls"; a cut-off or plain one keeps its reason.
 fn finishReason(decoded: []const u8, message: ?std.json.Value) []const u8 {
     const m = message orelse return decoded;
@@ -246,15 +252,21 @@ fn samplingRefusal(cfg: *const Config, session: *const Session, vocab: ?Vocab) ?
     return null;
 }
 
-fn applyTemplate(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: *const Config, req: ChatReq) ![]const u8 {
+const Templated = struct {
+    prompt: []const u8,
+    /// Whether the prompt ends inside a <think> block. Null when the template has none, or the
+    /// tokenizer service is too old to say: the reply is then returned as one text.
+    thinking_open: ?bool = null,
+};
+
+fn applyTemplate(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: *const Config, req: ChatReq) !Templated {
     const msgs = req.messages.?;
     if (msgs != .array) return error.BadPrompt;
     if (cfg.template_url) |url| {
         const body = try postJson(alloc, io, client, url, try templatePayload(alloc, req, null));
-        const parsed = try std.json.parseFromSliceLeaky(struct { prompt: []const u8 }, alloc, body, .{ .ignore_unknown_fields = true });
-        return parsed.prompt;
+        return std.json.parseFromSliceLeaky(Templated, alloc, body, .{ .ignore_unknown_fields = true });
     }
-    return naivePrompt(alloc, msgs.array.items);
+    return .{ .prompt = try naivePrompt(alloc, msgs.array.items) };
 }
 
 /// No template endpoint: concatenate the plain-text turns (documented fallback).
@@ -271,9 +283,9 @@ fn naivePrompt(alloc: std.mem.Allocator, msgs: []const std.json.Value) ![]const 
     return b.written();
 }
 
-/// The assistant message the model's text encodes, tool calls split out by
-/// the same template that rendered the tools into the prompt. Null unless it
-/// carries a call: with an older tokenizer, a plain answer, or a malformed
+/// The assistant message the model's text encodes, tool calls and reasoning
+/// split out by the same template that rendered the prompt. Null unless it
+/// carries either: with an older tokenizer, a plain answer, or a malformed
 /// call (which the lenient parser drops), the caller returns the text as is.
 fn parseChat(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: *const Config, req: ChatReq, reply: []const u8) ?std.json.Value {
     const url = parseChatUrl(alloc, cfg.template_url orelse return null) orelse return null;
@@ -281,7 +293,7 @@ fn parseChat(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg
     const body = postJson(alloc, io, client, url, payload) catch return null;
     const parsed = std.json.parseFromSliceLeaky(struct { message: std.json.Value }, alloc, body, .{ .ignore_unknown_fields = true }) catch return null;
     if (parsed.message != .object) return null;
-    return if (cfg.strata_chat or toolCalls(parsed.message) != 0) parsed.message else null;
+    return if (cfg.strata_chat or toolCalls(parsed.message) != 0 or hasReasoning(parsed.message)) parsed.message else null;
 }
 
 /// /parse-chat lives beside /apply-template on the tokenizer service.
@@ -321,7 +333,8 @@ fn encodeStrataChat(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Clie
     return std.json.parseFromSliceLeaky(EncodedChat, alloc, body, .{ .ignore_unknown_fields = true });
 }
 
-fn chatIds(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: *const Config, req: ChatReq) ![]u32 {
+/// `thinking` is set from the chat template when the request carries messages (see Templated).
+fn chatIds(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: *const Config, req: ChatReq, thinking: *?bool) ![]u32 {
     if (req.prompt_token_ids) |ids| return @constCast(ids);
     if (req.prompt) |p| {
         switch (p) {
@@ -338,8 +351,9 @@ fn chatIds(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: 
         }
     }
     if (req.messages != null) {
-        const text = try applyTemplate(alloc, io, client, cfg, req);
-        return tokenize(alloc, io, client, cfg, text);
+        const templated = try applyTemplate(alloc, io, client, cfg, req);
+        thinking.* = templated.thinking_open;
+        return tokenize(alloc, io, client, cfg, templated.prompt);
     }
     return error.BadPrompt;
 }
@@ -918,8 +932,8 @@ const TextSink = struct {
     /// Keep the text back from the stream: a reply that may be a tool call is
     /// sent once, parsed, when it is complete.
     hold: bool = false,
-    // For a tool-free Strata stream only. Keep a delimiter prefix between
-    // token pieces, not an ever-growing copy of a long reasoning trace.
+    // For a tool-free stream of a model with a <think> block only. Keep a delimiter
+    // prefix between token pieces, not an ever-growing copy of a long reasoning trace.
     reasoning: ?bool = null,
     prefix_checked: bool = false,
     writing_reasoning: bool = false,
@@ -1860,7 +1874,8 @@ fn route(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *Door, 
         return writeJson(req, .bad_request, "{\"error\":\"send messages or prompt tokens, not both\"}");
     const encoded: ?EncodedChat = if (structured) encodeStrataChat(alloc, io, client, cfg, parsed) catch
         return writeJson(req, .bad_request, "{\"error\":\"invalid Strata chat request or unavailable tokenizer\"}") else null;
-    const ids = if (encoded) |enc| enc.token_ids else chatIds(alloc, io, client, cfg, parsed) catch
+    var thinking: ?bool = if (encoded) |enc| enc.template_meta.thinking_prefilled_open else null;
+    const ids = if (encoded) |enc| enc.token_ids else chatIds(alloc, io, client, cfg, parsed, &thinking) catch
         return writeJson(req, .bad_request, "{\"error\":\"cannot resolve prompt to token ids (send prompt_token_ids or configure --tokenize-url)\"}");
     const n_asked = asked(parsed);
     const req_id = epochSec();
@@ -1904,9 +1919,7 @@ fn route(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *Door, 
     const root_ev: ?*RootEvidence = if (root != null) &rev else null;
     var sink = TextSink{ .alloc = alloc, .io = io, .client = client, .cfg = cfg, .stops = stops, .id = req_id, .is_chat = is_chat, .peer = peer, .sampled = sampled != null };
     const tools: ?ChatReq = if (is_chat and parsed.messages != null and offersTools(parsed)) parsed else null;
-    if (parsed.stream and tools == null) {
-        if (encoded) |enc| sink.reasoning = enc.template_meta.thinking_prefilled_open;
-    }
+    if (parsed.stream and tools == null and is_chat) sink.reasoning = thinking;
     if (parsed.stream) return streamRespond(alloc, io, cfg, door, &sink, req, ids, n_max, started, root, tools, sampled, parsed.ignore_eos);
 
     door.lockGeneration();
@@ -1928,7 +1941,7 @@ fn route(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *Door, 
     const visible = if (stops.len > 0) res.tokens[0..sink.ends.items.len] else res.tokens;
     const returned = try tokenIds(alloc, visible, res.stats.terminal_id);
     const message: ?std.json.Value = if (structured) parseChat(alloc, io, client, cfg, parsed, text) orelse
-        return writeJson(req, .bad_gateway, "{\"error\":\"Strata response parser failed\"}") else if (tools) |t| parseChat(alloc, io, client, cfg, t, text) else null;
+        return writeJson(req, .bad_gateway, "{\"error\":\"Strata response parser failed\"}") else if (tools != null or (is_chat and thinking != null)) parseChat(alloc, io, client, cfg, parsed, text) else null;
     var out = std.Io.Writer.Allocating.init(alloc);
     try sink.beginChoice(&out.writer);
     if (message) |m|
