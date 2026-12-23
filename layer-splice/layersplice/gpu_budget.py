@@ -6,7 +6,7 @@ then dies in cudaMalloc (or the worker SIGSEGVs) mid-run instead of at a
 predictable launch. This module sizes the offload so that
 
     weights_on_gpu(ngl) + KV_on_gpu(ngl, n_ctx, kv_k, kv_v)
-        <= vram_total - draft_model_bytes - HEADROOM
+        <= vram_total - vram_used_by_others - draft_model_bytes - HEADROOM
 
 where HEADROOM is ~2 GiB of compute/activation/fragmentation slack. When no
 VRAM figure is knowable (no nvidia-smi, unified memory, CPU-only hosts)
@@ -67,21 +67,25 @@ def _smi_mib(field: str) -> list[int]:
 
 
 def probe_vram_bytes() -> int | None:
-    """Total bytes of the primary GPU's dedicated memory, or None.
+    """The primary GPU's dedicated memory that no other process holds, or None.
 
     Order: LS_GPU_VRAM_BYTES (test/operator override), nvidia-smi GPU0,
     then the roomiest amdgpu/xe sysfs pool. Unified-memory parts report no
     dedicated pool and correctly yield None.
+
+    Total minus used, not nvidia-smi's memory.free: that also leaves out what
+    the driver reserves, and HEADROOM_BYTES was measured against the total.
     """
     if env := _env_vram_bytes():
         return env
     mib = _smi_mib("memory.total")
     if mib and mib[0] > 0:
-        return mib[0] * _MIB
+        used = _smi_mib("memory.used")
+        return max(0, mib[0] - (used[0] if used else 0)) * _MIB
     root = Path("/sys/class/drm")
     if not root.is_dir():
         return None
-    return _sysfs_vram_bytes(root)
+    return _sysfs_vram_bytes(root, free=True)
 
 
 def probe_free_vram_bytes() -> int | None:
