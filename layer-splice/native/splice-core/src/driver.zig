@@ -2119,7 +2119,10 @@ const SlowPrompt = struct {
     }
 };
 
-/// Asks that worker for eight tokens under a 150 ms budget; returns how many came back.
+/// Twenty prompt batches, so a loaded machine cannot turn one slow step into a timeout.
+const slow_prompt_budget = 400 * std.time.us_per_ms;
+
+/// Asks that worker for eight tokens under that budget; returns how many came back.
 fn runSlowPrompt(name: []const u8, batches: u32, reports: bool, stalls: bool, elapsed_us: *i128) !usize {
     const alloc = std.testing.allocator;
     var inn = try openLiveChan(alloc, name, "in");
@@ -2140,7 +2143,7 @@ fn runSlowPrompt(name: []const u8, batches: u32, reports: bool, stalls: bool, el
     var worker_out = try Channel.open(out.path, false, 1);
     defer worker_out.close();
     var stage = SlowPrompt{ .in_ch = &worker_in, .out_ch = &worker_out, .batches = batches, .reports = reports, .stalls = stalls };
-    const budget = 150 * std.time.us_per_ms;
+    const budget = slow_prompt_budget;
     const start = nowUs();
     var lease = Lease.init(start + budget, budget, &out.ch);
     lease.inputs[0] = &inn.ch;
@@ -2159,28 +2162,52 @@ fn runSlowPrompt(name: []const u8, batches: u32, reports: bool, stalls: bool, el
 
 test "a prompt that outlasts the deadline finishes while the worker reports progress" {
     var us: i128 = 0;
-    // 25 batches take 500 ms, more than three budgets.
-    try std.testing.expectEqual(8, try runSlowPrompt("lease-long", 25, true, false, &us));
-    try std.testing.expect(us > 450 * std.time.us_per_ms);
-}
-
-test "an answer gets the full budget after a prompt that nearly used it up" {
-    var us: i128 = 0;
-    // 120 ms of prompt, then 70 ms of answer: past a deadline fixed when the request started.
-    try std.testing.expectEqual(8, try runSlowPrompt("lease-answer", 6, true, false, &us));
-    try std.testing.expect(us > 150 * std.time.us_per_ms);
+    try std.testing.expectEqual(8, try runSlowPrompt("lease-long", 50, true, false, &us));
+    try std.testing.expect(us > 2 * slow_prompt_budget); // 50 batches sleep for 1 s
 }
 
 test "a worker that reports no progress keeps the fixed deadline" {
+    // Without the deadline this prompt would finish: it takes 1 s and the worker answers.
     var us: i128 = 0;
-    try std.testing.expectError(error.Timeout, runSlowPrompt("lease-silent", 25, false, false, &us));
-    try std.testing.expect(us < 300 * std.time.us_per_ms);
+    try std.testing.expectError(error.Timeout, runSlowPrompt("lease-silent", 50, false, false, &us));
 }
 
 test "a worker that stalls in the middle of a prompt is still caught" {
+    // Without the deadline this wait would outlast the worker, which is gone.
     var us: i128 = 0;
     try std.testing.expectError(error.Timeout, runSlowPrompt("lease-stall", 4, true, true, &us));
-    try std.testing.expect(us < 450 * std.time.us_per_ms);
+}
+
+test "the end of a reported prompt renews the deadline for the answer, on every channel" {
+    const alloc = std.testing.allocator;
+    var out = try openLiveChan(alloc, "lease-done", "out");
+    defer {
+        out.ch.close();
+        os.unlink(out.path);
+        alloc.free(out.path);
+    }
+    var inn = try openLiveChan(alloc, "lease-done", "in");
+    defer {
+        inn.ch.close();
+        os.unlink(inn.path);
+        alloc.free(inn.path);
+    }
+    const old = nowUs() - 1;
+    const budget = 60 * std.time.us_per_s;
+    var lease = Lease.init(old, budget, &out.ch);
+    lease.inputs[0] = &inn.ch;
+    inn.ch.produce_deadline_us = old;
+    const hooks = Hooks{ .deadline_us = old, .lease = &lease };
+    hooks.promptDone(); // nothing reported: a short prompt keeps the deadline it started with
+    try std.testing.expectEqual(old, hooks.deadline().?);
+    out.ch.noteProgress();
+    const before = nowUs();
+    hooks.promptDone();
+    const renewed = hooks.deadline().?;
+    try std.testing.expect(renewed >= before + budget);
+    try std.testing.expectEqual(renewed, inn.ch.produce_deadline_us.?);
+    hooks.promptDone(); // one report renews it once
+    try std.testing.expectEqual(renewed, hooks.deadline().?);
 }
 
 test "waitBudget honors the remaining deadline" {

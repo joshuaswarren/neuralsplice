@@ -12,7 +12,7 @@ PINS = {
     "layer-splice/layersplice/spec_verify_batch.py": "77269b06a0eb7c80a4e5ea39a41f5e419de454b740d17b76788976fe0b0db7ff",
     # The models cover commits, rollback and sampling. The request deadline (Lease) is not modelled: it decides
     # how long a wait may last, never which tokens are committed.
-    "layer-splice/native/splice-core/src/driver.zig": "b0f854c4f7c66ca6cd50b3d23c2d8a460a639ceefdd6368188739c0876df4846",
+    "layer-splice/native/splice-core/src/driver.zig": "c8b9d2745bf70c4b81a24702f19bdf3e8b70e05146c01a16002587ffcc55d185",
     "layer-splice/native/ls_q4_rejection.h": "1526bc5ff1accede9b7be9154f4cd58c80172f6245aa97564779d2e19a4f00c0",
     "layer-splice/native/ls_q4_sample_window.h": "10df7e7fe1db08985574ae1c05dd4dacaf1e6f8d122d803bf902edb8e14d14c2",
     "layer-splice/layersplice/ls_bench.py": "9253dea0f2e8ac726cda138402f74b3abec49a40432c5efa4b31ac08eed12d1b",
