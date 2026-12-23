@@ -454,6 +454,17 @@ const Door = struct {
     /// SIGKILL do the equivalent.
     job: os.Job = .{},
 
+    /// One generation runs at a time. A request that holds the lock or waits for it is live.
+    fn lockGeneration(self: *Door) void {
+        if (self.session.mc) |mc| _ = mc.live_requests.fetchAdd(1, .monotonic);
+        self.mu.lockUncancelable(self.io);
+    }
+
+    fn unlockGeneration(self: *Door) void {
+        self.mu.unlock(self.io);
+        if (self.session.mc) |mc| _ = mc.live_requests.fetchSub(1, .monotonic);
+    }
+
     // Under mu, after the final HTTP frame, including tokenization and queue time.
     fn checkFloor(self: *Door, start: i128, tokens: usize) void {
         if (self.cfg.native_us_per_token == 0) return;
@@ -1898,8 +1909,8 @@ fn route(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *Door, 
     }
     if (parsed.stream) return streamRespond(alloc, io, cfg, door, &sink, req, ids, n_max, started, root, tools, sampled, parsed.ignore_eos);
 
-    door.mu.lockUncancelable(io);
-    defer door.mu.unlock(io);
+    door.lockGeneration();
+    defer door.unlockGeneration();
     const res = driveWithRecovery(door, alloc, io, cfg, ids, n_max, &sink, root, root_ev, sampled, parsed.ignore_eos) catch |e| switch (e) {
         error.ClientGone => return clientGone(),
         error.Timeout, error.Deadline => return writeJson(req, .gateway_timeout, "{\"error\":\"deadline\"}"),
@@ -1956,8 +1967,8 @@ fn streamRespond(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door:
     sink.hold = tools != null;
     if (sink.is_chat) sink.chunk(null, null, null) catch return;
 
-    door.mu.lockUncancelable(io);
-    defer door.mu.unlock(io);
+    door.lockGeneration();
+    defer door.unlockGeneration();
     const res = driveWithRecovery(door, alloc, io, cfg, ids, n_max, sink, root, null, sampled, ignore_eos) catch |e| {
         if (e == error.ClientGone) return clientGone();
         // mid-stream failure: terminal error frame, then DONE
@@ -2751,6 +2762,30 @@ test "stats answer while a generation holds the decode lock" {
     door.mu.unlock(std.testing.io);
     t.join();
     try std.testing.expect(answered);
+}
+
+test "a request waiting for the decode lock is live to the controller before it decodes" {
+    var ch: Channel = undefined;
+    var mc = metacontroller.MetaController.init(std.testing.allocator, .{ .mode = .adaptive });
+    defer mc.deinit();
+    var session = Session{ .drv_in = &ch, .stage_out = &ch, .mc = &mc };
+    var door = Door{ .io = std.testing.io, .cfg = &.{}, .session = &session };
+    door.lockGeneration();
+    try std.testing.expectEqual(@as(u32, 1), mc.live_requests.load(.monotonic));
+    const Waiter = struct {
+        fn run(d: *Door) void {
+            d.lockGeneration();
+            d.unlockGeneration();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Waiter.run, .{&door});
+    var waited: usize = 0;
+    while (mc.live_requests.load(.monotonic) < 2 and waited < 200) : (waited += 1) sleepNs(10 * std.time.ns_per_ms);
+    const live = mc.live_requests.load(.monotonic);
+    door.unlockGeneration();
+    t.join();
+    try std.testing.expectEqual(@as(u32, 2), live);
+    try std.testing.expectEqual(@as(u32, 0), mc.live_requests.load(.monotonic));
 }
 
 test "latency percentiles are nearest-rank over the rolling window" {

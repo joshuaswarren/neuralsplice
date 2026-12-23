@@ -16,7 +16,12 @@
 //
 // Round costs and acceptance are kept per box and model (`--mc-state`), so a restart starts
 // calibrated. Every emitted token is still the target's argmax.
+//
+// With a draft budget (`--draft-budget`, draft_budget.zig) the depth is chosen together with
+// whether to draft the next round while VERIFY runs. Without room for that look-ahead the
+// budget picks the same depth as above.
 const std = @import("std");
+const draft_budget = @import("draft_budget.zig");
 
 pub const MAX_K: usize = 12;
 
@@ -36,6 +41,9 @@ const DEPTH_MARGIN: f32 = 0.03;
 const PROBE_MIN: u32 = 16;
 const PROBE_MAX: u32 = 128;
 const MAX_ALPHA: f32 = 0.98;
+/// Under a budget, one round in this many takes the other look-ahead choice: its cost is
+/// learned from rounds with and without it.
+const EXPLORE_EVERY: u32 = 32;
 /// Speculative decisions between re-pricing the least recently priced depth, so a price taken
 /// during a slowdown cannot lock a depth out for good.
 const REPRICE_EVERY: u32 = 256;
@@ -51,12 +59,22 @@ pub const Input = struct {
     mono_fallback_ms: f32 = 0,
     /// Most drafts this round can carry (tokens left to generate, less the target's own).
     max_drafts: usize = std.math.maxInt(usize),
+    budget: ?Budget = null,
+};
+
+pub const Budget = struct {
+    /// The drafter has its own device, so it can draft the next round while VERIFY runs.
+    lookahead: bool,
+    /// Requests sharing the engine.
+    concurrency: u32 = 1,
 };
 
 pub const Choice = struct {
     k: u8,
     route: Route,
     probe: bool = false,
+    /// Draft the next round while VERIFY runs. Set only under a budget.
+    lookahead: bool = false,
 };
 
 pub const Outcome = struct {
@@ -65,6 +83,12 @@ pub const Outcome = struct {
     matched: usize,
     emitted: usize,
     round_ms: f32,
+    /// The next round was drafted while VERIFY ran, and those drafts are usable.
+    lookahead: bool = false,
+    lookahead_hit: bool = false,
+    context: usize = 0,
+    /// Another request was live, so the wall time is not this round's own.
+    shared: bool = false,
 };
 
 /// Persisted calibration. A file of another kind or version is ignored whole.
@@ -108,6 +132,15 @@ pub const AdaptiveK = struct {
     /// `rounds` when each depth was last priced in this process (0 = not yet).
     priced_round: [MAX_K + 1]u64 = @splat(0),
     since_reprice: u32 = 0,
+    /// Under a budget: the ms a look-ahead adds to its own round, and the ms (negative) that
+    /// starting from one adds to the next.
+    ahead_ms: draft_budget.Marginal = .{},
+    resume_ms: draft_budget.Marginal = .{},
+    budget_rounds: u32 = 0,
+    /// This round was decided under a budget.
+    budgeted: bool = false,
+    /// The next round starts from drafts made during the last one.
+    resumes: bool = false,
 
     pub fn beginRequest(self: *AdaptiveK) void {
         self.req_hits = PRIOR_TRIALS * self.pooledAlpha();
@@ -119,6 +152,7 @@ pub const AdaptiveK = struct {
         self.probe_left = 0;
         self.drafter_lag = 2;
         self.pending_probe = false;
+        self.resumes = false;
     }
 
     /// This box's acceptance (Laplace-smoothed).
@@ -167,6 +201,7 @@ pub const AdaptiveK = struct {
         const max_k: usize = @min(in.max_k, MAX_K);
         const base_k: u8 = @intCast(@min(in.base_k, max_k));
         self.pending_probe = false;
+        self.budgeted = in.budget != null;
         if (max_k == 0) return self.choose(.{ .k = 0, .route = .mono });
         if (self.probe_left > 0) {
             self.pending_probe = true;
@@ -221,6 +256,7 @@ pub const AdaptiveK = struct {
             }
             const a = self.alpha();
             const depth = self.bestDepth(a, max_k);
+            if (in.budget) |b| return self.choose(self.planned(a, depth.rate, max_k, b));
             const keep = self.cur_k > 0 and self.rate(a, self.cur_k) >= depth.rate * (1 - DEPTH_MARGIN);
             const k = if (keep) self.cur_k else depth.k;
             return self.choose(.{ .k = @intCast(k), .route = .model });
@@ -247,6 +283,35 @@ pub const AdaptiveK = struct {
         return self.choose(.{ .k = 0, .route = .mono });
     }
 
+    /// The depth and look-ahead that gain the most over this request's best measured rate. At
+    /// that rate no depth alone scores above zero and the best one scores zero, so without a
+    /// look-ahead this is the measured-rate choice, hysteresis included.
+    fn planned(self: *AdaptiveK, a: f32, rate_per_ms: f32, max_k: usize, b: Budget) Choice {
+        const accept: [MAX_K]f32 = @splat(a);
+        var row_cost: [MAX_K + 1]f32 = undefined;
+        for (&row_cost, self.cost_ms) |*c, ms| c.* = if (ms > 0) ms * rate_per_ms else std.math.inf(f32);
+        if (self.cur_k > 0) row_cost[self.cur_k] *= 1 - DEPTH_MARGIN;
+        const plan = draft_budget.solve(.{
+            .accept = accept[0..max_k],
+            .row_cost = row_cost[0 .. max_k + 1],
+            .gamma = if (self.ahead_ms.get()) |ms| rate_per_ms * @max(ms, 0) else draft_budget.DEFAULT_GAMMA,
+            // The look-ahead also has to guess the target's own next token.
+            .hit_value = if (self.resume_ms.get()) |ms| a * rate_per_ms * @max(-ms, 0) else 1,
+            .min_branches = 0,
+            .max_branches = @intFromBool(b.lookahead),
+            .concurrency = b.concurrency,
+        });
+        var ahead = plan.branches > 0;
+        if (b.lookahead and b.concurrency <= 1) {
+            self.budget_rounds +%= 1;
+            // Until it has a price, two rounds each way: strict alternation would only ever
+            // look ahead in rounds that did not start from a look-ahead, and never compare.
+            const other = if (self.ahead_ms.get() == null) self.budget_rounds & 2 != 0 else self.budget_rounds % EXPLORE_EVERY == 0;
+            if (other) ahead = !ahead;
+        }
+        return .{ .k = plan.rows - 1, .route = .model, .lookahead = ahead };
+    }
+
     /// The depth (1..lim) priced longest ago in this process; null when no depth fits.
     fn stalestDepth(self: *const AdaptiveK, lim: usize) ?u8 {
         var stalest: usize = 0;
@@ -264,6 +329,8 @@ pub const AdaptiveK = struct {
 
     pub fn observe(self: *AdaptiveK, o: Outcome) void {
         defer self.pending_probe = false;
+        const resumed = self.resumes;
+        self.resumes = o.lookahead_hit;
         if (o.emitted == 0 or !std.math.isFinite(o.round_ms) or o.round_ms <= 0) return;
         const m = @min(o.matched, o.offered);
         const hits: f32 = @floatFromInt(m);
@@ -283,8 +350,25 @@ pub const AdaptiveK = struct {
             },
             .model => {
                 if (o.offered > 0 and o.offered <= MAX_K and self.drafter_lag <= 1) {
-                    ema(&self.cost_ms[o.offered], o.round_ms);
-                    self.priced_round[o.offered] = self.rounds;
+                    if (self.budgeted and !o.shared) {
+                        const ctx = std.math.log2_int(usize, @max(1, o.context));
+                        const rows: u8 = @intCast(o.offered + 1);
+                        self.ahead_ms.observe(self.rounds, .{ .ctx = ctx, .rows = rows, .other = resumed }, @intFromBool(o.lookahead), o.round_ms);
+                        self.resume_ms.observe(self.rounds, .{ .ctx = ctx, .rows = rows, .other = o.lookahead }, @intFromBool(resumed), o.round_ms);
+                    }
+                    // The budget charges a look-ahead and credits its hit by themselves, so a
+                    // depth's price holds neither.
+                    const price: ?f32 = if (!self.budgeted)
+                        o.round_ms
+                    else if (o.lookahead)
+                        null
+                    else if (!resumed)
+                        o.round_ms
+                    else if (self.resume_ms.get()) |ms| o.round_ms - @min(ms, 0) else null;
+                    if (price) |ms| {
+                        ema(&self.cost_ms[o.offered], ms);
+                        self.priced_round[o.offered] = self.rounds;
+                    }
                 }
                 self.drafter_lag = 0;
                 if (o.offered > 0) {
@@ -367,6 +451,51 @@ fn run(ak: *AdaptiveK, rounds: usize, pattern: []const usize) [MAX_K + 1]u32 {
         ak.observe(.{ .route = c.route, .offered = c.k, .matched = m, .emitted = m + 1, .round_ms = REAL_MS[c.k] });
     }
     return hist;
+}
+
+test "without a look-ahead the draft budget decides exactly as the measured rate does" {
+    // Same rounds through both; costs jump at K=4, and one arm is contended throughout.
+    const real = [_]f32{ 7.3, 9, 13, 14, 25, 27, 29, 31, 45, 47, 49, 51, 70 };
+    for ([_]Budget{ .{ .lookahead = false }, .{ .lookahead = true, .concurrency = 2 } }) |b| {
+        var prng = std.Random.DefaultPrng.init(9);
+        var ak = [2]AdaptiveK{ .{}, .{} };
+        for (0..12) |req| {
+            for (&ak) |*x| x.beginRequest();
+            const p = 0.3 + 0.06 * @as(f32, @floatFromInt(req));
+            for (0..200) |_| {
+                const c = ak[0].decide(.{ .max_k = 12, .base_k = 4, .mono_fallback_ms = 7.3 });
+                const d = ak[1].decide(.{ .max_k = 12, .base_k = 4, .mono_fallback_ms = 7.3, .budget = b });
+                try std.testing.expectEqual(c, d);
+                var m: usize = 0;
+                while (m < c.k and prng.random().float(f32) < p) m += 1;
+                for (&ak) |*x| x.observe(.{ .route = c.route, .offered = c.k, .matched = m, .emitted = m + 1, .round_ms = real[c.k] });
+            }
+        }
+    }
+}
+
+test "the look-ahead stops when drafting ahead turns out to cost more than it saves" {
+    // Every draft is accepted, so a look-ahead always hits and saves 6 ms. It is free at first,
+    // then each one adds 30 ms to its round.
+    var ak = AdaptiveK{ .acc_hits = 240, .acc_trials = 250 };
+    const real = [_]f32{ 7.3, 15, 17, 18, 20 };
+    for (real, 0..) |ms, k| ak.cost_ms[k] = ms;
+    for ([_]f32{ 0, 30 }, 0..) |extra, phase| {
+        ak.beginRequest();
+        var ahead: u32 = 0;
+        var resumed = false;
+        for (0..256) |i| {
+            const c = ak.decide(.{ .max_k = 4, .base_k = 4, .budget = .{ .lookahead = true } });
+            const ms = real[c.k] + (if (c.lookahead) extra else 0) - @as(f32, if (resumed) 6 else 0);
+            ak.observe(.{ .route = c.route, .offered = c.k, .matched = c.k, .emitted = c.k + 1, .round_ms = ms, .lookahead = c.lookahead, .lookahead_hit = c.lookahead, .context = 1000 });
+            resumed = c.lookahead;
+            if (i < 128) continue;
+            if (c.lookahead) ahead += 1;
+            try std.testing.expectApproxEqAbs(@as(f32, 20), ak.cost_ms[4], 1); // priced without the look-ahead
+        }
+        // What is left of the losing choice is the one round in 32 that re-prices it.
+        try std.testing.expectEqual(@as(u32, if (phase == 0) 124 else 4), ahead);
+    }
 }
 
 test "expected tokens: geometric acceptance, capped at a full batch" {

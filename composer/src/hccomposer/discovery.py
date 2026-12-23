@@ -81,6 +81,10 @@ ENGINE_PORTS: dict[str, tuple[int, ...]] = {
     # SGLang patch (sglang_qwen38, default port 30000). Per-URL identity
     # via the served_by/model stamp, never the port alone.
     "solospec": (30000,),
+    # FuseSpec (NVIDIA, arXiv:2612.37709): SoloSpec's successor; one forward
+    # pass verifies a proposal and drafts the next ones. Also a SGLang patch,
+    # so it shares the port and is told apart the same way.
+    "fusespec": (30000,),
     # Betelgeuse (Betelgeuse-AI/Betelgeuse, MIT): llama.cpp fork for
     # consumer GPUs; `betelgeuse serve` is OpenAI-compatible on :8080 like
     # llama.cpp — per-URL identity via /betelgeuse/telemetry, never the
@@ -272,8 +276,9 @@ def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _
     if yasakani.is_yasakani_models_reply(models_reply):
         return "yasakani"
     for m in _model_ids(models_reply):
-        if "solospec" in m.lower():
-            return "solospec"
+        for family in ("solospec", "fusespec"):
+            if family in m.lower():
+                return family
     return "openai"
 
 
