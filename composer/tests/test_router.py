@@ -257,7 +257,7 @@ class FakeLlama:
                 if url.path == "/v1/chat/completions":
                     reply = fake.complete({**body, "prompt": body["messages"][-1]["content"]})
                     reply["choices"][0]["message"] = {"role": "assistant", "content": reply["choices"][0].pop("text")}
-                    self._send(200, reply)
+                    self._send(200, reply, cut=fake.fault == "complete-cut")
                     return
                 action = ("complete" if url.path in ("/v1/completions", "/completion")
                           else urllib.parse.parse_qs(url.query)["action"][0])
