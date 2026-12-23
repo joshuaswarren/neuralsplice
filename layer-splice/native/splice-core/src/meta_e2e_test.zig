@@ -7,6 +7,7 @@ const coherence = @import("coherence.zig");
 const telemetry = @import("telemetry.zig");
 const metacontroller = @import("metacontroller.zig");
 const adaptive_k = @import("adaptive_k.zig");
+const os = @import("os_compat.zig");
 const component_router = @import("component_router.zig");
 
 test {
@@ -256,6 +257,8 @@ const ChanPair = struct {
         self.b.close();
         _ = std.c.unlink(self.path_a);
         _ = std.c.unlink(self.path_b);
+        // The session directory goes with its last channel: this fails while another pair has files in it.
+        if (std.fs.path.dirname(self.path_a)) |dir| os.rmdir(dir);
         alloc.free(self.path_a);
         alloc.free(self.path_b);
     }
@@ -550,6 +553,20 @@ fn firstRound(rows: []const u8, from: usize, wide: bool) ?usize {
 }
 
 const world_prompt = [_]u32{ 11, 22, 33, 44, 55, 66 };
+
+test "a session's directory is removed with its last channel pair" {
+    const alloc = std.testing.allocator;
+    var buf: [48]u8 = undefined;
+    const session = try std.fmt.bufPrint(&buf, "lw{d}dir", .{std.c.getpid()});
+    var first = try ChanPair.create(alloc, session, "a", "b");
+    var second = try ChanPair.create(alloc, session, "c", "d");
+    const dir = try alloc.dupe(u8, std.fs.path.dirname(first.path_a).?);
+    defer alloc.free(dir);
+    first.destroy(alloc);
+    try std.testing.expect(os.pathExists(dir));
+    second.destroy(alloc);
+    try std.testing.expect(!os.pathExists(dir));
+}
 
 test "adaptive depth and the draft budget match plain decode whatever the drafter gets wrong" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
