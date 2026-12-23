@@ -186,7 +186,8 @@ def send(
                 w.state(*s)
             layer = 0
             while (item := take()) is not _END and item is not _ABORT:
-                w.layer(layer, *item, tokens_per_chunk)
+                k, v, *index = item
+                w.layer(layer, k, v, tokens_per_chunk, *index)
                 layer += 1
             if item is _END:
                 w.end()
@@ -253,14 +254,15 @@ class _Verifier:
 
 def receive(
     sock,
-    on_layer: Callable[[int, EncodedTensor, EncodedTensor], None] | None = None,
+    on_layer: Callable[..., None] | None = None,
     on_descriptor: Callable[[wire.Descriptor], None] | None = None,
     *,
     prefix_cache: dict | None = None,
     stats: dict | None = None,
 ) -> wire.Sequence:
     """Read one sequence; call on_descriptor(desc) when the descriptor arrives, and
-    on_layer(l, K, V) as soon as layer l is complete and its CRCs are checked.
+    on_layer(l, K, V) as soon as layer l is complete and its CRCs are checked. An
+    indexed layer passes its indexer keys as a fourth argument.
 
     The descriptor carries the prefill engine's first token, so a server can
     emit it before the KV arrives. Chunk bytes go from the socket straight

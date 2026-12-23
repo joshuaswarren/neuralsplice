@@ -18,7 +18,7 @@ MAGIC = b"XKV1"
 CHUNK = struct.Struct("<IBBHII")  # layer, tensor, reserved, reserved, token_start, token_count
 DESCRIPTOR, TOKENS, CHUNK_FRAME, END, STATE = 1, 2, 3, 4, 5
 _VALID_FTYPES = (DESCRIPTOR, TOKENS, CHUNK_FRAME, END, STATE)
-K, V = 0, 1
+K, V, INDEX = 0, 1, 2
 
 _ELEM_BYTES = {F32: 4, F16: 2, BF16: 2, F8E4M3: 1}
 _ELEM_DTYPE = {F32: "<f4", F16: "<f2", BF16: "<u2", F8E4M3: "u1"}
@@ -92,14 +92,31 @@ def _byte_view(a: np.ndarray) -> memoryview:
     return memoryview(a.reshape(-1).view(np.uint8))
 
 
-def _check_tiling(spans: list[tuple[int, int]], n_tokens: int) -> None:
-    covered = 0
+def _check_tiling(spans: list[tuple[int, int]], n_tokens: int, first: int = 0) -> None:
+    covered = first
     for a, t in sorted(spans):
         if a != covered:
             raise ValueError(f"XKV chunk gap or overlap at token {covered}")
         covered += t
     if covered != n_tokens:
         raise ValueError(f"XKV chunks cover {covered} of {n_tokens} tokens")
+
+
+def _planes(desc: Descriptor, layer: int) -> tuple[int, ...]:
+    """The tensors a KV layer sends."""
+    return (K, V, INDEX) if desc.index is not None and layer in desc.index.layers else (K, V)
+
+
+def _plane(desc: Descriptor, layer: int, which: int) -> tuple[TensorFormat, int, int]:
+    """(format, heads, width) of one tensor of a KV layer."""
+    if which == INDEX:
+        return desc.index.fmt, 1, desc.index.dim
+    return desc.layer_format(which, layer), desc.n_head_kv, desc.head_dim if which == K else desc.head_dim_v
+
+
+def layer_planes(desc: Descriptor, layer: int) -> list[tuple[TensorFormat, int, int]]:
+    """(format, heads, width) of every tensor a KV layer sends."""
+    return [_plane(desc, layer, w) for w in _planes(desc, layer)]
 
 
 def slice_tokens(t: EncodedTensor, a: int, b: int) -> EncodedTensor:
@@ -164,17 +181,26 @@ class Writer:
         self._frame(STATE, STATE_HEAD.pack(layer, STATE_KINDS.index(kind)), np.ascontiguousarray(x, "<f4"))
 
     def chunk(self, layer: int, which: int, token_start: int, t: EncodedTensor) -> None:
-        fmt = self.desc.layer_format(which, layer)
+        if which not in _planes(self.desc, layer):
+            raise ValueError(f"KV layer {layer} has no tensor {which} in the descriptor")
+        fmt, _, _ = _plane(self.desc, layer, which)
         if format_of(t) != fmt:
             raise ValueError(f"tensor format {format_of(t)} does not match the descriptor {fmt}")
         head = CHUNK.pack(layer, which, 0, 0, token_start, t.shape[1])
         self._frame(CHUNK_FRAME, head, *_tensor_parts(t))
 
-    def layer(self, layer: int, k: EncodedTensor, v: EncodedTensor, tokens_per_chunk: int) -> None:
+    def layer(self, layer: int, k: EncodedTensor, v: EncodedTensor, tokens_per_chunk: int,
+              index: EncodedTensor | None = None) -> None:
+        """One KV layer. A later loop pass passes only the tokens it holds (Descriptor.first_token)."""
+        first = self.desc.first_token(layer)
+        tensors = (k, v) if index is None else (k, v, index)
+        if len(tensors) != len(_planes(self.desc, layer)) or (
+                (self.desc.loop or self.desc.index) and any(t.shape[1] != self.desc.n_tokens - first for t in tensors)):
+            raise ValueError(f"KV layer {layer} does not hold the tensors and tokens the descriptor names")
         for a in range(self.desc.wire_start, k.shape[1], tokens_per_chunk):
             b = min(a + tokens_per_chunk, k.shape[1])
-            self.chunk(layer, K, a, slice_tokens(k, a, b))
-            self.chunk(layer, V, a, slice_tokens(v, a, b))
+            for which, t in enumerate(tensors):
+                self.chunk(layer, which, first + a, slice_tokens(t, a, b))
 
     def end(self) -> None:
         self._frame(END)
@@ -187,6 +213,7 @@ class Sequence:
     k: list[EncodedTensor]
     v: list[EncodedTensor]
     states: dict[int, dict[str, np.ndarray]] = field(default_factory=dict)  # model layer -> kind -> array
+    index: dict[int, EncodedTensor] = field(default_factory=dict)  # KV layer -> indexer keys
 
 
 @dataclass
@@ -263,7 +290,7 @@ class Reader:
         self._cache_key: tuple[str, str] | None = None
         self.tokens = np.zeros(0, np.uint32)
         self._slots: dict[tuple[int, int], _Slot] = {}
-        self.layers: dict[int, tuple[EncodedTensor, EncodedTensor]] = {}
+        self.layers: dict[int, tuple[EncodedTensor, ...]] = {}  # K, V and, for an indexed layer, its indexer keys
         self.states: dict[int, dict[str, np.ndarray]] = {}
 
     def _check_prefix_tokens(self, desc: Descriptor) -> None:
@@ -350,6 +377,7 @@ class Reader:
             *(CHUNK.size + payload_bytes(desc.layer_format(w, i), h, n, d)
               for i in range(len(desc.layer_formats) or 1)
               for w, d in ((K, desc.head_dim), (V, desc.head_dim_v))),
+            CHUNK.size + payload_bytes(desc.index.fmt, 1, n, desc.index.dim) if desc.index is not None else 0,
             *(STATE_HEAD.size + 4 * int(np.prod(s)) for s in desc.state_shapes.values()),
         )
 
@@ -376,9 +404,8 @@ class Reader:
 
     def _slot_for(self, desc: Descriptor, layer: int, which: int) -> _Slot:
         if (layer, which) not in self._slots:
-            fmt = desc.layer_format(which, layer)
-            d = desc.head_dim if which == K else desc.head_dim_v
-            self._slots[layer, which] = _slot(fmt, desc.n_head_kv, desc.n_tokens, d)
+            fmt, h, d = _plane(desc, layer, which)
+            self._slots[layer, which] = _slot(fmt, h, desc.n_tokens - desc.first_token(layer), d)
         return self._slots[layer, which]
 
     def chunk_targets(self, header: bytes | memoryview, chunk_head: bytes | memoryview) -> list[memoryview]:
@@ -391,18 +418,19 @@ class Reader:
         if ftype != CHUNK_FRAME or flags != 0 or reserved != 0 or res0 != 0 or res1 != 0:
             raise ValueError(f"corrupt XKV frame {self.seq}")
         self._check_prefix_tokens(desc)
-        if layer >= desc.n_layer or which not in (K, V) or t == 0 or a + t > desc.n_tokens:
+        first = desc.first_token(layer)
+        if (layer >= desc.n_layer or which not in _planes(desc, layer) or t == 0 or a < first
+                or a + t > desc.n_tokens):
             raise ValueError(f"XKV chunk names layer {layer} tensor {which} tokens {a}+{t} outside the descriptor")
         if layer in self.layers:
             raise ValueError(f"XKV chunk for completed layer {layer}")
-        fmt = desc.layer_format(which, layer)
-        d = desc.head_dim if which == K else desc.head_dim_v
-        h = desc.n_head_kv
+        fmt, h, d = _plane(desc, layer, which)
         if n != CHUNK.size + payload_bytes(fmt, h, t, d):
             raise ValueError(f"corrupt XKV frame {self.seq}")
         self._saw_body = True
         slot = self._slot_for(desc, layer, which)
         scale = [_byte_view(np.empty(h, "<f4"))] if fmt.encoding == F8E4M3 else []
+        a -= first
         return scale + [_byte_view(arr[i, a : a + t]) for arr in slot.arrays for i in range(h)]
 
     def commit_chunk(self, header: bytes | memoryview, chunk_head: bytes | memoryview, targets) -> int | None:
@@ -426,15 +454,15 @@ class Reader:
         slot.covered += t
         # A two-segment stream with a prefix-hit only tiles [tail_offset, n_tokens);
         # a cache miss tiles [0, n_tokens) as always (the prefix is transferred).
-        need = desc.n_tokens - (desc.tail_offset_tokens if self._prefix else 0)
-        if all(self._slots.get((layer, w)) and self._slots[layer, w].covered >= need for w in (K, V)):
+        need = desc.n_tokens - (desc.tail_offset_tokens if self._prefix else desc.first_token(layer))
+        if all(self._slots.get((layer, w)) and self._slots[layer, w].covered >= need for w in _planes(desc, layer)):
             return self._complete(layer)
         return None
 
     def _complete(self, layer: int) -> int:
         desc = self.require_desc()
         self._check_prefix_tokens(desc)
-        slots = {K: self._slots.pop((layer, K)), V: self._slots.pop((layer, V))}
+        slots = {w: self._slots.pop((layer, w)) for w in _planes(desc, layer)}
         cached = self._prefix.layers[layer] if self._prefix is not None else None
         for which, s in slots.items():
             if self._prefix is not None:
@@ -442,10 +470,10 @@ class Reader:
                 if s.spans and min(s.spans)[0] != tail:
                     raise ValueError(f"XKV prefix-hit stream must start chunks at token {tail}")
                 s.spans.append((0, tail))
-            _check_tiling(s.spans, desc.n_tokens)
+            _check_tiling(s.spans, desc.n_tokens, desc.first_token(layer))
             if cached is not None:
                 _restore_prefix(s.tensor, cached[which])
-        self.layers[layer] = (slots[K].tensor, slots[V].tensor)
+        self.layers[layer] = tuple(s.tensor for s in slots.values())
         return layer
 
     def finish(self) -> Sequence:
@@ -457,15 +485,16 @@ class Reader:
         self._check_prefix_tokens(desc)
         for layer in range(desc.n_layer):
             if layer not in self.layers:
-                for w in (K, V):
+                for w in _planes(desc, layer):
                     self._slot_for(desc, layer, w)
                 self._complete(layer)
         if any(set(self.states.get(layer, {})) != set(desc.state_shapes) for layer in desc.state_layers):
             raise ValueError("XKV stream ended without every recurrent state of the descriptor")
-        pairs = [self.layers[i] for i in range(desc.n_layer)]
+        pairs = [self.layers[i][:2] for i in range(desc.n_layer)]
+        index = {i: self.layers[i][INDEX] for i in (desc.index.layers if desc.index is not None else ())}
         if self._cache_key is not None:
             self._finish_prefix(desc, pairs)
-        return Sequence(desc, self.tokens, [k for k, _ in pairs], [v for _, v in pairs], self.states)
+        return Sequence(desc, self.tokens, [k for k, _ in pairs], [v for _, v in pairs], self.states, index)
 
     def _finish_prefix(self, desc: Descriptor, pairs: list[tuple[EncodedTensor, EncodedTensor]]) -> None:
         # Publish one owned snapshot only after END, tiling and recurrent-state validation.

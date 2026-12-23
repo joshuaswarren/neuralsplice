@@ -5,7 +5,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PINS = {
-    "xkv-bridge/xkv/wire.py": "fa34ad01dbc93423abd196459f5436555517f6308092bddf19374003035ec2ff",
+    # XkvWire.recognize models descriptors without `loop` and `index`: K and V planes from one start
+    # token on. Those two fields add per-layer starts and a third plane, each still exact by
+    # Chunks.exact_plane, but the recognizer does not model them (tests/unit/test_loop_cache.py does).
+    "xkv-bridge/xkv/wire.py": "dce00438f5326e2e7e5e2c5392cb7fc4a4b231623e09431c020393d39079684a",
     "layer-splice/layersplice/spec_verify_batch.py": "77269b06a0eb7c80a4e5ea39a41f5e419de454b740d17b76788976fe0b0db7ff",
     "layer-splice/native/splice-core/src/driver.zig": "50b47a0ae07e3161ab51fe65ec4d4ce25010e8a0d29c814dceae72963f544703",
     "layer-splice/native/ls_q4_rejection.h": "1526bc5ff1accede9b7be9154f4cd58c80172f6245aa97564779d2e19a4f00c0",

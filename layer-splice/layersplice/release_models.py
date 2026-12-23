@@ -16,7 +16,7 @@ def canonical(model_type, name=""):
     if not isinstance(model_type, str):
         raise ValueError("expected a string model type")
     key = model_type.lower().replace("-", "_").removesuffix("_text")
-    if key in FAMILIES or key == "glm5_next":
+    if key in FAMILIES or key in {"glm5_next", "glm_loop"}:
         return key
     # Ordinary Nemotron-H models use the same HF class and GGUF prefix.
     if key in {"nemotron_h", "nemotron_h_moe"} and re.search(r"cascade[-_ ]?3(?!\d)", name, re.I):
@@ -39,10 +39,15 @@ def normalize_hf(cfg, path):
         "NemoChonkForConditionalGeneration": "nemochonk",
         "NemotronHForCausalLM": "nemotron_h",
         "NemotronCascade3ForCausalLM": "nemotron_cascade3",
+        "GlmLoopForConditionalGeneration": "glm_loop",
+        "GlmLoopForCausalLM": "glm_loop",
     }.get(arch, "")
     if not kind and all(k in cfg for k in ("hybrid_layer_pattern", "gdp", "moe", "dsa")):
         kind = "mistral5" if re.search(r"mistral[-_ ]?5(?!\d)", str(path), re.I) else "nemochonk"
     family = canonical(kind, f"{path} {cfg.get('_name_or_path', '')}")
+    if family == "glm_loop":
+        glm_loop(cfg)  # refuse a malformed loop before anything is sized from it
+        return {**cfg, "model_type": family}
     if family not in FAMILIES:
         return cfg
     cfg = {**cfg, "model_type": family}
@@ -134,6 +139,72 @@ def _positive(cfg, key, default=None):
     if type(value) is not int or value <= 0:
         raise ValueError(f"invalid {key}: expected a positive integer")
     return value
+
+
+def glm_loop(cfg):
+    """GLM-5.4's loop and cache geometry, as ModelProfile fields.
+
+    The trunk runs a prelude, then the loop layers `loop_cycles` times, then a coda. The first
+    pass and all other layers cache an MLA latent plus a rotary key for every token. Later passes
+    read the first pass's cache and add only their own last `loop_swa_window` tokens. Each layer
+    with a full DSA indexer also caches its keys.
+    """
+    layers = _positive(cfg, "num_hidden_layers")
+    start, width, coda, cycles, window = (_positive(cfg, k) for k in (
+        "loop_prelude_layers", "loop_layers", "loop_coda_layers", "loop_cycles", "loop_swa_window"))
+    if start + width + coda != layers:
+        raise ValueError(f"GLM loop regions cover {start + width + coda} of {layers} layers")
+    kinds = cfg.get("indexer_types")
+    if (not isinstance(kinds, list) or len(kinds) != layers or kinds[0] != "full"
+            or not set(kinds) <= {"full", "shared"}):
+        raise ValueError("invalid GLM loop indexer_types: one full or shared entry per layer, the first full")
+    return {
+        "n_layers": layers + (cycles - 1) * width, "loop_start": start, "loop_end": start + width,
+        "loop_count": cycles, "loop_window": window, "dsa_top_k": _positive(cfg, "index_topk"),
+        "latent_kv": _positive(cfg, "kv_lora_rank") + _positive(cfg, "qk_rope_head_dim"),
+        "indexer_kv": kinds.count("full") * _positive(cfg, "index_head_dim"),
+        "nextn_layers": cfg.get("num_nextn_predict_layers", 0),
+        "context_length": cfg.get("max_position_embeddings", 0),
+    }
+
+
+def glm_loop_gguf(fields):
+    """The same config from llama.cpp's glm-loop metadata (ggml-org/llama.cpp#35707)."""
+    start, end = fields.get("loop.start"), fields.get("loop.end")
+    layers, kinds = fields.get("block_count"), fields.get("attention.indexer.types")
+    if not all(type(v) is int for v in (start, end, layers)) or not isinstance(kinds, list):
+        raise ValueError("incomplete GLM loop metadata")
+    rope = fields.get("rope.dimension_count", 0)
+    return {
+        "loop_prelude_layers": start, "loop_layers": end - start, "loop_coda_layers": layers - end,
+        "loop_cycles": fields.get("loop.count"), "loop_swa_window": fields.get("attention.sliding_window"),
+        "indexer_types": ["full" if k else "shared" for k in kinds],
+        "index_topk": fields.get("attention.indexer.top_k"),
+        "index_head_dim": fields.get("attention.indexer.key_length"),
+        "q_lora_rank": fields.get("attention.q_lora_rank"), "kv_lora_rank": fields.get("attention.kv_lora_rank"),
+        "qk_rope_head_dim": rope, "qk_nope_head_dim": fields.get("attention.key_length_mla", 0) - rope,
+        "v_head_dim": fields.get("attention.value_length_mla"),
+        "max_position_embeddings": fields.get("context_length", 0),
+    }
+
+
+def hf_quant(qc):
+    """(name, bits) of the experts' weights, for the quantizers GLM-5.4 is published with; ("", 0) if unknown."""
+    method = str(qc.get("quant_method", "")).lower()
+    if method in {"mxfp8", "mxfp4"}:
+        return method.upper(), int(method[-1])
+    if method.startswith("modelopt"):
+        layers = qc.get("quantized_layers")
+        algos = {str(v.get("quant_algo", "")).upper() for v in layers.values() if isinstance(v, dict)} \
+            if isinstance(layers, dict) else {str(qc.get("quant_algo", "")).upper()}
+        return ("NVFP4", 4) if "NVFP4" in algos else ("", 0)
+    if method == "compressed-tensors" and isinstance(qc.get("config_groups"), dict):
+        weights = [g["weights"] for g in qc["config_groups"].values()
+                   if isinstance(g, dict) and isinstance(g.get("weights"), dict)]
+        bits = {w.get("num_bits") for w in weights}
+        if len(bits) == 1 and type(bit := bits.pop()) is int:
+            return f"{str(weights[0].get('type', '')).upper()}{bit}", bit
+    return "", 0
 
 
 def _muse(cfg, layers):

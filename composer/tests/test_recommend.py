@@ -962,3 +962,60 @@ def test_installable_flag_marks_brew_specs_off_windows():
     by_engine = {r.engine: r for r in recs}
     assert by_engine["llamacpp"].installable is True  # Windows winget install spec
     assert by_engine["ollama"].installable is False  # brew-only spec has no Windows path
+
+
+# --------------------------------------------------------------- GLM-5.4 ---
+
+GIB = 1 << 30
+
+
+def server(vendor, name, count, gib, os="linux"):
+    return host(os=os, machine="x86_64", accels=[gpu(vendor, name, dedicated_memory_bytes=gib * GIB)] * count)
+
+
+@pytest.mark.parametrize("name,family", [
+    ("zai-org/GLM-5.4", "glm_loop"), ("RadixArk/GLM-5.4-NVFP4", "glm_loop"), ("GLM-5.4-Q2_K.gguf", "glm_loop"),
+    ("glm_loop", "glm_loop"), ("zai-org/GLM-5.3", "*"), ("zai-org/GLM-4.5", "*"), ("GLM-5.40", "*"),
+])
+def test_glm_5_4_is_its_own_family(name, family):
+    assert recommend.classify_model(name) == family
+
+
+@pytest.mark.parametrize("inv,engines", [
+    (server("nvidia", "NVIDIA GB300", 4, 277), ["vllm", "sglang"]),
+    (server("nvidia", "NVIDIA B300", 8, 277), ["vllm", "sglang"]),
+    (server("nvidia", "NVIDIA B200", 4, 180), ["sglang"]),  # NVFP4 fits, MXFP8 does not
+    (server("amd", "AMD Instinct MI350X", 8, 288), ["vllm"]),
+    # The published weights need Blackwell or MI350X kernels, whatever the memory.
+    (server("nvidia", "NVIDIA H200", 8, 141), []),
+    (server("amd", "AMD Radeon RX 9070", 1, 16), []),
+    (server("nvidia", "NVIDIA GeForce RTX 5090", 1, 32), []),
+    (server("nvidia", "NVIDIA GeForce RTX 5060", 1, 8), []),
+    (server("nvidia", "NVIDIA B300", 8, 277, os="windows"), []),
+    (host(accels=(gpu("apple", "Apple M4 Pro", unified_memory=True), npu())), []),
+])
+def test_glm_5_4_is_offered_only_where_it_fits(inv, engines, tmp_path):
+    # A weight format on disk must not bring the generic engines back.
+    (tmp_path / "model.safetensors").touch()
+    for path in (None, tmp_path):
+        recs = recommend.recommendations(inv, [], "glm_loop", path)
+        assert [r.engine for r in recs] == engines
+    # The released packages cannot load the model yet, so nothing is installed automatically.
+    assert not any(r.installable for r in recs)
+    assert all(r.install_command.startswith("docker pull ") for r in recs)
+    assert bool(recommend.no_fit_note(inv, "glm_loop")) == (not engines)
+    assert recommend.no_fit_note(inv, "qwen3") == ""
+
+
+def test_the_cli_says_why_glm_5_4_has_no_engine_here(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("hccomposer.cli.probe_host", lambda: server("nvidia", "NVIDIA GeForce RTX 3090", 1, 24))
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "weights"
+    folder.mkdir()
+    (folder / "config.json").write_text(json.dumps({"model_type": "glm_loop"}))
+    (folder / "model.safetensors").touch()
+    for args in (["--model-family", "glm_loop"], ["--model-path", str(folder)], ["--model-path", "GLM-5.4-NVFP4"]):
+        assert main(["engines", "recommend", "--state", str(tmp_path / "none.json"), *args]) == 0
+        out = capsys.readouterr()
+        assert json.loads(out.out)["recommendations"] == []
+        assert "at least 435 GiB in total; this host has 24 GiB" in out.err

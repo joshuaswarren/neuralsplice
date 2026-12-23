@@ -552,3 +552,10 @@ def test_running_server_with_no_known_binary_prints_no_path():
     plan = plan_for("nvidia-ampere", {"llamacpp": "running", "tensorfold": "running"})
     assert all(e["path"] is None for e in plan["engines"])
     assert "not on PATH" not in onboard.render(plan)
+
+
+@pytest.mark.parametrize("name", sorted(HOSTS))
+def test_glm_5_4_is_never_paired_with_a_desktop_engine(name):
+    plan = onboard.build_plan(HOSTS[name], {}, model="zai-org/GLM-5.4", which=lambda n: None, build_dirs=())
+    assert plan["model"]["family"] == "glm_loop" and plan["pair"] is None
+    assert "served whole by one engine" in onboard.render(plan)
