@@ -314,6 +314,13 @@ pub fn resetWorkerKv(ch: *Channel) !void {
     try feed(ch, &rst, FLAG.FLAG_RESET | FLAG.FLAG_COMMIT, false);
 }
 
+/// The reset before a root seed. The root arrives as its own record, so the worker is told how long the
+/// whole prompt is: it must cut the root into the batches an ordinary prompt gets, or greedy IDs change.
+pub fn resetForSeed(ch: *Channel, prompt_n: usize) !void {
+    const words = [_]u32{ 0xFFFFFFFF, @intCast(prompt_n) };
+    try feed(ch, &words, FLAG.FLAG_RESET | FLAG.FLAG_COMMIT, false);
+}
+
 pub fn resetOwnedWorkerKv(ch: *Channel, owner: [32]u8, epoch: u64) !void {
     const words = [_]u32{0xFFFFFFFF} ++ @as([8]u32, @bitCast(owner)) ++ @as([2]u32, @bitCast(epoch));
     try feed(ch, &words, FLAG.FLAG_RESET | FLAG.FLAG_COMMIT | mailbox.lsp1.LSP1_RESET_OWNER, false);

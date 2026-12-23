@@ -12,12 +12,14 @@ PINS = {
     "layer-splice/layersplice/spec_verify_batch.py": "77269b06a0eb7c80a4e5ea39a41f5e419de454b740d17b76788976fe0b0db7ff",
     # The models cover commits, rollback and sampling. The request deadline (Lease) is not modelled: it decides
     # how long a wait may last, never which tokens are committed.
-    "layer-splice/native/splice-core/src/driver.zig": "32453fbfa39c706c17b50c6ee8032578a93834f74dc7db84fe408b2c1bd3dd07",
+    # resetForSeed() adds the prompt length to the reset before a root seed. The models start after a reset.
+    "layer-splice/native/splice-core/src/driver.zig": "d18ce7759a83f3b5245ed4590e506958d8ed930c0b83df7f0b52e9db87d75bf3",
     "layer-splice/native/ls_q4_rejection.h": "1526bc5ff1accede9b7be9154f4cd58c80172f6245aa97564779d2e19a4f00c0",
     "layer-splice/native/ls_q4_sample_window.h": "10df7e7fe1db08985574ae1c05dd4dacaf1e6f8d122d803bf902edb8e14d14c2",
     "layer-splice/layersplice/ls_bench.py": "9253dea0f2e8ac726cda138402f74b3abec49a40432c5efa4b31ac08eed12d1b",
     # lsp1_progress() in the prompt loop bumps a counter the models do not have; no row or commit depends on it.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "880ba7cc2e0e2ff596f15f70c0d4274143a46fac07f655de256585173366bdd3",
+    # Prompt batch cuts (prompt_cuts.h) decide how a prompt is split, never which rows it has.
+    "layer-splice/native/ls_worker_llamacpp.cpp": "953e83b99267f1d844cf9dc3f0e7a2549228d8b4c673978f64e47d8bde086422",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     "layer-splice/native/verify_rows.h": "2a063222d3887f717800926a4fd09702e94404ca529516b4b0314cb1f56a077d",
