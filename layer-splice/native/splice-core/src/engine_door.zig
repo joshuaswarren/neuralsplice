@@ -1044,7 +1044,7 @@ const FrameRelay = struct {
     }
 };
 
-/// Relay with a wall-clock deadline (relay_head_deadline_us) on the
+/// Relay with a wall-clock deadline (headDeadlineUs) on the
 /// *pre-response* phase only:
 /// upstream connect + sendBodyComplete + receiveHead. Client-socket
 /// ownership is decided by a single CAS: worker pending→head_ready vs
@@ -1067,12 +1067,24 @@ const FrameRelay = struct {
 /// a non-streaming engine sends response headers only after the last
 /// token, and a long prefill on a single GPU is legitimately tens of
 /// seconds. The 2 s constant this used to be 502'd exactly those
-/// requests (Wiktor's RTX 3090 retest); the default is now 300 s,
-/// overridable with --head-timeout <seconds> or
+/// requests (Wiktor's RTX 3090 retest). A silent engine looks the same
+/// whether it is dead or still reading, so the default grows with the
+/// request: 300 s, plus a second for every 400 bytes, up to an hour.
+/// 400 bytes is about 100 tokens of plain text, a quarter of what the
+/// slowest arm of that retest read in a second. Composer's router.py
+/// uses the same rate.
+const DEFAULT_RELAY_HEAD_DEADLINE_US: i128 = 300_000_000;
+const MAX_RELAY_HEAD_DEADLINE_US: i128 = 3_600_000_000;
+const RELAY_US_PER_BODY_BYTE: i128 = 2_500;
+/// The operator's own limit, used as given: --head-timeout <seconds> or
 /// SPLICE_RELAY_HEAD_TIMEOUT_S. Set once in main before any request
 /// thread spawns, then read-only.
-const DEFAULT_RELAY_HEAD_DEADLINE_US: i128 = 300_000_000;
-var relay_head_deadline_us: i128 = DEFAULT_RELAY_HEAD_DEADLINE_US;
+var relay_head_deadline_us: ?i128 = null;
+
+fn headDeadlineUs(body_len: usize) i128 {
+    return relay_head_deadline_us orelse
+        @min(DEFAULT_RELAY_HEAD_DEADLINE_US + body_len * RELAY_US_PER_BODY_BYTE, MAX_RELAY_HEAD_DEADLINE_US);
+}
 
 const RelayPhase = enum(u8) { pending, head_ready, done, failed, abandoned };
 
@@ -1163,8 +1175,9 @@ fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server
         return error.PreResponse;
     };
     defer shared.release();
+    const deadline_us = headDeadlineUs(forward_body.len);
     const started = nowUs();
-    while (nowUs() - started < relay_head_deadline_us) {
+    while (nowUs() - started < deadline_us) {
         switch (shared.phase.load(.seq_cst)) {
             .pending => {},
             // head means the worker's client writes are legitimate: the
@@ -1327,6 +1340,19 @@ test "probe fails closed when the shared frame cannot be allocated" {
     // No upstream call: the allocation fails before spawn or socket work.
     try std.testing.expectEqual(false, engineAnswers(std.testing.allocator, std.testing.io, &engine));
     try std.testing.expectEqual(@as(u32, 0), in_flight_workers.load(.monotonic));
+}
+
+test "a long prompt gets longer to answer, an operator's own limit is used as given" {
+    const s: i128 = std.time.us_per_s;
+    // A dead engine behind a short request is still noticed as soon as before.
+    try std.testing.expect(headDeadlineUs(200) < 301 * s);
+    // 240K tokens is about 1 MB of text. The slowest arm of the RTX 3090 retest would read that in 632 s.
+    try std.testing.expect(headDeadlineUs(983_040) > 2 * 632 * s);
+    // Inline images make large bodies without long prompts.
+    try std.testing.expectEqual(3600 * s, headDeadlineUs(64 << 20));
+    relay_head_deadline_us = 2 * s;
+    defer relay_head_deadline_us = null;
+    try std.testing.expectEqual(2 * s, headDeadlineUs(983_040));
 }
 
 test "relay fails closed on shared allocation failure and drops its slot" {
