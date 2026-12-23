@@ -52,16 +52,24 @@ pub const Plan = struct {
 
 /// Best plan; ties go to fewer drafts, then fewer rows. When every width is ruled out the plan
 /// is one row and no drafts.
+///
+/// No input makes it fail. An acceptance that is not a number counts as zero, a penalty or hit
+/// value that is not a number buys no drafts, and a minimum the limits cannot meet rules every
+/// width out.
 pub fn solve(p: Problem) Plan {
-    std.debug.assert(p.min_branches <= MAX_BRANCHES);
     const b = @min(p.accept.len + 1, MAX_ROWS);
     // Extra drafts pay out of idle compute. A second request uses that compute, so the engine's
     // minimum is a hard limit there, whatever latency was measured alone.
     const max_m = if (p.concurrency > 1) p.min_branches else @min(p.max_branches, MAX_BRANCHES);
+    if (p.min_branches > @min(max_m, MAX_BRANCHES)) return .{};
 
     var s: [MAX_ROWS + 1]f32 = undefined; // 1-based, as in the paper
     s[1] = 1;
-    for (2..b + 1) |k| s[k] = s[k - 1] * std.math.clamp(p.accept[k - 2], 0, 1);
+    for (2..b + 1) |k| {
+        // Not clamp(): that turns NaN into certainty.
+        const v = p.accept[k - 2];
+        s[k] = s[k - 1] * if (v >= 0) @min(v, 1) else 0;
+    }
 
     // d[m][t]: most coverage from exactly m prefixes in 1..t.
     var d: [MAX_BRANCHES][MAX_ROWS]f32 = @splat(@splat(-std.math.inf(f32)));
@@ -81,9 +89,10 @@ pub fn solve(p: Problem) Plan {
         for (2..b + 1) |r| {
             progress += s[r];
             if (m > r) continue;
-            const coverage = if (m == 0) 0 else s[r] + d[m - 1][r - 1];
             const cost = if (r <= p.row_cost.len) p.row_cost[r - 1] else 0;
-            const score = progress + p.hit_value * coverage - p.gamma * @as(f32, @floatFromInt(m)) - cost;
+            // No drafts: neither term applies, even when one is infinite or not a number.
+            const drafts = if (m == 0) 0 else p.hit_value * (s[r] + d[m - 1][r - 1]) - p.gamma * @as(f32, @floatFromInt(m));
+            const score = progress + drafts - cost;
             if (score > best.score) best = .{ .rows = @intCast(r), .branches = @intCast(m), .score = score };
         }
     }
@@ -107,6 +116,11 @@ pub fn solve(p: Problem) Plan {
 ///
 /// The paper resets this per request. Here it outlives the request: the cost belongs to the
 /// machine, and a short reply ends before four pairs exist.
+///
+/// The paper also averages the pairs: the mean of the first four, then a 1/8 moving average.
+/// Here it is the median of the last five. A round that stalls puts its whole stall into one
+/// pair. Averaged in at 1/8, a quarter of a second moves the estimate by 30 ms, more than a
+/// look-ahead saves, and takes some 25 more pairs to fade; the choice is wrong until then.
 pub const Marginal = struct {
     /// Rounds are comparable when all of these match.
     pub const Key = struct {
@@ -120,11 +134,15 @@ pub const Marginal = struct {
 
     pub const WINDOW: usize = 32;
     pub const WARMUP: u32 = 4;
-    pub const WEIGHT: f32 = 1.0 / 8.0;
+    /// Pairs the estimate is the median of: two of them may be stalls, and a real change
+    /// shows after three.
+    pub const RECENT: usize = 5;
 
     ring: [WINDOW]?Sample = @splat(null),
     next: usize = 0,
-    /// Mean of the first four pairs, then a moving average.
+    recent: [RECENT]f32 = @splat(0),
+    next_recent: usize = 0,
+    /// Median of the last five pairs, or of those seen so far.
     ms: f32 = 0,
     pairs: u32 = 0,
 
@@ -133,12 +151,17 @@ pub const Marginal = struct {
         // Pair with the latest comparable round: the machine has drifted least since.
         for (1..WINDOW + 1) |back| {
             const o = self.ring[(self.next + WINDOW - back) % WINDOW] orelse break;
-            if (round - o.round > WINDOW) break;
+            // A round numbered before the one it follows is outside the window too.
+            if (round -% o.round > WINDOW) break;
             if (o.units == units or !std.meta.eql(o.key, key)) continue;
-            const marginal = (ms - o.ms) / (@as(f32, @floatFromInt(units)) - @as(f32, @floatFromInt(o.units)));
+            self.recent[self.next_recent] = (ms - o.ms) / (@as(f32, @floatFromInt(units)) - @as(f32, @floatFromInt(o.units)));
+            self.next_recent = (self.next_recent + 1) % RECENT;
             self.pairs +|= 1;
-            const weight = if (self.pairs <= WARMUP) 1 / @as(f32, @floatFromInt(self.pairs)) else WEIGHT;
-            self.ms += weight * (marginal - self.ms);
+            var sorted = self.recent;
+            const seen = sorted[0..@min(self.pairs, RECENT)];
+            std.mem.sort(f32, seen, {}, std.sort.asc(f32));
+            // Halved before adding: two pairs near the largest float still have a finite middle.
+            self.ms = seen[(seen.len - 1) / 2] / 2 + seen[seen.len / 2] / 2;
             break;
         }
         self.ring[self.next] = .{ .round = round, .key = key, .units = units, .ms = ms };
@@ -238,21 +261,314 @@ test "a width with no price is never verified" {
     try std.testing.expectEqual(@as(u8, 0), none.branches);
 }
 
-test "a marginal cost is the mean of four pairs, then a 1/8 moving average" {
+/// The rules every plan keeps, whatever the problem.
+fn expectWellFormed(p: Problem, plan: Plan) !void {
+    const expect = std.testing.expect;
+    const picked = plan.prefixes[0..plan.branches];
+    for (plan.prefixes[plan.branches..]) |unused| try expect(unused == 0);
+    if (plan.rows == 1) return expect(plan.branches == 0); // every width ruled out
+    try expect(plan.rows >= 2 and plan.rows <= @min(p.accept.len + 1, MAX_ROWS));
+    const limit = if (p.concurrency > 1) p.min_branches else @min(p.max_branches, MAX_BRANCHES);
+    try expect(plan.branches >= p.min_branches and plan.branches <= limit);
+    for (picked, 0..) |k, j| try expect(k >= 1 and (j == 0 or k > picked[j - 1]));
+    if (picked.len > 0) try expect(picked[picked.len - 1] == plan.rows);
+    if (plan.rows <= p.row_cost.len) try expect(p.row_cost[plan.rows - 1] != std.math.inf(f32));
+    try expect(!std.math.isNan(plan.score));
+}
+
+test "solve stays the best of all plans at its limits of sixteen rows and five drafts" {
+    var prng = std.Random.DefaultPrng.init(0x16);
+    const rnd = prng.random();
+    var widest: u8 = 0;
+    var most: u8 = 0;
+    for (0..48) |i| {
+        var accept: [MAX_ROWS - 1]f32 = undefined;
+        var row_cost: [MAX_ROWS]f32 = undefined;
+        // Drafts that mostly survive and rows that cost little keep the long plans in play.
+        for (&accept) |*v| v.* = 0.6 + 0.4 * rnd.float(f32);
+        for (&row_cost, 0..) |*c, r| c.* = 0.05 * @as(f32, @floatFromInt(r)) * rnd.float(f32);
+        const p = Problem{
+            .accept = &accept,
+            .row_cost = if (i % 2 == 0) &.{} else &row_cost,
+            .gamma = 0.04 * rnd.float(f32),
+            .hit_value = 0.5 + rnd.float(f32),
+            .min_branches = i % 3,
+        };
+        const plan = solve(p);
+        try expectWellFormed(p, plan);
+        try std.testing.expectApproxEqAbs(bruteForce(p), plan.score, 1e-4);
+        try std.testing.expectApproxEqAbs(plan.score, scoreOf(p, plan.rows, plan.prefixes[0..plan.branches]), 1e-4);
+        widest = @max(widest, plan.rows);
+        most = @max(most, plan.branches);
+    }
+    try std.testing.expectEqual(@as(u8, MAX_ROWS), widest);
+    try std.testing.expectEqual(@as(u8, MAX_BRANCHES), most);
+}
+
+test "the shorter prefixes sit on the largest drops in survival" {
+    var prng = std.Random.DefaultPrng.init(0x24);
+    const rnd = prng.random();
+    for (0..400) |i| {
+        var accept: [MAX_ROWS - 1]f32 = undefined;
+        for (&accept) |*v| v.* = rnd.float(f32);
+        const p = Problem{ .accept = accept[0 .. 2 + i % 14], .gamma = 0, .min_branches = 2 + i % 4 };
+        const plan = solve(p);
+        if (plan.rows == 1) continue; // fewer rows than drafts asked for
+        try expectWellFormed(p, plan);
+        // drop[k - 1]: the chance that the round ends at exactly prefix k.
+        var drop: [MAX_ROWS]f32 = undefined;
+        var survival: f32 = 1;
+        for (drop[0 .. plan.rows - 1], accept[0 .. plan.rows - 1]) |*x, v| {
+            x.* = survival * (1 - v);
+            survival *= v;
+        }
+        var covered: f32 = 0;
+        for (plan.prefixes[0 .. plan.branches - 1]) |k| covered += drop[k - 1];
+        std.mem.sort(f32, drop[0 .. plan.rows - 1], {}, std.sort.desc(f32));
+        var largest: f32 = 0;
+        for (drop[0 .. plan.branches - 1]) |x| largest += x;
+        try std.testing.expectApproxEqAbs(largest, covered, 1e-5);
+    }
+}
+
+test "a dearer draft, a tighter limit or a second request never raises the score, and a dearer draft never buys more" {
+    var prng = std.Random.DefaultPrng.init(0x9);
+    const rnd = prng.random();
+    for (0..2000) |i| {
+        var accept: [MAX_ROWS - 1]f32 = undefined;
+        var row_cost: [MAX_ROWS]f32 = undefined;
+        for (&accept) |*v| v.* = rnd.float(f32);
+        for (&row_cost) |*c| c.* = rnd.float(f32);
+        const p = Problem{
+            .accept = accept[0 .. 1 + i % 15],
+            .row_cost = row_cost[0 .. i % 17],
+            .gamma = 0.5 * rnd.float(f32),
+            .hit_value = 2 * rnd.float(f32),
+            .min_branches = i % 2,
+            .max_branches = 1 + i % MAX_BRANCHES,
+        };
+        const plan = solve(p);
+        try expectWellFormed(p, plan);
+
+        var q = p;
+        q.gamma += 0.05;
+        try std.testing.expect(solve(q).score <= plan.score + 1e-5);
+        try std.testing.expect(solve(q).branches <= plan.branches);
+        q = p;
+        q.hit_value += 0.5;
+        try std.testing.expect(solve(q).score >= plan.score - 1e-5);
+        q = p;
+        q.max_branches -= 1;
+        try std.testing.expect(solve(q).score <= plan.score + 1e-5);
+        q = p;
+        q.min_branches += 1;
+        try std.testing.expect(solve(q).score <= plan.score + 1e-5);
+        q = p;
+        q.concurrency = 2 + rnd.uintLessThan(u32, 8);
+        const shared = solve(q);
+        try expectWellFormed(q, shared);
+        try std.testing.expect(shared.score <= plan.score + 1e-5);
+        try std.testing.expect(shared.rows == 1 or shared.branches == p.min_branches);
+    }
+}
+
+test "equal plans go to fewer drafts, then to fewer rows" {
+    // Drafts that are always accepted: every row adds a token, and a shorter prefix covers nothing.
+    const sure: [MAX_ROWS - 1]f32 = @splat(1);
+    const all = solve(.{ .accept = &sure, .gamma = 0, .min_branches = 0 });
+    try std.testing.expectEqual(@as(u8, MAX_ROWS), all.rows);
+    try std.testing.expectEqualSlices(u8, &.{MAX_ROWS}, all.prefixes[0..all.branches]);
+    // Drafts that are never accepted: every width scores one token, and a draft from the
+    // longest prefix covers nothing.
+    const never: [MAX_ROWS - 1]f32 = @splat(0);
+    const none = solve(.{ .accept = &never, .gamma = 0, .min_branches = 0, .max_branches = 1 });
+    try std.testing.expectEqual(@as(u8, 2), none.rows);
+    try std.testing.expectEqual(@as(u8, 0), none.branches);
+    // Allowed more, it adds the one prefix the round is sure to end at, at the fewest rows.
+    const two = solve(.{ .accept = &never, .gamma = 0, .min_branches = 0 });
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2 }, two.prefixes[0..two.branches]);
+}
+
+test "an acceptance that is not a number counts as zero, and one outside 0..1 as the nearer end" {
+    const nan = std.math.nan(f32);
+    // Survival 1, 1, 0: the third row and a draft from it are worth nothing.
+    const broken = solve(.{ .accept = &.{ 1, nan, 1, 1 }, .gamma = 0.12 });
+    try std.testing.expectEqualSlices(u8, &.{2}, broken.prefixes[0..broken.branches]);
+    try std.testing.expectApproxEqAbs(@as(f32, 2 + 1 - 0.12), broken.score, 1e-6);
+    const sane = solve(.{ .accept = &.{ 1, 0, 1, 1 }, .gamma = 0.12 });
+    const wild = solve(.{ .accept = &.{ 7, -std.math.inf(f32), std.math.inf(f32), 1e30 }, .gamma = 0.12 });
+    try std.testing.expectEqual(sane, wild);
+    try std.testing.expectEqual(sane, broken);
+}
+
+test "a penalty or hit value that is not a number buys no drafts, and the depth is still chosen" {
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const accept = [_]f32{ 0.9, 0.9, 0.9 };
+    const row_cost = [_]f32{ 0, 0.1, 0.2, 2 };
+    const alone = solve(.{ .accept = &accept, .row_cost = &row_cost, .gamma = 0.12, .max_branches = 0, .min_branches = 0 });
+    try std.testing.expectEqual(@as(u8, 3), alone.rows);
+    for ([_][2]f32{ .{ nan, 1 }, .{ inf, 1 }, .{ 0.12, nan }, .{ 0.12, -inf }, .{ nan, nan }, .{ inf, inf } }) |x| {
+        const plan = solve(.{ .accept = &accept, .row_cost = &row_cost, .gamma = x[0], .hit_value = x[1], .min_branches = 0 });
+        try std.testing.expectEqual(alone, plan);
+        // An engine that must draft has no plan left.
+        try std.testing.expectEqual(Plan{}, solve(.{ .accept = &accept, .row_cost = &row_cost, .gamma = x[0], .hit_value = x[1] }));
+    }
+}
+
+test "a minimum the limits cannot meet rules every width out" {
+    const accept = [_]f32{ 0.9, 0.9, 0.9 };
+    for (0..9) |min| for (0..9) |max| for (1..3) |concurrency| {
+        const p = Problem{ .accept = &accept, .gamma = 0, .min_branches = min, .max_branches = max, .concurrency = @intCast(concurrency) };
+        const plan = solve(p);
+        try expectWellFormed(p, plan);
+        // Four rows hold at most four prefixes.
+        const limit = if (concurrency > 1) min else @min(max, MAX_BRANCHES);
+        try std.testing.expectEqual(min <= @min(limit, MAX_BRANCHES, accept.len + 1), plan.rows > 1);
+    };
+}
+
+test "no problem breaks solve" {
+    const inf = std.math.inf(f32);
+    const values = [_]f32{ std.math.nan(f32), inf, -inf, -1, -0.0, 0, 1e-30, 0.3, 0.9, 1, 1.5, 1e30, std.math.floatMax(f32) };
+    var prng = std.Random.DefaultPrng.init(0xbad);
+    const rnd = prng.random();
+    var planned: usize = 0;
+    for (0..20_000) |_| {
+        var accept: [40]f32 = undefined;
+        var row_cost: [40]f32 = undefined;
+        for (&accept) |*v| v.* = values[rnd.uintLessThan(usize, values.len)];
+        for (&row_cost) |*c| c.* = values[rnd.uintLessThan(usize, values.len)];
+        const p = Problem{
+            .accept = accept[0..rnd.uintLessThan(usize, accept.len + 1)],
+            .row_cost = row_cost[0..rnd.uintLessThan(usize, row_cost.len + 1)],
+            .gamma = values[rnd.uintLessThan(usize, values.len)],
+            .hit_value = values[rnd.uintLessThan(usize, values.len)],
+            .min_branches = rnd.uintLessThan(usize, 9),
+            .max_branches = if (rnd.boolean()) rnd.uintLessThan(usize, 9) else std.math.maxInt(usize),
+            .concurrency = rnd.uintLessThan(u32, 4),
+        };
+        const plan = solve(p);
+        try expectWellFormed(p, plan);
+        if (plan.rows > 1) planned += 1;
+    }
+    // Not vacuous: a good share of these still have a plan.
+    try std.testing.expect(planned > 5000);
+}
+
+test "a marginal cost is unknown until four pairs, then the median of the last five" {
     const key = Marginal.Key{ .ctx = 12, .rows = 5, .other = false };
     var l = Marginal{};
-    // Each step from one unit to three makes one pair. 2, 3, 4, 5 ms per unit: mean 3.5.
-    for ([_]f32{ 2, 3, 4, 5 }, 0..) |marginal, i| {
-        try std.testing.expectEqual(null, l.get());
+    // Each step from one unit to three makes one pair, worth half the difference per unit.
+    for ([_]f32{ 2, 9, 4, 5, 3, 8, 7 }, [_]?f32{ null, null, null, 4.5, 4, 5, 5 }, 0..) |marginal, want, i| {
         l.ring = @splat(null);
         l.observe(2 * i, key, 1, 20);
         l.observe(2 * i + 1, key, 3, 20 + 2 * marginal);
+        try std.testing.expectEqual(want, l.get());
     }
-    try std.testing.expectApproxEqAbs(@as(f32, 3.5), l.get().?, 1e-5);
-    l.ring = @splat(null);
-    l.observe(20, key, 1, 20);
-    l.observe(21, key, 2, 31.5); // 11.5 ms: 3.5 + (11.5 - 3.5) / 8
-    try std.testing.expectApproxEqAbs(@as(f32, 4.5), l.get().?, 1e-5);
+}
+
+test "a stalled round does not move a marginal cost, and a lasting change does within three pairs" {
+    const key = Marginal.Key{ .ctx = 12, .rows = 5, .other = false };
+    var l = Marginal{};
+    var round: u64 = 0;
+    // One pair: a round without the unit, then one with it.
+    const pair = struct {
+        fn f(m: *Marginal, at: *u64, k: Marginal.Key, plain_ms: f32, unit_ms: f32) void {
+            m.ring = @splat(null);
+            m.observe(at.*, k, 0, plain_ms);
+            m.observe(at.* + 1, k, 1, unit_ms);
+            at.* += 2;
+        }
+    }.f;
+    // A unit adds 3 ms to a 20 ms round.
+    for (0..5) |_| pair(&l, &round, key, 20, 23);
+    try std.testing.expectEqual(@as(?f32, 3), l.get());
+    // Half a second lost in a round with the unit, twice, then in one without.
+    for ([_][2]f32{ .{ 20, 523 }, .{ 20, 523 }, .{ 520, 23 } }) |ms| {
+        pair(&l, &round, key, ms[0], ms[1]);
+        try std.testing.expectEqual(@as(?f32, 3), l.get());
+        pair(&l, &round, key, 20, 23);
+        pair(&l, &round, key, 20, 23);
+    }
+    // The unit now costs 9 ms every time.
+    for ([_]f32{ 3, 3, 9 }) |want| {
+        pair(&l, &round, key, 20, 29);
+        try std.testing.expectEqual(@as(?f32, want), l.get());
+    }
+}
+
+test "a marginal cost is recovered from any interleaving of comparable rounds, within twice the noise" {
+    var prng = std.Random.DefaultPrng.init(0x4d);
+    const rnd = prng.random();
+    for (0..200) |_| {
+        const per_unit = 20 * rnd.float(f32) - 5; // negative when the unit saves time
+        const noise = 0.5 * rnd.float(f32);
+        var base: [4]f32 = undefined;
+        for (&base) |*ms| ms.* = 30 + 40 * rnd.float(f32);
+        var l = Marginal{};
+        for (0..400) |round| {
+            const which = rnd.uintLessThan(usize, base.len);
+            const key = Marginal.Key{ .ctx = @intCast(10 + which / 2), .rows = 4, .other = which % 2 == 1 };
+            const units = rnd.uintLessThan(u8, 4);
+            const ms = base[which] + per_unit * @as(f32, @floatFromInt(units)) + noise * (2 * rnd.float(f32) - 1);
+            l.observe(round, key, units, ms);
+        }
+        // Two rounds, each off by at most the noise, at least one unit apart.
+        try std.testing.expectApproxEqAbs(per_unit, l.get().?, 2 * noise + 1e-3);
+    }
+}
+
+test "a marginal cost pairs a round with the latest comparable one" {
+    const key = Marginal.Key{ .ctx = 12, .rows = 5, .other = false };
+    var l = Marginal{};
+    l.observe(0, key, 0, 10);
+    l.observe(1, key, 0, 20);
+    l.observe(2, .{ .ctx = 12, .rows = 6, .other = false }, 0, 90);
+    l.observe(3, key, 2, 30); // against round 1: (30 - 20) / 2
+    try std.testing.expectEqual(@as(u32, 1), l.pairs);
+    try std.testing.expectEqual(@as(f32, 5), l.ms);
+    // A round it cannot use is not kept either: the next one still pairs with round 3.
+    l.observe(4, key, 0, -1);
+    l.observe(5, key, 0, std.math.inf(f32));
+    l.observe(6, key, 1, 26); // (26 - 30) / (1 - 2)
+    try std.testing.expectEqual(@as(u32, 2), l.pairs);
+    try std.testing.expectEqual(@as(f32, 4.5), l.ms);
+}
+
+test "no stream of rounds breaks a marginal cost" {
+    const inf = std.math.inf(f32);
+    const times = [_]f32{ std.math.nan(f32), inf, -inf, -3, 0, 1e-30, 0.5, 7.3, 20, 250, 3e38, std.math.floatMax(f32) };
+    var prng = std.Random.DefaultPrng.init(0xf022);
+    const rnd = prng.random();
+    for (0..300) |_| {
+        var l = Marginal{};
+        var round: u64 = rnd.int(u64);
+        for (0..300) |_| {
+            // Mostly forward, sometimes far ahead, back, or around the end of the counter.
+            round = switch (rnd.uintLessThan(u8, 12)) {
+                0 => round -% rnd.uintLessThan(u64, 100),
+                1 => rnd.int(u64),
+                2 => round,
+                else => round +% 1,
+            };
+            const before = l.pairs;
+            l.observe(round, .{ .ctx = rnd.uintLessThan(u8, 2), .rows = 2 + rnd.uintLessThan(u8, 2), .other = rnd.boolean() }, rnd.uintLessThan(u8, 3), times[rnd.uintLessThan(usize, times.len)]);
+            try std.testing.expect(l.pairs == before or l.pairs == before + 1);
+            try std.testing.expect(std.math.isFinite(l.ms));
+            try std.testing.expectEqual(l.pairs >= Marginal.WARMUP, l.get() != null);
+            try std.testing.expect(l.next < Marginal.WINDOW and l.next_recent < Marginal.RECENT);
+        }
+    }
+    // The count of pairs stops at its limit, and the estimate keeps following.
+    var l = Marginal{ .pairs = std.math.maxInt(u32) - 1 };
+    const key = Marginal.Key{ .ctx = 1, .rows = 2, .other = false };
+    for (0..6) |i| {
+        l.observe(2 * i, key, 0, 10);
+        l.observe(2 * i + 1, key, 1, 14);
+    }
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), l.pairs);
+    try std.testing.expectEqual(@as(?f32, 4), l.get());
 }
 
 test "only comparable rounds within the window pair up" {

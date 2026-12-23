@@ -2944,12 +2944,18 @@ test "the draft budget turns the look-ahead on for one request and off when a se
 /// `draft` ms, and drafting ahead makes the VERIFY it overlaps `slow` times longer.
 const LookaheadWorld = struct { step: f32 = 10, row: f32, draft: f32, slow: f32 = 1 };
 
+/// Wall time a round loses to something else on the box: `ms`, in one round in `every`.
+const Stall = struct { every: u32 = 0, ms: f32 = 0 };
+
 /// Tokens per second over 24 replies of 256 tokens that accept drafts at p[0] and p[1] in turn.
-fn simulateLookahead(w: LookaheadWorld, p: [2]f32, draft_budget: bool, seed: u64) f32 {
+/// The controller is told of a stall; the rate leaves the stalled time out, so it shows what
+/// the stalls did to the decisions.
+fn simulateLookahead(w: LookaheadWorld, p: [2]f32, draft_budget: bool, seed: u64, stall: Stall) f32 {
     var mc = MetaController.init(std.testing.allocator, .{ .mode = .adaptive, .has_drafter = true, .base_k = 4, .max_k = 6, .draft_budget = draft_budget });
     defer mc.deinit();
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
+    var stalls = std.Random.DefaultPrng.init(seed ^ 0x57a11);
     var total_ms: f32 = 0;
     for (0..24) |req| {
         mc.resetSession(512);
@@ -2974,7 +2980,8 @@ fn simulateLookahead(w: LookaheadWorld, p: [2]f32, draft_budget: bool, seed: u64
             const emitted = @min(m + 1, rem);
             var toks: [MAX_K + 1]u32 = undefined;
             for (toks[0..emitted]) |*t| t.* = rnd.int(u16);
-            mc.recordOutcome(toks[0..emitted], k, m, if (k == 0) .monolith_direct else .spec_model_draft, ahead, hit, ms, true);
+            const lost = if (stall.every > 0 and stalls.random().uintLessThan(u32, stall.every) == 0) stall.ms else 0;
+            mc.recordOutcome(toks[0..emitted], k, m, if (k == 0) .monolith_direct else .spec_model_draft, ahead, hit, ms + lost, true);
             rem -= emitted;
             total_ms += ms;
         }
@@ -2982,30 +2989,136 @@ fn simulateLookahead(w: LookaheadWorld, p: [2]f32, draft_budget: bool, seed: u64
     return 24 * 256 * 1000 / total_ms;
 }
 
-test "the draft budget gains on the threshold rule and never loses much to it, also where drafting ahead hurts" {
+const LOOKAHEAD_WORLDS = [_]LookaheadWorld{
+    .{ .row = 1, .draft = 1.5 },
+    .{ .row = 1, .draft = 4 },
+    .{ .row = 1, .draft = 8 },
+    .{ .row = 4.6, .draft = 1.5 },
+    .{ .row = 4.6, .draft = 4 },
+    .{ .row = 1, .draft = 1.5, .slow = 1.3 },
+    .{ .row = 1, .draft = 1.5, .slow = 1.8 },
+    .{ .row = 4.6, .draft = 2, .slow = 1.5 },
+};
+
+/// The draft budget's gain over the threshold rule in every world and acceptance mix: no case
+/// may lose 5%, and the mean is returned.
+fn lookaheadGain(stall: Stall, seeds: usize) !f32 {
     var gain_sum: f32 = 0;
     var n: f32 = 0;
-    for ([_]LookaheadWorld{
-        .{ .row = 1, .draft = 1.5 },
-        .{ .row = 1, .draft = 4 },
-        .{ .row = 1, .draft = 8 },
-        .{ .row = 4.6, .draft = 1.5 },
-        .{ .row = 4.6, .draft = 4 },
-        .{ .row = 1, .draft = 1.5, .slow = 1.3 },
-        .{ .row = 1, .draft = 1.5, .slow = 1.8 },
-        .{ .row = 4.6, .draft = 2, .slow = 1.5 },
-    }) |w| for ([_][2]f32{ .{ 0.95, 0.95 }, .{ 0.8, 0.8 }, .{ 0.6, 0.6 }, .{ 0.95, 0.5 } }) |p| {
+    for (LOOKAHEAD_WORLDS) |w| for ([_][2]f32{ .{ 0.95, 0.95 }, .{ 0.8, 0.8 }, .{ 0.6, 0.6 }, .{ 0.95, 0.5 } }) |p| {
         var rate = [2]f32{ 0, 0 };
-        for (0..4) |seed| for (&rate, [_]bool{ false, true }) |*r, budget| {
-            r.* += simulateLookahead(w, p, budget, seed);
+        for (0..seeds) |seed| for (&rate, [_]bool{ false, true }) |*r, budget| {
+            r.* += simulateLookahead(w, p, budget, seed, stall);
         };
         const gain = rate[1] / rate[0] - 1;
-        errdefer std.debug.print("{any} accept {any}: gain {d:.3}\n", .{ w, p, gain });
+        errdefer std.debug.print("{any} accept {any} {any}: gain {d:.3}\n", .{ w, p, stall, gain });
         try std.testing.expect(gain > -0.05);
         gain_sum += gain;
         n += 1;
     };
-    try std.testing.expect(gain_sum / n > 0.02);
+    return gain_sum / n;
+}
+
+test "the draft budget gains on the threshold rule and never loses much to it, also where drafting ahead hurts" {
+    try std.testing.expect(try lookaheadGain(.{}, 4) > 0.02);
+}
+
+test "the draft budget keeps its gain on a box where a round in 100 stalls for a quarter of a second" {
+    // With the pairs averaged instead, this mean is 4.6% and one case loses 8%.
+    try std.testing.expect(try lookaheadGain(.{ .every = 100, .ms = 250 }, 2) > 0.07);
+}
+
+test "with the draft budget on, the controller asks for a look-ahead only where the door can run one" {
+    var asked: usize = 0;
+    for (0..60) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rnd = prng.random();
+        const max_k: u8 = 1 + rnd.uintLessThan(u8, 8);
+        const cfg = Config{
+            .mode = .adaptive,
+            .has_drafter = rnd.uintLessThan(u8, 4) != 0,
+            .shared_gpu = rnd.uintLessThan(u8, 4) == 0,
+            .base_k = 1 + rnd.uintLessThan(u8, max_k),
+            .max_k = max_k,
+            .draft_budget = true,
+        };
+        var mc = MetaController.init(std.testing.allocator, cfg);
+        defer mc.deinit();
+        for (0..12) |_| {
+            mc.resetSession(64);
+            const accept = rnd.float(f32);
+            var rem = 20 + rnd.uintLessThan(usize, 200);
+            var resumed = false;
+            while (rem > 0) {
+                // Other requests come and go between rounds.
+                const live = if (rnd.uintLessThan(u8, 8) == 0) 2 + rnd.uintLessThan(u32, 3) else rnd.uintLessThan(u32, 2);
+                mc.live_requests.store(live, .monotonic);
+                mc.remaining_tokens = rem;
+                const d = mc.decide();
+                try std.testing.expect(d.draft_k <= max_k);
+                try std.testing.expectEqual(d.draft_k == 0, d.route_mode == .monolith_direct);
+                if (d.prefetch_enabled) {
+                    asked += 1;
+                    try std.testing.expect(cfg.has_drafter and !cfg.shared_gpu and live <= 1);
+                    try std.testing.expectEqual(RouteMode.spec_model_draft, d.route_mode);
+                    try std.testing.expect(!d.is_probe);
+                }
+                // The reply's last token has no room for a draft.
+                const k = @min(@as(usize, d.draft_k), rem - 1);
+                const ahead = d.prefetch_enabled and k > 0;
+                var m: usize = 0;
+                while (m < k and rnd.float(f32) < accept) m += 1;
+                const hit = ahead and m == k and rnd.float(f32) < accept;
+                var ms = 8 + 2 * @as(f32, @floatFromInt(k)) + @as(f32, if (ahead) 1 else 0) - @as(f32, if (resumed) 4 else 0);
+                // A round in 16 reports a wall time no round has.
+                if (rnd.uintLessThan(u8, 16) == 0) ms = ([_]f32{ std.math.nan(f32), std.math.inf(f32), 0, -5, 1e-30, 1e30 })[rnd.uintLessThan(usize, 6)];
+                var toks: [MAX_K + 1]u32 = undefined;
+                for (toks[0 .. m + 1]) |*t| t.* = rnd.int(u16);
+                mc.recordOutcome(toks[0 .. m + 1], k, m, if (k == 0) .monolith_direct else d.route_mode, ahead, hit, ms, true);
+                resumed = hit;
+                rem -= m + 1;
+            }
+        }
+    }
+    // Not vacuous: the look-ahead was asked for in thousands of these rounds.
+    try std.testing.expect(asked > 2000);
+}
+
+test "with the draft budget on, deciding a round and recording it stays inside the controller's 50 us step" {
+    var mc = MetaController.init(std.testing.allocator, .{ .mode = .adaptive, .has_drafter = true, .base_k = 4, .max_k = MAX_K, .draft_budget = true });
+    defer mc.deinit();
+    var prng = std.Random.DefaultPrng.init(50);
+    const rnd = prng.random();
+    var toks: [MAX_K + 1]u32 = undefined;
+    for (&toks) |*t| t.* = rnd.int(u16);
+    var fastest: f64 = std.math.inf(f64);
+    // Other work on the box only ever adds time, so the fastest reply is the controller's own.
+    for (0..40) |_| {
+        mc.resetSession(512);
+        var rem: usize = 512;
+        var rounds: f64 = 0;
+        var resumed = false;
+        const t0 = nowNs();
+        while (rem > 0) : (rounds += 1) {
+            mc.remaining_tokens = rem;
+            const d = mc.decide();
+            const k = @min(@as(usize, d.draft_k), rem - 1);
+            const ahead = d.prefetch_enabled and k > 0;
+            var m: usize = 0;
+            while (m < k and rnd.float(f32) < 0.9) m += 1;
+            const ms = 8 + 2 * @as(f32, @floatFromInt(k)) + @as(f32, if (ahead) 1 else 0) - @as(f32, if (resumed) 4 else 0);
+            mc.recordOutcome(toks[0 .. m + 1], k, m, if (k == 0) .monolith_direct else d.route_mode, ahead, ahead and m == k, ms, true);
+            resumed = ahead and m == k;
+            rem -= m + 1;
+        }
+        fastest = @min(fastest, @as(f64, @floatFromInt(nowNs() - t0)) / rounds / 1000);
+    }
+    // Measured 0.8 us a round in ReleaseFast and 6.4 us in Debug, against rounds of 7 ms and up.
+    const budget_us: f64 = if (builtin.mode == .debug) 500 else 50;
+    errdefer std.debug.print("{d:.2} us a round\n", .{fastest});
+    try std.testing.expect(fastest < budget_us);
+    // The rounds measured went through the budget and its latency estimate.
+    try std.testing.expect(mc.adaptive.budget_rounds > 1000 and mc.adaptive.ahead_ms.get() != null);
 }
 
 test "adaptive prices a prompt-copy round on the copy table, never the drafter's" {
