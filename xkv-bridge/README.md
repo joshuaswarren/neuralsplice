@@ -162,6 +162,42 @@ new suffix. The adapter synchronizes readers before it recycles retired slots.
 Sparse eviction can change model output. The hook does not bundle a checkpoint
 or enable eviction in an existing GPU worker. The default path is unchanged.
 
+## Experimental receiver-aware handoff
+
+`xkv.attune` plans an [AttuneKV](https://arxiv.org/abs/2612.37607)-style handoff
+between two agents that run the same model. The receiver reuses the KV of the
+sender's message inside a different prompt, scores each reused token with one
+pass over the text after the message, and recomputes only the top 10%.
+
+```python
+from xkv import attune
+
+why = attune.refusal(sender, receiver, sender_weights=h1, receiver_weights=h2, allow_approximate=True)
+why = why or attune.cost_refusal(measured, dense_s)  # measured seconds for every attune.TERMS entry
+if why is None:
+    moved = attune.relocate(k, new_pos - old_pos, inv_freq, "split_half")  # V does not move
+    # the engine runs the text after the message, then gives each layer's (attention, values) of one of its tokens
+    plan = attune.plan(*attune.score(layers, message_indices))
+```
+
+**The output is approximate**, so nothing calls this by default and an exact
+parity receipt cannot cover it. `refusal` also denies hybrid (recurrent) models,
+different weights or KV formats, and any engine that does not declare
+`extra["attention"] = "full"`; latent and sliding-window attention look like
+plain KV in a descriptor.
+
+Measured on Qwen2.5-0.5B with 60 GSM8K handoffs
+([receipt](receipts/2026-12-23-attune-handoff/README.md)):
+
+- Put the receiver's question **before** the message. Recomputing 10% then changed
+  1 of 60 replies and lost no right answer. With the question after the message
+  it changed 19, and right answers fell from 19 to 15.
+- `plan(..., retain=0.5)` also drops half of the message. Leave it off: it chose
+  tokens no better than chance. It lowers what stays in memory but raises the
+  peak, because recompute needs the whole message first (`attune.message_bytes`).
+
+No engine in this repo runs a plan yet, and no speed was measured.
+
 ## Not in milestone 10
 
 - A two-host resident-prefix run on real engines at 16K-64K. The e2e test is loopback against a positional fake engine; the table's times are wire ceilings, not measured runs. `service-sweep`'s optional `prefix_tokens` is the hook for a hardware lane.
