@@ -63,7 +63,11 @@ from hccomposer.planner import Estimate, Mode, Request, Single, SpecFabric, XKVB
 from .http_limits import LimitedHandler, LimitedServer
 
 AUTO = "composer"
-TIMEOUT_S = 600.0  # one engine call
+TIMEOUT_S = 600.0  # one engine call; a prompt adds to it, see _answer_timeout
+MAX_TIMEOUT_S = 3600.0  # the longest http_node accepts
+# About 100 tokens of plain text, a quarter of what the slowest arm of the 2026-12-23 RTX 3090 retest read in a second.
+# engine_door.zig uses the same rate.
+PROMPT_BYTES_PER_S = 400
 HEALTH_TIMEOUT_S = 1.0
 ERASE_TIMEOUT_S = 5.0  # an erase moves no data, so a slower one counts as failed
 
@@ -331,6 +335,12 @@ def _healthy(endpoint: Endpoint, timeout_s: float) -> bool:
         return False
 
 
+def _answer_timeout(body: Mapping[str, Any]) -> float:
+    """Seconds to wait for an answer to `body`. A buffered engine is silent until its last token, so a wait cannot
+    tell a long prompt from a dead engine. It grows with the request, and a short one still fails as soon as before."""
+    return min(TIMEOUT_S + len(json.dumps(body)) / PROMPT_BYTES_PER_S, MAX_TIMEOUT_S)
+
+
 class Router:
     def __init__(
         self,
@@ -468,7 +478,8 @@ class Router:
     def complete_chat(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Forward a chat request to its engine, using that engine's native chat template."""
         with self._chat_engine(body) as (engine, endpoint):
-            node = http_node(url=f"{endpoint.url}/v1/chat/completions", model=endpoint.model, timeout_s=TIMEOUT_S)
+            node = http_node(url=f"{endpoint.url}/v1/chat/completions", model=endpoint.model,
+                             timeout_s=_answer_timeout(body))
             try:
                 return chat_stream.checked_answer(node.call({**body, "model": endpoint.model, "stream": False}))
             except chat_stream.BROKEN as error:
@@ -481,7 +492,7 @@ class Router:
         with self._chat_engine(body) as (engine, endpoint):
             forward = {**body, "model": endpoint.model, "stream": True}
             try:
-                response = open_post(f"{endpoint.url}/v1/chat/completions", forward, TIMEOUT_S)
+                response = open_post(f"{endpoint.url}/v1/chat/completions", forward, _answer_timeout(forward))
                 with response, closing(chat_stream.relay(response, engine)) as events:
                     yield from events
             except chat_stream.BROKEN as error:
@@ -1242,6 +1253,7 @@ class Router:
         # a composer concept, decide_only/parity steer the public door only.
         merged = {**body, **overrides}
         forward = {k: v for k, v in merged.items() if k not in _ROUTER_KEYS}
+        timeout_s = _answer_timeout(forward)
         if endpoint.managed and merged.get("session") and isinstance(merged.get("root_prefix"), int):
             # Managed door (splice-engine-door): raw ids and the root lease
             # ride the OpenAI surface — the door forks on its parked image.
@@ -1254,16 +1266,16 @@ class Router:
             forward["session"] = merged["session"]
             forward["root_prefix"] = merged["root_prefix"]
             forward["root_epoch"] = merged.get("root_epoch", 0)
-            return complete_json(endpoint.url, endpoint.model, forward, TIMEOUT_S)
+            return complete_json(endpoint.url, endpoint.model, forward, timeout_s)
         if forward.get("return_tokens") or isinstance(forward.get("prompt"), list):
             # llama.cpp native /completion: token-id prompts, return_tokens
             # (raw ids incl EOS), cache_prompt and native cache_n/prompt_n.
             try:
-                return complete_native_json(endpoint.url, forward, TIMEOUT_S)
+                return complete_native_json(endpoint.url, forward, timeout_s)
             except urllib.error.HTTPError as error:
                 if error.code != 404:
                     raise
-        return complete_json(endpoint.url, endpoint.model, forward, TIMEOUT_S)
+        return complete_json(endpoint.url, endpoint.model, forward, timeout_s)
 
     def _slot(self, endpoint: Endpoint, action: str, timeout_s: float = TIMEOUT_S, **body: Any) -> Mapping[str, Any]:
         url = f"{endpoint.url}/slots/{KV_SLOT}?action={action}"

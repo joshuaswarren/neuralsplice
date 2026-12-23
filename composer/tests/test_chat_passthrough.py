@@ -3,8 +3,9 @@ engine's native chat endpoint when no handoff block is configured."""
 import http.client
 import json
 import threading
+import time
 import urllib.request
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -390,4 +391,57 @@ def test_a_buffered_chat_gets_the_same_time_as_any_other_engine_call(tmp_path, s
     monkeypatch.setattr(router_module, "http_node", lambda **options: given.append(options) or http_node(**options))
     route, _, _ = configure(tmp_path, stack)
     load_router(route).complete_chat(CHAT)
-    assert given[0]["timeout_s"] == router_module.TIMEOUT_S
+    assert router_module.TIMEOUT_S <= given[0]["timeout_s"] < router_module.TIMEOUT_S + 1
+
+
+class SlowEngine(BaseHTTPRequestHandler):
+    """Reads its prompt for 1.5 s, then answers in one piece, as a buffered engine does."""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        time.sleep(1.5)
+        answer = chat_answer("done")
+        answer["choices"][0]["text"] = answer["content"] = "done"
+        data = json.dumps(answer).encode()
+        with suppress(OSError):  # the router gave up on the short prompt
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    def do_GET(self):
+        data = json.dumps({"object": "list", "data": [{"id": "coder"}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+def _chat(size):
+    return {"model": "coder", "messages": [{"role": "user", "content": "x" * size}]}
+
+
+@pytest.mark.parametrize("ask", [
+    lambda router, size: router.complete_chat(_chat(size)),
+    lambda router, size: next(router.stream_chat(_chat(size))),
+    lambda router, size: router._complete(router.endpoints["apple"], {"prompt": "x" * size}),
+    lambda router, size: router._complete(router.endpoints["apple"], {"prompt": [1] * (size // 3)}),
+], ids=["chat", "stream", "completions", "token ids"])
+def test_a_long_prompt_outlasts_the_wait_a_short_one_gets(tmp_path, stack, monkeypatch, ask):
+    """A 240K-token prompt can take longer than TIMEOUT_S to read, and a buffered engine is silent until it is done."""
+    monkeypatch.setattr(router_module, "TIMEOUT_S", 0.4)
+    route, _, _ = configure(tmp_path, stack, engine=SlowEngine)
+    router = load_router(route)
+    with pytest.raises((RouteError, OSError)):
+        ask(router, 3)
+    assert ask(router, 12_000)
+
+
+def test_the_wait_for_a_long_prompt_is_bounded():
+    # 240K tokens is about 1 MB of text. The slowest arm of the RTX 3090 retest would read that in 632 s.
+    assert 632 * 2 < router_module._answer_timeout({"prompt": "x" * 983_040}) < router_module.MAX_TIMEOUT_S
+    assert router_module._answer_timeout({"prompt": "x" * (32 << 20)}) == router_module.MAX_TIMEOUT_S
