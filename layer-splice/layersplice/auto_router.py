@@ -84,6 +84,7 @@ class ModelProfile:
     kv_head_dim: int = 0          # strata: K/V element width (QSA 256); 0 = use head_dim
     sliding_layers: int = 0
     recurrent_layers: int = 0
+    recurrent_state: bool = False  # the GGUF sizes an SSM, RWKV or short-convolution state
     moe_layers: int = 0
     dsa_top_k: int = 0
     profile_only: str = ""
@@ -105,7 +106,8 @@ class ModelProfile:
     def is_recurrent(self) -> bool:
         """Some layers keep a running state instead of a K/V cache (Qwen4-exp, Qwen3-Next, Nemotron-style hybrids)."""
         cached = self.attention_layers + self.sliding_layers
-        return self.recurrent_layers > 0 or (not self.is_looped and 0 < cached < self.n_layers)
+        return (self.recurrent_state or self.recurrent_layers > 0
+                or (not self.is_looped and 0 < cached < self.n_layers))
 
     @property
     def is_looped(self) -> bool:
@@ -419,6 +421,7 @@ def profile_gguf(path: str) -> ModelProfile:
             if interval > 1:
                 p.attention_layers = sum(
                     1 for i in range(p.n_layers) if (i + 1) % interval == 0)
+    p.recurrent_state = any(k.startswith(("ssm.", "wkv.", "shortconv.")) for k in fields)
     p.context_length = g("context_length")
     p.head_dim_v = g("attention.value_length", p.head_dim)
     p.rope_theta = float(meta.get(pfx + "rope.freq_base", 0))

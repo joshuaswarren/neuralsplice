@@ -572,6 +572,10 @@ def test_recurrent_models_are_told_apart_from_dense_ones(tmp_path):
     assert not profile("dense.gguf", "qwen3").is_recurrent
     assert profile("default-interval.gguf", "qwen4exp").is_recurrent
     assert profile("interval.gguf", "qwen35", [("qwen35.full_attention_interval", 4, 4)]).is_recurrent
+    # These families ship no mask or interval. Only the state they size gives them away.
+    for arch, key in (("nemotron_h", "ssm.state_size"), ("falcon-h1", "ssm.state_size"), ("mamba", "ssm.state_size"),
+                      ("rwkv7", "wkv.head_size"), ("lfm2", "shortconv.l_cache")):
+        assert profile(f"{arch}.gguf", arch, [(f"{arch}.{key}", 4, 16)]).is_recurrent, arch
     assert ar.ModelProfile(path="", fmt="gguf", n_layers=8, attention_layers=2, recurrent_layers=6).is_recurrent
     # Sliding-window layers are still K/V caches, and a looped trunk counts its passes as layers.
     assert not ar.ModelProfile(path="", fmt="gguf", n_layers=8, attention_layers=2, sliding_layers=6).is_recurrent
