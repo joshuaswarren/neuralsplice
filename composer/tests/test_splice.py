@@ -118,6 +118,15 @@ def test_a_forced_label_pins_the_mode(lab):
     assert [e[0] for e in lab.log if e[1] == "complete"] == ["b60"]
 
 
+def test_a_chat_reply_cut_mid_body_is_a_502(lab):
+    _route_file(lab)
+    lab.engines["b60"].fault = "complete-cut"
+    splice, _ = _splice_url(lab)
+    with pytest.raises(RouteError, match="IncompleteRead") as caught:
+        splice.complete({"model": "single:b60", "messages": [{"role": "user", "content": PROMPT}], "max_tokens": 4})
+    assert caught.value.status == 502
+
+
 def test_sampling_params_reach_the_engine_body(lab):
     _route_file(lab)
     _, url = _splice_url(lab)
