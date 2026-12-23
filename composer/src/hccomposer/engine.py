@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -27,6 +28,8 @@ def post_json(url: str, body: Mapping[str, Any], timeout_s: float) -> Mapping[st
         raise urllib.error.HTTPError(
             error.url, error.code, f"{error.msg}: {detail}", error.headers, None
         ) from error
+    except http.client.HTTPException as error:  # a cut or non-HTTP reply raises these; they are not OSErrors
+        raise OSError(f"the reply from {url} failed: {error!r}") from error
 
 
 def json_object(reply: Any) -> Mapping[str, Any]:

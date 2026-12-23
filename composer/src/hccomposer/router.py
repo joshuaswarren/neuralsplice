@@ -1403,7 +1403,7 @@ class Router:
         reused = timings.get("cache_n") if isinstance(timings, Mapping) else None
         stages.update(kv_tokens=tokens, kv_bytes=written, kv_reused_tokens=reused)
         # A decoder that recomputed the prompt also passes parity, so the split must show that it used the moved state.
-        prompt = positive_count(json_object(reply.get("usage", {})), "prompt_tokens")
+        prompt = _prompt_size(reply)
         if not isinstance(reused, int) or reused < max(1, prompt - 1):
             raise ValueError(f"the decode reused {reused} of its {prompt} prompt tokens from the restored slot")
         return reply
@@ -1417,7 +1417,7 @@ class Router:
         path = decode.slot_dir / f"composer-{uuid.uuid4().hex}.bin"
         try:
             first = self._timed(stages, "prefill", lambda: self._complete(prefill, body, max_tokens=1, id_slot=KV_SLOT))
-            prompt = positive_count(json_object(first.get("usage", {})), "prompt_tokens")
+            prompt = _prompt_size(first)
             saved = self._timed(stages, "export", lambda: self._slot(prefill, "save", filename=path.name))
             tokens, written = positive_count(saved, "n_saved"), positive_count(saved, "n_written")
             if abs(tokens - prompt) > 1:
@@ -1435,6 +1435,13 @@ class Router:
             return tokens, written
         finally:
             path.unlink(missing_ok=True)
+
+
+def _prompt_size(reply: Mapping[str, Any]) -> int:
+    """The whole prompt, cached tokens included; llama.cpp's native /completion reply has no usage block."""
+    if "tokens_evaluated" in reply:
+        return positive_count(reply, "tokens_evaluated")
+    return positive_count(json_object(reply.get("usage", {})), "prompt_tokens")
 
 
 def _offload_proof(spec: Mapping[str, Any], base: Path | None) -> Mapping[str, Any] | None:
