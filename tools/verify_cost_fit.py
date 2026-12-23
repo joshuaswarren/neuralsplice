@@ -68,6 +68,9 @@ def main():
     for k in (1, 2, 3, 7):
         print(f"  K={k}: {(k + 1) / (a + b * (k + 1)):.2f}x")
     print(f"  K->inf: {1 / b:.2f}x")
+    print("\nfused next-round draft (FuseSpec, arXiv:2612.37709): one more draft of R rows costs b * R plain steps")
+    print("and Eq. 9 credits it with at most one token, so at plain-decode speed it can only pay below 1/b rows:")
+    print(f"  1/b = {1 / b:.1f} rows; the paper's 16-row draft costs {16 * b:.1f} plain steps")
     print("\nnot in the fit (different regime), ratio vs fit-predicted:")
     for name, path in OTHER:
         s = summarize(path)

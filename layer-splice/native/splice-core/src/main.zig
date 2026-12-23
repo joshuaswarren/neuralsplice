@@ -154,6 +154,7 @@ pub fn main(init: std.process.Init) !void {
     var tier2_path: ?[]const u8 = null;
     var meta_max_k: u8 = metacontroller.MAX_K;
     var prefix_sched = false;
+    var draft_budget = false;
     var alt_target_chans: ?[]const u8 = null;
     var host_kv_arm: ?u1 = null;
     var n_ctx: usize = 8192;
@@ -285,6 +286,8 @@ pub fn main(init: std.process.Init) !void {
             prefix_sched = true;
         } else if (std.mem.startsWith(u8, a, "--prefix-scheduler=")) {
             prefix_sched = std.mem.eql(u8, a["--prefix-scheduler=".len..], "on");
+        } else if (std.mem.eql(u8, a, "--draft-budget")) {
+            draft_budget = true;
         } else if (std.mem.startsWith(u8, a, "--meta-max-k=")) {
             meta_max_k = try std.fmt.parseInt(u8, a["--meta-max-k=".len..], 0);
         } else if (std.mem.eql(u8, a, "--tier2-shm")) {
@@ -409,6 +412,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (draft_budget and meta_mode != .adaptive) die("--draft-budget requires --metacontroller adaptive", .{});
     if (chans) |spec| try createChannels(gpa, session, spec);
     for (spawns.items) |sargv| {
         _ = try std.process.spawn(io, .{ .argv = try door.workerArgs(gpa, sargv) });
@@ -545,6 +549,7 @@ pub fn main(init: std.process.Init) !void {
             .mc_state_path = mc_state,
             .io = io,
             .prefix_sched = prefix_sched,
+            .draft_budget = draft_budget,
         });
         // Open trace outputs first: even a path alias must not truncate a mapped page.
         if (tier2_path) |path| {

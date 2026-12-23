@@ -360,23 +360,21 @@ pub const MetaDecision = struct {
     }
 };
 
-/// True when the served model self-drafts in-engine (SoloSpec LoRA+LiteTree
-/// today; the flag itself is engine-agnostic and an MTPLX native-MTP lane
-/// can arm it the same way): the door must stand down its own draft arms.
-/// Matches the composer discovery rule (`"solospec"` in model id,
-/// case-insensitive) so both layers agree on which engines self-draft.
+/// True when the served model self-drafts in-engine (SoloSpec LoRA+LiteTree,
+/// FuseSpec fused verify+draft; the flag itself is engine-agnostic and an
+/// MTPLX native-MTP lane can arm it the same way): the door must stand down
+/// its own draft arms. Matches the composer discovery rule (`"solospec"` or
+/// `"fusespec"` in model id, case-insensitive) so both layers agree on which
+/// engines self-draft.
 /// YASAKANI self-drafts too (Q8 DFlash2 tree-8 / specx wide-copy): its
 /// served ids carry the engine or `.yskn` pack name — the composer layer
 /// fingerprints it by /health schema, this layer can only fold on names.
 pub fn servesSelfDraft(model_name: []const u8, model_id: ?[]const u8) bool {
-    if (containsFold(model_name, "yasakani") or containsFold(model_name, "yskn"))
-        return true;
-    if (model_id) |id| {
-        if (containsFold(id, "yasakani") or containsFold(id, "yskn"))
-            return true;
+    for ([_][]const u8{ "yasakani", "yskn", "solospec", "fusespec" }) |engine| {
+        if (containsFold(model_name, engine)) return true;
+        if (model_id) |id| if (containsFold(id, engine)) return true;
     }
-    return containsFold(model_name, "solospec") or
-        (if (model_id) |id| containsFold(id, "solospec") else false);
+    return false;
 }
 
 fn containsFold(haystack: []const u8, needle: []const u8) bool {
@@ -440,6 +438,10 @@ pub const Config = struct {
     /// only sizes the offered prefix; verify still decides acceptance.
     /// Advisory until a receipt shows it pays on this box (default off).
     prefix_sched: bool = false,
+    /// FuseSpec's draft budget (arXiv:2612.37709, draft_budget.zig), `.adaptive` mode only:
+    /// choose the draft depth and the next-round look-ahead together, from acceptance and
+    /// measured latency. Lossless, and off until a receipt shows it pays.
+    draft_budget: bool = false,
 };
 
 /// Non-contextual, per-pull discounted UCB. Features gate eligible arms separately.
@@ -576,6 +578,10 @@ pub const MetaController = struct {
     adaptive: adaptive_k.AdaptiveK = .{},
     /// Tokens the request still has to generate; the driver sets it before each decision.
     remaining_tokens: usize = std.math.maxInt(usize),
+    /// Requests generating or waiting to; the door counts them. A standalone driver leaves 0.
+    live_requests: std.atomic.Value(u32) = .init(0),
+    /// Another request was live when this round was decided.
+    round_shared: bool = false,
     /// Tokens of prompt continuation the driver can copy this round (adaptive only).
     copy_len: usize = std.math.maxInt(usize),
     base_samples: u8 = 0,
@@ -1083,6 +1089,10 @@ pub const MetaController = struct {
                 .matched = accepted_m,
                 .emitted = emitted.len,
                 .round_ms = round_wall_ms,
+                .lookahead = prefetch_attempted,
+                .lookahead_hit = anchor_hit,
+                .context = self.tap.context_pos,
+                .shared = self.round_shared or self.live_requests.load(.monotonic) > 1,
             });
         }
 
@@ -1625,12 +1635,18 @@ pub const MetaController = struct {
         // Repetitive text is not a clamp here: it is where drafts are accepted, and the
         // estimate parks the request when they are not.
         const clamp = self.tap.symptoms.anomaly_score > 0.6 or kv_pressure_alert;
+        const live = self.live_requests.load(.monotonic);
+        self.round_shared = live > 1;
         const c: adaptive_k.Choice = if (clamp) .{ .k = 0, .route = .mono } else self.adaptive.decide(.{
             .max_k = self.cfg.max_k,
             .base_k = self.cfg.base_k,
             .copy_len = if (prompt_match and self.cfg.has_drafter and self.cfg.shared_gpu) self.copy_len else 0,
             .mono_fallback_ms = self.estimatedMonolithMs(),
             .max_drafts = self.remaining_tokens -| 1,
+            .budget = if (self.cfg.draft_budget) .{
+                .lookahead = self.cfg.has_drafter and !self.cfg.shared_gpu,
+                .concurrency = live,
+            } else null,
         });
         const act: usize = switch (c.route) {
             .mono => 0,
@@ -1643,6 +1659,7 @@ pub const MetaController = struct {
         d.source = .adaptive_k;
         d.is_probe = c.probe;
         d.draft_k = c.k; // a prompt continuation is drafted at the chosen depth, not a fixed 4
+        if (self.cfg.draft_budget) d.prefetch_enabled = c.lookahead;
         return d;
     }
 
@@ -2455,6 +2472,11 @@ test "self-draft stand-down survives every decide round" {
 test "self-draft match mirrors the composer discovery rule" {
     try std.testing.expect(servesSelfDraft("nvidia/Qwen3.8-27B-SoloSpec", null));
     try std.testing.expect(servesSelfDraft("sglang", "org/SOLOSPEC-7b"));
+    for ([_][]const u8{ "Qwen3-8B", "Qwen3-14B", "Qwen3.8-27B", "Gemma4-26B-A4B" }) |target| {
+        var id: [48]u8 = undefined;
+        try std.testing.expect(servesSelfDraft("splice", try std.fmt.bufPrint(&id, "nvidia/FuseSpec-{s}", .{target})));
+    }
+    try std.testing.expect(servesSelfDraft("nvidia/FuseSpec-Qwen3.8-27B", null));
     try std.testing.expect(!servesSelfDraft("splice", null));
     try std.testing.expect(!servesSelfDraft("llama", "meta/Llama-3-8B"));
     try std.testing.expect(!servesSelfDraft("engine", "vllm/qwen"));
@@ -2873,6 +2895,117 @@ test "coherence alerts still park a model drafter" {
     defer mc.deinit();
     mc.tap.features.ngram_repeat_score = 1;
     try std.testing.expectEqual(0, mc.decideWithCopy(false).draft_k);
+}
+
+test "a FuseSpec engine is never drafted for, in any mode, with the draft budget on" {
+    for ([_]Mode{ .on, .online, .adaptive, .shadow }) |mode| {
+        var mc = MetaController.init(std.testing.allocator, .{ .mode = mode, .base_k = 4, .draft_budget = true, .has_self_draft = servesSelfDraft("splice", "nvidia/FuseSpec-Qwen3.8-27B") });
+        defer mc.deinit();
+        mc.resetSession(128);
+        for (0..40) |_| {
+            const d = mc.decide();
+            try std.testing.expectEqual(RouteMode.monolith_direct, d.route_mode);
+            try std.testing.expectEqual(@as(u8, 0), d.draft_k);
+            try std.testing.expect(!d.prefetch_enabled);
+            mc.recordOutcome(&.{1}, 0, 0, .monolith_direct, false, false, 9.0, true);
+        }
+    }
+}
+
+test "the draft budget turns the look-ahead on for one request and off when a second is live" {
+    var mc = MetaController.init(std.testing.allocator, .{ .mode = .adaptive, .has_drafter = true, .base_k = 3, .max_k = 3, .draft_budget = true });
+    defer mc.deinit();
+    mc.adaptive.cost_ms[0] = 7.3;
+    for ([_]f32{ 9, 10, 11 }, 1..) |ms, k| mc.adaptive.cost_ms[k] = ms;
+    mc.adaptive.acc_hits = 240;
+    mc.adaptive.acc_trials = 250;
+    mc.resetSession(128);
+    const Case = struct { live: u32, shared_gpu: bool, looks_ahead: bool };
+    for ([_]Case{
+        .{ .live = 1, .shared_gpu = false, .looks_ahead = true },
+        .{ .live = 2, .shared_gpu = false, .looks_ahead = false },
+        // A drafter on the target's own GPU has no idle compute to spend.
+        .{ .live = 1, .shared_gpu = true, .looks_ahead = false },
+    }) |case| {
+        mc.live_requests.store(case.live, .monotonic);
+        mc.cfg.shared_gpu = case.shared_gpu;
+        var ahead: u32 = 0;
+        for (0..8) |_| {
+            const d = mc.decide();
+            try std.testing.expectEqual(RouteMode.spec_model_draft, d.route_mode);
+            try std.testing.expectEqual(@as(u8, 3), d.draft_k);
+            if (d.prefetch_enabled) ahead += 1;
+        }
+        try std.testing.expectEqual(case.looks_ahead, ahead > 0);
+    }
+}
+
+/// Steady costs of a drafter on its own device: a VERIFY takes `step + row * drafts` ms, a draft
+/// `draft` ms, and drafting ahead makes the VERIFY it overlaps `slow` times longer.
+const LookaheadWorld = struct { step: f32 = 10, row: f32, draft: f32, slow: f32 = 1 };
+
+/// Tokens per second over 24 replies of 256 tokens that accept drafts at p[0] and p[1] in turn.
+fn simulateLookahead(w: LookaheadWorld, p: [2]f32, draft_budget: bool, seed: u64) f32 {
+    var mc = MetaController.init(std.testing.allocator, .{ .mode = .adaptive, .has_drafter = true, .base_k = 4, .max_k = 6, .draft_budget = draft_budget });
+    defer mc.deinit();
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    var total_ms: f32 = 0;
+    for (0..24) |req| {
+        mc.resetSession(512);
+        const accept = p[req % 2];
+        var rem: usize = 256;
+        var ready: usize = 0; // drafts made during the last round
+        while (rem > 0) {
+            mc.remaining_tokens = rem;
+            const d = mc.decide();
+            const mono = d.route_mode == .monolith_direct;
+            const k = if (mono) 0 else @min(if (ready > 0) ready else d.draft_k, rem - 1);
+            const ahead = k > 0 and d.prefetch_enabled and rem > k + 1;
+            const n_ahead = if (ahead) @min(@as(usize, d.draft_k) + 1, rem - k - 1) else 0;
+            const verify = w.step + w.row * @as(f32, @floatFromInt(k));
+            var ms = if (ahead) @max(verify * w.slow, w.draft * @as(f32, @floatFromInt(n_ahead))) else verify;
+            if (ready == 0) ms += w.draft * @as(f32, @floatFromInt(k));
+            ms *= 0.97 + 0.06 * rnd.float(f32);
+            var m: usize = 0;
+            while (m < k and rnd.float(f32) < accept) m += 1;
+            const hit = ahead and m == k and n_ahead > 1 and rnd.float(f32) < accept;
+            ready = if (hit) n_ahead - 1 else 0;
+            const emitted = @min(m + 1, rem);
+            var toks: [MAX_K + 1]u32 = undefined;
+            for (toks[0..emitted]) |*t| t.* = rnd.int(u16);
+            mc.recordOutcome(toks[0..emitted], k, m, if (k == 0) .monolith_direct else .spec_model_draft, ahead, hit, ms, true);
+            rem -= emitted;
+            total_ms += ms;
+        }
+    }
+    return 24 * 256 * 1000 / total_ms;
+}
+
+test "the draft budget gains on the threshold rule and never loses much to it, also where drafting ahead hurts" {
+    var gain_sum: f32 = 0;
+    var n: f32 = 0;
+    for ([_]LookaheadWorld{
+        .{ .row = 1, .draft = 1.5 },
+        .{ .row = 1, .draft = 4 },
+        .{ .row = 1, .draft = 8 },
+        .{ .row = 4.6, .draft = 1.5 },
+        .{ .row = 4.6, .draft = 4 },
+        .{ .row = 1, .draft = 1.5, .slow = 1.3 },
+        .{ .row = 1, .draft = 1.5, .slow = 1.8 },
+        .{ .row = 4.6, .draft = 2, .slow = 1.5 },
+    }) |w| for ([_][2]f32{ .{ 0.95, 0.95 }, .{ 0.8, 0.8 }, .{ 0.6, 0.6 }, .{ 0.95, 0.5 } }) |p| {
+        var rate = [2]f32{ 0, 0 };
+        for (0..4) |seed| for (&rate, [_]bool{ false, true }) |*r, budget| {
+            r.* += simulateLookahead(w, p, budget, seed);
+        };
+        const gain = rate[1] / rate[0] - 1;
+        errdefer std.debug.print("{any} accept {any}: gain {d:.3}\n", .{ w, p, gain });
+        try std.testing.expect(gain > -0.05);
+        gain_sum += gain;
+        n += 1;
+    };
+    try std.testing.expect(gain_sum / n > 0.02);
 }
 
 test "adaptive prices a prompt-copy round on the copy table, never the drafter's" {

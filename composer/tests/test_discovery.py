@@ -1,3 +1,4 @@
+import contextlib
 import json
 import threading
 import unittest.mock
@@ -230,6 +231,13 @@ def test_detect_family_solospec(solospec):
 
 def test_solospec_port_watched():
     assert discovery.ENGINE_PORTS["solospec"] == (30000,)
+
+
+@pytest.mark.parametrize("model", ["nvidia/FuseSpec-Qwen3.8-27B", "nvidia/fusespec-gemma4-26b-a4b"])
+def test_detect_family_fusespec(model):
+    with contextlib.contextmanager(_server)(models=(model,)) as url:
+        engine = discovery.probe_endpoint(url, clock=__import__("time").perf_counter, now=NOW)
+    assert engine.family == "fusespec"
 
 
 @pytest.fixture

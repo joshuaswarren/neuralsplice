@@ -22,6 +22,8 @@ rest.
 from __future__ import annotations
 
 import enum
+import hashlib
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
@@ -46,8 +48,21 @@ COMPAT_FIELDS = ("n_head_kv", "head_dim", "head_dim_v", "rope_style", "rope_thet
 
 def spec(desc: wire.Descriptor) -> dict:
     """The session-static field values compatible() compares, for mirroring
-    into a non-Python arm spec (e.g. splice-core's register/pick check)."""
-    return {k: getattr(desc, k) for k in COMPAT_FIELDS}
+    into a non-Python arm spec (e.g. splice-core's register/pick check). A
+    latent, looped or indexed cache adds its layout; an ordinary one hashes as before."""
+    out = {k: getattr(desc, k) for k in COMPAT_FIELDS}
+    if layout := _layout(desc):
+        out["layout"] = layout
+    return out
+
+
+def _layout(desc: wire.Descriptor) -> dict:
+    """What the cache holds beyond per-head K and V for every token of every layer."""
+    fields = json.loads(desc.to_json())
+    layout = {k: fields[k] for k in ("latent", "loop", "index") if k in fields}
+    if "index" in layout:
+        layout["index"].pop("fmt")  # encodings may differ, as for K and V
+    return layout
 
 
 def spec_hash(desc: wire.Descriptor) -> int:
@@ -58,9 +73,6 @@ def spec_hash(desc: wire.Descriptor) -> int:
     of this value — equal hash means compatible() would pass on the static
     fields. Canonical JSON (sorted keys, default separators) is the input.
     """
-    import hashlib
-    import json
-
     canon = json.dumps(spec(desc), sort_keys=True).encode()
     return int.from_bytes(hashlib.sha256(canon).digest()[:8], "big")
 
@@ -74,11 +86,14 @@ def compatible(sender: wire.Descriptor, target: wire.Descriptor) -> bool:
     receiver decodes -- but a shape or RoPE mismatch means there is no KV to
     swap and the gate must deny, whatever the latency numbers say.
     """
-    return all(getattr(sender, k) == getattr(target, k) for k in COMPAT_FIELDS)
+    return spec(sender) == spec(target)
 
 
 def slice_desc(desc: wire.Descriptor, layer_lo: int, layer_hi: int) -> wire.Descriptor:
     """The descriptor of a mid-flight slice: model layers [lo, hi) as KV layers 0..hi-lo."""
+    if desc.loop is not None or desc.index is not None:
+        # A later pass reads the first pass's cache, and a shared layer the selection of an indexed one.
+        raise ValueError("a looped or indexed cache moves whole, not by layer slice")
     kv = desc.kv_layers or list(range(desc.n_layer))
     if not 0 <= layer_lo < layer_hi <= desc.n_layer:
         raise ValueError(f"layer slice [{layer_lo},{layer_hi}) outside n_layer {desc.n_layer}")
