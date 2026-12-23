@@ -41,6 +41,7 @@ PATCHES = (
     # A new patch, not an edit to the prefix patch above: checkouts that already
     # carry that one must still be recognized as patched.
     ("layer-splice/native/strata-q4-prefix-int8.patch", "q4 prefix int8 KV"),
+    ("layer-splice/native/strata-q4-greedy-plain-step.patch", "q4 greedy parity after a plain round"),
 )
 
 # Revisions of series patches that shipped before. A checkout holding one was patched by this installer, so it can be
