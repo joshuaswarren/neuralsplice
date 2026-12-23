@@ -136,7 +136,7 @@ def test_cli_dry_run(tmp_path, capsys, monkeypatch):
 
 
 def _make_overlapping_series(tmp_path: Path) -> tuple[Path, Path]:
-    """Reproduce overlapping edits followed by a standalone INT8 KV patch."""
+    """Reproduce overlapping edits, a standalone INT8 KV patch, then one more overlapping edit."""
     strata = make_strata(tmp_path)
     (strata / "engine/src/q4lite/core.cu").write_text(
         "line0\nline1\nline2\nline3\nline4\nline5\n"
@@ -205,6 +205,16 @@ diff --git a/engine/src/q4lite/core.cu b/engine/src/q4lite/core.cu
  line4
 """,
         PATCH,
+        """\
+diff --git a/engine/src/q4lite/core.cu b/engine/src/q4lite/core.cu
+--- a/engine/src/q4lite/core.cu
++++ b/engine/src/q4lite/core.cu
+@@ -4,3 +4,3 @@
+ line3_p2
+-line4
++line4_p6
+ line5
+""",
     ]
     for (rel, _), body in zip(strata_sdk.PATCHES, patches, strict=True):
         (root / rel).write_text(body)
