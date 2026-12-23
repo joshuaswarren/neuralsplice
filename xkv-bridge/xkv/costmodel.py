@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .wire import FRAME, K, V, Descriptor, chunk_frame_bytes
+from .wire import FRAME, Descriptor, chunk_frame_bytes, layer_planes
 
 _ETH = 38
 
@@ -47,15 +47,14 @@ LINKS = {
 
 
 def layer_bytes(desc: Descriptor, n_tokens: int, tokens_per_chunk: int, layer: int = 0) -> int:
-    """Bytes on the wire for one layer's K and V, chunk frames included."""
+    """Bytes on the wire for one layer's K and V, and any indexer keys, chunk frames included."""
     if tokens_per_chunk <= 0:
         raise ValueError("tokens_per_chunk must be positive")
-    k, v = desc.layer_format(K, layer), desc.layer_format(V, layer)
+    planes = layer_planes(desc, layer)
     total, a = 0, 0
     while a < n_tokens:
         t = min(tokens_per_chunk, n_tokens - a)
-        total += chunk_frame_bytes(k, desc.n_head_kv, t, desc.head_dim)
-        total += chunk_frame_bytes(v, desc.n_head_kv, t, desc.head_dim_v)
+        total += sum(chunk_frame_bytes(fmt, h, t, d) for fmt, h, d in planes)
         a += t
     return total
 
@@ -63,8 +62,8 @@ def layer_bytes(desc: Descriptor, n_tokens: int, tokens_per_chunk: int, layer: i
 def stream_bytes(desc: Descriptor, tokens_per_chunk: int) -> int:
     head = FRAME.size + len(desc.to_json()) + FRAME.size + 4 * desc.n_tokens + FRAME.size
     sent = desc.n_tokens - desc.wire_start
-    if desc.layer_formats:
-        body = sum(layer_bytes(desc, sent, tokens_per_chunk, i) for i in range(desc.n_layer))
+    if desc.layer_formats or desc.loop or desc.index:
+        body = sum(layer_bytes(desc, sent - desc.first_token(i), tokens_per_chunk, i) for i in range(desc.n_layer))
     else:
         body = desc.n_layer * layer_bytes(desc, sent, tokens_per_chunk)
     return head + desc.state_frame_bytes() + body

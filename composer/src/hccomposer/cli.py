@@ -1286,6 +1286,8 @@ def _engines_recommend(args: argparse.Namespace) -> int:
             "hint": recommend.hint_line(recs),
         }
     )
+    if note := recommend.no_fit_note(host, family, model_path):
+        print(f"splice: {note}", file=sys.stderr)
     if modes["mode_note"]:
         print(f"splice: {modes['mode_note']}", file=sys.stderr)
     line = recommend.hint_line(recs)

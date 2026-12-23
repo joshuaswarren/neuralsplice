@@ -271,6 +271,8 @@ def _rows(hw: recommend.HwClass, family: str, fmt: str) -> tuple[list[Pair], lis
                 return False
         elif fmt == "ptq1-ternary":
             return False
+        if family in recommend.OWN_ROWS_ONLY:
+            return family in row.families
         # an unnamed model only matches rows that serve any family
         return "*" in row.families or (family != "*" and family in row.families)
 
@@ -342,7 +344,7 @@ def build_plan(host: HostInventory, found: Mapping[str, str], *, model: str = ""
         "model": {"given": model or None, "family": family, "weight_format": fmt},
         "pair": {"managed": managed, "partner": pair.partner, "why": pair.why, "basis": pair.basis,
                  "model_note": pair.model_note} if pair else None,
-        "no_pair": None if pair else _no_pair_reason(hw, fmt, bool(PAIRS.get(hw.cls))),
+        "no_pair": None if pair else _no_pair_reason(hw, fmt, family, bool(PAIRS.get(hw.cls))),
         "engines": engines,
         "measured": [{"engine": m.engine, "host": m.host, "what": m.what, "ratio": m.ratio,
                       "own_speculation": not m.managed, "receipt": m.receipt} for m in measured],
@@ -355,7 +357,10 @@ def build_plan(host: HostInventory, found: Mapping[str, str], *, model: str = ""
     }
 
 
-def _no_pair_reason(hw: recommend.HwClass, fmt: str, has_rows: bool) -> str:
+def _no_pair_reason(hw: recommend.HwClass, fmt: str, family: str, has_rows: bool) -> str:
+    if family in recommend.OWN_ROWS_ONLY:
+        return ("this model is served whole by one engine across several server GPUs; "
+                f"see `splice engines recommend --model-family {family}`")
     if fmt == "ptq1-ternary":
         return "this weight format is decoded only by the PrismML llama.cpp fork on this hardware"
     if has_rows:

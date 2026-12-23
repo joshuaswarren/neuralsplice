@@ -95,6 +95,16 @@ also re-publishes the reassembled prefix at the request's claimed length.
 
 A hybrid model keeps KV only in some layers. For a gated delta-net hybrid (`qwen3_5`), `n_layer` counts the full-attention layers and `kv_layers[i]` is the model layer of KV layer `i`. Every linear-attention layer in `state_layers` sends one `STATE` frame per kind in `state_shapes`, a float32 array in MLX's layout: `conv` `[kernel − 1, channels]`, the last inputs of the short convolution with channels Q, K, V in HF order, and `delta` `[H_v, D_v, D_k]`, the delta-rule state. Their size does not grow with `n_tokens`. llama.cpp stores V heads tiled by K head; XKV regroups them in HF order when it parses the state.
 
+## Latent, looped and indexed caches
+
+Three optional fields describe the cache of GLM-5.4 (`glm_loop`). They are omitted when unused, and a v1 reader without them refuses the stream.
+
+- `latent: true`: MLA. K holds the compressed latent (`head_dim` = `kv_lora_rank`) and V the rotary key (`head_dim_v` = `qk_rope_head_dim`), with `n_head_kv` 1.
+- `loop: {"start", "end", "count", "window"}`: KV layer `i` is the `i`-th layer *executed*, so layers `[start, end)` appear once per pass and `kv_layers` stays empty. The first pass sends every token. Later passes send only their last `window` tokens, and their CHUNK frames tile `[n_tokens − window, n_tokens)`.
+- `index: {"layers", "dim", "fmt"}`: each listed KV layer also sends tensor 2, the keys its sparse-attention indexer has cached: one head, `dim` wide, every token. A later query scores these keys to pick the tokens it attends to, so they cannot be left out.
+
+Engines number the slots differently: Transformers uses the order of execution, as here, while llama.cpp puts the later passes' windows after all stored layers. An adapter maps them. Such a cache moves whole: layer slices and the two-segment prefix handoff are refused.
+
 ## Lossless translations
 
 | From → to | Exact? | Why |

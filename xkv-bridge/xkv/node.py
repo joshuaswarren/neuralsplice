@@ -27,6 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from . import admit, costmodel, ssd_kv, transport, wire
+from .desc import IndexKeys, LoopCache
 from .engines import ggml_state
 
 REQUEST = struct.Struct("<II")  # n_tokens, tokens_per_chunk
@@ -103,6 +104,8 @@ def model_config(path: str) -> dict:
             "deepseek_v41 shared-KV + sparse-indexer caches cannot be described "
             "by the dense split-half path")
     rope_cfg = t.get("rope_parameters") or t.get("rope_scaling") or {}
+    if t.get("model_type") in ("glm_loop", "glm_loop_text"):
+        return _glm_loop_config(t, rope_cfg)
     types = t.get("layer_types") or []
     linear = tuple(i for i, x in enumerate(types) if x == "linear_attention")
     kv_layers = [i for i in range(t["num_hidden_layers"]) if i not in linear]
@@ -123,6 +126,35 @@ def model_config(path: str) -> dict:
     }
 
 
+def _glm_loop_config(t: dict, rope_cfg: dict) -> dict:
+    """GLM-5.4: an MLA latent cache over a looped trunk, plus the keys of its sparse-attention indexers.
+
+    KV layers count executed layers: the prelude, each pass of the loop, the coda. Shared indexer
+    layers reuse the last full one's selection, and later passes reuse the first pass's, so only
+    full layers outside those passes have indexer keys."""
+    start, width, coda = t["loop_prelude_layers"], t["loop_layers"], t["loop_coda_layers"]
+    passes, end = t["loop_cycles"], start + width
+    kinds = t["indexer_types"]
+    if start + width + coda != t["num_hidden_layers"] or len(kinds) != t["num_hidden_layers"]:
+        raise ValueError("GLM loop regions and indexer_types must cover num_hidden_layers")
+    skip = (passes - 1) * width
+    return {
+        "n_layer": t["num_hidden_layers"] + skip,
+        "kv_layers": [],
+        "n_head_kv": 1,
+        "head_dim": t["kv_lora_rank"],
+        "head_dim_v": t["qk_rope_head_dim"],
+        "rope_style": "interleaved",
+        "rope_theta": float(rope_cfg["rope_theta"]),
+        "mrope": True,
+        "delta": None,
+        "latent": True,
+        "loop": LoopCache(start, end, passes, t["loop_swa_window"]) if passes > 1 else None,
+        "index": IndexKeys(tuple(i if i < end else i + skip for i, k in enumerate(kinds) if k == "full"),
+                           t["index_head_dim"], F16),
+    }
+
+
 def descriptor(
     c: dict,
     n_tokens: int,
@@ -132,12 +164,14 @@ def descriptor(
     k: wire.TensorFormat = F16,
     v: wire.TensorFormat | None = None,
 ) -> wire.Descriptor:
-    """A split-half descriptor for model_config c, K in format k and V in v (default k)."""
-    d, dn = c["head_dim"], c.get("delta")
+    """The descriptor for model_config c, K and any indexer keys in format k and V in v (default k)."""
+    d, dn, index = c["head_dim"], c.get("delta"), c.get("index")
     return wire.Descriptor(
-        model_id, c["n_layer"], c["n_head_kv"], d, d, "split_half", c["rope_theta"], n_tokens, 0, k, v or k,
+        model_id, c["n_layer"], c["n_head_kv"], d, c.get("head_dim_v", d), c.get("rope_style", "split_half"),
+        c["rope_theta"], n_tokens, 0, k, v or k,
         next_token, extra=extra or {}, kv_layers=c.get("kv_layers", []),
         state_layers=list(dn.layers) if dn else [], state_shapes=dn.shapes if dn else {},
+        latent=c.get("latent", False), loop=c.get("loop"), index=replace(index, fmt=k) if index else None,
     )  # fmt: skip
 
 
@@ -166,6 +200,9 @@ def serve_prefill(engine, config: str, listener: socket.socket, *, allow=(), sto
     engine.prefill(tokens) -> (reply with next, prefill_ms, export_ms; llama.cpp sequence state)."""
     with listener:
         c = model_config(config)
+        if c.get("latent"):
+            raise ValueError("no XKV engine adapter reads a latent looped cache yet; "
+                             "serve this model whole on vLLM or SGLang")
         peers = allowed_peers(listener.getsockname()[0], allow)
         if stop_event is not None:
             listener.settimeout(0.1)

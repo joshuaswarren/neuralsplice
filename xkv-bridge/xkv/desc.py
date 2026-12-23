@@ -86,6 +86,28 @@ class LayerFormats:
 
 
 @dataclass(frozen=True)
+class LoopCache:
+    """A looped trunk's cache (GLM-5.4). KV layer i is the i-th layer executed: layers
+    [start, end) run `count` times, and every pass has its own KV layers. The first pass keeps
+    every token. Later passes read the first pass's cache and keep only their last `window`."""
+
+    start: int
+    end: int
+    count: int
+    window: int
+
+
+@dataclass(frozen=True)
+class IndexKeys:
+    """Sparse-attention indexer keys, one `dim`-wide row per token of each KV layer in `layers`.
+    The receiver scores them to pick the tokens each later query attends to."""
+
+    layers: tuple[int, ...]
+    dim: int
+    fmt: TensorFormat
+
+
+@dataclass(frozen=True)
 class Descriptor:
     model_id: str
     n_layer: int
@@ -107,6 +129,16 @@ class Descriptor:
     layer_formats: list = field(default_factory=list)  # per-KV-layer precision override; empty: uniform k/v
     prefix_hash: str = ""  # two-segment handoff: hash of the read-only shared prefix; empty: one segment
     tail_offset_tokens: int = 0  # tokens the shared prefix spans; chunks may start here when the receiver holds it
+    latent: bool = False  # MLA: K is the compressed latent and V the rotary key, not per-head keys and values
+    loop: LoopCache | None = None
+    index: IndexKeys | None = None
+
+    def first_token(self, layer: int) -> int:
+        """The first token KV layer `layer` holds: 0, except in a later pass of a looped trunk."""
+        lp = self.loop
+        if lp is None or not lp.end <= layer < lp.end + (lp.count - 1) * (lp.end - lp.start):
+            return 0
+        return max(0, self.n_tokens - lp.window)
 
     @property
     def wire_start(self) -> int:
@@ -131,7 +163,7 @@ class Descriptor:
     def to_json(self) -> bytes:
         # Original v1 readers construct Descriptor(**json) and reject unknown keys.
         fields = asdict(self)
-        for key in ("layer_formats", "prefix_hash", "tail_offset_tokens"):
+        for key in ("layer_formats", "prefix_hash", "tail_offset_tokens", "latent", "loop", "index"):
             if not fields[key]:
                 del fields[key]
         return json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -213,10 +245,46 @@ class Descriptor:
         if not isinstance(lf, list) or len(lf) not in (0, d["n_layer"]):
             raise ValueError("layer_formats must be empty or cover n_layer")
         d["layer_formats"] = [_layer_formats(entry, d["head_dim"], d["head_dim_v"]) for entry in lf]
+        if type(d.get("latent", False)) is not bool:
+            raise ValueError("latent must be a boolean")
+        d["loop"] = _loop_cache(d.get("loop"), d["n_layer"])
+        d["index"] = _index_keys(d.get("index"), d["n_layer"])
+        if d["loop"] is not None and kv:
+            raise ValueError("a looped cache numbers its KV layers by execution, not by kv_layers")
+        if (d["loop"] or d["index"]) and (d.get("prefix_hash") or tail):
+            # A window ends with the sequence, so a shorter shared prefix holds other tokens.
+            raise ValueError("a looped or indexed cache cannot use the two-segment prefix handoff")
         try:
             return Descriptor(**d)
         except TypeError as e:
             raise ValueError("invalid XKV descriptor fields") from e
+
+
+def _loop_cache(raw, n_layer: int) -> LoopCache | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"start", "end", "count", "window"} or any(
+            type(v) is not int for v in raw.values()):
+        raise ValueError("loop must hold the integers start, end, count and window")
+    lp = LoopCache(**raw)
+    if not (0 <= lp.start < lp.end and lp.count >= 2 and lp.window >= 1
+            and lp.end + (lp.count - 1) * (lp.end - lp.start) <= n_layer):
+        raise ValueError("loop does not fit n_layer executed layers")
+    return lp
+
+
+def _index_keys(raw, n_layer: int) -> IndexKeys | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"layers", "dim", "fmt"}:
+        raise ValueError("index must hold layers, dim and fmt")
+    layers, dim = raw["layers"], raw["dim"]
+    if type(dim) is not int or dim < 1:
+        raise ValueError("index dim must be a positive integer")
+    if (not isinstance(layers, list) or not layers or any(type(i) is not int or not 0 <= i < n_layer for i in layers)
+            or len(set(layers)) != len(layers)):
+        raise ValueError("index layers must be distinct KV layers")
+    return IndexKeys(tuple(layers), dim, _validate_tensor_format(raw["fmt"], dim))
 
 
 def _validate_tensor_format(raw, head_dim: int) -> TensorFormat:

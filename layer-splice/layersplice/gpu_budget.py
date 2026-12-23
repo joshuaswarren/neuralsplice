@@ -166,7 +166,14 @@ def _kv_per_token_layer(p, kv_k: str, kv_v: str) -> int:
 
 
 def kv_ctx_bytes(p, n_ctx: int, kv_k: str = "f16", kv_v: str = "f16") -> int:
-    """GPU KV bytes for `n_ctx` tokens across all KV-bearing layers, K+V."""
+    """GPU KV bytes for `n_ctx` tokens across all KV-bearing layers, K+V.
+
+    An MLA latent cache (GLM-5.4) is one plane at the K type. Its later loop passes keep only
+    `loop_window` tokens each, and its indexer keys are cached next to it."""
+    if latent := getattr(p, "latent_kv", 0):
+        later = p.n_layers - p.physical_layers
+        cells = (p.physical_layers * n_ctx + later * min(n_ctx, p.loop_window or n_ctx)) * latent
+        return int((cells + n_ctx * p.indexer_kv) * _kv_elem(kv_k))
     per_token_layer = _kv_per_token_layer(p, kv_k, kv_v)
     if per_token_layer <= 0:
         return 0
@@ -211,6 +218,9 @@ def gpu_bytes_for(p, ngl: int, n_ctx: int,
         weights = size
     else:
         weights = per_layer * ngl
+    if getattr(p, "latent_kv", 0):
+        kv = kv_ctx_bytes(p, n_ctx, kv_k, kv_v) * min(ngl, n_layers) // n_layers
+        return int(weights) + kv
     kv_layers = min(ngl, kv_layer_count(p))
     per_token_layer = _kv_per_token_layer(p, kv_k, kv_v)
     kv = int(kv_layers * n_ctx * per_token_layer) if per_token_layer > 0 else 0

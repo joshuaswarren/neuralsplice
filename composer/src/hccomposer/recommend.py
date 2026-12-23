@@ -16,6 +16,7 @@ Evidence labels, most to least authoritative:
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import re
@@ -113,6 +114,12 @@ class RankedEngine:
     # small card does not have. None means "any size"; unknown VRAM never
     # gates, same honesty rule as min_mem_gb.
     min_vram_gb: int | None = None
+    # GiB of GPU memory over the whole host, for a model that is served across several GPUs.
+    min_total_gb: int | None = None
+    # GPU generations whose kernels run the published weights; empty means any.
+    gens: tuple[str, ...] = ()
+    # Container image to serve from while the engine's released package lacks this model.
+    image: str = ""
 
 
 @dataclass(frozen=True)
@@ -764,6 +771,18 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
         ),
     },
     "nvidia-cuda": {
+        "glm_loop": (
+            RankedEngine(
+                "vllm",
+                "MXFP8 weights as published (780 GB) with DFlash2 or MTP drafts; "
+                "vLLM's recipe asks for 936 GB, e.g. one 4-GPU GB300 tray",
+                "upstream", min_total_gb=872, gens=("blackwell",), image="vllm/vllm-openai:glm54",
+            ),
+            RankedEngine(
+                "sglang", "NVFP4 experts (RadixArk/GLM-5.4-NVFP4, 466 GB of weights before the KV cache)",
+                "upstream", min_total_gb=435, gens=("blackwell",), image="lmsysorg/sglang:glm-5.4",
+            ),
+        ),
         # Lead row for a discrete card with <=12 GiB dedicated VRAM — the
         # batched-serving engines' gains need concurrent KV headroom these
         # cards do not have; GGUF quants are the honest fit. Surfaced ahead
@@ -839,6 +858,12 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
         ),
     },
     "amd-vulkan": {
+        "glm_loop": (
+            RankedEngine(
+                "vllm", "MXFP8 weights as published (780 GB); vLLM's recipe uses one 8-GPU MI350X node",
+                "upstream", min_total_gb=872, gens=("cdna4",), image="vllm/vllm-openai-rocm:glm54",
+            ),
+        ),
         "rdna4": (
             RankedEngine(
                 "plasm",
@@ -877,7 +902,7 @@ _APPLE_CHIP = re.compile(r"Apple\s+(M\d)(\s+(?:Pro|Max|Ultra))?", re.IGNORECASE)
 _NVIDIA_CLASSES: tuple[tuple[re.Pattern, str], ...] = tuple(
     (re.compile(pat, re.IGNORECASE), cls)
     for pat, cls in (
-        (r"(RTX\s*50\d|GB10|GB200|B[12]00|sm_12|Blackwell)", "blackwell"),
+        (r"(RTX\s*50\d|GB10|GB200|B[123]00|sm_12|Blackwell)", "blackwell"),
         (r"(RTX\s*40\d|L40|Ada|sm_89)", "ada"),
         (r"(H[12]00|H800|sm_90|Hopper)", "hopper"),
         (r"(RTX\s*30\d|A10|A40|A100|A800|sm_8[06]|Ampere)", "ampere"),
@@ -886,6 +911,7 @@ _NVIDIA_CLASSES: tuple[tuple[re.Pattern, str], ...] = tuple(
 _AMD_CLASSES: tuple[tuple[re.Pattern, str], ...] = tuple(
     (re.compile(pat, re.IGNORECASE), cls)
     for pat, cls in (
+        (r"(MI35\d|gfx950|CDNA\s*4)", "cdna4"),
         (r"(RX\s*9\d{3}|gfx120|RDNA\s*4)", "rdna4"),
         (r"(Strix\s*Halo|gfx115|RDNA\s*3\.5)", "rdna3.5"),
         (r"(RX\s*7\d{3}|gfx110|RDNA\s*3)", "rdna3"),
@@ -909,6 +935,7 @@ _MODEL_FAMILIES: tuple[tuple[re.Pattern, str], ...] = tuple(
         (r"mistral[-_ ]?5(?!\d)", "mistral5"),
         (r"nemotron[-_ ]?(?:labs[-_ ]?)?cascade[-_ ]?3(?!\d)", "nemotron_cascade3"),
         (r"nemotron[-_]?h", "nemotron-h"),
+        (r"glm[-_ ]?5[._-]4(?!\d)|glm[-_]?loop", "glm_loop"),
         (r"inkling", "inkling"),
         (r"gemma", "gemma"),
         (r"qwen4[-_]?(exp|moe)|qwen[-_]?4.*a\d+b", "qwen4exp"),  # Qwen4-35B-A3B is the MoE
@@ -997,6 +1024,49 @@ def _discrete_vram_gb(host: HostInventory) -> float | None:
     return best
 
 
+# Families only their own rows can serve: the generic, per-generation and weight-format rows
+# would name engines that cannot load them, or cards that cannot hold them.
+OWN_ROWS_ONLY = frozenset({"glm_loop"})
+
+
+def _own_rows_family(model_path: str | Path | None) -> str:
+    """The OWN_ROWS_ONLY family a model on disk belongs to, from its config.json or its name; "" for others."""
+    if not model_path:
+        return ""
+    path = Path(model_path)
+    try:
+        config = json.loads((path / "config.json").read_text()) if path.is_dir() else {}
+    except (OSError, ValueError):
+        config = {}
+    kind = config.get("model_type") if isinstance(config, dict) else None
+    for name in (kind, path.name):
+        if isinstance(name, str) and (family := classify_model(name)) in OWN_ROWS_ONLY:
+            return family
+    return ""
+
+
+def _total_gpu_gb(host: HostInventory) -> float | None:
+    """GiB of GPU memory over the whole host; None when a GPU does not report its size."""
+    gpus = [a for a in host.accelerators if a.kind == "gpu"]
+    if any(a.unified_memory for a in gpus):
+        return host.ram_bytes / (1 << 30) if host.ram_bytes else None
+    if any(not a.dedicated_memory_bytes for a in gpus):
+        return None
+    return sum(a.dedicated_memory_bytes for a in gpus) / (1 << 30)
+
+
+def no_fit_note(host: HostInventory, model_family: str, model_path: str | Path | None = None) -> str:
+    """Why a model that only fits large servers gets no recommendation here; "" when it gets one."""
+    model_family = _own_rows_family(model_path) or model_family
+    if model_family not in OWN_ROWS_ONLY or recommendations(host, (), model_family):
+        return ""
+    smallest = min(r.min_total_gb or 0 for rows in _MATRIX.values() for r in rows.get(model_family, ()))
+    total = _total_gpu_gb(host)
+    have = f"; this host has {total:.0f} GiB" if total else ""
+    return (f"no engine can serve {model_family} here: its published weights need Blackwell or MI350X-class GPUs "
+            f"on Linux with at least {smallest} GiB in total{have}")
+
+
 def recommendations(
     host: HostInventory,
     present_families: Sequence[str],
@@ -1012,6 +1082,7 @@ def recommendations(
     fork, a Strata checkpoint surfaces Strata, an MLX pack surfaces the
     Metal plugins, GGUF surfaces llama.cpp and safetensors vLLM/SGLang.
     """
+    model_family = _own_rows_family(model_path) or model_family
     hw = classify_host(host)
     vram_gb = _discrete_vram_gb(host)
     rows = _MATRIX.get(hw.cls, _MATRIX["cpu"])
@@ -1029,6 +1100,7 @@ def recommendations(
         seen = {r.family for r in lead}
         ranked = tuple(lead) + tuple(r for r in ranked if r.family not in seen)
     present = {f.lower() for f in present_families}
+    total_gb = _total_gpu_gb(host)
 
     # The weight format names its native engines first — the match is the
     # file on disk, not the model id. A format the generic engines cannot
@@ -1054,6 +1126,8 @@ def recommendations(
         # unknown format — or a recognized one no engine on this hardware
         # class can serve: the per-class matrix is the honest fallback.
         ranked = tuple(fmt_ranked) + tuple(ranked)
+    if model_family in OWN_ROWS_ONLY:
+        ranked = rows.get(model_family, ())
 
     best_present = next((i for i, r in enumerate(ranked) if r.family in present), len(ranked))
     ram_gb = host.ram_bytes / (1 << 30) if host.ram_bytes else None
@@ -1071,6 +1145,10 @@ def recommendations(
         if r.min_vram_gb is not None and vram_gb is not None and vram_gb < r.min_vram_gb:
             # The row assumes batched-serving headroom this card does not
             # have — same honesty rule as min_mem_gb.
+            continue
+        if r.min_total_gb is not None and total_gb is not None and total_gb < r.min_total_gb:
+            continue
+        if r.gens and hw.gen not in r.gens:
             continue
         info = ENGINE_CATALOG.get(r.family)
         if info is None or not _supports(info, model_family):
@@ -1093,9 +1171,10 @@ def recommendations(
                 # "installable" means the automated path can run HERE —
                 # a brew spec on Windows (without a windows platform_spec) or a
                 # pipx spec for a Linux-only engine is a manual path on this host.
-                installable=(spec is not None and spec.kind != "manual"
+                # An image row is manual too: the package it would install cannot load the model.
+                installable=(spec is not None and spec.kind != "manual" and not r.image
                              and (spec.platforms is None or host.os in spec.platforms)),
-                install_command=f"splice engines install {r.family}",
+                install_command=f"docker pull {r.image}" if r.image else f"splice engines install {r.family}",
             )
         )
     return out
