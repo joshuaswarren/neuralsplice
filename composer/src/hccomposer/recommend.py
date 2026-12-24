@@ -972,15 +972,16 @@ def _supports(info: EngineInfo, model_family: str) -> bool:
 SMALL_DISCRETE_VRAM_GB = 12
 
 
-def _discrete_vram_gb(host: HostInventory) -> float | None:
-    """Largest dedicated VRAM across the non-unified GPUs the host is classified by, in GiB.
+def _discrete_vram_gb(host: HostInventory, isas: Sequence[str] = ()) -> float | None:
+    """Largest dedicated VRAM across the non-unified serving GPUs that can run `isas`, in GiB.
 
+    A card whose kernels an engine cannot run does not add headroom for it.
     Unified-memory accelerators (Apple Silicon, GB10's LPDDR pool) report
     through host RAM, not this field; an accelerator that reports no
     dedicated bytes is skipped — unknown VRAM never gates."""
     best: float | None = None
     for accel in _class_gpus(host):
-        if accel.unified_memory:
+        if accel.unified_memory or not runs_on_isa(accel.isa, isas):
             continue
         if accel.dedicated_memory_bytes is None or accel.dedicated_memory_bytes <= 0:
             continue
@@ -1011,9 +1012,11 @@ def _own_rows_family(model_path: str | Path | None) -> str:
     return ""
 
 
-def _total_gpu_gb(host: HostInventory) -> float | None:
-    """GiB of memory over the GPUs the host is classified by; None when one does not report its size."""
-    gpus = _class_gpus(host)
+def _total_gpu_gb(host: HostInventory, isas: Sequence[str] = ()) -> float | None:
+    """GiB of memory over the serving GPUs that can run `isas`; None when one does not report its size.
+
+    A card that cannot run an engine's kernels does not hold a share of the model for it."""
+    gpus = [a for a in _class_gpus(host) if runs_on_isa(a.isa, isas)]
     if any(a.unified_memory for a in gpus):
         return host.ram_bytes / (1 << 30) if host.ram_bytes else None
     if any(not a.dedicated_memory_bytes for a in gpus):
@@ -1029,8 +1032,8 @@ def no_fit_note(host: HostInventory, model_family: str, model_path: str | Path |
     own = [r for rows in _MATRIX.values() for r in rows.get(model_family, ())]
     smallest = min(r.min_total_gb or 0 for r in own)
     wanted = ", ".join(dict.fromkeys(isa.replace("+", " or later") for r in own for isa in r.isas))
-    total = _total_gpu_gb(host)
-    have = f"{total:.0f} GiB" if total else "an unknown amount"
+    total = _total_gpu_gb(host, tuple(dict.fromkeys(isa for r in own for isa in r.isas)))
+    have = f"{total:.0f} GiB" if total is not None else "an unknown amount"
     reported = classify_host(host).isa or "no instruction set"
     return (f"no engine can serve {model_family} here: its published weights need Linux and GPUs of one of these "
             f"instruction sets ({wanted}) with at least {smallest} GiB in total; this host has {have} and its GPU "
@@ -1055,8 +1058,18 @@ def recommendations(
     model_family = _own_rows_family(model_path) or model_family
     hw = classify_host(host)
     vram_gb = _discrete_vram_gb(host)
-    rows = {key: tuple(r for r in row if runs_on_isa(hw.isa, r.isas))
-            for key, row in _MATRIX.get(hw.cls, _MATRIX["cpu"]).items()}
+    serving_isas = [a.isa for a in _class_gpus(host)]
+
+    def _eligible(row: tuple[RankedEngine, ...]) -> tuple[RankedEngine, ...]:
+        """The rows a GPU in the serving pool can run, the first per engine family."""
+        seen, out = set(), []
+        for r in row:
+            if r.family not in seen and (not r.isas or any(runs_on_isa(i, r.isas) for i in serving_isas)):
+                seen.add(r.family)
+                out.append(r)
+        return tuple(out)
+
+    rows = {key: _eligible(row) for key, row in _MATRIX.get(hw.cls, _MATRIX["cpu"]).items()}
     present = {f.lower() for f in present_families}
     ranked = rows.get(model_family) or rows.get("*", ())
     if ranked and ranked[0].isas and ranked[0].family in present:
@@ -1069,8 +1082,6 @@ def recommendations(
         lead = rows.get("small-vram", ())
         seen = {r.family for r in lead}
         ranked = tuple(lead) + tuple(r for r in ranked if r.family not in seen)
-    total_gb = _total_gpu_gb(host)
-
     # The weight format names its native engines first — the match is the
     # file on disk, not the model id. A format the generic engines cannot
     # decode drops them entirely.
@@ -1111,12 +1122,18 @@ def recommendations(
             # ~477 GB pack). Unknown RAM never gates — the probe is the
             # honest signal, not a guess.
             continue
-        if r.min_vram_gb is not None and vram_gb is not None and vram_gb < r.min_vram_gb:
-            # The row assumes batched-serving headroom this card does not
-            # have — same honesty rule as min_mem_gb.
-            continue
-        if r.min_total_gb is not None and total_gb is not None and total_gb < r.min_total_gb:
-            continue
+        if r.min_vram_gb is not None:
+            # Headroom counts on the cards that can run this row's kernels —
+            # an incompatible card's VRAM is not available to it.
+            row_vram = _discrete_vram_gb(host, r.isas)
+            if row_vram is not None and row_vram < r.min_vram_gb:
+                # The row assumes batched-serving headroom no eligible card
+                # has — same honesty rule as min_mem_gb.
+                continue
+        if r.min_total_gb is not None:
+            row_total = _total_gpu_gb(host, r.isas)
+            if row_total is not None and row_total < r.min_total_gb:
+                continue
         info = ENGINE_CATALOG.get(r.family)
         if info is None or not _supports(info, model_family):
             continue
