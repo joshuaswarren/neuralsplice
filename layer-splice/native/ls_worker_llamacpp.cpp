@@ -872,6 +872,7 @@ int main(int argc, char ** argv) {
     // A watchdog rewind can cross a closed snapshot. Retain IDs, not extra KV copies.
     std::vector<uint32_t> history;
     size_t prompt_rows = 0;
+    std::vector<size_t> prompt_ends; // where each batch of that prompt ended. A replay must end its batches there too.
     llama_pos             snap_pos = -1;
     /* ON_DEVICE keeps tensor payloads device-side — the host buf carries
        metadata only. A hybrid-model full-seq snapshot is ~23MB of host
@@ -1175,8 +1176,8 @@ int main(int argc, char ** argv) {
             }
             while (pos < goal) {
                 // Match prefill then single-token recurrence, not a different batched reduction.
-                const size_t rows = (size_t) pos < prompt_rows
-                    ? (size_t) prefill_rows(std::min(keep, prompt_rows) - pos, prompt_rows - pos) : 1;
+                const auto next = std::upper_bound(prompt_ends.begin(), prompt_ends.end(), (size_t) pos);
+                const size_t rows = next == prompt_ends.end() ? 1 : std::min(keep, *next) - pos;
                 const size_t start = keep - (goal - pos);
                 llama_batch_ext_clear(batch);
                 for (size_t i = 0; i < rows; i++) {
@@ -1257,6 +1258,7 @@ int main(int argc, char ** argv) {
         if (drafter) drafter->rewind(0);
         history.clear();
         prompt_rows = 0;
+        prompt_ends.clear();
         snap_pos = -1;
         lcp_ring.clear();
         lcp_bytes = 0;
@@ -1426,6 +1428,7 @@ int main(int argc, char ** argv) {
 #ifdef HAVE_LLAMA_STATE_SEQ
                 history.clear();
                 prompt_rows = 0;
+                prompt_ends.clear();
                 snap_pos = -1;
                 /* A full reset erases the causal prefix the image covered. */
                 root_img.release(); root_pos = -1; root_history.clear();
@@ -1802,6 +1805,11 @@ int main(int argc, char ** argv) {
                 die("llama_process failed");
 #ifdef HAVE_LLAMA_STATE_SEQ
             if (lcp_snap) lcp_capture(pos + (llama_pos) end);
+            if (is_tok && snap_state && (size_t) pos + end <= prompt_rows) {
+                // A resume from the cache or a root replaces whatever was read past it.
+                while (!prompt_ends.empty() && prompt_ends.back() > (size_t) pos + base) prompt_ends.pop_back();
+                prompt_ends.push_back((size_t) pos + end);
+            }
 #endif
             if (drafter && is_tok) drafter->observe((const int32_t *) ids + base, end - base, pos + base);
             if (prefill && end < S) {
