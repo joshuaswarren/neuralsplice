@@ -29,6 +29,8 @@ def conductor(tmp_path, monkeypatch):
     for key in ("SPLICE_CORE_BIN", "LS_LLAMACPP_BIN", "LS_LLAMA_SERVER_BIN"):
         monkeypatch.setenv(key, sys.executable)
     monkeypatch.delenv("LS_DFLASH2_DRAFT", raising=False)
+    # Free RAM picks the KV type, and with it the record. Two runs must not see it change.
+    monkeypatch.setenv("LS_ROOT_MAX_BYTES", str(8 << 30))
     monkeypatch.delenv("SPLICE_NO_PERSIST", raising=False)
     state = tmp_path / "state"
     monkeypatch.setenv("SPLICE_STATE_DIR", str(state))
