@@ -1132,7 +1132,11 @@ fn runPipelineHooked(
             draft_arm = ix;
         }
     }
-    var lease = driver.Lease.init(deadline_us, @intFromFloat(cfg.timeout_s * 1e6), session.stage_out);
+    var lease = driver.Lease.init(deadline_us, @intFromFloat(cfg.timeout_s * 1e6), .{
+        session.stage_out,
+        if (session.drafter) |d| d.out else null,
+        if (session.alt_target) |at| at.out_ch else null,
+    });
     lease.inputs = .{
         session.drv_in,
         if (session.drafter) |d| d.inp else null,
