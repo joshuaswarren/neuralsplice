@@ -257,10 +257,18 @@ def _vulkan_devices(summary: str) -> list[dict[str, str]]:
 
 def _add_vulkan(gpus: list[Accelerator], run: CommandRunner, notes: list[str]) -> None:
     apple = [i for i, gpu in enumerate(gpus) if gpu.vendor == "apple"]
+    seen = set()
     for device in _vulkan_devices(_run_tool(run, notes, "vulkaninfo", "--summary")):
         device_type = device.get("deviceType", "")
         if device_type == "PHYSICAL_DEVICE_TYPE_CPU":
             continue
+        # A card is listed once for each driver that can run it: AMDVLK beside RADV, or a Mesa in /usr/local beside
+        # the distribution's. Vulkan gives a device one UUID under every driver, and no two devices the same one.
+        uuid = device.get("deviceUUID", "")
+        if uuid in seen:
+            continue
+        if uuid.strip("0-"):  # all zeros is a driver that does not say
+            seen.add(uuid)
         name = device.get("deviceName", "")
         vendor_id = _hex(device.get("vendorID"))
         pci_id = _pci_id(vendor_id, _hex(device.get("deviceID")))
@@ -268,7 +276,9 @@ def _add_vulkan(gpus: list[Accelerator], run: CommandRunner, notes: list[str]) -
         vendor = reported_vendor or ("apple" if name.startswith("Apple") else "unknown")
         unmerged = [i for i, gpu in enumerate(gpus) if "vulkan" not in gpu.sources]
         index = next((i for i in unmerged if pci_id and gpus[i].pci_id == pci_id), None)
-        if index is None and vendor == "apple" and len(apple) == 1 and apple[0] in unmerged:
+        if index is None and vendor == "apple" and len(apple) == 1:
+            if apple[0] not in unmerged:
+                continue  # a chip has one GPU, and two versions of Mesa can hash its UUID differently
             index = apple[0]
         if index is None:  # Without sysfs, match names only when the reported vendors do not disagree.
             index = next((

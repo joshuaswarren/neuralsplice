@@ -128,13 +128,16 @@ def _matches(device: Device, accelerators: tuple[Accelerator, ...]) -> tuple[int
     wanted = _plain(device.name)
     names = {i: _plain(a.name) for i, a in enumerate(accelerators) if a.kind == "gpu"}
     exact = tuple(i for i, name in names.items() if name == wanted)
+    # `... RX 7600 (RADV NAVI33)` is the RX 7600. `... RX 7600 XT (RADV NAVI33)` starts the same and is another card.
+    same = tuple(i for i, name in names.items()
+                 if name.startswith(f"{wanted} (") or wanted.startswith(f"{name} ("))
     alike = tuple(i for i, name in names.items()
                   if f"{name} ".startswith(f"{wanted} ") or f"{wanted} ".startswith(f"{name} "))
     # sysfs alone knows the vendor and the driver, not the product.
     vendor = _BACKEND_VENDOR.get(device.backend)
     unnamed = tuple(i for i in names if vendor and accelerators[i].vendor == vendor
                     and accelerators[i].name == f"{vendor} {accelerators[i].driver} GPU")
-    return exact or alike or unnamed
+    return exact or same or alike or unnamed
 
 
 def parse_devices(listing: str) -> list[Device]:
