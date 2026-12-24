@@ -69,8 +69,21 @@ def test_cooldown_carried_into_a_request_matches_plain_decode(fixed):
     assert managed == plain
 
 
+def _first_difference(exe: Path, carry: int) -> int | None:
+    plain, managed = _run(exe, ",".join(["0"] * carry + ["7"]))
+    assert len(plain) == len(managed)
+    return next((i for i, (p, m) in enumerate(zip(plain, managed, strict=True)) if p != m), None)
+
+
+@pytest.mark.parametrize("carry", range(5))
+def test_no_carry_changes_a_token(fixed, carry):
+    assert _first_difference(fixed, carry) is None
+
+
 def test_model_reproduces_the_reported_replay_without_the_fix(tmp_path):
     exe = _build(tmp_path, fixed=False)
+    # The first wrong token names the carry. All 18 short misses on the RTX 3090 were at token 5: a carry of 4.
+    assert [_first_difference(exe, carry) for carry in range(5)] == [None, 2, 3, 4, 5]
     [[runs, diverged, _]] = _run(exe, "sweep")
     assert 0 < diverged < runs
     plain, managed = _run(exe, "0,0,0,0,7", "1")
