@@ -1,7 +1,8 @@
-"""vllm_backend against the vLLM 0.27.1 and 0.35.0 metadata classes.
+"""vllm_backend against the vLLM 0.27.1 and 0.35.0 interfaces it calls.
 
-The field lists are copied from FlashAttentionMetadata in each release. No
-vLLM, torch or GPU is needed: the stubs only record what _metadata passes.
+The field lists are copied from FlashAttentionMetadata in each release, and
+the parameters from set_forward_context, which are the same in both. No vLLM,
+torch or GPU is needed: the stubs only record what the backend passes.
 """
 
 import dataclasses
@@ -17,21 +18,30 @@ COMMON = ["num_actual_tokens", "max_query_len", "query_start_loc",
 CASCADE = ["use_cascade", "common_prefix_len", "cu_prefix_query_lens",
            "prefix_kv_lens", "suffix_kv_lens"]
 DEFAULTED = ["max_dcp_context_kv_len", "dcp_context_kv_lens",
-             "num_decode_reqs", "num_decode_tokens", "num_prefill_reqs",
+             "num_decode_reqs", "num_prefill_reqs", "num_decode_tokens",
              "num_prefill_tokens", "scheduler_metadata", "max_num_splits",
-             "causal"]
+             "causal", "rswa_prefix_lens", "rswa_window",
+             "rswa_window_tensor"]
 
 
-def _metadata_cls(required):
+def _metadata_cls(required, defaulted=()):
     return dataclasses.make_dataclass(
         "FlashAttentionMetadata",
         [(name, object) for name in required]
         + [(name, object, dataclasses.field(default=None))
-           for name in DEFAULTED])
+           for name in [*DEFAULTED, *defaulted]])
 
 
-V0271 = _metadata_cls(COMMON + CASCADE)
-V0350 = _metadata_cls(COMMON)
+V0271 = _metadata_cls(COMMON + CASCADE, [
+    "prefix_scheduler_metadata", "sliding_window", "mm_prefix_range_tensor"])
+V0350 = _metadata_cls(COMMON, ["mm_prefix_query_range_tensor"])
+
+
+def set_forward_context(
+        attn_metadata, vllm_config, num_tokens=None, num_tokens_across_dp=None,
+        cudagraph_runtime_mode=None, batch_descriptor=None, ubatch_slices=None,
+        slot_mapping=None, skip_compiled=False, is_padding=None):
+    return attn_metadata, num_tokens, slot_mapping, skip_compiled
 
 
 def _stage(monkeypatch, cls):
@@ -41,6 +51,9 @@ def _stage(monkeypatch, cls):
                  "vllm.v1.attention.backends"):
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
     monkeypatch.setitem(sys.modules, flash_attn.__name__, flash_attn)
+    context = ModuleType("vllm.forward_context")
+    context.set_forward_context = set_forward_context
+    monkeypatch.setitem(sys.modules, context.__name__, context)
     stage = vllm_backend._Stage.__new__(vllm_backend._Stage)
     stage._torch = SimpleNamespace(
         int32="int32", int64="int64",
@@ -67,6 +80,19 @@ def test_metadata_builds_on_0350(monkeypatch):
     meta, slots = stage._metadata(1)
     assert (meta.seq_lens, meta.num_decode_tokens) == ([4], 1)
     assert slots == [3]
+
+
+@pytest.mark.parametrize("cls", [V0271, V0350])
+def test_forward_context_covers_every_owned_layer(monkeypatch, cls):
+    stage = _stage(monkeypatch, cls)
+    stage.vllm_config = object()
+    # Both releases look metadata and slots up by layer name.
+    stage.attn_names = ["model.layers.4.attn", "model.layers.5.attn"]
+    metas, num_tokens, slots, skip_compiled = stage._ctx(2)
+    assert list(metas) == list(slots) == stage.attn_names
+    assert all(isinstance(meta, cls) for meta in metas.values())
+    assert list(slots.values()) == [[0, 1], [0, 1]]
+    assert (num_tokens, skip_compiled) == (2, True)
 
 
 @pytest.mark.parametrize(("cls", "field"), [

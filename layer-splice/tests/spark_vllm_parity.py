@@ -10,10 +10,12 @@ Verdict: token ids must match bitwise for all steps.
 
   python3 tests/spark_vllm_parity.py /hf/hub/models--TinyLlama--...snap
 
-Worker output goes to $LOGDIR/wA.log and $LOGDIR/wB.log (default /tmp). If a
-worker dies or no token arrives in time, the end of both logs is printed here.
+Worker output goes to $LOGDIR/wA.log and $LOGDIR/wB.log (default /tmp). If the
+split does not finish, the end of both logs is printed here. A worker that is
+still running then is stopped with SIGABRT, so its log ends with its stack.
 """
 import os
+import signal
 import struct
 import subprocess
 import sys
@@ -29,6 +31,7 @@ from layersplice import lsp1py  # noqa: E402
 MODEL = sys.argv[1] if len(sys.argv) > 1 else None
 ENGINE = "vllm"
 NSTEPS = 12
+N_CTX = 2048  # vLLM refuses a length above the model's own; TinyLlama has 2048
 DTYPE = os.environ.get("DTYPE", "bfloat16")
 PROMPT_TEXT = "The capital of France is"
 SID = "p1"
@@ -79,14 +82,21 @@ def next_record(chan, workers, last, timeout_s=STEP_TIMEOUT_S, poll_s=1.0):
 def stop_workers(workers, finished):
     """Let finished workers exit by themselves; stop the others now."""
     if not finished:
-        for proc in workers.values():
-            proc.terminate()
-    for proc in workers.values():
+        for name, proc in workers.items():
+            if proc.poll() is None:
+                print(f"stopping worker {name} with SIGABRT to log its stack",
+                      file=sys.stderr)
+                proc.send_signal(signal.SIGABRT)
+    for name, proc in workers.items():
         try:
             proc.wait(timeout=60 if finished else 10)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.wait()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:  # stuck inside the GPU driver
+                print(f"worker {name} (pid {proc.pid}) survived SIGKILL",
+                      file=sys.stderr)
 
 
 def dump_logs(logs):
@@ -116,11 +126,14 @@ def run_split(n_layers, prompt_ids):
     half = n_layers // 2
     logdir = os.environ.get("LOGDIR", "/tmp")
     # Unbuffered, so a stopped worker's log holds everything it printed.
-    env = dict(os.environ, PYTHONPATH=ROOT, PYTHONUNBUFFERED="1")
+    # faulthandler adds the Python stack on SIGABRT and on a native crash.
+    env = dict(os.environ, PYTHONPATH=ROOT, PYTHONUNBUFFERED="1",
+               PYTHONFAULTHANDLER="1")
     base = [sys.executable,
             os.path.join(ROOT, "layersplice", "ls_worker_gpu.py"),
             "--engine", ENGINE, "--model", MODEL,
             "--engine-arg", f"dtype={DTYPE}",
+            "--n-ctx", str(N_CTX),
             "--session", SID]
     stages = {
         "A": ["--layers", f"0:{half}", "--first",
@@ -130,7 +143,7 @@ def run_split(n_layers, prompt_ids):
     }
     logs = {name: os.path.join(logdir, f"w{name}.log") for name in stages}
 
-    workers, toks, failure = {}, [], None
+    workers, toks = {}, []
     try:
         for name, args in stages.items():
             with open(logs[name], "w") as log:
@@ -145,24 +158,24 @@ def run_split(n_layers, prompt_ids):
             try:
                 rec, _, _ = next_record(b_out, workers, last)
             except WorkerFailure as e:
-                failure = f"split failed at step {step}: {e}"
-                break
+                sys.exit(f"split failed at step {step}: {e}")
             tok = struct.unpack("<I", rec[:4])[0]
             toks.append(tok)
             ids = [tok]
     finally:
-        stop_workers(workers, finished=len(toks) == NSTEPS)
-    if failure:
-        dump_logs(logs)
-        sys.exit(failure)
+        finished = len(toks) == NSTEPS
+        stop_workers(workers, finished)
+        if not finished:
+            dump_logs({name: logs[name] for name in workers})
     return toks
 
 
 def run_baseline(prompt_ids):
     from vllm import LLM, SamplingParams
     llm = LLM(model=MODEL, dtype=DTYPE, gpu_memory_utilization=0.45,
-              enforce_eager=True, max_model_len=2048)
-    sp = SamplingParams(temperature=0.0, max_tokens=NSTEPS)
+              enforce_eager=True, max_model_len=N_CTX)
+    # The split never stops at EOS, so the reference must not either.
+    sp = SamplingParams(temperature=0.0, max_tokens=NSTEPS, ignore_eos=True)
     out = llm.generate([{"prompt_token_ids": prompt_ids}], sp)
     return list(out[0].outputs[0].token_ids)
 
@@ -173,7 +186,7 @@ def run_inproc(n_layers, prompt_ids):
     from layersplice.engines import load_backend
     b = load_backend("vllm")
     half = n_layers // 2
-    kw = {"n_ctx": 2048, "dtype": DTYPE}
+    kw = {"n_ctx": N_CTX, "dtype": DTYPE}
     full = b.load(MODEL, 0, n_layers, "all", **kw)
     sa = b.load(MODEL, 0, half, "all", **kw)
     sb = b.load(MODEL, half, n_layers, "all", **kw)
@@ -202,8 +215,12 @@ def run_inproc(n_layers, prompt_ids):
 
 def main():
     import json
+    import resource
     if MODEL is None:
         sys.exit(__doc__)
+    # A worker stopped with SIGABRT must not also write a core file.
+    _, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
     cfg = json.load(open(os.path.join(MODEL, "config.json")))
     n_layers = cfg["num_hidden_layers"]
     print(f"model n_layers={n_layers} arch={cfg['architectures']}",
