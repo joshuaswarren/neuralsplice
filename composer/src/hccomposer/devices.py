@@ -128,13 +128,14 @@ def _matches(device: Device, accelerators: tuple[Accelerator, ...]) -> tuple[int
     """The GPUs a backend's device can be. Backends and tools word one card alike up to a suffix:
     `Apple M4 Max` and `Apple M4 Max GPU (40-core)`, `... 7900 XTX` and `... 7900 XTX (RADV NAVI31)`."""
     wanted = _plain(card_name(device.name))
-    names = {i: _plain(card_name(a.name)) for i, a in enumerate(accelerators) if a.kind == "gpu"}
+    vendor = _BACKEND_VENDOR.get(device.backend)
+    names = {i: _plain(card_name(a.name)) for i, a in enumerate(accelerators)
+             if a.kind == "gpu" and (vendor is None or a.vendor in (vendor, "unknown"))}
     exact = tuple(i for i, name in names.items() if name == wanted)
     # `... RX 7600 (RADV NAVI33)` is the RX 7600. `... RX 7600 XT (RADV NAVI33)` starts the same and is another card.
     same = tuple(i for i, name in names.items()
                  if name.startswith(f"{wanted} (") or wanted.startswith(f"{name} ("))
     # sysfs alone knows the vendor and the driver, not the product.
-    vendor = _BACKEND_VENDOR.get(device.backend)
     unnamed = tuple(i for i in names if vendor and accelerators[i].vendor == vendor
                     and accelerators[i].name == f"{vendor} {accelerators[i].driver} GPU")
     return exact or same or unnamed
@@ -230,6 +231,9 @@ def _undriven(accelerators: tuple[Accelerator, ...], devices: list[Device]) -> t
     left = []
     for name, installed in Counter(a.name for a in accelerators).items():
         same = {i for i, a in enumerate(accelerators) if a.name == name}
-        per_backend = Counter(d.backend for d in devices if same & set(d.accelerators))
-        left += [name] * (installed - min(installed, max(per_backend.values(), default=0)))
+        matching = [d for d in devices if same & set(d.accelerators)]
+        per_backend = Counter(d.backend for d in matching)
+        identified = {d.accelerators[0] for d in matching if len(d.accelerators) == 1}
+        driven = max(len(identified), max(per_backend.values(), default=0))
+        left += [name] * (installed - min(installed, driven))
     return tuple(left)
