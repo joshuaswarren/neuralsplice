@@ -84,7 +84,7 @@ class ModelProfile:
     kv_head_dim: int = 0          # strata: K/V element width (QSA 256); 0 = use head_dim
     sliding_layers: int = 0
     recurrent_layers: int = 0
-    recurrent_state: bool = False  # the GGUF sizes an SSM, RWKV or short-convolution state
+    recurrent_state: bool = False  # the GGUF marks a recurrent layer or sizes an SSM, RWKV or short-convolution state
     moe_layers: int = 0
     dsa_top_k: int = 0
     profile_only: str = ""
@@ -421,7 +421,10 @@ def profile_gguf(path: str) -> ModelProfile:
             if interval > 1:
                 p.attention_layers = sum(
                     1 for i in range(p.n_layers) if (i + 1) % interval == 0)
-    p.recurrent_state = any(k.startswith(("ssm.", "wkv.", "shortconv.")) for k in fields)
+    # A mask that marks every layer, or is shorter than the trunk, leaves no layer count that shows it.
+    mask = fields.get("attention.recurrent_layers")
+    p.recurrent_state = ((isinstance(mask, list) and any(mask[:p.n_layers]))
+                         or any(k.startswith(("ssm.", "wkv.", "shortconv.")) for k in fields))
     p.context_length = g("context_length")
     p.head_dim_v = g("attention.value_length", p.head_dim)
     p.rope_theta = float(meta.get(pfx + "rope.freq_base", 0))
