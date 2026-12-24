@@ -99,6 +99,10 @@ class ModelProfile:
     # indexer keys per token over the whole model. Zero: per-head K/V, no indexer cache.
     latent_kv: int = 0
     indexer_kv: int = 0
+    # Embedded DFly2.1 draft head (hy_v4_flash packs): its layer count and the
+    # speculative tokens per verify step. Zero: no loadable head declared.
+    dfly_layers: int = 0
+    dfly_tokens: int = 0
     file_type: int = -1            # GGUF general.file_type; zero means F32
     context_length: int = 0        # tokens a GGUF was trained for; 0 = unknown
 
@@ -165,6 +169,11 @@ def estimate_params(cfg: dict) -> dict:
     if not shr_i and cfg.get("n_shared_experts"):
         shr_i = int(cfg["n_shared_experts"]) * moe_i
     dense_pre = int(_first(cfg, DENSE_PREFIX_KEYS))
+    mlp_types = cfg.get("mlp_layer_types")
+    if not dense_pre and isinstance(mlp_types, list):
+        # Per-layer dense/sparse FFN tags (hy_v4_flash) rather than a named
+        # prefix count.
+        dense_pre = sum(1 for t in mlp_types[:L] if t == "dense")
 
     is_moe = n_exp > 0
     if cfg.get("kv_source_layer_ids") or cfg.get("compress_ratios"):
@@ -268,6 +277,22 @@ def profile_hf(path: str) -> ModelProfile:
         if (cfg.get("moe", {}).get("experts_fake_quant") == "mxfp4"
                 or qc.get("quant_method") == "mxfp4"):
             p.quant_bits = 4
+    if p.model_type == "hy_v4_flash":
+        types = cfg.get("layer_types")
+        if isinstance(types, list) and len(types) == p.n_layers:
+            # Every layer holds an MLA latent cache (TensorFold's
+            # hy4_flash/deepseek_v41 "kv_cmpr + k_pe" state); sliding
+            # layers window-cap it — the latent price path then
+            # over-reserves, the safe direction.
+            p.attention_layers = p.n_layers
+            p.sliding_layers = types.count("sliding_attention")
+        klr, rope = int(cfg.get("kv_lora_rank") or 0), int(cfg.get("qk_rope_head_dim") or 0)
+        if klr and rope:
+            p.latent_kv = klr + rope
+        if topk := int(cfg.get("compressed_indexer_candidate_topk") or 0):
+            p.dsa_top_k = topk
+        if head := release_models.dfly_head(cfg):
+            p.dfly_layers, p.dfly_tokens = head["layers"], head["tokens"]
     p.quant_bits = float(qc.get("bits") or qc.get("w_bit") or p.quant_bits)
     return p
 
@@ -423,6 +448,13 @@ def profile_gguf(path: str) -> ModelProfile:
                     1 for i in range(p.n_layers) if (i + 1) % interval == 0)
     p.recurrent_state = any(k.startswith(("ssm.", "wkv.", "shortconv.")) for k in fields)
     p.context_length = g("context_length")
+    if arch == "hy_v4_flash":
+        # kv_cmpr + k_pe per token per layer; DeepSeek-style GGUF keys.
+        lat = g("attention.kv_lora_rank") + g("rope.dimension_count")
+        if lat:
+            p.latent_kv = lat
+        if topk := g("attention.indexer.top_k") or g("compressed_indexer.candidate_topk"):
+            p.dsa_top_k = topk
     p.head_dim_v = g("attention.value_length", p.head_dim)
     p.rope_theta = float(meta.get(pfx + "rope.freq_base", 0))
     if p.params_total <= 0 and p.size_bytes and cfg["num_hidden_layers"]:
@@ -803,7 +835,9 @@ def decide(p: ModelProfile, engines: dict, draft_path: str = "",
     if p.profile_only:
         r.reasons.append(p.profile_only)
         return r
-    whole_only = p.model_type in release_models.FAMILIES or p.file_type in SPECIAL_GGUF_FILE_TYPES
+    whole_only = (p.model_type in release_models.FAMILIES
+                  or p.model_type in release_models.ROUTED_WHOLE
+                  or p.file_type in SPECIAL_GGUF_FILE_TYPES)
     # drop engines whose spec pins a model_types set the pack fails — the
     # worker would spawn, die on parse, and leave requests hanging
     keep = []

@@ -18,6 +18,11 @@ def canonical(model_type, name=""):
     key = model_type.lower().replace("-", "_").removesuffix("_text")
     if key in FAMILIES or key in {"glm5_next", "glm_loop"}:
         return key
+    # Hy4.1-Flash ships as hy_v4_flash everywhere (HF model_type, GGUF
+    # general.architecture, the sushi registry); TensorFold's family
+    # directory spells it hy4_flash.
+    if key in {"hy_v4_flash", "hy4_flash", "hyv4flash"}:
+        return "hy_v4_flash"
     # Ordinary Nemotron-H models use the same HF class and GGUF prefix.
     if key in {"nemotron_h", "nemotron_h_moe"} and re.search(r"cascade[-_ ]?3(?!\d)", name, re.I):
         return "nemotron_cascade3"
@@ -41,10 +46,14 @@ def normalize_hf(cfg, path):
         "NemotronCascade3ForCausalLM": "nemotron_cascade3",
         "GlmLoopForConditionalGeneration": "glm_loop",
         "GlmLoopForCausalLM": "glm_loop",
+        "HYV4FlashForConditionalGeneration": "hy_v4_flash",
+        "HYV4FlashForCausalLM": "hy_v4_flash",
     }.get(arch, "")
     if not kind and all(k in cfg for k in ("hybrid_layer_pattern", "gdp", "moe", "dsa")):
         kind = "mistral5" if re.search(r"mistral[-_ ]?5(?!\d)", str(path), re.I) else "nemochonk"
     family = canonical(kind, f"{path} {cfg.get('_name_or_path', '')}")
+    if family == "hy_v4_flash":
+        return {**cfg, "model_type": family}
     if family == "glm_loop":
         glm_loop(cfg)  # refuse a malformed loop before anything is sized from it
         return {**cfg, "model_type": family}
@@ -306,3 +315,47 @@ def estimate(cfg):
                 is_moe=bool(moe), num_experts=experts, top_k=top_k, moe_intermediate=width,
                 shared_intermediate=shared, params_total=(common + routed * experts) / 1e9,
                 params_active=(common + routed * top_k) / 1e9)
+
+
+# Layouts engines serve whole even though no trunk estimate exists here yet:
+# their mixer and FFN slots differ per layer, so a layer-range split would
+# hand a worker rows it cannot execute. Routing tags, not FAMILIES.
+ROUTED_WHOLE = {"hy_v4_flash"}
+
+
+def dfly_head(cfg):
+    """A pack's embedded DFly2.1 draft head, or None when it carries none.
+
+    DFly2 packs declare ``speculative_config: {"method": "dfly", ...}`` plus
+    a ``dfly_*`` block; the upstream Hy4.1-flash config ships ``dfly_*``
+    fields with no ``speculative_config`` (``dfly_mtp_fusion: "fuse012"``),
+    which is not a loadable head — the fallback is a plain trunk. A config
+    that claims dfly but contradicts the head's geometry is a pack bug, not
+    a fallback (mirrors TensorFold's config.zig BadDraftGeometry checks).
+    """
+    spec = cfg.get("speculative_config")
+    if not isinstance(spec, dict) or spec.get("method") != "dfly":
+        return None
+    tokens = spec.get("num_speculative_tokens")
+    layers = cfg.get("dfly_num_hidden_layers")
+    total = cfg.get("num_hidden_layers")
+    taps_i = cfg.get("dfly_target_index_layer")
+    taps_k = cfg.get("dfly_target_kv_layers")
+    mask = cfg.get("dfly_mask_token_id")
+    vocab = cfg.get("vocab_size")
+    types = cfg.get("layer_types")
+    if (type(tokens) is not int or tokens < 1
+            or type(layers) is not int or layers < 1
+            or type(total) is not int or total < 1
+            or cfg.get("dfly_mtp_fusion") != "slot0"
+            or not cfg.get("dfly_enable_hidden_correction")
+            or not isinstance(taps_i, list) or not isinstance(taps_k, list)
+            or len(taps_i) != layers or len(taps_k) != layers
+            or any(type(i) is not int or not 0 <= i < total for i in (*taps_i, *taps_k))
+            or (isinstance(types, list) and len(types) == total
+                and any(types[i] != "deepseek_sparse_attention" for i in taps_i))
+            or type(mask) is not int or type(vocab) is not int or not 0 <= mask < vocab
+            or cfg.get("dfly_target_index_topk") != cfg.get("compressed_indexer_candidate_topk")):
+        raise ValueError("invalid hy_v4_flash DFly2.1 draft-head config")
+    return {"layers": layers, "tokens": tokens,
+            "index_layers": list(taps_i), "kv_layers": list(taps_k)}

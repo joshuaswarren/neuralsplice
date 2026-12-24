@@ -346,3 +346,30 @@ def test_catalog_lists_tensorfold_v147():
     assert info.license == "Apache-2.0"
     assert info.upstream == "ashhart/TensorFold"
     assert "--myelin" in info.note and "LBF11" in info.note and "spec_arbiter" in info.note
+
+
+def test_probe_reports_dfly_mechanism_for_hy4_flash():
+    """A TensorFold serving an hy4_flash pack with DFly2 speculation advertises
+    dfly counters — the probe must surface it like mtp/dflash2."""
+    pages = {
+        "/health": {"status": "ok", "model": "hy4.1-flash-dfly2",
+                    "version": "1.4.7", "exact": True, "drafter": "dfly"},
+        "/v1/status": {"spec_arbiter": {"enabled": True, "active_strategy": "dfly"}},
+        "/v1/myelin/status": {"enabled": False, "mode": "baseline"},
+    }
+    metrics = ("tensorfold:dfly_drafted_total 480\n"
+               "tensorfold:dfly_accepted_total 384\n")
+
+    def get_json(url, timeout_s):
+        for path, body in pages.items():
+            if url.endswith(path):
+                return body
+        raise OSError("404")
+
+    caps = tensorfold.probe_capabilities(
+        "http://127.0.0.1:18000/v1",
+        get_json=get_json,
+        get_text=lambda url, t: metrics,
+    )
+    mechs = set(caps.spec_mechanisms)
+    assert {"dfly", "spec_arbiter"} <= mechs
