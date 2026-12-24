@@ -27,13 +27,13 @@ sys.path[:0] = [str(Path(__file__).parent), str(ROOT / "tools"), str(ROOT / "lay
                 str(ROOT / "receipts/2026-12-23-rtx3090-q4-short-panel")]
 
 
-def requests(tok, panel):
-    """An 8,192-token request and its follow-up: a cold prompt, then one that can restore the root."""
+def requests(tok, panel, long=False):
+    """An 8,192-token request, or the 240K one, and its follow-up: a cold prompt, then one that can restore the root."""
     import carry
 
-    _, small, root, cap = carry.targets(tok, panel, long=False)[0]
+    _, prompt, root, cap = carry.targets(tok, panel, long)[-1]
     longs = panel.long_requests(tok)
-    return root, [("turn0", small, cap), ("follow-up", small + longs[1][1][panel.LONG_N:], cap)]
+    return root, [("turn0", prompt, cap), ("follow-up", prompt + longs[1][1][panel.LONG_N:], cap)]
 
 
 def arm(a):
@@ -44,7 +44,7 @@ def arm(a):
     a.out.mkdir(parents=True, exist_ok=True)
     native = a.repo.resolve() / "layer-splice/native"
     worker, core = native / "ls-worker-llamacpp", native / "splice-core/zig-out/bin/splice-core"
-    root, cases = requests(StrataTokenizer(a.tokenizer), panel)
+    root, cases = requests(StrataTokenizer(a.tokenizer), panel, a.long)
     result = {"arm": a.name, "rows": [], "n_ctx": a.n_ctx, "threads": a.threads, "vram_bytes": a.vram_bytes,
               "commit": subprocess.check_output(["git", "-C", str(a.repo), "rev-parse", "HEAD"], text=True).strip(),
               "worker_sha256": hashlib.sha256(worker.read_bytes()).hexdigest(),
@@ -66,7 +66,7 @@ def arm(a):
             result["ready_s"] = round(gate.wait_ready(a.port, [proc], None, timeout_s=900), 1)
             base = {"model": a.model.stem, "temperature": 0}
             turn0, follow_up = cases
-            for epoch in (1, 2):
+            for epoch in (1,) if a.long else (1, 2):  # a fresh 240K read takes 6 to 8 minutes, and a pass needs three
                 for how, (case, ids, cap) in (("fresh", turn0), ("cached", follow_up), ("fresh", follow_up),
                                               ("rooted", turn0), ("rooted", follow_up)):
                     if how == "fresh":  # a prompt with another first token leaves nothing to resume from
@@ -150,6 +150,7 @@ def main():
     r.add_argument("name")
     for flag in ("--repo", "--model", "--tokenizer", "--out"):
         r.add_argument(flag, type=Path, required=True)
+    r.add_argument("--long", action="store_true", help="the 240K request with a 241,664-token root, one pass")
     r.add_argument("--threads", type=int, required=True)
     r.add_argument("--vram-bytes", type=int, required=True,
                    help="memory the layer budget may use; give every arm the same, as #337 also changes the budget")
