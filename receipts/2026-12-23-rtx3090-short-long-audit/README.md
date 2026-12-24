@@ -141,7 +141,7 @@ when the card has no memory left.
 1. **Q4 carried rounds: not yet run.** On the worker without #333, send a request that leaves a carry of 2, then the
    rooted request. Repeat for carries 0 to 4, with and without a root, then with #333. The theory holds if a carry of 2
    first differs at token 3 with and without the root, and 0 matches. #333's `panel.py` cannot set the carry and does not
-   log round widths. `carry.py` does both, with a splice-core built with `reflex-log.patch`, a logging change for that
+   log round widths. `carry.py` does both, with a splice-core built with `reflex-log.diff`, a logging change for that
    test build only.
 2. **Native root at 8K: not yet run.** A 4,096 root, seeded and restored, against fresh ordinary reads on the same worker,
    with the cached follow-up reported beside them.

@@ -10,7 +10,7 @@ undrafted rounds (0 to 4), then sends the target request, with and without a roo
 target request really had: the undrafted rounds at the start of its own logged widths.
 
 Needs panel.py from receipts/2026-12-23-rtx3090-q4-short-panel (#333) in the same checkout, and a splice-core built with
-reflex-log.patch. Never ship that build. Run each arm under `flock /tmp/opus-ns-3090.lock` on an otherwise idle card.
+reflex-log.diff. Never ship that build. Run each arm under `flock /tmp/opus-ns-3090.lock` on an otherwise idle card.
 """
 import argparse
 import hashlib
