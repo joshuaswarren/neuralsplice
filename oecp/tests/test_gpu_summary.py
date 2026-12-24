@@ -33,3 +33,30 @@ def test_without_nvidia_smi_the_kind_is_unknown(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", missing)
     assert discover._gpu_summary()["accelerator_kind"] == "unknown"
+
+
+@pytest.mark.parametrize("error", [
+    pytest.param(subprocess.CalledProcessError(1, "nvidia-smi"), id="nonzero exit"),
+    pytest.param(subprocess.TimeoutExpired("nvidia-smi", 5), id="timeout"),
+])
+def test_a_failing_nvidia_smi_is_unknown_just_like_a_missing_one(monkeypatch, error):
+    def broken(*_a, **_kw):
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", broken)
+    got = discover._gpu_summary()
+    assert got["accelerator_kind"] == "unknown"
+
+
+def test_an_nvidia_smi_that_prints_nothing_is_unknown(monkeypatch):
+    monkeypatch.setattr(subprocess, "run",
+                        lambda *_a, **_kw: SimpleNamespace(stdout="   \n"))
+    assert discover._gpu_summary()["accelerator_kind"] == "unknown"
+
+
+def test_a_row_without_a_readable_memory_still_names_the_device(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: SimpleNamespace(
+        stdout="NVIDIA GeForce RTX 3090, [Not Available]\n"))
+    got = discover._gpu_summary()
+    assert (got["accelerator_kind"], got["device_name"]) == ("cuda", "NVIDIA GeForce RTX 3090")
+    assert "memory_total_bytes" not in got
