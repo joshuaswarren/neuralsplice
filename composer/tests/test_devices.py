@@ -166,6 +166,19 @@ def test_a_card_is_told_from_its_bigger_sibling_when_the_tools_word_them_differe
     assert found(intel, ("SYCL0", "Intel(R) Graphics", 12000, 1)).devices[0].accelerators == (0, 1)
 
 
+@pytest.mark.parametrize("installed,listed", [
+    ("AMD Radeon RX 7600 XT", "AMD Radeon RX 7600"),
+    ("AMD Radeon RX 7600", "AMD Radeon RX 7600 XT"),
+    ("NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 4070 Laptop GPU"),
+    ("Apple M4 Max GPU (40-core)", "Apple M4"),
+])
+def test_a_lone_card_is_not_matched_to_a_different_product_with_the_same_prefix(installed, listed):
+    card = host(gpu(installed))
+    out = found(card, ("Vulkan0", listed, 8176, 1))
+    assert out.devices[0].accelerators == ()
+    assert out.undriven == (installed,)
+
+
 def test_a_card_only_sysfs_knows_is_matched_by_the_backend_of_its_vendor():
     server = host(gpu("amd amdgpu GPU", "amd", driver="amdgpu"), gpu("nvidia nouveau GPU", driver="nouveau"))
     out = found(server, ("ROCm0", "AMD Instinct MI300X", 196000, 1), ("Vulkan0", "AMD Instinct MI300X", 196000, 1))
