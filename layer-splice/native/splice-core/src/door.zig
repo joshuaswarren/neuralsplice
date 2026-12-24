@@ -26,7 +26,7 @@ const metacontroller = @import("metacontroller.zig");
 const component_router = @import("component_router.zig");
 const sampling = @import("sampling.zig");
 const strata_vision = @import("strata_vision.zig");
-const NativeFloor = @import("component_profiler.zig").NativeFloor;
+const slowerThanNative = @import("component_profiler.zig").slowerThanNative;
 const Channel = mailbox.Channel;
 
 pub const Config = struct {
@@ -445,7 +445,6 @@ const Door = struct {
     lat_win: [LAT_WIN]u64 = @splat(0),
     lat_head: usize = 0,
     lat_n: usize = 0,
-    floor: NativeFloor = .{},
     draining: std.atomic.Value(bool) = .init(false),
     in_flight: std.atomic.Value(u32) = .init(0),
     /// Accepted connections that have sent no complete request head yet, or are being told to retry.
@@ -471,13 +470,9 @@ const Door = struct {
     }
 
     // Under mu, after the final HTTP frame, including tokenization and queue time.
-    // The native pace was measured on short prompts. A long one takes longer to read and
-    // slows generation on every engine, so its time says nothing about which is faster.
     fn checkFloor(self: *Door, start: i128, n_prompt: usize, tokens: usize) void {
-        if (self.cfg.native_us_per_token == 0 or n_prompt > floor_prompt_max) return;
-        self.floor.us_per_token = self.cfg.native_us_per_token;
         const elapsed = nowUs() - start;
-        if (self.floor.observe(@intCast(elapsed), tokens)) {
+        if (slowerThanNative(self.cfg.native_us_per_token, @intCast(elapsed), n_prompt, tokens)) {
             if (!self.draining.load(.seq_cst)) std.debug.print(
                 "door: slower than native; switching (last request: {d} prompt tokens, {d} generated in {d} us; native needs {d} us per token)\n",
                 .{ n_prompt, tokens, elapsed, self.cfg.native_us_per_token },
@@ -848,9 +843,6 @@ fn handleConn(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *D
     }
 }
 
-/// Longest prompt compared with the native pace: one prompt batch of the worker. The prompts that
-/// pace is measured on (servingProfile's caller in component_profiler.zig) must stay below it.
-const floor_prompt_max = 512;
 /// How long a handoff waits for connected clients that have not sent their request.
 const drain_wait_us = 5 * std.time.us_per_s;
 
@@ -2059,10 +2051,7 @@ test "handoff cannot cut off an admitted response" {
     var door = Door{ .io = std.testing.io, .cfg = &cfg, .session = &session };
     try std.testing.expect(!door.canHandoff(nowUs()));
     _ = door.in_flight.fetchAdd(1, .seq_cst);
-    // Ten times the native pace, but on a prompt the pace was not measured for.
-    door.checkFloor(nowUs() - 16000, floor_prompt_max + 1, 16);
-    try std.testing.expect(!door.draining.load(.seq_cst));
-    door.checkFloor(nowUs() - 100000, floor_prompt_max, 16);
+    door.checkFloor(nowUs() - 100000, 10, 16);
     try std.testing.expect(door.draining.load(.seq_cst));
     // An admitted request holds the handoff however long it takes; a silent client only for a while.
     const start: i128 = door.drain_start_us.load(.seq_cst);

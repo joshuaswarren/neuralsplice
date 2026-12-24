@@ -21,7 +21,7 @@ from layersplice import splice_cli
 CORE = splice_cli.find_splice_core()
 pytestmark = pytest.mark.skipif(CORE is None, reason="no splice-core binary built")
 
-TOKENS = 16  # the door judges the pace over this many tokens
+TOKENS = 16  # the shortest answer the door judges the pace by
 NATIVE_US = 20_000  # so a request may take 0.32 s
 READS = 0.8  # seconds the worker spends on each prompt
 
@@ -76,9 +76,9 @@ def _door():
         mb.destroy(session)
 
 
-def _ask(port, n_prompt, stream=False):
+def _ask(port, n_prompt, stream=False, tokens=TOKENS):
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=20)) as conn:
-        ask = {"prompt_token_ids": [1] * n_prompt, "max_tokens": TOKENS, "stream": stream}
+        ask = {"prompt_token_ids": [1] * n_prompt, "max_tokens": tokens, "stream": stream}
         conn.request("POST", "/v1/completions", json.dumps(ask), {"Content-Type": "application/json"})
         reply = conn.getresponse()
         return reply.status, reply.read().decode()
@@ -95,6 +95,15 @@ def test_a_long_prompt_does_not_switch_engines(stream):
             else:
                 assert json.loads(body)["choices"][0]["text"] == "o" * TOKENS
         time.sleep(0.6)  # the door looks for a handoff every 0.25 s
+        assert proc.poll() is None
+
+
+def test_short_answers_do_not_switch_engines():
+    """Reading even a short prompt outweighs a few tokens: four such answers used to add up to a switch."""
+    with _door() as (port, proc):
+        for _ in range(5):
+            assert _ask(port, 3, tokens=4)[0] == 200
+        time.sleep(0.6)
         assert proc.poll() is None
 
 
