@@ -1,6 +1,7 @@
 """Device discovery against a faked sysfs and faked tools. Nothing here touches a GPU."""
 
 import json
+import random
 import subprocess
 from functools import partial
 from pathlib import Path
@@ -134,6 +135,43 @@ def test_a_card_only_sysfs_knows_is_matched_by_the_backend_of_its_vendor():
     server = host(gpu("amd amdgpu GPU", "amd", driver="amdgpu"), gpu("nvidia nouveau GPU", driver="nouveau"))
     out = found(server, ("ROCm0", "AMD Instinct MI300X", 196000, 1), ("Vulkan0", "AMD Instinct MI300X", 196000, 1))
     assert [d.accelerators for d in out.devices] == [(0,), ()]  # Vulkan drives any vendor, so it says nothing
+
+
+CARDS = ("NVIDIA GeForce RTX 3090", "NVIDIA GB10", "Tesla T4", "AMD Radeon RX 9070 XT", "AMD Instinct MI350X",
+         "Intel(R) Arc(tm) B580 Graphics", "Apple M4 Max")
+UNHEARD = ("Zyx Photon 9900", "Quux 1", "Card from next year", "GPU", "Blorp (rev 7) X", "0451", "Lumen Pro Max")
+
+
+def test_a_gpu_name_only_joins_the_two_lists_on_any_mix_of_gpus(tmp_path):
+    """Cards on sale today and cards nobody has heard of, with the same driver facts, are the same devices."""
+    rng = random.Random(17082)
+    buses = [pci_path(tmp_path, (f"0000:00:0{i}.0", "32.0 GT/s PCIe", "16"),
+                      (f"0000:0{i}:00.0", f"{speed} GT/s PCIe", width))
+             for i, (speed, width) in enumerate([("8.0", "4"), ("16.0", "8"), ("16.0", "16"), ("32.0", "16")], 1)]
+    backends = {"nvidia": ("CUDA", "Vulkan"), "amd": ("ROCm", "Vulkan"), "intel": ("SYCL", "Vulkan")}
+
+    def outcome(cards, driven, names):
+        """What was found, with each name replaced by the number of the card model it stands for."""
+        inventory = host(*(gpu(names[model], vendor, bus) for model, vendor, bus in cards))
+        rows = [(id_, names[cards[i][0]], total, free) for id_, i, total, free in driven]
+        out = found(inventory, *rows, root=tmp_path)
+        return ([(d.id, d.backend, names.index(d.name), d.total_bytes, d.free_bytes, d.accelerators, d.link)
+                 for d in out.devices], [names.index(name) for name in out.undriven], out.notes)
+
+    joined = 0
+    for _ in range(300):
+        # The same model number twice is a pair of twins. A model has one vendor.
+        vendors = rng.choices(tuple(backends), k=3)
+        cards = [(model, vendors[model], bus) for bus in rng.sample(buses, rng.randint(1, 4))
+                 for model in [rng.randrange(3)]]
+        driven = []
+        for backend in ("CUDA", "ROCm", "SYCL", "Vulkan"):
+            can = [i for i, (_, vendor, _) in enumerate(cards) if backend in backends[vendor] and rng.random() < 0.8]
+            driven += [(f"{backend}{n}", i, 24000, rng.randint(1, 24000)) for n, i in enumerate(can)]
+        known, unheard = (outcome(cards, driven, rng.sample(names, 3)) for names in (CARDS, UNHEARD))
+        assert known == unheard, (cards, driven)
+        joined += sum(bool(device[5]) for device in known[0])
+    assert joined > 300  # the hosts did have devices to join
 
 
 def test_same_hardware_is_only_claimed_when_it_is_known():

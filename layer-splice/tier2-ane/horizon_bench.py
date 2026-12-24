@@ -12,7 +12,8 @@ Rebuild horizon.dylib first. Training and compilation are reported separately fr
 Add --then TEXT for a second turn: prompt, reply and TEXT. Its setup line says whether the loaded
 drafter was reused ("hit") and what the lookup cost. Every arm must still match plain greedy.
 A reply longer than --max-stale tokens needs a larger bound to hit.
---conductor times one verify batch per row count first, and drafts past 4 only where that pays.
+--conductor times one verify batch per row count first, and drafts past 4 only while that pays at
+the share of draft tokens the model has been accepting.
 """
 
 from __future__ import annotations
@@ -330,9 +331,10 @@ def decode_conducted(model, prompt, eos, count, conductor, audit=False):
     return ids, result
 
 
-def compare_conductor(model, prompt, eos, backend, args, mlp, widths):
+def compare_conductor(model, prompt, eos, backend, args, mlp, verify_ms):
     """plain vs fixed-width ane vs conducted arms, same greedy stream, mirrored schedule."""
     net, mlp_project = mlp
+    widths = paying_widths(verify_ms)
     policy = Policy(prompt, widths=widths)
     banks = [Bank(prompt, engine) for engine in range(backend.engines)]
     arms = ('plain', 'fixed', 'conductor')
@@ -358,7 +360,8 @@ def compare_conductor(model, prompt, eos, backend, args, mlp, widths):
                 with Horizon(engines) as horizon, \
                      BranchWorker(net, 'mlp_ane', mlp_project, audit) as mlp_worker:
                     conductor = Conductor(policy, policy_project,
-                                          {'bank': _BankSource(horizon), 'mlp': _MlpSource(mlp_worker)})
+                                          {'bank': _BankSource(horizon), 'mlp': _MlpSource(mlp_worker)},
+                                          verify_ms=verify_ms)
                     with conductor:
                         ids, result = decode_conducted(model, prompt, eos, args.tokens, conductor, audit)
             result['arm'] = arm
@@ -500,7 +503,7 @@ def run(args):
             drafters = stack.enter_context(
                 BranchCache(partial(load_mlp, dylib=args.dylib), deepest, max_stale=args.max_stale))
             turns(prompt, tokenizer, args, drafters,
-                  lambda ids, mlp: compare_conductor(model, ids, eos, backend, args, mlp, widths))
+                  lambda ids, mlp: compare_conductor(model, ids, eos, backend, args, mlp, verify_ms))
             return
         banks = [Bank(prompt, engine) for engine in range(backend.engines)]
         if any(not b.candidates for b in banks):
