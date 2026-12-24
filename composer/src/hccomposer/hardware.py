@@ -146,7 +146,8 @@ def _upsert(gpus: list[Accelerator], index: int | None, fresh: Accelerator, sour
 def _meminfo_ram(root: Path) -> int | None:
     for line in (_read(root / "proc/meminfo") or "").splitlines():
         if line.startswith("MemTotal:"):
-            return int(line.split()[1]) * 1024
+            fields = line.split()
+            return int(fields[1]) * 1024 if len(fields) > 1 and fields[1].isdigit() else None
     return None
 
 
@@ -218,7 +219,10 @@ def _add_nvidia_smi(gpus: list[Accelerator], run: CommandRunner, notes: list[str
 def _add_kfd(gpus: list[Accelerator], root: Path) -> None:
     """The ROCm driver's own name for each AMD GPU's instruction set, matched by PCI address."""
     for node in sorted((root / "sys/class/kfd/kfd/topology/nodes").glob("*/properties")):
-        properties = dict(line.split(maxsplit=1) for line in (_read(node) or "").splitlines() if " " in line)
+        # a key with a trailing space and no value ("domain ") splits into one part;
+        # a half-written properties file must not crash the dict build
+        fields = (line.split(maxsplit=1) for line in (_read(node) or "").splitlines())
+        properties = dict(parts for parts in fields if len(parts) == 2)
         try:
             version, location, domain = (
                 int(properties[key]) for key in ("gfx_target_version", "location_id", "domain")
@@ -240,10 +244,13 @@ def _vulkan_devices(summary: str) -> list[dict[str, str]]:
     for line in summary.partition("Devices:")[2].splitlines():
         if re.fullmatch(r"GPU\d+:", line):
             devices.append({})
-        elif devices and line.startswith("\t"):
+        elif devices and line[:1] in (" ", "\t"):
             key, _, value = line.partition("=")
             devices[-1][key.strip()] = value.strip()
-    return devices
+    # A block with no deviceName (a truncated summary, or keys that lost their
+    # indentation) says nothing about a device: inventing one would put a nameless
+    # GPU in the inventory, and in the hardware signature.
+    return [device for device in devices if device.get("deviceName")]
 
 
 def _add_vulkan(gpus: list[Accelerator], run: CommandRunner, notes: list[str]) -> None:
@@ -473,7 +480,8 @@ def free_model_memory(
         return None
     for line in (_read(root / "proc/meminfo") or "").splitlines():
         if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) * 1024
+            fields = line.split()
+            return int(fields[1]) * 1024 if len(fields) > 1 and fields[1].isdigit() else None
     return None
 
 

@@ -173,15 +173,20 @@ def discover(
     notes = list(inventory.notes)
     bench = bench or find_llama_bench()
     found: list[Device] = []
+    listed = False
     if bench is None:
         notes.append("llama-bench not found: only the OS inventory is known. It is built with llama.cpp")
     else:
         try:
-            found = parse_devices(run((bench, "--list-devices")))
+            listing = run((bench, "--list-devices"))
         except (OSError, subprocess.SubprocessError) as error:
             notes.append(f"{bench} --list-devices failed: {type(error).__name__}")
         else:
-            if not found:
+            found = parse_devices(listing)
+            listed = bool(found) or any(line.strip() == "Available devices:" for line in listing.splitlines())
+            if not listed:
+                notes.append(f"{bench} --list-devices returned no recognizable device list")
+            elif not found:
                 notes.append(f"{bench} was built without a GPU backend, or its driver shows no device")
     accelerators = inventory.accelerators
     links = [bus_link(a.bus, root) if a.kind == "gpu" else None for a in accelerators]
@@ -198,7 +203,7 @@ def discover(
             link = BusLink(slowest, f"one of {len(matches)} identical GPUs on different links; the slowest is given")
         devices.append(Device(device.id, device.backend, device.name, device.total_bytes, device.free_bytes,
                               matches, unified.pop() if len(unified) == 1 else None, link))
-    return Discovery(inventory, tuple(devices), _undriven(accelerators, devices) if found else (), tuple(notes))
+    return Discovery(inventory, tuple(devices), _undriven(accelerators, devices) if listed else (), tuple(notes))
 
 
 def _undriven(accelerators: tuple[Accelerator, ...], devices: list[Device]) -> tuple[str, ...]:
