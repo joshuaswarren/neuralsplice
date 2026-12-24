@@ -46,8 +46,9 @@ class _Entry:
 class BranchCache:
     """Least recently used drafters, closed on eviction. One decode at a time.
 
-    load(net) is a context manager that yields the net's project function. A get() may
+    Use as a context manager so each loaded drafter has an owner. A get() may
     close the drafter an earlier get() returned, so finish that decode first.
+    load(net) is a context manager that yields the net's project function.
     """
 
     def __init__(self, load, width, *, limit=2, max_stale=MAX_STALE):
@@ -55,11 +56,16 @@ class BranchCache:
             raise ValueError('expected room for one drafter and a nonnegative staleness bound')
         self.load, self.width, self.limit, self.max_stale = load, width, limit, max_stale
         self.entries: OrderedDict[tuple[int, ...], _Entry] = OrderedDict()
+        self._active = False
 
     def __enter__(self):
+        if self._active:
+            raise RuntimeError('BranchCache is already open')
+        self._active = True
         return self
 
     def __exit__(self, *_):
+        self._active = False
         with ExitStack() as stack:  # Close every model, even if one of them fails to close.
             while self.entries:
                 stack.push(self.entries.popitem()[1].device)
@@ -87,6 +93,8 @@ class BranchCache:
 
     def get(self, prompt):
         """The drafter for this prompt: a loaded one if it is recent enough, else a new one."""
+        if not self._active:
+            raise RuntimeError('get() requires an open BranchCache')
         window = tuple(prompt[-WIDTH:])
         found = self._find(prompt, window)
         if found:
