@@ -86,6 +86,54 @@ def test_amd_generations_classify_rdna(name, gen):
     assert hw.gen == gen
 
 
+@pytest.mark.parametrize("name, capability, gen", [
+    ("NVIDIA GeForce RTX 5090", "12.0", "blackwell"),
+    ("NVIDIA RTX PRO 6000 Blackwell", "12.0", "blackwell"),
+    ("NVIDIA GB10", "12.1", "blackwell"),
+    ("NVIDIA B200", "10.0", "blackwell"),
+    ("NVIDIA RTX 5000 Ada Generation", "8.9", "ada"),  # its name read as an RTX 50 card, so Blackwell
+    ("Quadro RTX 5000", "7.5", "nvidia"),              # a Turing card, read as Blackwell too
+    ("Quadro RTX 4000", "7.5", "nvidia"),              # and this one as Ada
+    ("NVIDIA RTX A2000 12GB", "8.6", "ampere"),        # these three had no generation at all
+    ("NVIDIA RTX A5000", "8.6", "ampere"),
+    ("NVIDIA GeForce MX570", "8.6", "ampere"),
+    ("NVIDIA GH200 480GB", "9.0", "hopper"),
+    ("NVIDIA GeForce GTX 1080 Ti", "6.1", "nvidia"),
+    ("A card from next year", "13.0", "nvidia"),       # unknown is the generic rows, not a guess
+])
+def test_the_reported_instruction_set_decides_and_not_the_name(name, capability, gen):
+    card = Accelerator("gpu", "nvidia", name, "nvidia", compute_capability=capability)
+    assert recommend.classify_host(host(os="linux", machine="x86_64", accels=(card,))).gen == gen
+
+
+@pytest.mark.parametrize("name, target, gen", [
+    ("AMD Radeon Pro W7900", "gfx1100", "rdna3"),
+    ("amd amdgpu GPU", "gfx1201", "rdna4"),
+    ("AMD Radeon Graphics", "gfx1151", "rdna3.5"),
+    ("AMD Instinct MI350X", "gfx950", "cdna4"),
+    ("AMD Radeon RX 6800", "gfx1030", "amd"),
+])
+def test_an_amd_card_is_placed_by_the_rocm_drivers_target(name, target, gen):
+    card = Accelerator("gpu", "amd", name, "amdgpu", gfx_target=target)
+    assert recommend.classify_host(host(os="linux", machine="x86_64", accels=(card,))).gen == gen
+
+
+def test_the_card_with_the_most_memory_speaks_for_the_host_whatever_slot_it_is_in():
+    def card(name, capability, gib):
+        return Accelerator("gpu", "nvidia", name, "nvidia", compute_capability=capability,
+                           dedicated_memory_bytes=gib << 30)
+
+    small, large = card("NVIDIA GeForce RTX 3050", "8.6", 8), card("NVIDIA GeForce RTX 5090", "12.0", 32)
+    for order in ((small, large), (large, small)):
+        assert recommend.classify_host(host(os="linux", machine="x86_64", accels=order)).gen == "blackwell"
+    # An iGPU first on the bus does not speak for the card beside it.
+    igpu = Accelerator("gpu", "amd", "AMD Radeon Graphics", "amdgpu", gfx_target="gfx1036",
+                       dedicated_memory_bytes=1 << 29)
+    dgpu = Accelerator("gpu", "amd", "AMD Radeon RX 9070 XT", "amdgpu", gfx_target="gfx1201",
+                       dedicated_memory_bytes=16 << 30)
+    assert recommend.classify_host(host(os="linux", machine="x86_64", accels=(igpu, dgpu))).gen == "rdna4"
+
+
 def test_discrete_beats_integrated():
     hw = recommend.classify_host(host(
         os="linux", machine="x86_64",
