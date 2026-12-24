@@ -31,6 +31,10 @@ os.environ.setdefault("LSP1_LIB", os.path.join(ROOT, "native", "liblsp1.so"))
 
 from layersplice import lsp1py  # noqa: E402
 
+# A native crash in the harness itself must print its stack too; the workers
+# get the same through PYTHONFAULTHANDLER.
+faulthandler.enable()
+
 NSTEPS = 12
 N_CTX = 2048  # engines refuse a length above the model's; TinyLlama has 2048
 DTYPE = os.environ.get("DTYPE", "bfloat16")
@@ -50,12 +54,26 @@ def chan_path(name):
     return lsp1py.channel_path(SID, name)
 
 
+def worker_states(workers):
+    """How each worker stands, for a failure report: still running, or the code it exited with."""
+    if not workers:
+        return "no workers were started"
+    return "; ".join(
+        f"worker {name} "
+        + ("still running" if proc.poll() is None
+           else f"already exited with code {proc.poll()}")
+        for name, proc in workers.items())
+
+
 def dead_worker(workers, last):
     """Describe a worker that can no longer do its part, or return None.
 
     On the last step each worker exits 0 after it hands on its record, so a
-    clean exit counts as dead only on an earlier step.
+    clean exit counts as dead only on an earlier step. An empty mapping is
+    not "both workers exited": nothing was started.
     """
+    if not workers:
+        return "no workers were started"
     for name, proc in workers.items():
         code = proc.poll()
         if code is not None and (code != 0 or not last):
@@ -78,7 +96,7 @@ def next_record(chan, workers, last, timeout_s=STEP_TIMEOUT_S, poll_s=1.0):
             raise WorkerFailure(dead)
         if time.monotonic() >= deadline:
             raise WorkerFailure(
-                f"no token within {timeout_s:g}s, workers still running")
+                f"no token within {timeout_s:g}s, {worker_states(workers)}")
 
 
 def stop_workers(workers, finished):
@@ -101,11 +119,26 @@ def stop_workers(workers, finished):
                       file=sys.stderr)
 
 
-def dump_logs(logs):
+def dump_logs(logs, workers=None):
+    """The tail of each worker's log, and how each worker ended when it is known.
+
+    A log that cannot be read is named and skipped. A dump that raised would
+    hide the failure that asked for it and lose every log after the bad one.
+    """
     for name, path in logs.items():
-        with open(path, errors="replace") as f:
-            tail = deque(f, maxlen=LOG_TAIL_LINES)
-        print(f"===== worker {name}: last {len(tail)} lines of {path} =====",
+        state = ""
+        if workers is not None and name in workers:
+            code = workers[name].poll()
+            state = (" (still running)" if code is None
+                     else f" (exited with code {code})")
+        try:
+            with open(path, errors="replace") as f:
+                tail = deque(f, maxlen=LOG_TAIL_LINES)
+        except OSError as err:
+            print(f"===== worker {name}: no log at {path} "
+                  f"({err.strerror or err}) =====", file=sys.stderr, flush=True)
+            continue
+        print(f"===== worker {name}: last {len(tail)} lines of {path}{state} =====",
               file=sys.stderr)
         sys.stderr.writelines(tail)
         print(f"===== end of worker {name} =====", file=sys.stderr, flush=True)
@@ -169,7 +202,7 @@ def run_split(engine, model, n_layers, prompt_ids, engine_args=()):
         finished = len(toks) == NSTEPS
         stop_workers(workers, finished)
         if not finished:
-            dump_logs({name: logs[name] for name in workers})
+            dump_logs({name: logs[name] for name in workers}, workers)
     return toks
 
 
