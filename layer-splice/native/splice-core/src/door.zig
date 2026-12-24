@@ -448,6 +448,11 @@ const Door = struct {
     floor: NativeFloor = .{},
     draining: std.atomic.Value(bool) = .init(false),
     in_flight: std.atomic.Value(u32) = .init(0),
+    /// Accepted connections that have sent no complete request head yet, or are being told to retry.
+    arriving: std.atomic.Value(u32) = .init(0),
+    /// When `draining` was set. Written before it.
+    drain_start_us: std.atomic.Value(i64) = .init(0),
+    listen_fd: ?std.posix.socket_t = null,
     /// Windows Job Object for respawned workers: KILL_ON_JOB_CLOSE means a
     /// door exit or crash never leaves a worker decoding on its channels.
     /// Empty (handle == null) on POSIX, where reapSessionWorkersPosix and
@@ -466,16 +471,38 @@ const Door = struct {
     }
 
     // Under mu, after the final HTTP frame, including tokenization and queue time.
-    fn checkFloor(self: *Door, start: i128, tokens: usize) void {
-        if (self.cfg.native_us_per_token == 0) return;
+    // The native pace was measured on short prompts. A long one takes longer to read and
+    // slows generation on every engine, so its time says nothing about which is faster.
+    fn checkFloor(self: *Door, start: i128, n_prompt: usize, tokens: usize) void {
+        if (self.cfg.native_us_per_token == 0 or n_prompt > floor_prompt_max) return;
         self.floor.us_per_token = self.cfg.native_us_per_token;
-        if (self.floor.observe(@intCast(nowUs() - start), tokens)) {
-            self.draining.store(true, .seq_cst);
+        const elapsed = nowUs() - start;
+        if (self.floor.observe(@intCast(elapsed), tokens)) {
+            if (!self.draining.load(.seq_cst)) std.debug.print(
+                "door: slower than native; switching (last request: {d} prompt tokens, {d} generated in {d} us; native needs {d} us per token)\n",
+                .{ n_prompt, tokens, elapsed, self.cfg.native_us_per_token },
+            );
+            self.startDrain(nowUs());
         }
     }
 
-    fn canHandoff(self: *const Door) bool {
-        return self.draining.load(.seq_cst) and self.in_flight.load(.seq_cst) == 0;
+    fn startDrain(self: *Door, now: i128) void {
+        if (self.draining.load(.seq_cst)) return;
+        self.drain_start_us.store(@intCast(now), .seq_cst);
+        self.draining.store(true, .seq_cst);
+    }
+
+    /// A request being answered is never cut off. A client that has not finished sending one gets drain_wait_us.
+    fn canHandoff(self: *const Door, now: i128) bool {
+        if (!self.draining.load(.seq_cst) or self.in_flight.load(.seq_cst) != 0) return false;
+        return self.arriving.load(.seq_cst) == 0 or now - self.drain_start_us.load(.seq_cst) > drain_wait_us;
+    }
+
+    /// A client waits in the kernel's queue: exiting now would reset it.
+    fn clientQueued(self: *const Door) bool {
+        if (builtin.os.tag == .windows) return false;
+        var fds = [_]std.posix.pollfd{.{ .fd = self.listen_fd orelse return false, .events = std.posix.POLL.IN, .revents = 0 }};
+        return (std.posix.poll(&fds, 0) catch return false) != 0;
     }
 
     fn recordRequest(self: *Door, n_prompt: usize, res: driver.PipeResult, wall_us: u64) void {
@@ -643,7 +670,7 @@ fn servePass(door: *Door, io: std.Io, session: *Session, persist: bool, host_pro
     // profile that vanished or broke is not fatal; the last good one stands.
     if (host_profile_path) |hp| reloadHostProfile(door, io, session, hp);
     // The supervisor releases the model before exec'ing the measured server.
-    if (door.canHandoff()) std.process.exit(75);
+    if (door.canHandoff(nowUs()) and !door.clientQueued()) std.process.exit(75);
 }
 
 /// Windows has no accept timeout (AFD handles, no ws2_32 poll), so the
@@ -676,6 +703,7 @@ pub fn serve(_: std.mem.Allocator, io: std.Io, cfg: *const Config, session: *Ses
         door.job = try os.Job.create();
     }
     defer if (builtin.os.tag == .windows) door.job.close();
+    door.listen_fd = server.socket.handle;
     door.snapMeta();
     const persist = session.mc != null and session.mc.?.cfg.mc_state_path != null;
     if (persist) {
@@ -734,7 +762,10 @@ pub fn serve(_: std.mem.Allocator, io: std.Io, cfg: *const Config, session: *Ses
             stream.close(io);
             continue;
         }
+        // Counted before the thread starts, so a handoff cannot exit between the two.
+        _ = door.arriving.fetchAdd(1, .seq_cst);
         const t = std.Thread.spawn(.{}, connThread, .{ &door, stream }) catch {
+            _ = door.arriving.fetchSub(1, .seq_cst);
             _ = door.connections.fetchSub(1, .monotonic);
             stream.close(io);
             continue;
@@ -792,21 +823,36 @@ fn handleConn(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *D
     var client: std.http.Client = .{ .io = io, .allocator = alloc };
     defer client.deinit();
     var hs = std.http.Server.init(&reader.interface, &writer.interface);
+    // The accept loop counted this connection. Between two requests it does not hold up a handoff.
+    var arriving = true;
+    defer if (arriving) {
+        _ = door.arriving.fetchSub(1, .seq_cst);
+    };
     while (true) {
         const req = hs.receiveHead() catch return;
-        if (cfg.native_us_per_token != 0) _ = door.in_flight.fetchAdd(1, .seq_cst);
-        defer if (cfg.native_us_per_token != 0) {
-            _ = door.in_flight.fetchSub(1, .seq_cst);
-        };
+        // Admitted first, then checked: a handoff that starts in between waits for this request.
+        _ = door.in_flight.fetchAdd(1, .seq_cst);
         if (door.draining.load(.seq_cst)) {
+            if (!arriving) _ = door.arriving.fetchAdd(1, .seq_cst);
+            arriving = true;
+            _ = door.in_flight.fetchSub(1, .seq_cst);
             writeJson(@constCast(&req), .service_unavailable, "{\"error\":\"switching to native; retry\"}") catch {};
             return;
         }
+        defer _ = door.in_flight.fetchSub(1, .seq_cst);
+        if (arriving) _ = door.arriving.fetchSub(1, .seq_cst);
+        arriving = false;
         route(a, io, cfg, door, &client, @constCast(&req), stream.socket.handle) catch return;
         _ = arena.reset(.free_all);
         if (!req.head.keep_alive) return;
     }
 }
+
+/// Longest prompt compared with the native pace: one prompt batch of the worker. The prompts that
+/// pace is measured on (servingProfile's caller in component_profiler.zig) must stay below it.
+const floor_prompt_max = 512;
+/// How long a handoff waits for connected clients that have not sent their request.
+const drain_wait_us = 5 * std.time.us_per_s;
 
 const max_body_bytes = 32 << 20;
 
@@ -1949,7 +1995,7 @@ fn route(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *Door, 
     }
     try out.writer.writeAll("}");
     try writeJson(req, .ok, out.written());
-    door.checkFloor(started, res.tokens.len);
+    door.checkFloor(started, ids.len, res.tokens.len);
 }
 
 fn streamRespond(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *Door, sink: *TextSink, req: *std.http.Server.Request, ids: []const u32, n_max: usize, started: i128, root: ?RootReq, tools: ?ChatReq, sampled: ?sampling.Request, ignore_eos: bool) !void {
@@ -2002,7 +2048,7 @@ fn streamRespond(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door:
     sink.chunk(null, finishReason(res.stats.finishReason(), message), Usage.init(ids.len, res.tokens.len + @intFromBool(res.stats.terminal_id != null))) catch return;
     try bw.writer.writeAll("data: [DONE]\n\n");
     try bw.end();
-    door.checkFloor(started, res.tokens.len);
+    door.checkFloor(started, ids.len, res.tokens.len);
 }
 
 test "handoff cannot cut off an admitted response" {
@@ -2011,13 +2057,22 @@ test "handoff cannot cut off an admitted response" {
     var output: Channel = undefined;
     var session = Session{ .drv_in = &input, .stage_out = &output };
     var door = Door{ .io = std.testing.io, .cfg = &cfg, .session = &session };
-    try std.testing.expect(!door.canHandoff());
+    try std.testing.expect(!door.canHandoff(nowUs()));
     _ = door.in_flight.fetchAdd(1, .seq_cst);
-    door.checkFloor(nowUs() - 100000, 16);
+    // Ten times the native pace, but on a prompt the pace was not measured for.
+    door.checkFloor(nowUs() - 16000, floor_prompt_max + 1, 16);
+    try std.testing.expect(!door.draining.load(.seq_cst));
+    door.checkFloor(nowUs() - 100000, floor_prompt_max, 16);
     try std.testing.expect(door.draining.load(.seq_cst));
-    try std.testing.expect(!door.canHandoff());
+    // An admitted request holds the handoff however long it takes; a silent client only for a while.
+    const start: i128 = door.drain_start_us.load(.seq_cst);
+    _ = door.arriving.fetchAdd(1, .seq_cst);
+    try std.testing.expect(!door.canHandoff(start + 2 * drain_wait_us));
     _ = door.in_flight.fetchSub(1, .seq_cst);
-    try std.testing.expect(door.canHandoff());
+    try std.testing.expect(!door.canHandoff(start + drain_wait_us));
+    try std.testing.expect(door.canHandoff(start + drain_wait_us + 1));
+    _ = door.arriving.fetchSub(1, .seq_cst);
+    try std.testing.expect(door.canHandoff(start));
 }
 
 test "completed HTTP requests drain the trace before an immediate supervisor exit" {
