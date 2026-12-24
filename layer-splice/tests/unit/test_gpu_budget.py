@@ -236,6 +236,31 @@ def test_probe_free_vram_reads_nvidia_smi(tmp_path, monkeypatch, reply, free):
     assert gpu_budget.probe_free_vram_bytes() == free
 
 
+# MiB. An RTX 3090 read on 2026-12-23, except the empty card, whose free memory is that reading's used + free.
+# The driver reserves about 457 MiB more, so `memory.free` alone would refuse full offload on an empty card.
+@pytest.mark.parametrize("total,used,free,left", [
+    ("24576", "0", "24119", 24576),  # empty: full offload fits
+    ("24576", "736", "23383", 23840),  # one other process
+    ("24576", "768", "23353", 23808),
+    ("24576", "1025", "23095", 23551),  # two other processes
+    ("24576\n2048", "0\n2000", "24119\n0", 24576),  # a busy second GPU takes nothing from the first
+    ("24576", "", "", 24576),  # a driver that cannot say what is used
+])
+def test_vram_budget_leaves_out_what_other_processes_hold(tmp_path, monkeypatch, total, used, free, left):
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text("#!/bin/sh\ncase \"$1\" in\n"
+                   f"  --query-gpu=memory.total) echo '{total}';;\n  --query-gpu=memory.used) echo '{used}';;\n"
+                   f"  --query-gpu=memory.free) echo '{free}';;\nesac\n")
+    smi.chmod(0o755)
+    monkeypatch.delenv("LS_GPU_VRAM_BYTES", raising=False)
+    monkeypatch.setattr(gpu_budget.shutil, "which", lambda name: str(smi))
+    assert gpu_budget.probe_vram_bytes() == left << 20
+    # Qwen4-35B IQ4_XS at 262,144 tokens is about 22,286 MiB at full offload. Beside a 736 MiB process on an
+    # RTX 3090 it was still planned at 99 layers, and llama-server ran out of memory on its compute buffer.
+    layers = gpu_budget.layers_for(_prof(size_bytes=22286 << 20, n_kv=0), n_ctx=262144)
+    assert (layers == 99) == (left > 24334), layers
+
+
 def test_probe_free_vram_env_override(monkeypatch):
     monkeypatch.setenv("LS_GPU_VRAM_BYTES", str(24 << 30))
     assert gpu_budget.probe_free_vram_bytes() == 24 << 30
