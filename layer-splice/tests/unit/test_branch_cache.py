@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tier2-ane'))
-from tier2_ane.branch_cache import BranchCache  # noqa: E402
+from tier2_ane.branch_cache import BranchCache, MAX_ANCHORS  # noqa: E402
 from tier2_ane.branch_mlp import BranchMLP  # noqa: E402
 from tier2_ane.horizon import WIDTH, verified  # noqa: E402
 
@@ -111,6 +111,36 @@ def test_an_exact_hit_at_a_new_length_can_be_extended(device, stub_training):
     with BranchCache(device.load, 3, max_stale=4) as cache:
         hits = [cache.get(p).hit for p in (LONG, longer, [*longer, 9])]
     assert hits == ['miss', 'exact', 'prefix']
+
+
+@pytest.mark.parametrize('extend_first', [True, False])
+def test_exact_hits_at_other_lengths_do_not_forget_an_earlier_anchor(device, stub_training, extend_first):
+    longer = [99] * WIDTH + LONG  # different history, identical training window
+    with BranchCache(device.load, 3, max_stale=4) as cache:
+        original = cache.get(LONG)
+        same = cache.get(longer)
+        assert same.hit == 'exact' and same.project is original.project
+        if not extend_first:
+            assert cache.get(LONG).hit == 'exact'  # revisit the shorter prompt
+        prompt = LONG if extend_first else longer
+        hit = cache.get([*prompt, 99, 98])
+        assert (hit.hit, hit.stale, hit.train_ms, hit.load_ms) == ('prefix', 2, 0, 0)
+        assert hit.project is original.project and device.loads == 1
+
+
+def test_anchor_history_is_bounded_and_exact_hits_refresh_it(device, stub_training):
+    def prompt(i):
+        return [99] * (8 * i) + LONG  # no two anchors within the staleness bound
+
+    with BranchCache(device.load, 3, max_stale=4) as cache:
+        for i in range(MAX_ANCHORS):
+            cache.get(prompt(i))
+        cache.get(prompt(0))  # the recently revisited anchor survives the next exact hit
+        assert cache.get(prompt(MAX_ANCHORS)).hit == 'exact'
+        assert cache.get([*prompt(0), 99]).hit == 'prefix'
+        assert device.loads == 1
+        assert cache.get([*prompt(1), 99]).hit == 'miss'
+        assert device.loads == 2
 
 
 def test_the_freshest_matching_net_wins(device, stub_training):
