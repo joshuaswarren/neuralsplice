@@ -19,11 +19,13 @@ PINS = {
     "layer-splice/layersplice/ls_bench.py": "9253dea0f2e8ac726cda138402f74b3abec49a40432c5efa4b31ac08eed12d1b",
     # lsp1_progress() in the prompt loop bumps a counter the models do not have; no row or commit depends on it.
     # Prompt batch cuts (prompt_cuts.h) decide how a prompt is split, never which rows it has. A replay repeats them.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "bba31350eae34bbed727798fef4d7bc835cb62a438db5ec6fea57a41d7bf9de3",
+    "layer-splice/native/ls_worker_llamacpp.cpp": "37b9d7f254cc3be041c17ae52f30e89f64f09a840f0c9bd842bbbae34bdc0675",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
-    "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
-    "layer-splice/native/verify_rows.h": "2a063222d3887f717800926a4fd09702e94404ca529516b4b0314cb1f56a077d",
-    "layer-splice/native/llama-cuda-verify.patch": "ab28e3b06a02ea80cc09b21504fc66d0f28661208631dbccdf41d7429e63e3c1",
+    # The startup check decides whether rows may be batched. The models start from rows that already match one-row
+    # decode, so where it probes, and that it reads a deep prompt once, is outside them.
+    "layer-splice/native/cuda_verify.h": "7d50d5208d447908368b55f3fdaa04a6d52a8741cc7afd581ac332b77a91b662",
+    "layer-splice/native/verify_rows.h": "5706d3f19f7362ddba4cda420502443da9ec924cdeb4ff95f16c993e1267f1a0",
+    "layer-splice/native/llama-cuda-verify.patch": "95ffcfd0deb89758f6dab21a357174c863ec085002bafefaaf049ece8c106a71",
 }
 
 if __name__ == "__main__":
