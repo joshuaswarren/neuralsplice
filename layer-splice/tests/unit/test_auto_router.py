@@ -5,6 +5,8 @@ import os
 import struct
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from layersplice import auto_router as ar
 
@@ -72,7 +74,7 @@ def _mk_gguf(path, arch="qwen3", n_layers=28, hidden=2048, vocab=151936,
             body += struct.pack("<Q", len(val)) + val.encode()
         elif isinstance(val, list):
             body += struct.pack("<IQ", ty, len(val))
-            body += struct.pack(f"<{len(val)}I", *val)
+            body += struct.pack(f"<{len(val)}{'?' if ty == 7 else 'I'}", *val)
         else:
             body += struct.pack("<I", val)
     with open(path, "wb") as f:
@@ -577,10 +579,24 @@ def test_recurrent_models_are_told_apart_from_dense_ones(tmp_path):
                       ("rwkv7", "wkv.head_size"), ("lfm2", "shortconv.l_cache")):
         assert profile(f"{arch}.gguf", arch, [(f"{arch}.{key}", 4, 16)]).is_recurrent, arch
     assert ar.ModelProfile(path="", fmt="gguf", n_layers=8, attention_layers=2, recurrent_layers=6).is_recurrent
+    assert ar.ModelProfile(path="", fmt="hf", n_layers=8, recurrent_layers=8).is_recurrent
     # Sliding-window layers are still K/V caches, and a looped trunk counts its passes as layers.
     assert not ar.ModelProfile(path="", fmt="gguf", n_layers=8, attention_layers=2, sliding_layers=6).is_recurrent
     assert not ar.ModelProfile(path="", fmt="gguf", n_layers=12, attention_layers=8, loop_start=0, loop_end=4,
                                loop_count=2).is_recurrent
+
+
+@pytest.mark.parametrize("mask, recurrent", [
+    ([True, True, True, False] * 2, True),
+    ([True] * 8, True),  # no K/V layer left to compare with the layer count
+    ([True, True, True, False], True),  # shorter than the trunk, so it gives no layer count
+    ([False] * 8, False),
+    ([False] * 8 + [True], False),  # only the NextN block behind the trunk
+])
+def test_a_layer_mask_with_a_recurrent_layer_rules_out_native_speculation(tmp_path, mask, recurrent):
+    """Read as dense, such a model is served with unchecked llama-server speculation at 240K tokens."""
+    _mk_gguf(tmp_path / "m.gguf", "qwen35", n_layers=8, extra=[("qwen35.attention.recurrent_layers", 7, mask)])
+    assert ar.profile_model(str(tmp_path / "m.gguf")).is_recurrent == recurrent
 
 
 def test_public_gguf_plan_includes_native_spec_controls(tmp_path, monkeypatch, capsys):
