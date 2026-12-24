@@ -20,9 +20,11 @@ def test_qualia_patch_is_installed_and_wired_to_the_existing_prefill_build():
     assert '#include "q4_gdn_qualia.cuh"' in patch
     assert "qualia_gdn::split<<<s.hv, qualia_gdn::kThreads, qualia_gdn::kSharedBytes, stream>>>" in patch
     assert "out_norm_kernel<<<N * s.hv, S, 0, stream>>>" in patch
+    assert "qualia_gdn::setup_route(setup, cudaSuccess, cudaErrorInvalidValue, cudaErrorNotSupported)" in patch
 
 
-def test_qualia_cpu_dispatch_and_four_lane_layout(tmp_path):
+@pytest.mark.parametrize("compiler_flags", [[], ["-DSTRATA_USE_HIP", "-D__CUDACC__"]], ids=["host", "hip-guard"])
+def test_qualia_cpu_dispatch_and_four_lane_layout(tmp_path, compiler_flags):
     cxx = shutil.which("c++")
     if cxx is None:
         pytest.skip("C++ compiler unavailable")
@@ -47,6 +49,11 @@ int main() {
     static_assert(!eligible(true, 8, 0, 128, 0, 16, 64, false, kSharedBytes));
     static_assert(!eligible(true, 8, 0, 128, 7, 16, 64, false, kSharedBytes));
     static_assert(!eligible(true, 8, 0, 128, 8, 16, 64, false, kSharedBytes - 1));
+    static_assert(!eligible(true, 8, 0, 128, 8, 16, INT_MAX, false, kSharedBytes));
+    static_assert(setup_route(0, 0, 1, 2) == SetupRoute::split);
+    static_assert(setup_route(1, 0, 1, 2) == SetupRoute::baseline);
+    static_assert(setup_route(2, 0, 1, 2) == SetupRoute::baseline);
+    static_assert(setup_route(3, 0, 1, 2) == SetupRoute::error);
 
     std::array<bool, 128 * 128> seen{};
     for (int t = 0; t < kThreads; ++t) {
@@ -67,5 +74,16 @@ int main() {
 }
 ''')
     exe = tmp_path / "layout"
-    subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", *compiler_flags, str(source), "-o", str(exe)],
+                   check=True, timeout=120)
+    subprocess.run([str(exe)], check=True, timeout=30)
+
+
+@pytest.mark.skipif(shutil.which("c++") is None, reason="C++ compiler unavailable")
+def test_split_recurrence_cpu_reference_and_resumed_tail(tmp_path):
+    subprocess.run(["git", "apply", f"--include={HEADER}", str(ROOT / PATCH)], cwd=tmp_path, check=True, timeout=30)
+    exe = tmp_path / "recurrence"
+    source = ROOT / "tools/qualia_gdn_cpu_reference.cpp"
+    subprocess.run(["c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(tmp_path), str(source), "-o", str(exe)],
+                   check=True, timeout=120)
+    subprocess.run([str(exe)], check=True, timeout=30)

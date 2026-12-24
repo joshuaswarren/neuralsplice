@@ -1,5 +1,4 @@
 diff --git a/engine/src/q4lite/q4_gdn.cu b/engine/src/q4lite/q4_gdn.cu
-index 8753e746d..96c2ecbb7 100644
 --- a/engine/src/q4lite/q4_gdn.cu
 +++ b/engine/src/q4lite/q4_gdn.cu
 @@ -2,6 +2,9 @@
@@ -12,7 +11,7 @@ index 8753e746d..96c2ecbb7 100644
  #include "q4_arch_switches.hpp"
  #include "q4_gdn_tc.hpp"
  #include "q4_bw.hpp"
-@@ -853,6 +856,31 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
+@@ -853,6 +856,38 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
          return false;
      }();
      const int T64 = no_chunk ? 0 : N / 64 * 64;
@@ -30,15 +29,22 @@ index 8753e746d..96c2ecbb7 100644
 +                                 st.S_bf16 != nullptr, props.sharedMemPerBlockOptin)) {
 +            const auto setup = cudaFuncSetAttribute(qualia_gdn::split, cudaFuncAttributeMaxDynamicSharedMemorySize,
 +                                                    qualia_gdn::kSharedBytes);
-+            if (setup != cudaSuccess) {
-+                err = std::string("gdn_run(qualia shared memory): ") + cudaGetErrorString(setup);
++            const auto route = qualia_gdn::setup_route(setup, cudaSuccess, cudaErrorInvalidValue, cudaErrorNotSupported);
++            if (route == qualia_gdn::SetupRoute::split) {
++                qualia_gdn::split<<<s.hv, qualia_gdn::kThreads, qualia_gdn::kSharedBytes, stream>>>(
++                    state_f32, sc.h, sc.gate, sc.beta, sc.oc, N, C, s.hk, s.hv);
++                if (!launch_ok(err, "gdn_run(qualia recurrence)")) return false;
++                out_norm_kernel<<<N * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);
++                return launch_ok(err, "gdn_run(qualia norm)");
++            }
++            // A shared-memory opt-in refusal happens before the recurrence:
++            // the stock prefill can still use these inputs and unchanged state.
++            // Do not eat an unrelated CUDA error, or retry after a recurrence launch.
++            const auto pending = route == qualia_gdn::SetupRoute::baseline ? cudaGetLastError() : setup;
++            if (route == qualia_gdn::SetupRoute::error || (pending != cudaSuccess && pending != setup)) {
++                err = std::string("gdn_run(qualia shared memory): ") + cudaGetErrorString(pending);
 +                return false;
 +            }
-+            qualia_gdn::split<<<s.hv, qualia_gdn::kThreads, qualia_gdn::kSharedBytes, stream>>>(
-+                state_f32, sc.h, sc.gate, sc.beta, sc.oc, N, C, s.hk, s.hv);
-+            if (!launch_ok(err, "gdn_run(qualia recurrence)")) return false;
-+            out_norm_kernel<<<N * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);
-+            return launch_ok(err, "gdn_run(qualia norm)");
 +        }
 +    }
  #endif
@@ -46,10 +52,10 @@ index 8753e746d..96c2ecbb7 100644
          // STRATA_Q4_PF_GDN_TC (0.2.27): the scan on the tensor cores (q4_gdn_tc.cu, sm_80+, f16x3 products); 0 = the FP32 chunk scan below (default until the gates are done)
 diff --git a/engine/src/q4lite/q4_gdn_qualia.cuh b/engine/src/q4lite/q4_gdn_qualia.cuh
 new file mode 100644
-index 000000000..dbada028f
+index 000000000..b8fbc02d7
 --- /dev/null
 +++ b/engine/src/q4lite/q4_gdn_qualia.cuh
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,104 @@
 +// Qualia Pro Round 2 Family C (kernel_c2_gdn_split.cu), adapted to Q4Lite prefill.
 +#pragma once
 +
@@ -57,7 +63,7 @@ index 000000000..dbada028f
 +#include <cmath>
 +#include <cstddef>
 +
-+#if defined(__CUDACC__)
++#if defined(__CUDACC__) && !defined(STRATA_USE_HIP)
 +#include <cuda_runtime.h>
 +#include "strata/kernels/gdn_pairing.hpp"
 +#define QUALIA_HD __host__ __device__
@@ -77,6 +83,14 @@ index 000000000..dbada028f
 +           tokens >= 64 && tokens <= INT_MAX / hv && !bf16_state && shared_limit >= kSharedBytes;
 +}
 +
++enum class SetupRoute { baseline, split, error };
++
++template<typename Status>
++constexpr SetupRoute setup_route(Status status, Status success, Status invalid, Status unsupported) {
++    return status == success ? SetupRoute::split
++        : (status == invalid || status == unsupported) ? SetupRoute::baseline : SetupRoute::error;
++}
++
 +QUALIA_HD constexpr int row(int t) { return 8 * (t >> 5) + (t & 7); }
 +QUALIA_HD constexpr int quarter(int t) { return (t & 31) >> 3; }
 +QUALIA_HD constexpr int staged_index(int col) { return (col % kSlice) * 4 + col / kSlice; }
@@ -92,7 +106,7 @@ index 000000000..dbada028f
 +}
 +#undef QUALIA_HD
 +
-+#if defined(__CUDACC__)
++#if defined(__CUDACC__) && !defined(STRATA_USE_HIP)
 +__global__ void __launch_bounds__(kThreads) split(float* __restrict__ state, const float* __restrict__ h,
 +                                                 const float* __restrict__ gate, const float* __restrict__ beta,
 +                                                 float* __restrict__ out, int tokens, int channels, int hk, int hv) {
