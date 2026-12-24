@@ -78,13 +78,14 @@ def _gpu_summary() -> dict[str, Any]:
         return {"accelerator_kind": "unknown", "device_name": platform.machine()}
     if not out:
         return {"accelerator_kind": "unknown", "device_name": platform.machine()}
-    name, _, mem = out[0].partition(",")
+    # Of several GPUs, the one with the most memory speaks for the host; the first line is only the lowest bus address.
+    rows = [(name.strip(), int("".join(c for c in mem if c.isdigit()) or 0))
+            for name, _, mem in (line.partition(",") for line in out)]
+    name, mib = max(rows, key=lambda row: row[1])
     # nvidia-smi lists CUDA devices only, whatever they are called ("Tesla T4" has no vendor in its name).
-    hardware: dict[str, Any] = {"accelerator_kind": "cuda", "device_name": name.strip()}
-    digits = "".join(c for c in mem if c.isdigit())
-    if digits:
-        # nvidia-smi reports MiB
-        hardware["memory_total_bytes"] = int(digits) * 1024 * 1024
+    hardware: dict[str, Any] = {"accelerator_kind": "cuda", "device_name": name}
+    if mib:
+        hardware["memory_total_bytes"] = mib * 1024 * 1024
     return hardware
 
 

@@ -274,22 +274,22 @@ def _reset_patch_files(strata: Path, patch_paths: Sequence[Path]) -> list[str]:
     return tracked + created
 
 
-def cuda_arch(strata: Path) -> str:
-    """The worker build's Q4LITE_CUDA_ARCH: the first GPU's compute
-    capability without the dot ('8.6' -> '86'), else the documented 86."""
+def cuda_arch() -> str:
+    """The CUDA architectures of the installed GPUs as CMake's list: '86', or '86;120' for two unlike cards.
+
+    Empty when nvidia-smi reports none: a guess would build a worker for somebody else's card."""
     smi = shutil.which("nvidia-smi")
-    if smi:
-        try:
-            out = subprocess.run(
-                [smi, "--query-gpu=compute_cap", "--format=csv,noheader"],
-                capture_output=True, text=True, timeout=15,
-            )
-            cap = out.stdout.strip().splitlines()[0].strip()
-            if cap and cap.replace(".", "").isdigit():
-                return cap.replace(".", "")
-        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-            pass
-    return "86"
+    if not smi:
+        return ""
+    try:
+        out = subprocess.run(
+            [smi, "--query-gpu=compute_cap", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=15,
+        ).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    found = {line.strip().replace(".", "") for line in out.splitlines()}
+    return ";".join(sorted((arch for arch in found if arch.isdigit()), key=int))
 
 
 def _is_progress_line(line: str) -> bool:
@@ -419,7 +419,13 @@ def install(
         if not (root / rel).is_file():
             print(f"splice install strata: patch {rel} is missing from {root}", file=err)
             return None, 2
-    cuda = cuda_arch_arg or cuda_arch(strata)
+    cuda = cuda_arch_arg or cuda_arch()
+    if not cuda:
+        unknown = "nvidia-smi reports no GPU to build for — pass --cuda-arch, e.g. 86 or '86;120'"
+        if not (dry_run or no_build):
+            print(f"splice install strata: {unknown}", file=err)
+            return None, 2
+        notes.append(unknown)
     result = plan(strata, root, cuda=cuda, jobs=jobs)
     result["head"] = head
     result["notes"] = notes

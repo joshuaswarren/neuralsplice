@@ -65,7 +65,12 @@ def test_chip_tier_names_family_and_tier(label, family, tier):
 def test_unknown_silicon_has_no_tier_rather_than_a_guess():
     assert chip_tier("AMD Ryzen 9 7950X") == (None, None)
     assert chip_tier("") == (None, None)
-    assert chip_tier("Apple M99 Max") == (None, None)
+    assert chip_tier("Apple Watch") == (None, None)
+
+
+def test_a_chip_nobody_has_shipped_yet_is_read_like_the_others():
+    assert chip_tier("Apple M12 Max") == ("M12", "max")
+    assert chip_tier("Apple Mac mini (M12)") == ("M12", "base")
 
 
 # --- power mode ----------------------------------------------------------------

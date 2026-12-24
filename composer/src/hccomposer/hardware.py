@@ -72,6 +72,13 @@ class Accelerator:
     # GPU instruction set ("gfx1201"), as the amdkfd driver reports it. AMD only.
     gfx_target: str | None = None
 
+    @property
+    def isa(self) -> str:
+        """The instruction set the driver reports, as kernels are named for it ("sm_86", "gfx1201"), or ""."""
+        if self.compute_capability:
+            return "sm_" + self.compute_capability.replace(".", "")
+        return self.gfx_target or ""
+
 
 @dataclass(frozen=True)
 class HostInventory:

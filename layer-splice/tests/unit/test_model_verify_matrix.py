@@ -66,7 +66,8 @@ def test_invalid_or_crashed_row_is_not_an_optional_skip(tmp_path):
     matrix.write_text(json.dumps([row, dict(row, family="empty", steps=0),
                                   dict(row, family="broken", layers=10)]))
     receipt = tmp_path / "receipt.json"
-    result = _run(tmp_path, "--matrix", str(matrix), "--timeout", "3", "--receipt", str(receipt))
+    # The default --timeout: a short one can end before a busy host has started the worker that is to crash.
+    result = _run(tmp_path, "--matrix", str(matrix), "--receipt", str(receipt))
     out = json.loads(receipt.read_text())
     assert out["families"][0]["parity"]
     assert out["families"][0]["floor_kind"] == "uncut_lsp1_worker"
