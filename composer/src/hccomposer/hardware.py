@@ -69,6 +69,8 @@ class Accelerator:
     compute_capability: str | None = None
     # GPU core count, as system_profiler reports it. Apple only.
     cores: int | None = None
+    # GPU instruction set ("gfx1201"), as the amdkfd driver reports it. AMD only.
+    gfx_target: str | None = None
 
 
 @dataclass(frozen=True)
@@ -204,6 +206,26 @@ def _add_nvidia_smi(gpus: list[Accelerator], run: CommandRunner, notes: list[str
             gpus[index] = replace(gpus[index], compute_capability=capability)
 
 
+def _add_kfd(gpus: list[Accelerator], root: Path) -> None:
+    """The ROCm driver's own name for each AMD GPU's instruction set, matched by PCI address."""
+    for node in sorted((root / "sys/class/kfd/kfd/topology/nodes").glob("*/properties")):
+        properties = dict(line.split(maxsplit=1) for line in (_read(node) or "").splitlines() if " " in line)
+        try:
+            version, location, domain = (
+                int(properties[key]) for key in ("gfx_target_version", "location_id", "domain")
+            )
+        except (KeyError, ValueError):
+            continue
+        if not version:  # a CPU node
+            continue
+        address = (domain, location >> 8, location >> 3 & 0x1F, location & 7)
+        for index, gpu in enumerate(gpus):
+            if _pci_address(gpu.bus) == address:
+                # 120001 is gfx1201 and 90010 is gfx90a: the minor and the stepping are one hex digit each.
+                target = f"gfx{version // 10000}{version // 100 % 100:x}{version % 100:x}"
+                gpus[index] = replace(gpu, gfx_target=target)
+
+
 def _vulkan_devices(summary: str) -> list[dict[str, str]]:
     devices: list[dict[str, str]] = []
     for line in summary.partition("Devices:")[2].splitlines():
@@ -228,6 +250,8 @@ def _add_vulkan(gpus: list[Accelerator], run: CommandRunner, notes: list[str]) -
         index = next((i for i in unmerged if pci_id and gpus[i].pci_id == pci_id), None)
         if index is None and name.startswith("Apple") and len(apple) == 1 and apple[0] in unmerged:
             index = apple[0]
+        if index is None:  # nvidia-smi gives no PCI id, so without sysfs (Windows, a container) the name decides
+            index = next((i for i in unmerged if gpus[i].pci_id is None and gpus[i].name == name), None)
         vendor = "apple" if name.startswith("Apple") else PCI_VENDORS.get(vendor_id or 0, "unknown")
         _upsert(
             gpus,
@@ -268,6 +292,7 @@ def _sysfs_npus(root: Path) -> list[Accelerator]:
 
 def _linux_accelerators(root: Path, run: CommandRunner, notes: list[str]) -> list[Accelerator]:
     gpus = _sysfs_gpus(root)
+    _add_kfd(gpus, root)
     _add_nvidia_smi(gpus, run, notes)
     _add_vulkan(gpus, run, notes)
     return gpus + _sysfs_npus(root)
@@ -314,7 +339,11 @@ def _macos_accelerators(run: CommandRunner, notes: list[str]) -> list[Accelerato
 
 
 def accelerator_facts(accelerator: Accelerator) -> dict:
-    """What an accelerator is: the facts that do not change while it is plugged in."""
+    """What an accelerator is: the facts that do not change while it is plugged in.
+
+    `gfx_target` is left out on purpose. The name and memory already tell two AMD cards apart, and a new
+    key here changes the signature of every host, which drops all the decisions measured on it.
+    """
     return {
         "kind": accelerator.kind,
         "vendor": accelerator.vendor,
@@ -455,6 +484,7 @@ def probe_host(
         ram, _ = _windows_memory()
         accelerators = []
         _add_nvidia_smi(accelerators, run, notes)
+        _add_vulkan(accelerators, run, notes)
     elif system == "darwin":
         cpu = _run_tool(run, notes, "sysctl", "-n", "machdep.cpu.brand_string").strip() or None
         memsize = _run_tool(run, notes, "sysctl", "-n", "hw.memsize").strip()

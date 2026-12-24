@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from hccomposer import (
+    devices,
     discovery,
     drafters,
     hardware,
@@ -50,6 +51,18 @@ def _now() -> str:
 
 def _emit(value: Any) -> None:
     print(json.dumps(value, indent=2, ensure_ascii=False))
+
+
+def _devices(args: argparse.Namespace) -> int:
+    """What the engine can run on here: 1 when it can drive nothing but the CPU."""
+    found = devices.discover(bench=args.llama_bench)
+    _emit({
+        "devices": [asdict(device) for device in found.devices],
+        "undriven": found.undriven,
+        "notes": found.notes,
+        "hardware_signature": hardware.hardware_signature(found.inventory),
+    })
+    return 0 if found.devices else 1
 
 
 def _probe_host(args: argparse.Namespace) -> int:
@@ -1515,6 +1528,12 @@ def _parser() -> argparse.ArgumentParser:
                          help="where the storage probe writes its scratch file (default: home; it lands on the "
                               "disk the profile is read from)")
     command.set_defaults(run=_profile_host)
+    command = commands.add_parser(
+        "devices", help="list every device the engine can use here: free memory, bus link, eGPU or not"
+    )
+    command.add_argument("--llama-bench", help="the llama-bench to ask (default: PATH, then the usual build folders)")
+    command.set_defaults(run=_devices)
+
     command = commands.add_parser("probe-host", help="list this host's GPUs and NPUs as JSON")
     command.set_defaults(run=_probe_host)
 
