@@ -76,8 +76,8 @@ def _gpu_summary() -> dict[str, Any]:
     if not out:
         return {"accelerator_kind": "unknown", "device_name": platform.machine()}
     name, _, mem = out[0].partition(",")
-    kind = "cuda" if "NVIDIA" in name or "GB10" in name or "RTX" in name else "unknown"
-    hardware: dict[str, Any] = {"accelerator_kind": kind, "device_name": name.strip()}
+    # nvidia-smi lists CUDA devices only, whatever they are called ("Tesla T4" has no vendor in its name).
+    hardware: dict[str, Any] = {"accelerator_kind": "cuda", "device_name": name.strip()}
     digits = "".join(c for c in mem if c.isdigit())
     if digits:
         # nvidia-smi reports MiB

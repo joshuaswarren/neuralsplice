@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from hccomposer.hardware import HostInventory
+from hccomposer.hardware import Accelerator, HostInventory
 
 Evidence = Literal["receipt", "tier1", "upstream"]
 Kind = Literal["brew", "pip", "winget", "manual"]
@@ -898,6 +898,13 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
 
 # --------------------------------------------------------- classification ---
 
+# The generation a driver reports, by instruction set. These are architectures, not products: a card released
+# later with the same instruction set is covered. One that is not listed gets the generic rows, not a guess.
+_CUDA_GENERATIONS = {(8, 0): "ampere", (8, 6): "ampere", (8, 7): "ampere", (8, 9): "ada", (9, 0): "hopper"} | {
+    (major, minor): "blackwell" for major in (10, 11, 12) for minor in range(10)}
+_GFX_GENERATIONS = {"gfx95": "cdna4", "gfx120": "rdna4", "gfx115": "rdna3.5", "gfx110": "rdna3"}
+
+# Names decide only where the driver does not report the instruction set (no nvidia-smi or an old one, no ROCm).
 _APPLE_CHIP = re.compile(r"Apple\s+(M\d)(\s+(?:Pro|Max|Ultra))?", re.IGNORECASE)
 _NVIDIA_CLASSES: tuple[tuple[re.Pattern, str], ...] = tuple(
     (re.compile(pat, re.IGNORECASE), cls)
@@ -962,25 +969,38 @@ def _label(vendor: str, name: str) -> str:
     return name if name.lower().startswith(vendor.lower()) else f"{vendor} {name}"
 
 
+def _generation(gpu: Accelerator) -> str:
+    """The GPU's generation from the instruction set its driver reports, else from its name."""
+    if gpu.compute_capability:
+        major, _, minor = gpu.compute_capability.partition(".")
+        return _CUDA_GENERATIONS.get((int(major), int(minor)), "nvidia")
+    if gpu.gfx_target:
+        return next((cls for prefix, cls in _GFX_GENERATIONS.items() if gpu.gfx_target.startswith(prefix)), "amd")
+    table = {"nvidia": _NVIDIA_CLASSES, "amd": _AMD_CLASSES, "intel": _INTEL_CLASSES}[gpu.vendor]
+    return next((cls for pat, cls in table if pat.search(gpu.name)), gpu.vendor)
+
+
+def _largest(accelerators: Sequence[Accelerator], vendor: str) -> Accelerator | None:
+    """The vendor's GPU with the most memory of its own; the first in bus order when they are level."""
+    gpus = [a for a in accelerators if a.vendor == vendor and a.kind == "gpu"]
+    return max(gpus, key=lambda a: a.dedicated_memory_bytes or 0, default=None)
+
+
 def classify_host(inv: HostInventory) -> HwClass:
     """Collapse the probe's accelerator list into one serving class.
 
     Discrete accelerators outrank the SoC — an RTX host with integrated
-    graphics is served by its NVIDIA class, not by 'cpu'."""
+    graphics is served by its NVIDIA class, not by 'cpu'. Of several GPUs
+    of one vendor, the one with the most memory speaks for the host."""
     accels = list(inv.accelerators)
-    nvidias = [a for a in accels if a.vendor == "nvidia"]
-    if nvidias:
-        top = nvidias[0]
-        gen = next((cls for pat, cls in _NVIDIA_CLASSES if pat.search(top.name)), "nvidia")
+    if top := _largest(accels, "nvidia"):
+        gen = _generation(top)
         return HwClass("nvidia-cuda", f"{_label('NVIDIA', top.name)} ({gen})", gen=gen)
-    amds = [a for a in accels if a.vendor == "amd" and a.kind == "gpu"]
-    if amds:
-        gen = next((cls for pat, cls in _AMD_CLASSES if pat.search(amds[0].name)), "amd")
-        return HwClass("amd-vulkan", f"{_label('AMD', amds[0].name)} ({gen})", gen=gen)
-    intels = [a for a in accels if a.vendor == "intel" and a.kind == "gpu"]
-    if intels:
-        gen = next((cls for pat, cls in _INTEL_CLASSES if pat.search(intels[0].name)), "intel")
-        return HwClass("intel-xe", f"{_label('Intel', intels[0].name)} ({gen})")
+    if top := _largest(accels, "amd"):
+        gen = _generation(top)
+        return HwClass("amd-vulkan", f"{_label('AMD', top.name)} ({gen})", gen=gen)
+    if top := _largest(accels, "intel"):
+        return HwClass("intel-xe", f"{_label('Intel', top.name)} ({_generation(top)})")
     apples = [a for a in accels if a.vendor == "apple"]
     if apples or (inv.os == "darwin" and inv.machine == "arm64"):
         chip = ""
