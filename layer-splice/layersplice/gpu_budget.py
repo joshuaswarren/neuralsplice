@@ -68,7 +68,7 @@ def _smi_mib(field: str) -> list[int | None]:
 
 
 def probe_vram_bytes() -> int | None:
-    """The primary GPU's dedicated memory that no other process holds, or None.
+    """The primary GPU's dedicated memory that no other process holds, or None when unknown. A full card is 0.
 
     Order: LS_GPU_VRAM_BYTES (test/operator override), nvidia-smi GPU0,
     then the roomiest amdgpu/xe sysfs pool. Unified-memory parts report no
@@ -105,7 +105,7 @@ def probe_free_vram_bytes() -> int | None:
 
 def _sysfs_vram_bytes(root, free: bool = False) -> int | None:
     """Largest mem_info_vram_total under a DRM sysfs root, or None. With
-    `free`, what that same card has left.
+    `free`, what that same card has left: 0 when it is full.
 
     Linux exposes the VRAM pool at cardN/device/mem_info_vram_total for
     both amdgpu and xe; the amdgpu*/xe* vendor symlinks are a fallback.
@@ -126,7 +126,7 @@ def _sysfs_vram_bytes(root, free: bool = False) -> int | None:
         except (OSError, ValueError):
             continue
         best = max(best, (total, max(0, total - used)))
-    return best[1 if free else 0] or None
+    return best[1 if free else 0] if best[0] else None
 
 
 def file_size(path: str | os.PathLike[str] | None) -> int:
