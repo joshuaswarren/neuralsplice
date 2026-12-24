@@ -25,14 +25,83 @@ identity block table, so token at absolute position p lands in slot p.
 Parts (post-residual sub-blocks, for the --hop ring):
   attn: h + self_attn(input_layernorm(h))
   mlp:  h + mlp(post_attention_layernorm(h))
+
+vLLM versions: the layer split has passed on 0.35.0 (ENGINE-MATRIX.md R5).
+0.27.1 support comes from reading its source; no split has passed on it yet.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import re
 import sys
 from typing import Iterable
 
 from layersplice.engines import wire_layout
+
+MIN_VLLM = (0, 27, 1)
+VALIDATED_VLLM = (0, 35, 0)
+
+# FlashAttentionMetadata fields that _metadata sets on every version.
+_METADATA_FIELDS = frozenset((
+    "num_actual_tokens", "max_query_len", "query_start_loc", "max_seq_len",
+    "seq_lens", "block_table", "slot_mapping", "num_decode_reqs",
+    "num_decode_tokens", "num_prefill_reqs", "num_prefill_tokens", "causal"))
+
+# vLLM 0.27.1 also requires these; 0.35.0 removed cascade attention. With
+# use_cascade False, 0.27.1 takes the plain path and never reads the rest.
+_CASCADE_OFF = {
+    "use_cascade": False,
+    "common_prefix_len": 0,
+    "cu_prefix_query_lens": None,
+    "prefix_kv_lens": None,
+    "suffix_kv_lens": None,
+}
+
+
+class VllmCompatError(RuntimeError):
+    """The installed vLLM does not match the internals this backend calls."""
+
+
+def check_vllm_version(version: str) -> None:
+    """Refuse a vLLM older than MIN_VLLM; note one that is not validated."""
+    want = ".".join(map(str, VALIDATED_VLLM))
+    m = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", version)
+    # A source build without git tags calls itself "dev" or "0.1.devN".
+    if m is None or version.startswith("0.1.dev"):
+        print(f"vllm_backend: cannot tell the vLLM release from {version!r}; "
+              f"the layer split is validated on {want}", file=sys.stderr)
+        return
+    found = tuple(int(x or 0) for x in m.groups())
+    if found < MIN_VLLM:
+        raise VllmCompatError(
+            f"vLLM {version} is too old for the layer split; it needs "
+            f"{'.'.join(map(str, MIN_VLLM))} or newer")
+    if found != VALIDATED_VLLM:
+        print(f"vllm_backend: the layer split is validated on vLLM {want}, "
+              f"not on {version}; check it with tests/spark_vllm_parity.py",
+              file=sys.stderr)
+
+
+def metadata_compat(metadata_cls) -> dict:
+    """Extra FlashAttentionMetadata arguments the installed vLLM needs.
+
+    Raises VllmCompatError when the class needs a field this backend does not
+    know, or lacks one it sets.
+    """
+    fields = {f.name: f for f in dataclasses.fields(metadata_cls)}
+    extra = {k: v for k, v in _CASCADE_OFF.items() if k in fields}
+    required = {
+        name for name, f in fields.items()
+        if f.init and f.default is dataclasses.MISSING
+        and f.default_factory is dataclasses.MISSING}
+    unset = sorted(required - _METADATA_FIELDS - extra.keys())
+    gone = sorted(_METADATA_FIELDS - fields.keys())
+    if unset or gone:
+        raise VllmCompatError(
+            "vLLM's FlashAttentionMetadata changed: "
+            f"required but not set here {unset}, set here but removed {gone}")
+    return extra
 
 
 def load(model_path, lo, hi, parts, n_ctx=8192, **kw):
@@ -43,6 +112,8 @@ class _Stage:
     def __init__(self, model_path, lo, hi, parts, n_ctx=8192,
                  dtype="bfloat16", gpu_mem_mb="", device="cuda", **kw):
         import torch
+        import vllm
+        check_vllm_version(vllm.__version__)
         from vllm.config import (CacheConfig, ModelConfig, ParallelConfig,
                                  VllmConfig)
         from vllm.model_executor.model_loader import get_model
@@ -96,6 +167,10 @@ class _Stage:
             except Exception as e:
                 print(f"vllm_backend: distributed init skipped: {e}",
                       file=sys.stderr)
+            # Checked before the weights load, so a mismatch fails early.
+            from vllm.v1.attention.backends.flash_attn import \
+                FlashAttentionMetadata
+            self._metadata_extra = metadata_compat(FlashAttentionMetadata)
             self.model = get_model(vllm_config=self.vllm_config)
         inner = self.model.model  # e.g. LlamaModel
 
@@ -183,7 +258,7 @@ class _Stage:
             num_decode_tokens=0 if is_prefill else s,
             num_prefill_reqs=1 if is_prefill else 0,
             num_prefill_tokens=s if is_prefill else 0,
-            causal=True), slots
+            causal=True, **self._metadata_extra), slots
 
     def _ctx(self, s):
         from vllm.forward_context import set_forward_context

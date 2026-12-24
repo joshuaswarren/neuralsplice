@@ -9,28 +9,94 @@ Two checks vs the engine's own greedy decode:
 Verdict: token ids must match bitwise for all steps.
 
   python3 tests/spark_vllm_parity.py /hf/hub/models--TinyLlama--...snap
+
+Worker output goes to $LOGDIR/wA.log and $LOGDIR/wB.log (default /tmp). If a
+worker dies or no token arrives in time, the end of both logs is printed here.
 """
 import os
 import struct
 import subprocess
 import sys
-import tempfile
+import time
+from collections import deque
 
-sys.path.insert(0, "/lsp")
-os.environ.setdefault("LSP1_LIB", "/lsp/native/liblsp1.so")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+os.environ.setdefault("LSP1_LIB", os.path.join(ROOT, "native", "liblsp1.so"))
 
 from layersplice import lsp1py  # noqa: E402
 
-MODEL = sys.argv[1]
+MODEL = sys.argv[1] if len(sys.argv) > 1 else None
+ENGINE = "vllm"
 NSTEPS = 12
 DTYPE = os.environ.get("DTYPE", "bfloat16")
 PROMPT_TEXT = "The capital of France is"
 SID = "p1"
 CAP = 1 << 22
+STEP_TIMEOUT_S = 600.0  # the first step includes both model loads
+LOG_TAIL_LINES = 200
+
+
+class WorkerFailure(Exception):
+    """A split worker died, or no token arrived in time."""
 
 
 def chan_path(name):
     return lsp1py.channel_path(SID, name)
+
+
+def dead_worker(workers, last):
+    """Describe a worker that can no longer do its part, or return None.
+
+    On the last step each worker exits 0 after it hands on its record, so a
+    clean exit counts as dead only on an earlier step.
+    """
+    for name, proc in workers.items():
+        code = proc.poll()
+        if code is not None and (code != 0 or not last):
+            return f"worker {name} exited with code {code}"
+    if all(proc.poll() is not None for proc in workers.values()):
+        return "both workers exited"
+    return None
+
+
+def next_record(chan, workers, last, timeout_s=STEP_TIMEOUT_S, poll_s=1.0):
+    """Next record from chan; WorkerFailure once it can no longer arrive."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        # Look before the read: a worker may exit right after it produces.
+        dead = dead_worker(workers, last)
+        rec = chan.consume(poll_s)
+        if rec is not None:
+            return rec
+        if dead:
+            raise WorkerFailure(dead)
+        if time.monotonic() >= deadline:
+            raise WorkerFailure(
+                f"no token within {timeout_s:g}s, workers still running")
+
+
+def stop_workers(workers, finished):
+    """Let finished workers exit by themselves; stop the others now."""
+    if not finished:
+        for proc in workers.values():
+            proc.terminate()
+    for proc in workers.values():
+        try:
+            proc.wait(timeout=60 if finished else 10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def dump_logs(logs):
+    for name, path in logs.items():
+        with open(path, errors="replace") as f:
+            tail = deque(f, maxlen=LOG_TAIL_LINES)
+        print(f"===== worker {name}: last {len(tail)} lines of {path} =====",
+              file=sys.stderr)
+        sys.stderr.writelines(tail)
+        print(f"===== end of worker {name} =====", file=sys.stderr, flush=True)
 
 
 def run_split(n_layers, prompt_ids):
@@ -49,40 +115,47 @@ def run_split(n_layers, prompt_ids):
 
     half = n_layers // 2
     logdir = os.environ.get("LOGDIR", "/tmp")
-    env = dict(os.environ, PYTHONPATH="/lsp")
-    base = [sys.executable, "/lsp/layersplice/ls_worker_gpu.py",
-            "--engine", "vllm", "--model", MODEL,
+    # Unbuffered, so a stopped worker's log holds everything it printed.
+    env = dict(os.environ, PYTHONPATH=ROOT, PYTHONUNBUFFERED="1")
+    base = [sys.executable,
+            os.path.join(ROOT, "layersplice", "ls_worker_gpu.py"),
+            "--engine", ENGINE, "--model", MODEL,
             "--engine-arg", f"dtype={DTYPE}",
             "--session", SID]
-    pa = subprocess.Popen(
-        base + ["--layers", f"0:{half}", "--first",
-                "--chan-in", "a_in", "--chan-out", "a_out"],
-        stdout=open(os.path.join(logdir, "wA.log"), "w"),
-        stderr=subprocess.STDOUT, env=env)
-    pb = subprocess.Popen(
-        base + ["--layers", f"{half}:{n_layers}", "--last",
-                "--chan-in", "a_out", "--chan-out", "b_out"],
-        stdout=open(os.path.join(logdir, "wB.log"), "w"),
-        stderr=subprocess.STDOUT, env=env)
+    stages = {
+        "A": ["--layers", f"0:{half}", "--first",
+              "--chan-in", "a_in", "--chan-out", "a_out"],
+        "B": ["--layers", f"{half}:{n_layers}", "--last",
+              "--chan-in", "a_out", "--chan-out", "b_out"],
+    }
+    logs = {name: os.path.join(logdir, f"w{name}.log") for name in stages}
 
-    toks = []
+    workers, toks, failure = {}, [], None
     try:
+        for name, args in stages.items():
+            with open(logs[name], "w") as log:
+                workers[name] = subprocess.Popen(
+                    base + args, stdout=log, stderr=subprocess.STDOUT,
+                    env=env)
         ids = list(prompt_ids)
         for step in range(NSTEPS):
             last = step == NSTEPS - 1
             buf = struct.pack("<%dI" % len(ids), *ids)
             a_in.produce(buf, shape=(1, len(ids)), end=last)
-            rec, tshape, tflags = b_out.consume(600.0)
+            try:
+                rec, _, _ = next_record(b_out, workers, last)
+            except WorkerFailure as e:
+                failure = f"split failed at step {step}: {e}"
+                break
             tok = struct.unpack("<I", rec[:4])[0]
             toks.append(tok)
             ids = [tok]
-        return toks
     finally:
-        for p in (pa, pb):
-            try:
-                p.wait(timeout=60)
-            except Exception:
-                p.kill()
+        stop_workers(workers, finished=len(toks) == NSTEPS)
+    if failure:
+        dump_logs(logs)
+        sys.exit(failure)
+    return toks
 
 
 def run_baseline(prompt_ids):
@@ -129,6 +202,8 @@ def run_inproc(n_layers, prompt_ids):
 
 def main():
     import json
+    if MODEL is None:
+        sys.exit(__doc__)
     cfg = json.load(open(os.path.join(MODEL, "config.json")))
     n_layers = cfg["num_hidden_layers"]
     print(f"model n_layers={n_layers} arch={cfg['architectures']}",
