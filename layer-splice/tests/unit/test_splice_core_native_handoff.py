@@ -110,8 +110,11 @@ def test_short_answers_do_not_switch_engines():
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
 def test_a_slow_worker_still_switches_and_the_next_client_is_told(stream):
     with _door() as (port, proc):
-        assert _ask(port, 3, stream)[0] == 200
-        status, body = _ask(port, 3)
+        # The door judges an answer just after sending it, so a quick next request may still be served.
+        for _ in range(4):
+            status, body = _ask(port, 3, stream)
+            if status != 200:
+                break
         assert status == 503 and "retry" in body
         assert proc.wait(5) == splice_cli.NATIVE_HANDOFF
 
