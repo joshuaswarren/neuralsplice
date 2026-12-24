@@ -15,6 +15,7 @@ PYTHONPATH=src python3 -m hccomposer.cli <command>
 | command | result |
 |---|---|
 | `probe-host` | GPUs and NPUs as JSON: vendor, driver and version, dedicated memory, unified memory, bus, PCI id |
+| `devices` | What llama.cpp can run on here, one entry per backend and GPU: free memory, PCIe link, eGPU or not |
 | `probe-serve --bind LOCAL_IP --allow PEER_IP` | answers link probes; loopback only by default |
 | `probe-link HOST` | RTT min/p50/p99 and goodput in both directions to a peer running `probe-serve`, with the route's interface, speed and link class |
 | `bench URL MODEL --name N [--kv-file F]` | fits prefill (quadratic in prompt length) and decode (linear in context) from an OpenAI-compatible endpoint; every request starts with a fresh tag so no prefix cache applies. Decode comes from llama.cpp's own generation timings when the server reports them (`decode_clock: server`), otherwise from two requests' wall clocks (`client`), which carries their prefill noise. `--kv-file` also times the engine's KV export and import through llama.cpp slot save and restore of a `--kv-tokens` prompt; the server needs `--slot-save-path` and must serve only this bench. A failed or refused slot action records `kv_error` beside the curve |
