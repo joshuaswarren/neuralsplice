@@ -14,78 +14,12 @@ Verdict: token ids must match for all steps.
 
   python3 tests/spark_emmy_parity.py /hf/hub/models--Qwen--Qwen3-0.6B/...
 """
+import json
 import os
-import struct
-import subprocess
+import resource
 import sys
 
-sys.path.insert(0, "/lsp")
-os.environ.setdefault("LSP1_LIB", "/lsp/native/liblsp1.so")
-
-from layersplice import lsp1py  # noqa: E402
-
-MODEL = sys.argv[1]
-NSTEPS = 12
-DTYPE = os.environ.get("DTYPE", "bfloat16")
-PROMPT_TEXT = "The capital of France is"
-SID = "p1"
-CAP = 1 << 22
-
-
-def chan_path(name):
-    return lsp1py.channel_path(SID, name)
-
-
-def run_split(n_layers, prompt_ids):
-    import shutil
-    sdir = os.path.dirname(chan_path("x"))
-    if os.path.isdir(sdir):
-        shutil.rmtree(sdir)
-    os.makedirs(sdir, exist_ok=True)
-
-    a_in = lsp1py.Channel.create(chan_path("a_in"), "a_in", CAP,
-                                 lsp1py.LSP1_DTYPE_U32, 2)
-    a_out = lsp1py.Channel.create(chan_path("a_out"), "a_out", CAP,
-                                  lsp1py.LSP1_DTYPE_FP32, 3)
-    b_out = lsp1py.Channel.create(chan_path("b_out"), "b_out", CAP,
-                                  lsp1py.LSP1_DTYPE_U32, 2)
-
-    half = n_layers // 2
-    logdir = os.environ.get("LOGDIR", "/tmp")
-    env = dict(os.environ, PYTHONPATH="/lsp")
-    base = [sys.executable, "/lsp/layersplice/ls_worker_gpu.py",
-            "--engine", "emmy", "--model", MODEL,
-            "--engine-arg", f"dtype={DTYPE}",
-            "--session", SID]
-    pa = subprocess.Popen(
-        base + ["--layers", f"0:{half}", "--first",
-                "--chan-in", "a_in", "--chan-out", "a_out"],
-        stdout=open(os.path.join(logdir, "wA.log"), "w"),
-        stderr=subprocess.STDOUT, env=env)
-    pb = subprocess.Popen(
-        base + ["--layers", f"{half}:{n_layers}", "--last",
-                "--chan-in", "a_out", "--chan-out", "b_out"],
-        stdout=open(os.path.join(logdir, "wB.log"), "w"),
-        stderr=subprocess.STDOUT, env=env)
-
-    toks = []
-    try:
-        ids = list(prompt_ids)
-        for step in range(NSTEPS):
-            last = step == NSTEPS - 1
-            buf = struct.pack("<%dI" % len(ids), *ids)
-            a_in.produce(buf, shape=(1, len(ids)), end=last)
-            rec, tshape, tflags = b_out.consume(600.0)
-            tok = struct.unpack("<I", rec[:4])[0]
-            toks.append(tok)
-            ids = [tok]
-        return toks
-    finally:
-        for p in (pa, pb):
-            try:
-                p.wait(timeout=60)
-            except Exception:
-                p.kill()
+from spark_vllm_parity import DTYPE, MODEL, NSTEPS, PROMPT_TEXT, run_split
 
 
 def run_baseline(prompt_ids):
@@ -135,7 +69,11 @@ def run_inproc(n_layers, prompt_ids):
 
 
 def main():
-    import json
+    if MODEL is None:
+        sys.exit(__doc__)
+    # A worker that aborts must not also write a core file.
+    _, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
     cfg = json.load(open(os.path.join(MODEL, "config.json")))
     n_layers = cfg["num_hidden_layers"]
     print(f"model n_layers={n_layers} arch={cfg['architectures']}",
@@ -151,13 +89,13 @@ def main():
         sys.exit(0 if ok else 1)
 
     if "--split-only" in sys.argv:
-        split = run_split(n_layers, prompt_ids)
+        split = run_split(n_layers, prompt_ids, "emmy")
         print("split   :", split, flush=True)
         return
 
     ref = run_baseline(prompt_ids)
     print("baseline:", ref, flush=True)
-    split = run_split(n_layers, prompt_ids)
+    split = run_split(n_layers, prompt_ids, "emmy")
     print("split   :", split, flush=True)
 
     n = min(len(ref), len(split))
