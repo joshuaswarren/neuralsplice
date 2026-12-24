@@ -12,7 +12,8 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tier2-ane'))
-from tier2_ane.branch_mlp import BranchMLP, BranchWorker
+from tier2_ane.branch_cache import BranchCache
+from tier2_ane.branch_mlp import BranchWorker
 
 
 @pytest.fixture
@@ -56,7 +57,11 @@ def test_drafts_leave_tokens_and_prompt_cache_bit_exact(tiny, capsys, width, uns
     model, prompt = tiny
     # One wrong step a cycle: the drafter learns it, the model never writes it, and that draft is rewound.
     prompt = [40 if token % 8 == 5 else token for token in prompt]
-    net = BranchMLP(prompt[:len(prompt) - unseen], width)
+    with BranchCache(lambda net: nullcontext(), width) as cache:  # the net a second turn would get
+        cache.get(prompt[:len(prompt) - unseen])
+        reused = cache.get(prompt)
+    assert (reused.hit, reused.stale) == ('prefix' if unseen else 'exact', unseen)
+    net = reused.net
 
     def ane(suffix):
         return nullcontext(net.cpu(net.inputs(suffix)).astype(np.float16))

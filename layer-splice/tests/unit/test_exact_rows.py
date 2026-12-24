@@ -6,6 +6,7 @@ decode_conducted against a small numpy model that has one KV cache and one recur
 
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -13,8 +14,9 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tier2-ane'))
+from tier2_ane.branch_cache import BranchCache
 from tier2_ane.branch_mlp import BranchMLP, BranchWorker
-from tier2_ane.conductor import DEFAULT, WIDTHS, Conductor, Decision
+from tier2_ane.conductor import DEFAULT, MAX_WIDTH, WIDTHS, Conductor, Decision
 
 VOCAB = 64
 LOOP = [41, 42, 43, 44, 3, 7, 8, 9]
@@ -198,15 +200,62 @@ def test_the_audit_rejects_a_bad_rollback(verifier, nets):
         drafted(nets[3, 0], 3)
 
 
-def conducted(net):
+class Punctual(Conductor):
+    """The policy always answers in time. On a busy host a late answer would mean the default width."""
+
+    def begin(self, history):
+        ticket = super().begin(history)
+        self.pending.result(timeout=30)
+        return ticket
+
+
+def conducted(net, width=WIDTHS[-1]):
     from horizon_bench import _MlpSource, decode_conducted
 
-    deepest = Decision(width=WIDTHS[-1], source='mlp', prefetch=0, budget=DEFAULT.budget)
+    deepest = Decision(width=width, source='mlp', prefetch=0, budget=DEFAULT.budget)
+    # An extra row costs nothing, so the conductor may go as deep as it is asked to.
+    free_rows = dict.fromkeys(range(1, MAX_WIDTH + 2), 1.0)
     policy = SimpleNamespace(features=lambda history, live: np.zeros(1), decide=lambda scores: deepest,
                              _width_cost=0.0)
     with BranchWorker(net, 'mlp_cpu', None) as worker, \
-         Conductor(policy, lambda x: x, {'mlp': _MlpSource(worker)}) as conductor:
+         Punctual(policy, lambda x: x, {'mlp': _MlpSource(worker)}, verify_ms=free_rows) as conductor:
         return decode_conducted(model, PROMPT, set(), len(TARGET), conductor, True)
+
+
+@pytest.fixture
+def batches(verifier):
+    """The row counts the verifier was asked for."""
+    sizes = []
+
+    def recording(model, ids, cache):
+        sizes.append(len(ids))
+        return exact_rows(model, ids, cache)
+
+    verifier(recording)
+    return sizes
+
+
+@pytest.mark.parametrize('width', [5, 6, 7])
+def test_the_conductor_is_exact_past_four_with_a_new_reused_or_extended_drafter(batches, capsys, width):
+    want = plain()['cache_sha256']
+    with BranchCache(lambda net: nullcontext(), width) as cache:
+        for prompt, hit in ((PROMPT[:-2], 'miss'), (PROMPT[:-2], 'exact'), (PROMPT, 'prefix')):
+            drafter = cache.get(prompt)
+            assert drafter.hit == hit
+            batches.clear()
+            ids, result = conducted(drafter.net, width)
+            assert ids == TARGET and result['cache_sha256'] == want
+            assert max(batches) == width + 1  # otherwise the audit saw no deeper batch than before
+            assert 0 < result['accepted'] < result['offered']
+            audit = json.loads(capsys.readouterr().out)
+            assert (audit['max_ulp'], audit['raw_rows_checked']) == (0, result['rounds'] + result['offered'])
+
+
+@pytest.mark.parametrize('row', [0, 5, 7])
+def test_the_conductor_audit_rejects_one_ulp_in_a_batch_of_eight(verifier, nets, row):
+    verifier(one_ulp(8, row))
+    with pytest.raises(RuntimeError, match=rf'conductor: raw logits differ at round \d+, row {row}'):
+        conducted(nets[7, 2], 7)  # the test above shows that this drafter fills all eight rows
 
 
 def test_the_conductor_commits_what_plain_decode_does(verifier, nets):
