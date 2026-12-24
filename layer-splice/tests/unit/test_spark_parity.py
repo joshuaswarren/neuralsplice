@@ -109,8 +109,13 @@ def test_stalled_workers_log_their_python_stack(waiting, capfd):
 
 
 def test_native_crash_logs_the_python_stack(waiting, capfd):
+    def crash(workers):
+        workers["B"].send_signal(signal.SIGSEGV)
+        # On a busy machine it can outlive the 0.5s that `waiting` allows.
+        workers["B"].wait(timeout=60)
+
     with pytest.raises(SystemExit, match="worker B exited with code -11"):
-        waiting(lambda workers: workers["B"].send_signal(signal.SIGSEGV))
+        waiting(crash)
     log = _worker_logs(capfd.readouterr().err)["B"]
     assert "Segmentation fault" in log and "in main" in log
 
