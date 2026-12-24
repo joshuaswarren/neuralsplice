@@ -25,16 +25,18 @@ struct ManagedRound {
     bool ok;
 };
 
-// argmax[i] follows row i of [anchor, draft...]. The rows are submitted width at a time
-// (0: all at once) and the chain must stop after the block that holds the first rejection,
-// so the rows to trim sit inside the last submit. Width 1 is the scalar prefix verify.
+// argmax[i] follows row i of [anchor, draft...]. A chained verify can stop
+// early only on a rejection, and the correction must be in the last submit:
+// the recurrent ring cannot trim into an earlier submit. Use the actual
+// start row, not a nominal width (the KV pad boundary can shorten a submit).
+// Non-chained callers pass 0 and must supply the full window.
 static inline ManagedRound managed_resolve(const uint32_t * draft, uint32_t offered,
-                                           const uint32_t * argmax, uint32_t rows, uint32_t width) {
+                                           const uint32_t * argmax, uint32_t rows, uint32_t last_submit,
+                                           bool chained = false) {
     uint32_t m = 0;
     while (m < offered && m < rows && draft[m] == argmax[m]) ++m;
-    uint32_t want = offered + 1;
-    if (width && (m / width + 1) * width < want) want = (m / width + 1) * width;
-    const bool ok = rows == want;
+    const bool ok = rows <= offered + 1 && m >= last_submit &&
+                    (rows == offered + 1 || (chained && m < rows));
     return { m, m + 1, ok ? rows - m - 1 : 0, ok };
 }
 

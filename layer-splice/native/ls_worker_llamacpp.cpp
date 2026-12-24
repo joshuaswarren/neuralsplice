@@ -578,9 +578,11 @@ int main(int argc, char ** argv) {
             if (llama_n_rs_seq(c) == CUDA_VERIFY_ROWS - 1) {
                 llama_batch_ext * b = llama_batch_ext_init(c);
                 const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
-                // Submit as VERIFY does. On Vulkan the deepest ring probe is the last whole block before the pad.
+                // Submit as VERIFY does. The Vulkan rollback probe must fit one full-width
+                // submit before the pad, not straddle it with a batch production never uses.
                 rows = cuda_verify_failures(c, b, vocab, {48, 255}, CUDA_VERIFY_ROWS, q4_vulkan);
-                if (rows == 0) rolls = cuda_rollback_failures(c, b, vocab, {48, q4_vulkan ? 252 : 255});
+                if (rows == 0)
+                    rolls = cuda_rollback_failures(c, b, vocab, {48, q4_vulkan ? 256 - CUDA_VERIFY_ROWS : 255});
                 llama_batch_ext_free(b);
             }
             llama_free(c);
@@ -1778,7 +1780,9 @@ int main(int argc, char ** argv) {
         const int prompt_end = (int) std::max(prompt_total, (size_t) pos + S) - pos;
         prompt_total = 0;
         root_tail = false;
+        uint32_t last_submit = 0;
         for (int base = 0, end; base < S; base = end) {
+            last_submit = (uint32_t) base;
             end = prefill ? base + prefill_rows(S - base, prompt_end - base)
                 : base + (verify && kv_blocks ? kv_block_rows(pos + base, std::min(S - base, width))
                                               : std::min(S - base, width));
@@ -1887,8 +1891,9 @@ int main(int argc, char ** argv) {
             lsp1_channel * out_now = (component && out2) ? out2 : out;
             if (managed) {
                 const auto t1 = std::chrono::steady_clock::now();
+                const bool chained = prefix || chain;
                 const auto r = managed_resolve(proposed.data(), (uint32_t) proposed.size(), vtoks.data(), (uint32_t) S,
-                                               prefix ? 1u : chain ? (uint32_t) width : 0u);
+                                               chained ? last_submit : 0, chained);
                 if (!r.ok) die("managed verify left no correction row");
                 if (drafter) drafter->accept((int) r.accepted);
                 commit_trim(r.trim, true);
