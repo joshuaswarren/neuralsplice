@@ -58,11 +58,10 @@ def worker_states(workers):
     """How each worker stands, for a failure report: still running, or the code it exited with."""
     if not workers:
         return "no workers were started"
+    codes = {name: proc.poll() for name, proc in workers.items()}
     return "; ".join(
-        f"worker {name} "
-        + ("still running" if proc.poll() is None
-           else f"already exited with code {proc.poll()}")
-        for name, proc in workers.items())
+        f"worker {name} " + ("still running" if code is None else f"already exited with code {code}")
+        for name, code in codes.items())
 
 
 def dead_worker(workers, last):
@@ -74,12 +73,14 @@ def dead_worker(workers, last):
     """
     if not workers:
         return "no workers were started"
-    for name, proc in workers.items():
-        code = proc.poll()
+    codes = {name: proc.poll() for name, proc in workers.items()}
+    for name, code in codes.items():
         if code is not None and (code != 0 or not last):
             return f"worker {name} exited with code {code}"
-    if all(proc.poll() is not None for proc in workers.values()):
-        return "both workers exited"
+    if all(code is not None for code in codes.values()):
+        if len(codes) == 1:
+            return f"worker {next(iter(codes))} exited with code 0"
+        return "both workers exited" if len(codes) == 2 else "all workers exited"
     return None
 
 
@@ -203,6 +204,14 @@ def run_split(engine, model, n_layers, prompt_ids, engine_args=()):
         stop_workers(workers, finished)
         if not finished:
             dump_logs({name: logs[name] for name in workers}, workers)
+    # A record can be published before a worker faults or hangs during teardown.
+    # Keep the record-first receive semantics, but do not certify a failed run.
+    for name, proc in workers.items():
+        code = proc.poll()
+        if code != 0:
+            dump_logs(logs, workers)
+            failure = "did not exit" if code is None else f"exited with code {code}"
+            sys.exit(f"split failed after final record: worker {name} {failure}")
     return toks
 
 

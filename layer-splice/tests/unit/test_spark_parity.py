@@ -153,6 +153,7 @@ def test_unkillable_worker_does_not_hang_the_harness(parity, capfd):
 
 @pytest.mark.parametrize(("codes", "last", "record", "failure"), [
     ((0, 0), True, b"tok", None),  # both finished; their last token is waiting
+    ((0, -11), True, b"tok", None),  # the record is valid even if the worker's run failed
     ((0, None), False, None, "worker A exited with code 0"),
     ((None, -11), True, None, "worker B exited with code -11"),
     ((0, 0), True, None, "both workers exited"),
@@ -166,6 +167,17 @@ def test_next_record_after_a_worker_exits(parity, codes, last, record, failure):
     else:
         with pytest.raises(parity.WorkerFailure, match=failure):
             parity.next_record(chan, workers, last)
+
+
+def test_dead_worker_uses_one_status_per_process(parity):
+    codes = iter([None, -11])
+    workers = {"A": SimpleNamespace(poll=lambda: 0), "B": SimpleNamespace(poll=lambda: next(codes))}
+    assert parity.dead_worker(workers, last=True) is None
+    assert parity.dead_worker(workers, last=True) == "worker B exited with code -11"
+
+
+def test_a_single_clean_last_exit_is_named(parity):
+    assert parity.dead_worker({"B": SimpleNamespace(poll=lambda: 0)}, last=True) == "worker B exited with code 0"
 
 
 def test_no_workers_is_not_both_workers_exited(parity):
@@ -306,6 +318,50 @@ def test_split_is_compared_with_the_reference(run_script, parity, capfd, name):
         run_script(name, reference=reference)
     assert done.value.code == 1
     assert "mismatches=[3]" in capfd.readouterr().out
+
+
+@pytest.mark.parametrize(("codes", "failure"), [
+    ((0, 0), None),
+    ((0, 1), "worker B exited with code 1"),
+    ((-11, 0), "worker A exited with code -11"),
+    ((0, None), "worker B did not exit"),
+])
+def test_a_final_record_is_not_a_successful_worker_shutdown(parity, monkeypatch, tmp_path, capfd, codes, failure):
+    """The last token may be waiting before wait() reveals a crash or hang."""
+    monkeypatch.setattr(parity, "NSTEPS", 1)
+    monkeypatch.setattr(parity, "chan_path", lambda name: str(tmp_path / "channels" / name))
+    monkeypatch.setenv("LOGDIR", str(tmp_path))
+    channel = SimpleNamespace(produce=lambda *a, **k: None,
+                              consume=lambda _: (b"\x2a\0\0\0", (1, 1), 0))
+    monkeypatch.setattr(parity.lsp1py.Channel, "create", lambda *a, **k: channel)
+
+    exits = iter(codes)
+
+    def spawn(*_, stdout, **__):
+        code = next(exits)
+        state = SimpleNamespace(returncode=None)
+        stdout.write("fixture worker log\n")
+
+        def wait(timeout):
+            if code is None:
+                raise subprocess.TimeoutExpired("fixture worker", timeout)
+            state.returncode = code
+            return code
+
+        state.poll = lambda: state.returncode
+        state.wait = wait
+        state.kill = lambda: None
+        state.pid = 123
+        return state
+
+    monkeypatch.setattr(parity.subprocess, "Popen", spawn)
+    if failure is None:
+        assert parity.run_split("fixture", "fixture", 2, [1]) == [42]
+        assert "fixture worker log" not in capfd.readouterr().err
+    else:
+        with pytest.raises(SystemExit, match=f"split failed after final record: {failure}"):
+            parity.run_split("fixture", "fixture", 2, [1])
+        assert capfd.readouterr().err.count("fixture worker log") == 2
 
 
 @pytest.mark.parametrize("name", HARNESSES)
