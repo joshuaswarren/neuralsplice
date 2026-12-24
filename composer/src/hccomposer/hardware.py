@@ -453,17 +453,21 @@ def _darwin_free_memory(run: CommandRunner) -> int | None:
         return None
     if page <= 0:
         return None
-    wanted = ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable")
-    pages = 0
+    wanted = {"Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"}
+    counts = {}
     for line in stats.splitlines():
         key, _, value = line.partition(":")
-        if key.strip() not in wanted:
+        key = key.strip()
+        if key not in wanted:
             continue
         try:
-            pages += int(value.strip().rstrip("."))
+            count = int(value.strip().removesuffix("."))
         except ValueError:
-            continue
-    return pages * page
+            return None
+        if count < 0 or key in counts:
+            return None
+        counts[key] = count
+    return sum(counts.values()) * page if counts.keys() == wanted else None
 
 
 def _windows_memory() -> tuple[int | None, int | None]:
