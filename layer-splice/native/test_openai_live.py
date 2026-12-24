@@ -6,7 +6,7 @@ From native/, after building ls-worker-llamacpp, ls-tokenizer and splice-core:
 
 Runs the public launcher on CPU with a 512-token context and checks the
 request shapes chat clients and coding agents use: content parts, tool
-turns, tools and tool calls (buffered and streamed), max_completion_tokens,
+turns, tools and tool calls (buffered and streamed), reasoning, max_completion_tokens,
 and a prompt at or past the context.
 """
 import json
@@ -123,6 +123,18 @@ def main(model):
             none = chat(messages=[{"role": "user", "content": ASK}], tools=WEATHER, tool_choice="none", max_tokens=16)
             assert "tool_calls" not in none["choices"][0]["message"], none
             print("PASS tools reach the prompt; tool_calls buffered == streamed:", call["function"])
+
+            # thinking comes back beside the answer, not inside it, and reasoning_effort "none" turns it off
+            sums = [{"role": "user", "content": "What is 2 plus 2? Answer in digits."}]
+            thought = chat(messages=sums, max_tokens=400)["choices"][0]["message"]
+            assert thought["reasoning_content"].strip() and "think>" not in thought["content"], thought
+            deltas = [c["choices"][0]["delta"] for c in stream(messages=sums, max_tokens=400)]
+            for key in ("reasoning_content", "content"):
+                joined = "".join(d.get(key) or "" for d in deltas)
+                assert joined.strip() == thought[key].strip(), (key, joined, thought)
+            quick = chat(messages=sums, reasoning_effort="none", max_tokens=64)["choices"][0]["message"]
+            assert not quick.get("reasoning_content") and "think>" not in quick["content"], quick
+            print("PASS reasoning_content buffered == streamed; reasoning_effort none:", quick["content"].strip())
 
             # the limit name current OpenAI clients send
             short = chat(messages=[{"role": "user", "content": "Count to fifty."}], max_completion_tokens=3)

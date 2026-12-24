@@ -22,11 +22,14 @@
 //                          "tools":[...],"tool_choice":str,
 //                          "add_generation_prompt":bool,
 //                          "enable_thinking":bool,
-//                          "chat_template_kwargs":{"enable_thinking":bool}}
-//                      -> {"prompt":str}
+//                          "chat_template_kwargs":{"enable_thinking":bool},
+//                          "reasoning_effort":"none"|"off" (no thinking)}
+//                      -> {"prompt":str,"thinking_open":bool}
+//                         thinking_open: the prompt ends inside a <think>
+//                         block; absent when the template has none
 //   POST /parse-chat      the /apply-template body plus {"content":str},
 //                         the text the model generated for that prompt
-//                      -> {"message":{role,content,tool_calls?,...}}
+//                      -> {"message":{role,content,reasoning_content?,tool_calls?}}
 //
 // Semantics match llama-server's exactly (tokenize_mixed /
 // tokens_to_str / oaicompat messages through common_chat_templates_apply)
@@ -82,6 +85,15 @@ static common_chat_templates_inputs chat_inputs(const common_json & body) {
             inputs.enable_thinking = v.get<bool>();
         }
     }
+    // As in llama-server. Other levels are the template's own and are not passed on yet.
+    if (body.contains("reasoning_effort") && body.at("reasoning_effort").is_string()) {
+        const std::string effort = body.at("reasoning_effort").get<std::string>();
+        if (effort == "none" || effort == "off") inputs.enable_thinking = false;
+    }
+    // llama-server's default. Without it the parser leaves the thinking in the answer.
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    // OpenAI's default. Without it the parser drops every call after the first.
+    inputs.parallel_tool_calls = true;
     if (body.contains("tools"))
         inputs.tools = common_chat_tools_parse_oaicompat(body.at("tools"));
     if (body.contains("tool_choice")) {
@@ -255,6 +267,12 @@ int main(int argc, char ** argv) {
                 common_chat_templates_apply(tmpls.get(), chat_inputs(body));
             common_json outj = common_json::object();
             outj["prompt"] = params.prompt.str();
+            if (string_strip(params.thinking_start_tag) == "<think>") {
+                const std::string tail = string_strip(params.generation_prompt);
+                const std::string open = "<think>";
+                outj["thinking_open"] = tail.size() >= open.size() &&
+                    tail.compare(tail.size() - open.size(), open.size(), open) == 0;
+            }
             res.set_content(outj.dump(), "application/json");
         } catch (const std::exception & e) {
             res.status = 400;
@@ -275,8 +293,10 @@ int main(int argc, char ** argv) {
         try {
             const common_json body = common_json::parse(req.body);
             common_chat_session session(tmpls.get(), vocab, chat_inputs(body));
+            // Tokenized, because some parsers (Qwen4's, not Qwen3's) match <tool_call>
+            // as a token: in a plain string they find none and return it all as content.
             common_chat_msg msg = session.finish(
-                common_chat_input(body.at("content").get<std::string>()));
+                common_chat_input_tokenize(vocab, body.at("content").get<std::string>()));
             for (auto & call : msg.tool_calls)
                 if (call.id.empty()) call.id = tool_call_id();
             common_json message = msg.to_json_oaicompat();

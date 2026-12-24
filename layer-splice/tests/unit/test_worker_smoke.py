@@ -16,6 +16,8 @@ lsp1py = pytest.importorskip("layersplice.lsp1py")
 from layersplice import lsp1py as lp  # noqa: E402
 from layersplice.engines import smoke  # noqa: E402
 
+pytestmark = pytest.mark.usefixtures("private_shm")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.dirname(os.path.dirname(HERE))
 VENV_PY = sys.executable
@@ -76,9 +78,9 @@ def _channel(sid, name, cap, dtype=lp.LSP1_DTYPE_FP32):
     return lp.Channel.create(lp.channel_path(sid, name), name, cap, dtype, 3)
 
 
-def _spawn(engine_args, log_name, sid):
+def _spawn(engine_args, log_path):
     env = dict(os.environ, PYTHONPATH=SRC)
-    log = open(f"/tmp/ls-gpu-{sid}-{log_name}.log", "w")
+    log = open(log_path, "w")
     return subprocess.Popen(
         [VENV_PY, "-m", "layersplice.ls_worker_gpu"] + engine_args,
         cwd=SRC, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -107,13 +109,13 @@ def test_two_stage_split_parity(tmp_path):
                     ("b_out", CAP_H, lp.LSP1_DTYPE_FP32)):
         _channel(sid, n, c, d)
 
-    ra, rb = f"/tmp/ls-gpu-{sid}-a.ready", f"/tmp/ls-gpu-{sid}-b.ready"
+    ra, rb = str(tmp_path / "a.ready"), str(tmp_path / "b.ready")
     pa = _spawn(["--engine", "smoke", "--model", model, "--layers", "0:4",
                  "--first", "--session", sid, "--chan-in", "a_in",
-                 "--chan-out", "a2b", "--ready-file", ra], "a", sid)
+                 "--chan-out", "a2b", "--ready-file", ra], tmp_path / "a.log")
     pb = _spawn(["--engine", "smoke", "--model", model, "--layers", "4:8",
                  "--last", "--session", sid, "--chan-in", "a2b",
-                 "--chan-out", "b_out", "--ready-file", rb], "b", sid)
+                 "--chan-out", "b_out", "--ready-file", rb], tmp_path / "b.log")
     try:
         _wait_ready(ra, rb)
         a_in = lp.Channel.attach(sid, "a_in", 10)
@@ -155,15 +157,15 @@ def test_hop_component_ring_parity(tmp_path):
         _channel(sid, n, c, d)
     n = MODEL_CFG["n_layer"]
 
-    ra, rb = f"/tmp/ls-gpu-{sid}-a.ready", f"/tmp/ls-gpu-{sid}-b.ready"
+    ra, rb = str(tmp_path / "a.ready"), str(tmp_path / "b.ready")
     pa = _spawn(["--engine", "smoke", "--model", model,
                  "--layers", f"0:{n}", "--first", "--hop", "--parts", "attn",
                  "--session", sid, "--chan-in", "b2a", "--chan-out", "a2b",
-                 "--chan-tok", "tok", "--ready-file", ra], "a", sid)
+                 "--chan-tok", "tok", "--ready-file", ra], tmp_path / "a.log")
     pb = _spawn(["--engine", "smoke", "--model", model,
                  "--layers", f"0:{n}", "--last", "--hop", "--parts", "mlp",
                  "--session", sid, "--chan-in", "a2b", "--chan-out", "b2a",
-                 "--chan-out2", "b_out", "--ready-file", rb], "b", sid)
+                 "--chan-out2", "b_out", "--ready-file", rb], tmp_path / "b.log")
     try:
         _wait_ready(ra, rb)
         tok_ch = lp.Channel.attach(sid, "tok", 10)

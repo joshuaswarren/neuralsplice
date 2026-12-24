@@ -1822,7 +1822,10 @@ int main(int argc, char ** argv) {
             if (lcp_snap) lcp_capture(pos + (llama_pos) end);
 #endif
             if (drafter && is_tok) drafter->observe((const int32_t *) ids + base, end - base, pos + base);
-            if (prefill && end < S) continue;
+            if (prefill && end < S) {
+                lsp1_progress(out); // the door's deadline must not count a prompt still being read
+                continue;
+            }
             // Each submit replaces llama's output views. Gather before the next one.
             if (!is_last) {
                 for (int i = base; i < end; i++) {

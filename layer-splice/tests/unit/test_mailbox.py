@@ -8,13 +8,7 @@ import pytest
 from layersplice import mailbox
 
 SESS = "pytest-mailbox"
-
-
-@pytest.fixture(autouse=True)
-def clean():
-    mailbox.destroy(SESS)
-    yield
-    mailbox.destroy(SESS)
+pytestmark = pytest.mark.usefixtures("private_shm")
 
 
 def _open_pair(shape=(1, 1, 8), dtype="fp32"):

@@ -147,6 +147,12 @@ fn toolCalls(message: std.json.Value) usize {
     return if (calls == .array) calls.array.items.len else 0;
 }
 
+fn hasReasoning(message: std.json.Value) bool {
+    if (message != .object) return false;
+    const text = message.object.get("reasoning_content") orelse return false;
+    return text == .string and text.string.len != 0;
+}
+
 /// A complete reply that carries tool calls ends with "tool_calls"; a cut-off or plain one keeps its reason.
 fn finishReason(decoded: []const u8, message: ?std.json.Value) []const u8 {
     const m = message orelse return decoded;
@@ -246,15 +252,21 @@ fn samplingRefusal(cfg: *const Config, session: *const Session, vocab: ?Vocab) ?
     return null;
 }
 
-fn applyTemplate(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: *const Config, req: ChatReq) ![]const u8 {
+const Templated = struct {
+    prompt: []const u8,
+    /// Whether the prompt ends inside a <think> block. Null when the template has none, or the
+    /// tokenizer service is too old to say: the reply is then returned as one text.
+    thinking_open: ?bool = null,
+};
+
+fn applyTemplate(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: *const Config, req: ChatReq) !Templated {
     const msgs = req.messages.?;
     if (msgs != .array) return error.BadPrompt;
     if (cfg.template_url) |url| {
         const body = try postJson(alloc, io, client, url, try templatePayload(alloc, req, null));
-        const parsed = try std.json.parseFromSliceLeaky(struct { prompt: []const u8 }, alloc, body, .{ .ignore_unknown_fields = true });
-        return parsed.prompt;
+        return std.json.parseFromSliceLeaky(Templated, alloc, body, .{ .ignore_unknown_fields = true });
     }
-    return naivePrompt(alloc, msgs.array.items);
+    return .{ .prompt = try naivePrompt(alloc, msgs.array.items) };
 }
 
 /// No template endpoint: concatenate the plain-text turns (documented fallback).
@@ -271,9 +283,9 @@ fn naivePrompt(alloc: std.mem.Allocator, msgs: []const std.json.Value) ![]const 
     return b.written();
 }
 
-/// The assistant message the model's text encodes, tool calls split out by
-/// the same template that rendered the tools into the prompt. Null unless it
-/// carries a call: with an older tokenizer, a plain answer, or a malformed
+/// The assistant message the model's text encodes, tool calls and reasoning
+/// split out by the same template that rendered the prompt. Null unless it
+/// carries either: with an older tokenizer, a plain answer, or a malformed
 /// call (which the lenient parser drops), the caller returns the text as is.
 fn parseChat(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: *const Config, req: ChatReq, reply: []const u8) ?std.json.Value {
     const url = parseChatUrl(alloc, cfg.template_url orelse return null) orelse return null;
@@ -281,7 +293,21 @@ fn parseChat(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg
     const body = postJson(alloc, io, client, url, payload) catch return null;
     const parsed = std.json.parseFromSliceLeaky(struct { message: std.json.Value }, alloc, body, .{ .ignore_unknown_fields = true }) catch return null;
     if (parsed.message != .object) return null;
-    return if (cfg.strata_chat or toolCalls(parsed.message) != 0) parsed.message else null;
+    return if (cfg.strata_chat or toolCalls(parsed.message) != 0 or hasReasoning(parsed.message)) parsed.message else null;
+}
+
+/// A reply that ended inside its <think> block (max_tokens, a stop) is all thinking, as a stream sends it.
+/// The template's parser finds no closed block there, so it leaves the text in the answer or refuses it.
+fn unfinishedThought(alloc: std.mem.Allocator, thinking: ?bool, reply: []const u8) !?std.json.Value {
+    const opener = "<think>"; // a few models repeat it even when the prompt ends with it
+    const repeated = std.mem.startsWith(u8, reply, opener);
+    const open = thinking orelse return null;
+    if (reply.len == 0 or !(open or repeated) or std.mem.indexOf(u8, reply, "</think>") != null) return null;
+    var message: std.json.ObjectMap = .empty;
+    try message.put(alloc, "role", .{ .string = "assistant" });
+    try message.put(alloc, "content", .{ .string = "" });
+    try message.put(alloc, "reasoning_content", .{ .string = if (repeated) reply[opener.len..] else reply });
+    return .{ .object = message };
 }
 
 /// /parse-chat lives beside /apply-template on the tokenizer service.
@@ -321,7 +347,8 @@ fn encodeStrataChat(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Clie
     return std.json.parseFromSliceLeaky(EncodedChat, alloc, body, .{ .ignore_unknown_fields = true });
 }
 
-fn chatIds(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: *const Config, req: ChatReq) ![]u32 {
+/// `thinking` is set from the chat template when the request carries messages (see Templated).
+fn chatIds(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: *const Config, req: ChatReq, thinking: *?bool) ![]u32 {
     if (req.prompt_token_ids) |ids| return @constCast(ids);
     if (req.prompt) |p| {
         switch (p) {
@@ -338,8 +365,9 @@ fn chatIds(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: 
         }
     }
     if (req.messages != null) {
-        const text = try applyTemplate(alloc, io, client, cfg, req);
-        return tokenize(alloc, io, client, cfg, text);
+        const templated = try applyTemplate(alloc, io, client, cfg, req);
+        thinking.* = templated.thinking_open;
+        return tokenize(alloc, io, client, cfg, templated.prompt);
     }
     return error.BadPrompt;
 }
@@ -918,8 +946,8 @@ const TextSink = struct {
     /// Keep the text back from the stream: a reply that may be a tool call is
     /// sent once, parsed, when it is complete.
     hold: bool = false,
-    // For a tool-free Strata stream only. Keep a delimiter prefix between
-    // token pieces, not an ever-growing copy of a long reasoning trace.
+    // For a stream of a model with a <think> block only. Keep a delimiter prefix
+    // between token pieces, not an ever-growing copy of a long reasoning trace.
     reasoning: ?bool = null,
     prefix_checked: bool = false,
     writing_reasoning: bool = false,
@@ -1000,7 +1028,7 @@ const TextSink = struct {
             try self.text.appendSlice(self.alloc, "\u{fffd}");
         }
         try self.flush(self.text.items.len);
-        if (self.bw != null and self.reasoning != null and self.sent < self.text.items.len) {
+        if (self.bw != null and !self.hold and self.reasoning != null and self.sent < self.text.items.len) {
             try self.emitField(self.text.items[self.sent..], self.reasoning.?);
             self.sent = self.text.items.len;
         }
@@ -1132,6 +1160,16 @@ fn runPipelineHooked(
             draft_arm = ix;
         }
     }
+    var lease = driver.Lease.init(deadline_us, @intFromFloat(cfg.timeout_s * 1e6), .{
+        session.stage_out,
+        if (session.drafter) |d| d.out else null,
+        if (session.alt_target) |at| at.out_ch else null,
+    });
+    lease.inputs = .{
+        session.drv_in,
+        if (session.drafter) |d| d.inp else null,
+        if (session.alt_target) |at| at.in_ch else null,
+    };
     const hooks = driver.Hooks{
         .suffix = suffix,
         .sink = sink,
@@ -1139,6 +1177,7 @@ fn runPipelineHooked(
         .watch = if (wd) |*w| w else null,
         .intervene = interveneOk(cfg, session),
         .deadline_us = if (cfg.timeout_s > 0) deadline_us else null,
+        .lease = if (cfg.timeout_s > 0) &lease else null,
         .cancel = cancel,
     };
     // Bound every produce on this attempt's deadline: a dead consumer
@@ -1255,6 +1294,7 @@ fn driveWithRecovery(door: *Door, alloc: std.mem.Allocator, io: std.Io, cfg: *co
     const sink = driver.StepSink{ .ctx = text, .emit = TextSink.emit };
     const use_sink = text.needsPieces();
     const cancel: ?driver.Cancel = if (text.peer != null) .{ .ctx = text, .gone = TextSink.gone } else null;
+    const reasoning = text.reasoning; // what the prompt left open; the sink clears it when the block closes
     var attempt: usize = 0;
     while (true) {
         // each attempt gets the full request budget: a respawned worker's
@@ -1286,7 +1326,7 @@ fn driveWithRecovery(door: *Door, alloc: std.mem.Allocator, io: std.Io, cfg: *co
             }
             // The worker is about to be killed: its own log will not say why.
             std.debug.print("door: request failed ({s}); restarting the worker\n", .{@errorName(e)});
-            if (retryable) text.* = .{ .alloc = alloc, .io = io, .client = text.client, .cfg = cfg, .stops = text.stops, .id = text.id, .bw = text.bw, .is_chat = text.is_chat, .hold = text.hold, .peer = text.peer, .sampled = text.sampled };
+            if (retryable) text.* = .{ .alloc = alloc, .io = io, .client = text.client, .cfg = cfg, .stops = text.stops, .id = text.id, .bw = text.bw, .is_chat = text.is_chat, .hold = text.hold, .reasoning = reasoning, .peer = text.peer, .sampled = text.sampled };
             while (attempt < cfg.respawn_max) {
                 attempt += 1;
                 const backoff_ns = @min(
@@ -1860,7 +1900,8 @@ fn route(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *Door, 
         return writeJson(req, .bad_request, "{\"error\":\"send messages or prompt tokens, not both\"}");
     const encoded: ?EncodedChat = if (structured) encodeStrataChat(alloc, io, client, cfg, parsed) catch
         return writeJson(req, .bad_request, "{\"error\":\"invalid Strata chat request or unavailable tokenizer\"}") else null;
-    const ids = if (encoded) |enc| enc.token_ids else chatIds(alloc, io, client, cfg, parsed) catch
+    var thinking: ?bool = if (encoded) |enc| enc.template_meta.thinking_prefilled_open else null;
+    const ids = if (encoded) |enc| enc.token_ids else chatIds(alloc, io, client, cfg, parsed, &thinking) catch
         return writeJson(req, .bad_request, "{\"error\":\"cannot resolve prompt to token ids (send prompt_token_ids or configure --tokenize-url)\"}");
     const n_asked = asked(parsed);
     const req_id = epochSec();
@@ -1904,9 +1945,7 @@ fn route(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *Door, 
     const root_ev: ?*RootEvidence = if (root != null) &rev else null;
     var sink = TextSink{ .alloc = alloc, .io = io, .client = client, .cfg = cfg, .stops = stops, .id = req_id, .is_chat = is_chat, .peer = peer, .sampled = sampled != null };
     const tools: ?ChatReq = if (is_chat and parsed.messages != null and offersTools(parsed)) parsed else null;
-    if (parsed.stream and tools == null) {
-        if (encoded) |enc| sink.reasoning = enc.template_meta.thinking_prefilled_open;
-    }
+    if (parsed.stream and is_chat) sink.reasoning = thinking;
     if (parsed.stream) return streamRespond(alloc, io, cfg, door, &sink, req, ids, n_max, started, root, tools, sampled, parsed.ignore_eos);
 
     door.lockGeneration();
@@ -1928,7 +1967,10 @@ fn route(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *Door, 
     const visible = if (stops.len > 0) res.tokens[0..sink.ends.items.len] else res.tokens;
     const returned = try tokenIds(alloc, visible, res.stats.terminal_id);
     const message: ?std.json.Value = if (structured) parseChat(alloc, io, client, cfg, parsed, text) orelse
-        return writeJson(req, .bad_gateway, "{\"error\":\"Strata response parser failed\"}") else if (tools) |t| parseChat(alloc, io, client, cfg, t, text) else null;
+        return writeJson(req, .bad_gateway, "{\"error\":\"Strata response parser failed\"}") else if (tools != null or (is_chat and thinking != null))
+        parseChat(alloc, io, client, cfg, parsed, text) orelse try unfinishedThought(alloc, thinking, text)
+    else
+        null;
     var out = std.Io.Writer.Allocating.init(alloc);
     try sink.beginChoice(&out.writer);
     if (message) |m|
@@ -1996,7 +2038,8 @@ fn streamRespond(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door:
             }
         };
         sink.hold = false;
-        if (message) |m| sink.frame(null, m, null, null) catch return else try sink.flush(sink.text.items.len);
+        // No call and no closed block to parse: send it as a tool-free stream would.
+        if (message) |m| sink.frame(null, m, null, null) catch return else try sink.finish();
     }
 
     sink.chunk(null, finishReason(res.stats.finishReason(), message), Usage.init(ids.len, res.tokens.len + @intFromBool(res.stats.terminal_id != null))) catch return;
@@ -2589,6 +2632,68 @@ test "a buffered request that runs out of time is answered 504 once, not re-run"
     try std.testing.expectEqual(1, try w.spawnCount(a));
 }
 
+/// Reads its prompt for longer than the request's limit without a report, then answers it.
+fn answerLate(in_ch: *mailbox.Channel, out_ch: *mailbox.Channel) void {
+    while (true) {
+        in_ch.wait(2) catch return;
+        const reset = in_ch.peek().flags & mailbox.FLAG_RESET != 0;
+        in_ch.ack();
+        if (!reset) break;
+    }
+    sleepNs(900 * std.time.ns_per_ms);
+    _ = out_ch.produce(std.mem.sliceAsBytes(&[_]u32{7}), .{ 1, 1, 0 }, 0, false) catch return;
+}
+
+fn reportFor(out_ch: *mailbox.Channel) void {
+    for (0..100) |_| {
+        out_ch.noteProgress();
+        sleepNs(10 * std.time.ns_per_ms);
+    }
+}
+
+test "a request outlasts its limit while any of its workers reports, and only then" {
+    // The one that reports: the target, the separate drafter, the alternate target, nobody.
+    for (0..4) |reporter| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w: SilentWorker = undefined;
+        try w.init(a);
+        defer w.deinit();
+        w.cfg.timeout_s = 0.3;
+        w.cfg.spec_k = 2;
+        try mailbox.createChannelsSpec(a, w.cfg.session_name, "d2w:u32:1x64;w2d:u32:1x64;d2t:u32:1x64;t2d:u32:1x64");
+        // The door's end of each channel, then the worker's, as a second process would map it.
+        const names = [_][]const u8{ "drv2a", "b2drv", "d2w", "w2d", "d2t", "t2d" };
+        var ours: [names.len]*mailbox.Channel = undefined;
+        var theirs: [names.len]*mailbox.Channel = undefined;
+        for (names, 0..) |name, i| {
+            ours[i] = try mailbox.attachNamed(a, w.cfg.session_name, name, 1);
+            theirs[i] = try mailbox.attachNamed(a, w.cfg.session_name, name, 1);
+        }
+        defer for (ours, theirs) |x, y| {
+            x.close();
+            y.close();
+        };
+        var drafter = driver.Drafter{ .inp = ours[2], .out = ours[3], .alloc = a };
+        w.session.drafter = &drafter;
+        w.session.alt_target = .{ .in_ch = ours[4], .out_ch = ours[5] };
+
+        const target = try std.Thread.spawn(.{}, answerLate, .{ theirs[0], theirs[1] });
+        defer target.join();
+        const draft = try std.Thread.spawn(.{}, answerLate, .{ theirs[2], theirs[3] });
+        defer draft.join();
+        const reports: ?std.Thread = if (reporter < 3) try std.Thread.spawn(.{}, reportFor, .{theirs[2 * reporter + 1]}) else null;
+        defer if (reports) |t| t.join();
+        const limit = nowUs() + 300 * std.time.us_per_ms;
+        const res = runPipelineHooked(a, &w.cfg, &w.session, &.{ 1, 2, 3 }, 1, null, null, limit, null, null, null, false);
+        if (reporter < 3)
+            try std.testing.expectEqualSlices(u32, &.{7}, (try res).tokens)
+        else
+            try std.testing.expectError(error.Timeout, res);
+    }
+}
+
 test "a retry-exhausted failure leaves no round in flight for the next request" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2610,6 +2715,22 @@ test "a retry-exhausted failure leaves no round in flight for the next request" 
     try std.testing.expectError(error.Timeout, w.session.stage_out.wait(0.02));
     // The cleanup restart spends no attempt: exactly one replacement.
     try std.testing.expectEqual(1, try w.spawnCount(a));
+}
+
+test "a retried reply still keeps its thinking out of the answer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w: SilentWorker = undefined;
+    try w.init(a);
+    defer w.deinit();
+    w.cfg.respawn_max = 1;
+    const too_long: [65]u32 = @splat(1); // as above: fails before a byte is sent, so the door retries
+    for ([_]?bool{ true, false, null }) |thinking| {
+        var sink = TextSink{ .alloc = a, .io = std.testing.io, .client = &w.client, .cfg = &w.cfg, .id = 1, .stops = &.{}, .is_chat = true, .reasoning = thinking };
+        try std.testing.expectError(error.RecordTooBig, driveWithRecovery(&w.door, a, std.testing.io, &w.cfg, &too_long, 4, &sink, null, null, null, false));
+        try std.testing.expectEqual(thinking, sink.reasoning);
+    }
 }
 
 test "a final restart that fails leaves the session refused, not reading a dead worker's channel" {

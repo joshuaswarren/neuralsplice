@@ -1,7 +1,9 @@
 """`splice init`: every hardware tier gets two engines, no dead end, and no speed claim without a receipt."""
 
 import json
+import random
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -559,3 +561,33 @@ def test_glm_5_4_is_never_paired_with_a_desktop_engine(name):
     plan = onboard.build_plan(HOSTS[name], {}, model="zai-org/GLM-5.4", which=lambda n: None, build_dirs=())
     assert plan["model"]["family"] == "glm_loop" and plan["pair"] is None
     assert "served whole by one engine" in onboard.render(plan)
+
+
+ISAS = {
+    "nvidia": [{"compute_capability": c} for c in (None, "7.5", "8.0", "8.6", "8.9", "12.0", "12.1", "13.0")],
+    "amd": [{"gfx_target": t} for t in (None, "gfx1036", "gfx1100", "gfx1151", "gfx1200", "gfx1201", "gfx950")],
+    "intel": [{}],
+}
+NAMES = ("NVIDIA GeForce RTX 3090", "NVIDIA RTX 5000 Ada Generation", "NVIDIA GeForce RTX 5090", "NVIDIA GB10",
+         "Tesla T4", "AMD Radeon RX 9070 XT", "AMD Instinct MI350X", "AMD Radeon 890M Graphics",
+         "Intel(R) Arc(tm) B580 Graphics", "Apple M4 Max", "A card from next year")
+
+
+def test_a_gpu_name_decides_nothing_on_any_mix_of_gpus():
+    """Two hosts with the same driver facts and other GPU names get the same engines and the same first-run plan."""
+    rng = random.Random(1)
+
+    def advice(cards):
+        inv = host(accels=[replace(card, name=rng.choice(NAMES)) for card in cards])
+        plan = onboard.build_plan(inv, {}, which=lambda name: None, build_dirs=())
+        del plan["hardware"]["chip"]  # the label, which is there to show the name
+        return plan, [[r.engine for r in recommend.recommendations(inv, ["llamacpp"], family)]
+                      for family in ("*", "qwen3", "qwen4", "qwen4exp", "qwen38", "glm_loop")]
+
+    for _ in range(500):
+        cards = []
+        for vendor in rng.choices(tuple(ISAS), k=rng.randint(1, 4)):
+            gib = rng.choice((None, 8, 16, 24, 96, 288))
+            cards.append(gpu(vendor, "", unified_memory=rng.choice((None, False, True)),
+                             dedicated_memory_bytes=gib and gib << 30, **rng.choice(ISAS[vendor])))
+        assert advice(cards) == advice(cards), cards

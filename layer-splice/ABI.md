@@ -36,7 +36,8 @@ All fields little-endian, naturally aligned. `W`/`R` = written by writer / reade
 | 24 | 24 | u8[24] | W | name (NUL-padded channel name) |
 | 48 | 4 | u32 | R/W | **w_waiters** — parked consumer count for `write_seq` (Windows cross-process Dekker gate; 0 on POSIX) |
 | 52 | 4 | u32 | R/W | **r_waiters** — parked producer count for `read_seq` (Windows cross-process Dekker gate; 0 on POSIX) |
-| 56 | 8 | — | — | reserved, zero |
+| 56 | 4 | u32 | W | **progress** — bumped (release store) after each prompt batch a worker finishes before its reply. A consumer whose wait runs out may read it to tell a long prefill from a stalled worker. Optional: 0 forever means the producer reports nothing |
+| 60 | 4 | — | — | reserved, zero |
 | 64 | 4 | u32 | W | **write_seq** — futex/doorbell word, producer doorbell |
 | 68 | 60 | — | — | pad to next cache line |
 | 128 | 4 | u32 | R | **read_seq** — futex word, consumer ack |
