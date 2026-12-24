@@ -36,7 +36,8 @@ All fields little-endian, naturally aligned. `W`/`R` = written by writer / reade
 | 24 | 24 | u8[24] | W | name (NUL-padded channel name) |
 | 48 | 4 | u32 | R/W | **w_waiters** — parked consumer count for `write_seq` (Windows cross-process Dekker gate; 0 on POSIX) |
 | 52 | 4 | u32 | R/W | **r_waiters** — parked producer count for `read_seq` (Windows cross-process Dekker gate; 0 on POSIX) |
-| 56 | 8 | — | — | reserved, zero |
+| 56 | 4 | u32 | W | **progress** — bumped (release store) after each prompt batch a worker finishes before its reply, and after each batch it reads again for a rewind. A consumer whose wait runs out may read it to tell a long prefill from a stalled worker. Optional: 0 forever means the producer reports nothing |
+| 60 | 4 | — | — | reserved, zero |
 | 64 | 4 | u32 | W | **write_seq** — futex/doorbell word, producer doorbell |
 | 68 | 60 | — | — | pad to next cache line |
 | 128 | 4 | u32 | R | **read_seq** — futex word, consumer ack |
@@ -307,6 +308,14 @@ produce(buf):                        consume():
   with target probability `p(d)`. Otherwise it draws from the target with
   `d` excluded. Each other token `i` thus has probability
   `(1-p(d)) * p(i)/(1-p(d)) = p(i)`. All accepted rows earn one target draw.
+
+- A `COMMIT | RESET` before a root seed is `[1,2,0]`: `0xffffffff`, then the
+  row count of the whole prompt. The root arrives as its own record, so a
+  worker whose output depends on batch shape needs the count to cut the root
+  as it would inside the full prompt. Other workers read word 0 only.
+  `ls-worker-llamacpp` on a recurrent model then matches an unrooted request
+  batch for batch when `root_prefix` is a multiple of 2048 and more than 516
+  rows follow it. Any other root adds one cut at the root.
 
 - `RESET_OWNER` (bit 22) extends `COMMIT | RESET` to `[1,11,0]`:
   `0xffffffff`, the 32-byte session digest, and the u64 root epoch.

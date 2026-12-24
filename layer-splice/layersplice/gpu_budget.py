@@ -6,7 +6,7 @@ then dies in cudaMalloc (or the worker SIGSEGVs) mid-run instead of at a
 predictable launch. This module sizes the offload so that
 
     weights_on_gpu(ngl) + KV_on_gpu(ngl, n_ctx, kv_k, kv_v)
-        <= vram_total - draft_model_bytes - HEADROOM
+        <= vram_total - vram_used_by_others - draft_model_bytes - HEADROOM
 
 where HEADROOM is ~2 GiB of compute/activation/fragmentation slack. When no
 VRAM figure is knowable (no nvidia-smi, unified memory, CPU-only hosts)
@@ -51,8 +51,8 @@ def _env_vram_bytes() -> int:
         return 0
 
 
-def _smi_mib(field: str) -> list[int]:
-    """One nvidia-smi memory field for each GPU; empty without a usable nvidia-smi."""
+def _smi_mib(field: str) -> list[int | None]:
+    """One nvidia-smi memory field for each GPU, None for one that cannot say; empty without a usable nvidia-smi."""
     smi = shutil.which("nvidia-smi")
     if not smi:
         return []
@@ -61,27 +61,32 @@ def _smi_mib(field: str) -> list[int]:
             [smi, f"--query-gpu={field}", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=15,
         )
-        return [int(line.strip().split(".")[0]) for line in out.stdout.strip().splitlines()]
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
+    whole = [line.strip().split(".")[0] for line in out.stdout.strip().splitlines()]
+    return [int(mib) if mib.isdecimal() else None for mib in whole]
 
 
 def probe_vram_bytes() -> int | None:
-    """Total bytes of the primary GPU's dedicated memory, or None.
+    """The primary GPU's dedicated memory that no other process holds, or None when unknown. A full card is 0.
 
     Order: LS_GPU_VRAM_BYTES (test/operator override), nvidia-smi GPU0,
     then the roomiest amdgpu/xe sysfs pool. Unified-memory parts report no
     dedicated pool and correctly yield None.
+
+    Total minus used, not nvidia-smi's memory.free: that also leaves out what
+    the driver reserves, and HEADROOM_BYTES was measured against the total.
     """
     if env := _env_vram_bytes():
         return env
     mib = _smi_mib("memory.total")
-    if mib and mib[0] > 0:
-        return mib[0] * _MIB
+    if mib and mib[0]:
+        used = _smi_mib("memory.used")
+        return max(0, mib[0] - ((used[0] if used else 0) or 0)) * _MIB
     root = Path("/sys/class/drm")
     if not root.is_dir():
         return None
-    return _sysfs_vram_bytes(root)
+    return _sysfs_vram_bytes(root, free=True)
 
 
 def probe_free_vram_bytes() -> int | None:
@@ -92,14 +97,15 @@ def probe_free_vram_bytes() -> int | None:
     """
     if env := _env_vram_bytes():
         return env
-    if mib := _smi_mib("memory.free"):
+    mib = _smi_mib("memory.free")
+    if mib and None not in mib:
         return min(mib) * _MIB
     return _sysfs_vram_bytes(Path("/sys/class/drm"), free=True)
 
 
 def _sysfs_vram_bytes(root, free: bool = False) -> int | None:
     """Largest mem_info_vram_total under a DRM sysfs root, or None. With
-    `free`, what that same card has left.
+    `free`, what that same card has left: 0 when it is full.
 
     Linux exposes the VRAM pool at cardN/device/mem_info_vram_total for
     both amdgpu and xe; the amdgpu*/xe* vendor symlinks are a fallback.
@@ -120,7 +126,7 @@ def _sysfs_vram_bytes(root, free: bool = False) -> int | None:
         except (OSError, ValueError):
             continue
         best = max(best, (total, max(0, total - used)))
-    return best[1 if free else 0] or None
+    return best[1 if free else 0] if best[0] else None
 
 
 def file_size(path: str | os.PathLike[str] | None) -> int:

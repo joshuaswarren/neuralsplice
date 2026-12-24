@@ -12,7 +12,9 @@
  *   12   u32  ndim (2 or 3)
  *   16   u64  capacity (payload bytes)
  *   24   u8[24] channel name (NUL-padded)
- *   48   16B  reserved
+ *   48   u32  w_waiters, 52 u32 r_waiters (Windows only; 0 on POSIX)
+ *   56   u32  progress (prompt batches the producer finished before its reply)
+ *   60   4B   reserved
  *   64   u32  write_seq (producer futex word, own cache line)
  *   128  u32  read_seq  (consumer futex word, own cache line)
  *   192  u32  shape[0..2]
@@ -205,6 +207,10 @@ int lsp1_consume(lsp1_channel *ch, void *dst, uint64_t dst_cap,
 
 /* Release the current slot; producer may reuse it after this. */
 void lsp1_ack(lsp1_channel *ch);
+
+/* Producer side: say that a long prompt is still being read. Wakes nobody; the
+ * consumer looks at the word only when its own wait has run out. */
+void lsp1_progress(lsp1_channel *ch);
 
 /* Session helpers. buf must hold LSP1_PATH_MAX bytes. Returns buf or NULL. */
 #define LSP1_PATH_MAX 256

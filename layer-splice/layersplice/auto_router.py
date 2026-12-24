@@ -84,6 +84,7 @@ class ModelProfile:
     kv_head_dim: int = 0          # strata: K/V element width (QSA 256); 0 = use head_dim
     sliding_layers: int = 0
     recurrent_layers: int = 0
+    recurrent_state: bool = False  # the GGUF marks a recurrent layer or sizes an SSM, RWKV or short-convolution state
     moe_layers: int = 0
     dsa_top_k: int = 0
     profile_only: str = ""
@@ -100,6 +101,13 @@ class ModelProfile:
     indexer_kv: int = 0
     file_type: int = -1            # GGUF general.file_type; zero means F32
     context_length: int = 0        # tokens a GGUF was trained for; 0 = unknown
+
+    @property
+    def is_recurrent(self) -> bool:
+        """Some layers keep a running state instead of a K/V cache (Qwen4-exp, Qwen3-Next, Nemotron-style hybrids)."""
+        cached = self.attention_layers + self.sliding_layers
+        return (self.recurrent_state or self.recurrent_layers > 0
+                or (not self.is_looped and 0 < cached < self.n_layers))
 
     @property
     def is_looped(self) -> bool:
@@ -334,10 +342,11 @@ def read_gguf_meta(path: str, want_arrays: bool = False) -> dict:
     return out
 
 
-# llama.cpp src/models/{qwen4exp,qwen3next}.cpp: hybrid linear-attention trunks
-# default full_attention_interval to 4 when the GGUF ships neither the
-# recurrent mask nor the interval key. Dense architectures have no default.
-_DEFAULT_FULL_ATTN_INTERVAL = {"qwen4exp": 4, "qwen3next": 4}
+# llama.cpp src/models/{qwen4exp,qwen3next,minimax-01}.cpp: hybrid linear-attention
+# trunks default full_attention_interval when the GGUF ships neither the recurrent
+# mask nor the interval key. Its MiniMax-01 converter writes neither, nor any state
+# size. Dense architectures have no default.
+_DEFAULT_FULL_ATTN_INTERVAL = {"qwen4exp": 4, "qwen3next": 4, "minimax-01": 8}
 
 
 def profile_gguf(path: str) -> ModelProfile:
@@ -400,12 +409,16 @@ def profile_gguf(path: str) -> ModelProfile:
         if arch == "glm_loop":
             for k, v in looped.items():
                 setattr(p, k, v)
+    # One bool per physical block, any NextN block last. llama.cpp also reads, and
+    # its own saver writes, a single bool that stands for every block.
+    rec = fields.get("attention.recurrent_layers")
+    if rec is not None and not isinstance(rec, list):
+        rec = [rec] * p.physical_layers
     if not p.is_looped:
         # KV cache only exists on full-attention layers. The GGUF recurrent
         # mask is authoritative (bool per block, NextN excluded by n_layers);
         # full_attention_interval is the fallback when no mask shipped.
-        rec = fields.get("attention.recurrent_layers")
-        if isinstance(rec, list) and len(rec) >= p.n_layers:
+        if rec and len(rec) >= p.n_layers:
             p.attention_layers = sum(1 for v in rec[:p.n_layers] if not v)
         elif not p.attention_layers:
             interval = int(g("full_attention_interval")
@@ -413,6 +426,10 @@ def profile_gguf(path: str) -> ModelProfile:
             if interval > 1:
                 p.attention_layers = sum(
                     1 for i in range(p.n_layers) if (i + 1) % interval == 0)
+    # A mask that marks every layer, or is shorter than the trunk, leaves no layer count that shows it.
+    # n_layers counts a loop's passes, so the trunk ends at physical_layers.
+    p.recurrent_state = (any((rec or [])[:p.physical_layers])
+                         or any(k.startswith(("ssm.", "wkv.", "shortconv.")) for k in fields))
     p.context_length = g("context_length")
     p.head_dim_v = g("attention.value_length", p.head_dim)
     p.rope_theta = float(meta.get(pfx + "rope.freq_base", 0))
@@ -974,7 +991,7 @@ def emit_plan(p: ModelProfile, r: Route, session: str,
     kv_k = kv_v = "f16"
     n_ctx_b = n_ctx
     draft_bytes = 0
-    if gpu and gpu.get("vram_bytes"):
+    if gpu and gpu.get("vram_bytes") is not None:
         # gpu["headroom"] is extra slack on top of the module default; the
         # budgeted value already nets it out of vram_bytes here.
         gpu_left = int(gpu["vram_bytes"]) - int(

@@ -231,9 +231,13 @@ def test_serve_discovery_is_bound_to_target(tmp_path, monkeypatch, capsys, famil
     _mk_gguf(root / f"{label}-DFlash2-ordinary.gguf", "llama", 5, p.hidden, p.vocab)
     argv = ["serve", "--model", str(model), "--models-root", str(root), "--dry-run"]
     assert splice_cli.main(argv) == 0
-    cmds = json.loads(capsys.readouterr().out)["native_candidates"]
-    assert [cmd[cmd.index("--model-draft") + 1] for cmd in cmds if "draft-dflash2" in cmd] == [str(good)]
-    assert any("draft-mtp" in cmd for cmd in cmds) == (family == "nemochonk")
+    doc = json.loads(capsys.readouterr().out)
+    assert [c["path"] for c in doc["draft_candidates"] if c["method"] == "draft-dflash2"] == [str(good)]
+    # llama-server may speculate only where every layer keeps a K/V cache.
+    arms = [cmd[cmd.index("--model-draft") + 1] for cmd in doc["native_candidates"] if "draft-dflash2" in cmd]
+    recurrent = family in {"nemochonk", "qwen4exp"}
+    assert arms == ([] if recurrent else [str(good)])
+    assert not any("draft-mtp" in cmd for cmd in doc["native_candidates"])
     good.unlink()
     assert not splice_cli.find_dflash2_draft(str(model), [root])
 

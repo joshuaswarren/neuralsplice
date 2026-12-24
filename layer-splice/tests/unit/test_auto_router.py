@@ -5,6 +5,8 @@ import os
 import struct
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from layersplice import auto_router as ar
 
@@ -72,9 +74,9 @@ def _mk_gguf(path, arch="qwen3", n_layers=28, hidden=2048, vocab=151936,
             body += struct.pack("<Q", len(val)) + val.encode()
         elif isinstance(val, list):
             body += struct.pack("<IQ", ty, len(val))
-            body += struct.pack(f"<{len(val)}I", *val)
+            body += struct.pack(f"<{len(val)}{'?' if ty == 7 else 'I'}", *val)
         else:
-            body += struct.pack("<I", val)
+            body += struct.pack("<?" if ty == 7 else "<I", val)
     with open(path, "wb") as f:
         f.write(body)
 
@@ -560,7 +562,72 @@ def test_public_qwen4_moe_explicit_spec_and_exact_token_map(tmp_path, monkeypatc
     assert splice_cli.main(["serve", "--model", str(target), "--dry-run"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert "0:40" in out["plan"]["stages"][0]["argv"]
-    assert any("draft-mtp" in cmd for cmd in out["native_candidates"])
+    # Its recurrent layers rule out llama-server speculation, embedded MTP head included.
+    assert out["native_candidates"] and not any("--spec-type" in cmd for cmd in out["native_candidates"])
+
+
+def test_recurrent_models_are_told_apart_from_dense_ones(tmp_path):
+    def profile(name, arch, extra=()):
+        _mk_gguf(tmp_path / name, arch, n_layers=8, extra=extra)
+        return ar.profile_model(str(tmp_path / name))
+
+    assert not profile("dense.gguf", "qwen3").is_recurrent
+    assert profile("default-interval.gguf", "qwen4exp").is_recurrent
+    assert profile("interval.gguf", "qwen35", [("qwen35.full_attention_interval", 4, 4)]).is_recurrent
+    # These families ship no mask or interval. Only the state they size gives them away.
+    for arch, key in (("nemotron_h", "ssm.state_size"), ("falcon-h1", "ssm.state_size"), ("mamba", "ssm.state_size"),
+                      ("rwkv7", "wkv.head_size"), ("lfm2", "shortconv.l_cache")):
+        assert profile(f"{arch}.gguf", arch, [(f"{arch}.{key}", 4, 16)]).is_recurrent, arch
+    assert ar.ModelProfile(path="", fmt="gguf", n_layers=8, attention_layers=2, recurrent_layers=6).is_recurrent
+    assert ar.ModelProfile(path="", fmt="hf", n_layers=8, recurrent_layers=8).is_recurrent
+    # Sliding-window layers are still K/V caches, and a looped trunk counts its passes as layers.
+    assert not ar.ModelProfile(path="", fmt="gguf", n_layers=8, attention_layers=2, sliding_layers=6).is_recurrent
+    assert not ar.ModelProfile(path="", fmt="gguf", n_layers=12, attention_layers=8, loop_start=0, loop_end=4,
+                               loop_count=2).is_recurrent
+
+
+@pytest.mark.parametrize("mask, recurrent", [
+    ([True, True, True, False] * 2, True),
+    ([True] * 8, True),  # no K/V layer left to compare with the layer count
+    ([True, True, True, False], True),  # shorter than the trunk, so it gives no layer count
+    ([False] * 8, False),
+    ([False] * 8 + [True], False),  # only the NextN block behind the trunk
+    (True, True),  # llama.cpp saves a mask that is the same for every layer as one bool
+    (False, False),
+])
+def test_a_layer_mask_with_a_recurrent_layer_rules_out_native_speculation(tmp_path, mask, recurrent):
+    """Read as dense, such a model is served with unchecked llama-server speculation at 240K tokens."""
+    _mk_gguf(tmp_path / "m.gguf", "qwen35", n_layers=8, extra=[("qwen35.attention.recurrent_layers", 7, mask)])
+    assert ar.profile_model(str(tmp_path / "m.gguf")).is_recurrent == recurrent
+
+
+@pytest.mark.parametrize("mask, recurrent", [
+    ([False] * 8 + [True], False),  # the NextN block is behind the trunk, however often the loop runs
+    ([False] * 7 + [True, False], True),
+])
+def test_a_looped_trunk_ends_where_its_physical_layers_do(tmp_path, mask, recurrent):
+    """n_layers counts the passes of a loop. The mask does not, so cutting it there took in the NextN block."""
+    _mk_gguf(tmp_path / "m.gguf", "qwen35", n_layers=9, extra=[
+        ("qwen35.nextn_predict_layers", 4, 1), ("qwen35.loop.start", 4, 2), ("qwen35.loop.end", 4, 4),
+        ("qwen35.loop.count", 4, 2), ("qwen35.attention.recurrent_layers", 7, mask)])
+    p = ar.profile_model(str(tmp_path / "m.gguf"))
+    assert (p.n_layers, p.physical_layers, p.is_recurrent) == (10, 8, recurrent)
+
+
+def test_one_bool_for_every_layer_overrides_the_default_interval(tmp_path):
+    """As in llama.cpp, where the interval is read only if there is no mask."""
+    def profile(mask):
+        _mk_gguf(tmp_path / "m.gguf", "qwen4exp", n_layers=8, extra=[("qwen4exp.attention.recurrent_layers", 7, mask)])
+        return ar.profile_model(str(tmp_path / "m.gguf"))
+    assert (profile(False).attention_layers, profile(False).is_recurrent) == (8, False)
+    assert (profile(True).attention_layers, profile(True).is_recurrent) == (0, True)
+
+
+def test_minimax_01_is_recurrent_without_saying_so(tmp_path):
+    """llama.cpp's converter writes no mask, no interval and no state size for it."""
+    _mk_gguf(tmp_path / "m.gguf", "minimax-01", n_layers=80)
+    p = ar.profile_model(str(tmp_path / "m.gguf"))
+    assert (p.attention_layers, p.is_recurrent) == (10, True)
 
 
 def test_public_gguf_plan_includes_native_spec_controls(tmp_path, monkeypatch, capsys):

@@ -210,6 +210,48 @@ pub const Cancel = struct {
     gone: *const fn (ctx: *anyopaque) bool,
 };
 
+/// A request deadline that waits for the prompt. `--timeout` is meant to catch a worker that stopped
+/// working, but a 240K-token prompt can take longer than that to read. A worker bumps its output
+/// channel's progress word after each prompt batch (ABI.md §2). A wait that runs out renews the
+/// deadline if the word has moved since the last renewal, and so does the end of the prompt, so the
+/// answer gets the full budget. A stalled worker is caught within two budgets. A worker that never
+/// reports keeps the fixed deadline.
+pub const Lease = struct {
+    deadline_us: i128,
+    budget_us: i128,
+    /// Output channels of every worker that reads the prompt: the target, a separate drafter and an
+    /// alternate target. Each reports on its own channel, and a wait on one may be behind another.
+    outs: [3]?*const Channel,
+    /// Input channels whose produces share this deadline.
+    inputs: [3]?*Channel = @splat(null),
+    seen: u32 = 0,
+
+    pub fn init(deadline_us: i128, budget_us: i128, outs: [3]?*const Channel) Lease {
+        var lease = Lease{ .deadline_us = deadline_us, .budget_us = budget_us, .outs = outs };
+        lease.seen = lease.progress();
+        return lease;
+    }
+
+    fn progress(self: *const Lease) u32 {
+        var sum: u32 = 0;
+        for (self.outs) |out| if (out) |ch| {
+            sum +%= ch.progress();
+        };
+        return sum;
+    }
+
+    fn renew(self: *Lease) bool {
+        const now = self.progress();
+        if (now == self.seen) return false;
+        self.seen = now;
+        self.deadline_us = nowUs() + self.budget_us;
+        for (self.inputs) |input| if (input) |ch| {
+            ch.produce_deadline_us = self.deadline_us;
+        };
+        return true;
+    }
+};
+
 /// Optional pipeline behavior knobs. Zero-valued = current behavior.
 pub const Hooks = struct {
     suffix: ?*component_router.ComponentRouter = null,
@@ -221,6 +263,8 @@ pub const Hooks = struct {
     intervene: bool = false,
     /// MONOTONIC µs deadline; the loop stops early past it.
     deadline_us: ?i128 = null,
+    /// Replaces `deadline_us` with one the worker's prompt progress renews.
+    lease: ?*Lease = null,
     /// In-process stage schedule. Null keeps the single-slot channel interleave.
     chunk_pipe: ?*ChunkPipe = null,
     /// Optional stamps for the channel interleave. Null keeps the hot path quiet.
@@ -230,6 +274,15 @@ pub const Hooks = struct {
 
     fn pieceFlag(self: *const Hooks) u32 {
         return if (self.sink != null) mailbox.lsp1.LSP1_WANT_PIECES else 0;
+    }
+
+    fn deadline(self: *const Hooks) ?i128 {
+        return if (self.lease) |l| l.deadline_us else self.deadline_us;
+    }
+
+    /// The prompt is read: the answer gets the full budget if reading it took long enough to report.
+    fn promptDone(self: *const Hooks) void {
+        if (self.lease) |l| _ = l.renew();
     }
 };
 
@@ -259,6 +312,13 @@ fn fitsLogits(ch: *const Channel) bool {
 pub fn resetWorkerKv(ch: *Channel) !void {
     const rst = [_]u32{0xFFFFFFFF};
     try feed(ch, &rst, FLAG.FLAG_RESET | FLAG.FLAG_COMMIT, false);
+}
+
+/// The reset before a root seed. The root arrives as its own record, so the worker is told how long the
+/// whole prompt is: it must cut the root into the batches an ordinary prompt gets, or greedy IDs change.
+pub fn resetForSeed(ch: *Channel, prompt_n: usize) !void {
+    const words = [_]u32{ 0xFFFFFFFF, @intCast(prompt_n) };
+    try feed(ch, &words, FLAG.FLAG_RESET | FLAG.FLAG_COMMIT, false);
 }
 
 pub fn resetOwnedWorkerKv(ch: *Channel, owner: [32]u8, epoch: u64) !void {
@@ -306,7 +366,7 @@ const Step = struct {
 /// Remaining channel-wait budget from the request deadline, capped at
 /// the wire default. 0 = already past deadline.
 pub fn waitBudget(hooks: *const Hooks) f64 {
-    const dl = hooks.deadline_us orelse return 600.0;
+    const dl = hooks.deadline() orelse return 600.0;
     const rem = dl - nowUs();
     if (rem <= 0) return 0;
     return @min(600.0, @as(f64, @floatFromInt(rem)) / 1e6);
@@ -370,9 +430,14 @@ fn applyExpertHeat(alloc: std.mem.Allocator, mc: *metacontroller.MetaController,
 }
 
 fn waitFor(ch: *Channel, hooks: *const Hooks) !void {
-    const w = waitBudget(hooks);
-    if (w <= 0) return error.Deadline;
-    try ch.wait(w);
+    while (true) {
+        const w = waitBudget(hooks);
+        if (w > 0) {
+            if (ch.wait(w)) |_| return else |_| {}
+        }
+        const lease = hooks.lease orelse return if (w > 0) error.Timeout else error.Deadline;
+        if (!lease.renew()) return if (w > 0) error.Timeout else error.Deadline;
+    }
 }
 
 fn hidden(ch: *Channel) !mailbox.Rec {
@@ -403,7 +468,7 @@ fn routeSuffix(r: *component_router.ComponentRouter, source: *Channel, hooks: *c
         const companion = role == .moe_routed and prev != source;
         const flags = frame.flags | (if (companion) FLAG.FLAG_NEXT_COMPANION else 0);
         const start = nowUs();
-        input.produce_deadline_us = hooks.deadline_us orelse start + 600 * std.time.us_per_s;
+        input.produce_deadline_us = hooks.deadline() orelse start + 600 * std.time.us_per_s;
         _ = try input.produce(frame.payload[0..@intCast(frame.nbytes)], frame.shape, flags, false);
         if (prev != source) prev.ack();
         if (companion) _ = try input.produce(original.payload[0..@intCast(original.nbytes)], original.shape, 0, false);
@@ -541,7 +606,7 @@ pub fn rootSeed(alloc: std.mem.Allocator, scratch: *std.ArrayList(u32), drv_in: 
 }
 
 fn deadlineHit(hooks: *const Hooks) bool {
-    if (hooks.deadline_us) |dl| return nowUs() > dl;
+    if (hooks.deadline()) |dl| return nowUs() > dl;
     return false;
 }
 
@@ -955,7 +1020,10 @@ fn prefill(alloc: std.mem.Allocator, scratch: *std.ArrayList(u32), drv_in: *Chan
         try tokens.append(alloc, pipe.committed());
         return;
     }
-    if (drafter) |d| d.deadline_us = hooks.deadline_us;
+    if (drafter) |d| {
+        d.deadline_us = hooks.deadline_us;
+        d.lease = hooks.lease;
+    }
     try noteAdmit(hooks, 0, 0);
     try feed(drv_in, chunks[0], hooks.pieceFlag(), false);
     if (drafter) |d| try d.prefillSend(chunks[0]);
@@ -970,6 +1038,7 @@ fn prefill(alloc: std.mem.Allocator, scratch: *std.ArrayList(u32), drv_in: *Chan
         try noteCommit(hooks, @intCast(i), 0);
         if (i + 1 == chunks.len) _ = try emitBatch(alloc, hooks, stats, tokens, limit, st, 1, 0);
     }
+    hooks.promptDone();
 }
 
 /// run_pipeline port: chunk-interleaved prefill, then single-token decode.
@@ -1055,6 +1124,7 @@ pub fn runSampledPipeline(alloc: std.mem.Allocator, drv_in: *Channel, stage_out:
             stage_out.ack();
         }
     }
+    hooks.promptDone();
     const t1 = nowUs();
     const managed = can_sample and req.managed_k > 0 and drv_in.capacity >= 9 * 4;
     var batch: []const u32 = (&tok)[0..1];
@@ -1172,6 +1242,8 @@ pub const Drafter = struct {
     inp: *Channel,
     out: *Channel,
     deadline_us: ?i128 = null,
+    /// The request's, set with `deadline_us` before the prompt is sent.
+    lease: ?*Lease = null,
     draft_op: bool = false,
     pair_ok: bool = false,
     shared_gpu: bool = false,
@@ -1184,15 +1256,19 @@ pub const Drafter = struct {
         try feed(self.inp, chunk, 0, false);
     }
 
+    fn waitReply(self: *Drafter) !void {
+        try waitFor(self.out, &.{ .deadline_us = self.deadline_us, .lease = self.lease });
+    }
+
     pub fn prefillDrain(self: *Drafter) !void {
-        try waitFor(self.out, &.{ .deadline_us = self.deadline_us });
+        try self.waitReply();
         self.out.ack();
     }
 
     fn ingest(self: *Drafter, toks: []const u32) !u32 {
         const t0 = nowUs();
         try feed(self.inp, toks, 0, false);
-        try waitFor(self.out, &.{ .deadline_us = self.deadline_us });
+        try self.waitReply();
         const rec = self.out.peek();
         const arr = u32s(rec.payload[0..@intCast(rec.nbytes)]);
         const t = arr[arr.len - 1];
@@ -1215,7 +1291,7 @@ pub const Drafter = struct {
             const cap: u32 = if (adaptive and self.pair_ok) mailbox.lsp1.LSP1_DRAFT_ADAPTIVE else 0;
             const words: usize = if (prior != null) 3 else 2;
             try feed(self.inp, rec_in[0..words], FLAG.FLAG_DRAFT | penalty | pair | cap, false);
-            try waitFor(self.out, &.{ .deadline_us = self.deadline_us });
+            try self.waitReply();
             const rec = self.out.peek();
             defer self.out.ack();
             const count_out: usize = rec.shape[1];
@@ -1586,7 +1662,7 @@ pub fn runSteeredSpecPipeline(
     const t1 = nowUs();
 
     while (tokens.items.len < n_decode) {
-        if (hooks.deadline_us) |dl| {
+        if (hooks.deadline()) |dl| {
             if (nowUs() >= dl) {
                 if (!end_last) return error.Deadline;
                 stats.stopped_early = true;
@@ -2041,6 +2117,166 @@ test "checkpoint protects a verified prefix when a loop straddles its boundary" 
     try std.testing.expectEqual(2, w.filled);
 }
 
+/// Reads its prompt in 20 ms batches, then answers every frame with token 7 after 10 ms.
+const SlowPrompt = struct {
+    in_ch: *Channel,
+    out_ch: *Channel,
+    batches: u32,
+    reports: bool,
+    stalls: bool,
+
+    fn loop(self: *SlowPrompt) void {
+        var prompt = true;
+        while (true) {
+            self.in_ch.wait(2) catch return;
+            const flags = self.in_ch.peek().flags;
+            self.in_ch.ack();
+            if (flags & mailbox.FLAG_END != 0) return;
+            if (prompt) {
+                for (0..self.batches) |_| {
+                    os.sleepNs(20 * std.time.ns_per_ms);
+                    if (self.reports) self.out_ch.noteProgress();
+                }
+                if (self.stalls) return;
+                prompt = false;
+            } else os.sleepNs(10 * std.time.ns_per_ms);
+            const tok = [_]u32{7};
+            _ = self.out_ch.produce(std.mem.sliceAsBytes(&tok), .{ 1, 1, 0 }, 0, false) catch return;
+        }
+    }
+};
+
+/// Twenty prompt batches, so a loaded machine cannot turn one slow step into a timeout.
+const slow_prompt_budget = 400 * std.time.us_per_ms;
+
+/// Asks that worker for eight tokens under that budget; returns how many came back.
+fn runSlowPrompt(name: []const u8, batches: u32, reports: bool, stalls: bool, elapsed_us: *i128) !usize {
+    const alloc = std.testing.allocator;
+    var inn = try openLiveChan(alloc, name, "in");
+    defer {
+        inn.ch.close();
+        os.unlink(inn.path);
+        alloc.free(inn.path);
+    }
+    var out = try openLiveChan(alloc, name, "out");
+    defer {
+        out.ch.close();
+        os.unlink(out.path);
+        alloc.free(out.path);
+    }
+    // The worker holds its own view of each channel, as a second process would.
+    var worker_in = try Channel.open(inn.path, false, 1);
+    defer worker_in.close();
+    var worker_out = try Channel.open(out.path, false, 1);
+    defer worker_out.close();
+    var stage = SlowPrompt{ .in_ch = &worker_in, .out_ch = &worker_out, .batches = batches, .reports = reports, .stalls = stalls };
+    const budget = slow_prompt_budget;
+    const start = nowUs();
+    var lease = Lease.init(start + budget, budget, .{ &out.ch, null, null });
+    lease.inputs[0] = &inn.ch;
+    inn.ch.produce_deadline_us = start + budget;
+    const thread = try std.Thread.spawn(.{}, SlowPrompt.loop, .{&stage});
+    const chunks = [_][]const u32{&.{ 1, 2, 3 }};
+    const res = runPipeline(alloc, &inn.ch, &out.ch, &chunks, 8, false, false, .{ .deadline_us = start + budget, .lease = &lease });
+    elapsed_us.* = nowUs() - start;
+    inn.ch.produce_deadline_us = nowUs() + 2 * std.time.us_per_s;
+    _ = inn.ch.produce(&.{ 0, 0, 0, 0 }, .{ 1, 1, 0 }, FLAG.FLAG_COMMIT | FLAG.FLAG_END, true) catch {};
+    thread.join();
+    const got = try res;
+    defer alloc.free(got.tokens);
+    return got.tokens.len;
+}
+
+test "a prompt that outlasts the deadline finishes while the worker reports progress" {
+    var us: i128 = 0;
+    try std.testing.expectEqual(8, try runSlowPrompt("lease-long", 50, true, false, &us));
+    try std.testing.expect(us > 2 * slow_prompt_budget); // 50 batches sleep for 1 s
+}
+
+test "a worker that reports no progress keeps the fixed deadline" {
+    // Without the deadline this prompt would finish: it takes 1 s and the worker answers.
+    var us: i128 = 0;
+    try std.testing.expectError(error.Timeout, runSlowPrompt("lease-silent", 50, false, false, &us));
+}
+
+test "a worker that stalls in the middle of a prompt is still caught" {
+    // Without the deadline this wait would outlast the worker, which is gone.
+    var us: i128 = 0;
+    try std.testing.expectError(error.Timeout, runSlowPrompt("lease-stall", 4, true, true, &us));
+}
+
+test "the end of a reported prompt renews the deadline for the answer, on every channel" {
+    const alloc = std.testing.allocator;
+    var out = try openLiveChan(alloc, "lease-done", "out");
+    defer {
+        out.ch.close();
+        os.unlink(out.path);
+        alloc.free(out.path);
+    }
+    var inn = try openLiveChan(alloc, "lease-done", "in");
+    defer {
+        inn.ch.close();
+        os.unlink(inn.path);
+        alloc.free(inn.path);
+    }
+    const old = nowUs() - 1;
+    const budget = 60 * std.time.us_per_s;
+    var lease = Lease.init(old, budget, .{ &out.ch, null, null });
+    lease.inputs[0] = &inn.ch;
+    inn.ch.produce_deadline_us = old;
+    const hooks = Hooks{ .deadline_us = old, .lease = &lease };
+    hooks.promptDone(); // nothing reported: a short prompt keeps the deadline it started with
+    try std.testing.expectEqual(old, hooks.deadline().?);
+    out.ch.noteProgress();
+    const before = nowUs();
+    hooks.promptDone();
+    const renewed = hooks.deadline().?;
+    try std.testing.expect(renewed >= before + budget);
+    try std.testing.expectEqual(renewed, inn.ch.produce_deadline_us.?);
+    hooks.promptDone(); // one report renews it once
+    try std.testing.expectEqual(renewed, hooks.deadline().?);
+}
+
+test "every worker that reads the prompt keeps the request alive, a drafter's wait included" {
+    const alloc = std.testing.allocator;
+    var chans: [4]LiveChan = undefined;
+    var opened: usize = 0;
+    defer for (chans[0..opened]) |*c| {
+        c.ch.close();
+        os.unlink(c.path);
+        alloc.free(c.path);
+    };
+    for (&chans, [_][]const u8{ "out", "dout", "aout", "din" }) |*c, name| {
+        c.* = try openLiveChan(alloc, "lease-all", name);
+        opened += 1;
+    }
+    const budget = 60 * std.time.us_per_s;
+    // Counters never reset between requests: what an earlier one reported must not renew this one.
+    chans[1].ch.noteProgress();
+    for (0..3) |i| {
+        const old = nowUs() - 1;
+        var lease = Lease.init(old, budget, .{ &chans[0].ch, &chans[1].ch, &chans[2].ch });
+        try std.testing.expect(!lease.renew());
+        chans[i].ch.noteProgress();
+        const before = nowUs();
+        try std.testing.expect(lease.renew());
+        try std.testing.expect(lease.deadline_us >= before + budget);
+        try std.testing.expect(!lease.renew());
+    }
+
+    // The drafter has answered, but only after the deadline the request started with.
+    const tok = [_]u32{7};
+    var worker = try Channel.open(chans[1].path, false, 1);
+    defer worker.close();
+    _ = try worker.produce(std.mem.sliceAsBytes(&tok), .{ 1, 1, 0 }, 0, false);
+    const old = nowUs() - 1;
+    var lease = Lease.init(old, budget, .{ &chans[0].ch, &chans[1].ch, null });
+    var d = Drafter{ .inp = &chans[3].ch, .out = &chans[1].ch, .deadline_us = old, .lease = &lease, .alloc = alloc };
+    try std.testing.expectError(error.Deadline, d.prefillDrain()); // no worker reported
+    chans[0].ch.noteProgress(); // the target is still reading
+    try d.prefillDrain();
+}
+
 test "waitBudget honors the remaining deadline" {
     var h = Hooks{};
     // no deadline -> full default budget
@@ -2441,7 +2677,9 @@ fn liveStageLoop(ctx: *LiveStage) void {
     }
 }
 
-fn openLiveChan(alloc: std.mem.Allocator, session: []const u8, name: []const u8) !struct { ch: Channel, path: [:0]u8 } {
+const LiveChan = struct { ch: Channel, path: [:0]u8 };
+
+fn openLiveChan(alloc: std.mem.Allocator, session: []const u8, name: []const u8) !LiveChan {
     var buf: [mailbox.lsp1.LSP1_PATH_MAX]u8 = undefined;
     const path = try alloc.dupeSentinel(u8, try mailbox.channelPath(&buf, session, name), 0);
     errdefer alloc.free(path);

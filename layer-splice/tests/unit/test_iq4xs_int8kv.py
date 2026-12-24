@@ -9,10 +9,11 @@ import stat
 import struct
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from layersplice import auto_router, persist_state, splice_cli
+from layersplice import admission, auto_router, persist_state, splice_cli
 
 
 def _gguf_kv_str(key: str, value: str) -> bytes:
@@ -600,8 +601,9 @@ def test_resolve_kv_cache_auto_int8_strata_stale_worker_falls_back(
             prof, route, argparse.Namespace(**{**vars(args), "kv_int8": True}), stale)
 
 
-def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates=()):
-    """`splice-door serve` with a 24 GiB card, `free_gib` of it unused, and no --n-ctx unless argv has one."""
+def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates=(), vram=24 << 30):
+    """`splice-door serve` with a 24 GiB card, `free_gib` of it unused, and no --n-ctx unless argv has one.
+    `vram` is what the layer budget is told the card has left."""
     model = _write_gguf(tmp_path / "model.gguf", file_type=file_type,
                         extra_kvs=[_gguf_kv_u32("qwen4exp.context_length", 262144)])
     tool = tmp_path / "tool"
@@ -613,7 +615,7 @@ def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates
     monkeypatch.setattr(splice_cli, "collect_draft_candidates", lambda *a: list(candidates))
     monkeypatch.setattr(auto_router, "probe_engines", lambda: {"llamacpp": {
         "spawnable": True, "kind": "bin", "verify": True, "kv_precisions": ("fp16", "int8")}})
-    monkeypatch.setattr(splice_cli.gpu_budget, "probe_vram_bytes", lambda: free_gib and 24 << 30)
+    monkeypatch.setattr(splice_cli.gpu_budget, "probe_vram_bytes", lambda: free_gib and vram)
     monkeypatch.setattr(splice_cli.gpu_budget, "probe_free_vram_bytes", lambda: free_gib and free_gib << 30)
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -636,6 +638,63 @@ def test_zero_flag_iq4_xs_serves_a_240k_context(tmp_path, monkeypatch, capsys):
     assert int(argv[argv.index("--n-gpu-layers") + 1]) >= 40, "a longer context must not push layers off the card"
     said = "context 262144 (2.7 GiB of q8_0 KV) fits 24.0 GiB of free VRAM; --n-ctx overrides"
     assert said in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [(), ("--n-ctx", "262144")])
+def test_iq4_xs_serves_no_unchecked_native_speculation(tmp_path, monkeypatch, argv):
+    """RTX 3090 retest, 2026-12-23: ngram-simple passed the 128-token trial and was served, then matched plain
+    llama-server on 6 of 9 requests at 240K tokens. Plain is the only native arm a recurrent model gets."""
+    draft = str(tmp_path / "dflash2.gguf")
+    for candidates in ((), [("draft-dflash2", draft)]):
+        doc = _dry_run(tmp_path, monkeypatch, *argv, candidates=candidates)[1]
+        assert len(doc["native_candidates"]) == 1
+        assert "--spec-type" not in doc["native_candidates"][0]
+        # The in-worker drafter is still offered: its worker verifies one row at a time.
+        assert doc["draft_candidates"] == [{"method": m, "path": p} for m, p in candidates]
+
+
+def test_native_speculation_recorded_before_the_upgrade_is_not_served_again(tmp_path, monkeypatch, capsys):
+    """The Conductor replays its last decision. An upgraded RTX 3090 can still hold one for ngram-simple."""
+    commands = _dry_run(tmp_path, monkeypatch, "--n-ctx", "262144")[1]["native_candidates"]
+    old = [*commands[0], "--spec-type", "ngram-simple"]
+    timed = {"us_per_token": 13711, "holdout_us": 1133696, "ids": list(range(128)), "samples": []}
+    record = tmp_path / "record.json"
+    state = {"power": None, "thermal": None}
+    admission.save(record, {"choice": "native", "native_cmd": old, "native": timed, "winner": timed},
+                   signature="card", state=state, files={})
+    assert admission.load(record, signature="card", files={})[0]["native_cmd"] == old
+    probed = []
+    monkeypatch.setattr(splice_cli, "probe_native", lambda core, cmd, timeout: probed.append(cmd) or timed)
+    monkeypatch.setattr(splice_cli, "live_signature", lambda: "card")
+    monkeypatch.setattr(admission, "run_state", lambda path: state)
+    launch = Mock(core="core", args=argparse.Namespace(ready_wait=10), draft_candidates=[])
+    launch.probe_door.return_value = None
+    decision = splice_cli.conduct(launch, commands, record, {})
+    assert decision["native_cmd"] == commands[0] and probed == commands
+    assert "its native reference is no longer offered" in capsys.readouterr().err
+
+
+def test_a_drafter_takes_no_layers_from_a_native_arm_that_loads_none(tmp_path, monkeypatch):
+    """The same retest: 0.4 GB of drafter put full offload 169 MiB over the budget and moved two layers to the CPU."""
+    draft = tmp_path / "dflash2.gguf"
+    draft.write_bytes(b"\0" * 1024)
+    seen = []
+    real = splice_cli.gpu_budget.layers_for
+    monkeypatch.setattr(splice_cli.gpu_budget, "file_size", lambda path: 431_124_512 if path else 0)
+    monkeypatch.setattr(splice_cli.gpu_budget, "layers_for",
+                        lambda p, **kw: seen.append(kw["draft_bytes"]) or real(p, **kw))
+    doc = _dry_run(tmp_path, monkeypatch, "--n-ctx", "262144", candidates=[("draft-dflash2", str(draft))])[1]
+    plain, = doc["native_candidates"]
+    assert int(plain[plain.index("--n-gpu-layers") + 1]) >= 99
+    assert seen[0] == 0
+
+
+@pytest.mark.parametrize("vram, on_card", [(24 << 30, True), (600 << 20, False), (0, False)])
+def test_a_full_card_gets_no_layers_not_all_of_them(tmp_path, monkeypatch, vram, on_card):
+    """0 bytes left is a known answer. Read as "no figure", it planned all 99 layers on a card with no room."""
+    doc = _dry_run(tmp_path, monkeypatch, "--n-ctx", "245760", vram=vram)[1]
+    for argv in (doc["plan"]["stages"][0]["argv"], doc["native_candidates"][0]):
+        assert (int(argv[argv.index("--n-gpu-layers") + 1]) > 0) == on_card
 
 
 # This architecture keeps KV on 10 of its 40 layers. At 262,144 tokens that is 2.7 GiB in q8_0 and 5.0 GiB in f16,
