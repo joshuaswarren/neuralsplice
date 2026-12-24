@@ -123,6 +123,7 @@ All CLI entrypoints (`splice`, `neuralsplice`, `hc-composer`) share the exact sa
 | `splice tune` | Re-measure GPUs, NPUs, RAM bandwidth, SSD speed, and power mode for KV spill and controller tuning. |
 | `splice probe-host` | Output local GPU and NPU inventory as JSON. |
 | `splice devices` | List the devices llama.cpp can use here, with free memory and bus link. |
+| `splice auto-plan MODEL.gguf` | Measure a model on each of those devices and plan which one reads the prompt and which one writes. |
 | `splice profile-host --profile-out FILE` | Measure sustained RAM bandwidth, storage read speed, and live power mode. |
 | `splice probe-serve` / `splice probe-link <host>` | Measure RTT and goodput between two machines for cross-host KV splicing. |
 | `splice bench <url> <model>` | Fit an engine's measured prefill and decode cost curves (plus optional KV save/restore timing). |
