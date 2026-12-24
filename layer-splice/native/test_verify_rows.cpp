@@ -3,6 +3,33 @@
 
 #include <cassert>
 #include <cstdio>
+#include <utility>
+#include <vector>
+
+static void test_split_continuation(int prefix, int max_width) {
+    for (bool stale_state : {false, true}) {
+        int width = 0;  // the first reset is the one-row reference
+        std::vector<float> values(max_width);
+        std::vector<std::pair<int, int>> last_submits;
+        const int failures = verify_rows(1, {prefix}, max_width, true, true,
+            [&] { ++width; },
+            [&](int pos, int n, bool output) {
+                if (!output) return pos == 0 && n == prefix;
+                if (width == max_width) last_submits.emplace_back(pos, n);
+                for (int i = 0; i < n; ++i) values[i] = float(pos + i);
+                // Teacher-forced batch logits match. Only a separate decode after
+                // the full logical batch exposes the bad recurrent state.
+                if (stale_state && width == max_width && pos == prefix + max_width && n == 1)
+                    values[0] += 1.0f;
+                return true;
+            },
+            [&](int i) { return &values[i]; });
+        assert(failures == (stale_state ? 1 : 0));
+        const std::vector<std::pair<int, int>> expected = {
+            {prefix, 1}, {prefix + 1, max_width - 1}, {prefix + max_width, 1}};
+        assert(last_submits == expected);
+    }
+}
 
 int main() {
     // Too shallow for a pad boundary deep in the cache.
@@ -40,5 +67,7 @@ int main() {
     };
     assert(probe(false) == 0);
     assert(probe(true) > 0);
+    for (int prefix : {255, 4095})
+        for (int width : {2, 4, 8}) test_split_continuation(prefix, width);
     puts("PASS verify rows");
 }

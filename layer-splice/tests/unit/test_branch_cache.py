@@ -135,6 +135,36 @@ def test_only_recent_exact_anchors_are_kept_for_each_loaded_model(device, stub_t
         assert cache.get([*prompts[0], 9]).hit == 'miss'
 
 
+@pytest.mark.parametrize('extend_first', [True, False])
+def test_exact_hits_at_other_lengths_do_not_forget_an_earlier_anchor(device, stub_training, extend_first):
+    longer = [99] * WIDTH + LONG  # different history, identical training window
+    with BranchCache(device.load, 3, max_stale=4) as cache:
+        original = cache.get(LONG)
+        same = cache.get(longer)
+        assert same.hit == 'exact' and same.project is original.project
+        if not extend_first:
+            assert cache.get(LONG).hit == 'exact'  # revisit the shorter prompt
+        prompt = LONG if extend_first else longer
+        hit = cache.get([*prompt, 99, 98])
+        assert (hit.hit, hit.stale, hit.train_ms, hit.load_ms) == ('prefix', 2, 0, 0)
+        assert hit.project is original.project and device.loads == 1
+
+
+def test_anchor_history_is_bounded_and_exact_hits_refresh_it(device, stub_training):
+    def prompt(i):
+        return [99] * (8 * i) + LONG  # no two anchors within the staleness bound
+
+    with BranchCache(device.load, 3, max_stale=4) as cache:
+        for i in range(MAX_EXACT_ENDS):
+            cache.get(prompt(i))
+        cache.get(prompt(0))  # the recently revisited anchor survives the next exact hit
+        assert cache.get(prompt(MAX_EXACT_ENDS)).hit == 'exact'
+        assert cache.get([*prompt(0), 99]).hit == 'prefix'
+        assert device.loads == 1
+        assert cache.get([*prompt(1), 99]).hit == 'miss'
+        assert device.loads == 2
+
+
 def test_the_freshest_matching_net_wins(device, stub_training):
     with BranchCache(device.load, 3, max_stale=0) as cache:
         cache.get(PROMPT)
