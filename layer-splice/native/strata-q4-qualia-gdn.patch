@@ -1,0 +1,162 @@
+diff --git a/engine/src/q4lite/q4_gdn.cu b/engine/src/q4lite/q4_gdn.cu
+--- a/engine/src/q4lite/q4_gdn.cu
++++ b/engine/src/q4lite/q4_gdn.cu
+@@ -2,6 +2,9 @@
+ // q4_lite geometry with STRATA_GDN_PAIR_GROUPED; this file adds the small glue kernels whose contract differs from the GGUF engine's (gates from raw projections,
+ // a prefill-form conv + silu + l2 kernel, the gated norm of the chunk path).  Plain CUDA: no tensor cores, no PTX, warp size 32 only in the reductions.
+ #include "q4_gdn.hpp"
++#if !defined(STRATA_USE_HIP)
++#include "q4_gdn_qualia.cuh"
++#endif
+ #include "q4_arch_switches.hpp"
+ #include "q4_gdn_tc.hpp"
+ #include "q4_bw.hpp"
+@@ -853,6 +856,38 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
+         return false;
+     }();
+     const int T64 = no_chunk ? 0 : N / 64 * 64;
++    // Different reduction order: this is opt-in prefill only, not a decode/verify backend.
++    static const bool qualia_on = [] {
++        const char* v = std::getenv("STRATA_Q4_GDN_QUALIA");
++        return v != nullptr && std::strcmp(v, "1") == 0;
++    }();
++    if (qualia_on && T64 > 0) {
++        int dev = 0;
++        cudaDeviceProp props{};
++        const bool known_device = cudaGetDevice(&dev) == cudaSuccess &&
++                                  cudaGetDeviceProperties(&props, dev) == cudaSuccess;
++        if (qualia_gdn::eligible(known_device, props.major, props.minor, s.S, s.hk, s.hv, N,
++                                 st.S_bf16 != nullptr, props.sharedMemPerBlockOptin)) {
++            const auto setup = cudaFuncSetAttribute(qualia_gdn::split, cudaFuncAttributeMaxDynamicSharedMemorySize,
++                                                    qualia_gdn::kSharedBytes);
++            const auto route = qualia_gdn::setup_route(setup, cudaSuccess, cudaErrorInvalidValue, cudaErrorNotSupported);
++            if (route == qualia_gdn::SetupRoute::split) {
++                qualia_gdn::split<<<s.hv, qualia_gdn::kThreads, qualia_gdn::kSharedBytes, stream>>>(
++                    state_f32, sc.h, sc.gate, sc.beta, sc.oc, N, C, s.hk, s.hv);
++                if (!launch_ok(err, "gdn_run(qualia recurrence)")) return false;
++                out_norm_kernel<<<N * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);
++                return launch_ok(err, "gdn_run(qualia norm)");
++            }
++            // A shared-memory opt-in refusal happens before the recurrence:
++            // the stock prefill can still use these inputs and unchanged state.
++            // Do not eat an unrelated CUDA error, or retry after a recurrence launch.
++            const auto pending = route == qualia_gdn::SetupRoute::baseline ? cudaGetLastError() : setup;
++            if (route == qualia_gdn::SetupRoute::error || (pending != cudaSuccess && pending != setup)) {
++                err = std::string("gdn_run(qualia shared memory): ") + cudaGetErrorString(pending);
++                return false;
++            }
++        }
++    }
+ #endif
+     if (T64 > 0) {
+         // STRATA_Q4_PF_GDN_TC (0.2.27): the scan on the tensor cores (q4_gdn_tc.cu, sm_80+, f16x3 products); 0 = the FP32 chunk scan below (default until the gates are done)
+diff --git a/engine/src/q4lite/q4_gdn_qualia.cuh b/engine/src/q4lite/q4_gdn_qualia.cuh
+new file mode 100644
+index 000000000..b8fbc02d7
+--- /dev/null
++++ b/engine/src/q4lite/q4_gdn_qualia.cuh
+@@ -0,0 +1,104 @@
++// Qualia Pro Round 2 Family C (kernel_c2_gdn_split.cu), adapted to Q4Lite prefill.
++#pragma once
++
++#include <climits>
++#include <cmath>
++#include <cstddef>
++
++#if defined(__CUDACC__) && !defined(STRATA_USE_HIP)
++#include <cuda_runtime.h>
++#include "strata/kernels/gdn_pairing.hpp"
++#define QUALIA_HD __host__ __device__
++#else
++#define QUALIA_HD
++#endif
++
++namespace strata::q4lite::qualia_gdn {
++
++constexpr int kWidth = 128, kSlice = 32, kThreads = 512, kChunk = 16;
++// Q4Lite already supplies activated Q/K/V and gates; no norm or gate scratch is needed.
++constexpr int kSharedBytes = (kWidth * kWidth + 2 * kChunk * kWidth) * sizeof(float);
++
++constexpr bool eligible(bool enabled, int major, int minor, int width, int hk, int hv, int tokens,
++                        bool bf16_state, std::size_t shared_limit) {
++    return enabled && major == 8 && minor == 0 && width == kWidth && hk > 0 && hv > 0 && hv % hk == 0 &&
++           tokens >= 64 && tokens <= INT_MAX / hv && !bf16_state && shared_limit >= kSharedBytes;
++}
++
++enum class SetupRoute { baseline, split, error };
++
++template<typename Status>
++constexpr SetupRoute setup_route(Status status, Status success, Status invalid, Status unsupported) {
++    return status == success ? SetupRoute::split
++        : (status == invalid || status == unsupported) ? SetupRoute::baseline : SetupRoute::error;
++}
++
++QUALIA_HD constexpr int row(int t) { return 8 * (t >> 5) + (t & 7); }
++QUALIA_HD constexpr int quarter(int t) { return (t & 31) >> 3; }
++QUALIA_HD constexpr int staged_index(int col) { return (col % kSlice) * 4 + col / kSlice; }
++QUALIA_HD constexpr std::size_t state_index(int col, int head, int hv, int value) {
++    return (static_cast<std::size_t>(col) * hv + head) * kWidth + value;
++}
++QUALIA_HD inline float advance(float old, float alpha, float delta, float k) {
++#if defined(__CUDA_ARCH__)
++    return fmaf(alpha, old, __fmul_rn(delta, k));
++#else
++    return std::fma(alpha, old, delta * k);
++#endif
++}
++#undef QUALIA_HD
++
++#if defined(__CUDACC__) && !defined(STRATA_USE_HIP)
++__global__ void __launch_bounds__(kThreads) split(float* __restrict__ state, const float* __restrict__ h,
++                                                 const float* __restrict__ gate, const float* __restrict__ beta,
++                                                 float* __restrict__ out, int tokens, int channels, int hk, int hv) {
++    extern __shared__ float sm[];
++    float* sS = sm;                         // [step][thread], one distinct bank per warp lane
++    float* sK = sS + kWidth * kWidth;
++    float* sQ = sK + kChunk * kWidth;
++    const int t = threadIdx.x, head = blockIdx.x, i = row(t), cq = quarter(t);
++    const int qh = STRATA_GDN_QH(head, hk, hv);
++    const int q_stride = hk * kWidth, v_offset = 2 * q_stride + head * kWidth;
++    for (int j = 0; j < kSlice; ++j)
++        sS[j * kThreads + t] = state[state_index(cq * kSlice + j, head, hv, i)];
++
++    for (int tc = 0; tc < tokens;) {
++        const int n = min(kChunk, tokens - tc);
++        for (int idx = t; idx < n * kWidth; idx += kThreads) {
++            const int c = idx / kWidth, j = idx % kWidth;
++            const float* ht = h + static_cast<std::size_t>(tc + c) * channels + qh * kWidth;
++            const int p = c * kWidth + staged_index(j);
++            sQ[p] = ht[j];
++            sK[p] = ht[q_stride + j];
++        }
++        __syncthreads();
++        for (int c = 0; c < n; ++c) {
++            const auto g = static_cast<std::size_t>(tc + c) * hv + head;
++            const float alpha = expf(gate[g]);
++            const float v = h[static_cast<std::size_t>(tc + c) * channels + v_offset + i];
++            const float* k = sK + c * kWidth + cq;
++            const float* q = sQ + c * kWidth + cq;
++            float u = 0.0f;
++            for (int j = 0; j < kSlice; ++j) u = fmaf(sS[j * kThreads + t], k[j * 4], u);
++            u = __fadd_rn(u, __shfl_xor_sync(0xffffffffu, u, 8));
++            u = __fadd_rn(u, __shfl_xor_sync(0xffffffffu, u, 16));
++            const float delta = __fmul_rn(beta[g], __fsub_rn(v, __fmul_rn(alpha, u)));
++            float o = 0.0f;
++            for (int j = 0; j < kSlice; ++j) {
++                float& s = sS[j * kThreads + t];
++                s = advance(s, alpha, delta, k[j * 4]);
++                o = fmaf(s, q[j * 4], o);
++            }
++            o = __fadd_rn(o, __shfl_xor_sync(0xffffffffu, o, 8));
++            o = __fadd_rn(o, __shfl_xor_sync(0xffffffffu, o, 16));
++            if (cq == 0) out[g * kWidth + i] = o * rsqrtf(static_cast<float>(kWidth));
++        }
++        __syncthreads();
++        tc += n;
++    }
++    for (int j = 0; j < kSlice; ++j)
++        state[state_index(cq * kSlice + j, head, hv, i)] = sS[j * kThreads + t];
++}
++#endif
++
++}  // namespace strata::q4lite::qualia_gdn
