@@ -5,7 +5,15 @@ from pathlib import Path
 
 import pytest
 
-from hccomposer.hardware import Accelerator, free_model_memory, probe_host
+from hccomposer.hardware import (
+    Accelerator,
+    _cpu_model,
+    _hex,
+    _meminfo_ram,
+    _run_tool,
+    free_model_memory,
+    probe_host,
+)
 from hccomposer.system import run_command
 
 NOW = "2026-12-07T00:00:00+00:00"
@@ -506,3 +514,102 @@ def test_m6_ane_driver_is_an_apple_npu(tmp_path: Path):
     assert ane.kind == "npu"
     assert ane.vendor == "apple"
 
+
+
+def test_isa_comes_from_compute_capability_or_the_gfx_target():
+    assert Accelerator(kind="gpu", vendor="nvidia", name="x", driver="nvidia", unified_memory=False,
+                       sources=("pci",), compute_capability="8.6").isa == "sm_86"
+    assert Accelerator(kind="gpu", vendor="amd", name="x", driver="amdgpu", unified_memory=False,
+                       sources=("pci",), gfx_target="gfx1201").isa == "gfx1201"
+    assert Accelerator(kind="gpu", vendor="intel", name="x", driver="i915",
+                       unified_memory=False, sources=("pci",)).isa == ""
+
+
+def test_run_tool_notes_a_timeout_and_an_exit_code_and_answers_empty():
+    notes: list[str] = []
+
+    def times_out(argv):
+        raise subprocess.TimeoutExpired(argv[0], 5)
+
+    assert _run_tool(times_out, notes, "nvidia-smi", "-x") == ""
+    assert notes == ["nvidia-smi: timed out"]
+
+    notes.clear()
+
+    def exits(argv):
+        raise subprocess.CalledProcessError(2, argv[0])
+
+    assert _run_tool(exits, notes, "vulkaninfo", "--summary") == ""
+    assert notes == ["vulkaninfo: exit 2"]
+
+
+def test_hex_ids_that_cannot_be_read_name_no_pci_id():
+    assert _hex("0x10DE") == 0x10DE
+    assert _hex("nope") is None and _hex("") is None and _hex(None) is None
+
+
+def test_a_meminfo_total_without_a_number_reads_unknown(tmp_path):
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    (proc / "meminfo").write_text("MemTotal: notanumber kB\n")
+    assert _meminfo_ram(tmp_path) is None
+    (proc / "meminfo").write_text("MemTotal:\n")
+    assert _meminfo_ram(tmp_path) is None
+    (proc / "meminfo").write_text("MemTotal: 2048 kB\n")
+    assert _meminfo_ram(tmp_path) == 2048 * 1024
+
+
+def test_cpu_model_falls_back_to_the_devicetree_and_strips_its_nul(tmp_path):
+    dtree = tmp_path / "sys/firmware/devicetree/base"
+    dtree.mkdir(parents=True)
+    (dtree / "model").write_text("Acme single-board\x00")
+    assert _cpu_model(tmp_path) == "Acme single-board"
+    assert _cpu_model(tmp_path / "nowhere") is None
+
+
+def test_a_ragged_nvidia_smi_row_and_a_vulkan_cpu_device_are_skipped(tmp_path):
+    def run(argv):
+        key = tuple(argv)
+        if key == ("nvidia-smi", "--query-gpu=pci.bus_id,name,memory.total,driver_version",
+                   "--format=csv,noheader,nounits"):
+            return "00000000:01:00.0, Test GPU, 24576, 555.85\nragged row, only two, fields\n"
+        if key == ("vulkaninfo", "--summary"):
+            return json.dumps({"GPU": [
+                {"deviceName": "Test GPU", "deviceType": "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU",
+                 "vendorID": 4318, "deviceID": 102},
+                {"deviceName": "llvmpipe", "deviceType": "PHYSICAL_DEVICE_TYPE_CPU",
+                 "vendorID": 4098, "deviceID": 1},
+            ]})
+        raise FileNotFoundError(argv[0])
+
+    inv = probe_host(system="linux", root=tmp_path, run=run)
+    assert [a.name for a in inv.accelerators] == ["Test GPU"]  # llvmpipe is software: no accelerator
+    assert inv.accelerators[0].bus == "00000000:01:00.0"
+
+
+def test_a_macos_system_profiler_that_cannot_be_parsed_names_it_and_keeps_the_ane(tmp_path):
+    def run(argv):
+        key = tuple(argv)
+        if key == ("system_profiler", "SPDisplaysDataType", "-json"):
+            return "{broken json"
+        if key == ("sysctl", "-n", "hw.optional.arm64"):
+            return "1\n"
+        raise FileNotFoundError(argv[0])
+
+    inv = probe_host(system="darwin", root=tmp_path, run=run)
+    assert "system_profiler: unparseable output" in inv.notes
+    assert [a.name for a in inv.accelerators] == ["Apple Neural Engine"]
+
+
+def test_free_memory_on_an_unknown_system_and_unreadable_darwin_pages_is_none(tmp_path):
+    mac = tmp_path / "mac"
+    mac.mkdir()
+
+    def broken_pagesize(argv):
+        key = tuple(argv)
+        if key == ("sysctl", "-n", "hw.pagesize"):
+            return "0\n"
+        raise FileNotFoundError(argv[0])
+
+    assert free_model_memory(system="sunos", root=mac, run=broken_pagesize) is None
+    assert free_model_memory(system="darwin", root=mac, run=broken_pagesize) is None

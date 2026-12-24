@@ -919,3 +919,56 @@ def test_splice_version_smoke(capsys):
     out = capsys.readouterr().out
     assert code == 0
     assert re.fullmatch(r"splice \d+\.\d+\.\d+\n?", out), out
+
+
+def _subcommand_names() -> list[str]:
+    from hccomposer.cli import _parser
+
+    subparsers = next(action for action in _parser()._actions if getattr(action, "choices", None))
+    return sorted(subparsers.choices)
+
+
+def test_every_subcommands_help_parses_and_exits_zero(capsys):
+    """`--help` on each command must parse: a rename that breaks a parser, a required arg added before
+    the subcommand's own, or a bad help string breaks a user's first contact with the CLI."""
+    for name in _subcommand_names():
+        if name == "verify-pr":  # delegated to tools/splice_verify_pr.py before argparse sees it
+            continue
+        with pytest.raises(SystemExit) as exit_info:
+            main([name, "--help"])
+        assert exit_info.value.code == 0, name
+        assert "usage: splice" in capsys.readouterr().out, name
+
+
+def test_the_top_level_help_names_every_subcommand(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--help"])
+    assert exit_info.value.code == 0
+    out = capsys.readouterr().out
+    for name in _subcommand_names():
+        assert name in out, name
+
+
+def test_verify_pr_delegates_to_the_checkout_tool(monkeypatch):
+    import sys
+
+    import hccomposer.cli as cli_mod
+
+    called = {}
+    monkeypatch.setattr(cli_mod.subprocess, "call",
+                        lambda argv, *a, **k: called.update(argv=argv) or 0)
+    assert main(["verify-pr", "--diff", "d.patch", "--seam", "kv"]) == 0
+    argv = called["argv"]
+    assert argv[0] == sys.executable and argv[1] == "-I"
+    assert argv[2].endswith("splice_verify_pr.py")
+    assert argv[3:5] == ["--diff", "d.patch"] and argv[-2:] == ["--seam", "kv"]
+
+
+def test_verify_pr_without_a_checkout_names_what_is_missing(monkeypatch, capsys):
+    import hccomposer.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod.subprocess, "call",
+                        lambda argv, *a, **k: pytest.fail("must not run a foreign tool"))
+    monkeypatch.setattr("pathlib.Path.is_file", lambda self: False)
+    assert main(["verify-pr", "--diff", "d.patch", "--seam", "kv"]) == 2
+    assert "requires a NeuralSplice checkout" in capsys.readouterr().err
