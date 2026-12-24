@@ -1,7 +1,8 @@
 # RTX 3090 retest of 2026-12-23: short and long prompt audit
 
 Source: the [retest report](https://gist.github.com/wjarka/2b59912554fb0513dc6a6a2a01677413) of upstream `a0e06561`.
-**Nothing in this folder was measured on an RTX 3090 by this audit.** The fixes here have host tests only.
+The rooted-prompt fix and the Q4 carried-round check ran on our RTX 3090 on 2026-12-24. Raw results: `native-*.json` and
+`q4-*.json`. The layer budget has host tests only.
 
 | Reported failure | Cause | Where |
 |---|---|---|
@@ -9,8 +10,8 @@ Source: the [retest report](https://gist.github.com/wjarka/2b59912554fb0513dc6a6
 | Managed native, 240K: HTTP 504 after 304 s | A fixed 300 s limit that also counts reading the prompt | #334 |
 | Default native, 240K: 6 of 9 match plain | `ngram-simple` admitted on a 128-token trial | #334 |
 | Native tool calls and reasoning: 2 of 8 pass | Chat parsing | #335 |
-| Native explicit root, 8K: 0 of 2 match | Root-seeded prompts are cut into different batches | this branch; **not yet run on hardware** |
-| Q4 explicit root, 240K: 1 of 2 match | **Unresolved** | below; carried-round check **not yet run on hardware** |
+| Native explicit root, 8K: 0 of 2 match | First miss: root-seeded prompts are cut into different batches. Second: probably the reference, which resumed from the cache | this branch fixes the first |
+| Q4 explicit root, 240K: 1 of 2 match | **Unresolved** | below |
 | Memory-pressure guard stopped the native run | Not traced. The guard belongs to the tester's harness | open |
 
 Found on our own RTX 3090, not in the report: with another process holding 736 MiB, IQ4_XS at 262,144 tokens was still
@@ -44,23 +45,36 @@ A root arrives as its own record, and the worker cut it as if the prompt ended t
 | Rooted, before | 2048, 3580, 4092, 4096, 8192 |
 | Rooted, now | 2048, 4096, 6144, 7676, 8188, 8192 |
 
-**This covers the first of the two reported misses, and perhaps not the second.** The second was an 8,335-token follow-up
-that restored the root (`prompt_n` 4239), compared with an ordinary follow-up that had resumed from the cache. Those two
-are cut differently, with or without this branch:
+**Measured on our RTX 3090**, IQ4_XS at 262,144 tokens, first token that differs from a fresh read of the same prompt. Each
+row was sent twice, with a new root each time, and gave the same result both times.
 
-| 8,352-token follow-up to the prompt above | Batch ends |
+| Request | Without this branch (`ba974dc7`) | With it (`fb16e472e`) |
+|---|---|---|
+| 8,192-token prompt, seeds the root | **13** | matches |
+| 8,224-token follow-up, restores the root | matches | matches |
+| 8,224-token follow-up, ordinary, resumed from the cache | **7** | **7** |
+
+- The fix is what makes the first row match. The two builds differ only by this branch, and their ordinary answers are
+  identical.
+- The follow-up answer is only 8 tokens long, so its two matches are weak evidence.
+- The report's first miss was at token 3, on another history. Ours is the same kind of miss, not the same one.
+
+**An ordinary follow-up has two answers at temperature 0, depending on the cache.** Read fresh, ours answered `AMBER-4417`.
+Resumed from the cache, it answered `AMBER-4417, COBALT-9021, VERMILION-5563`. The cache resumes where the last prompt
+ended, as llama-server's does, and that changes the cuts:
+
+| 8,224-token follow-up to the prompt above | Batch ends |
 |---|---|
-| Ordinary, resumed from the cache | 2048, 4096, 6144, 7676, 8188, 8192, 8348, 8352 |
-| Ordinary, read fresh | 2048, 4096, 6144, 7836, 8348, 8352 |
-| Rooted, now | 2048, 4096, 6144, 7836, 8348, 8352 |
+| Ordinary, resumed from the cache | 2048, 4096, 6144, 7676, 8188, 8192, 8220, 8224 |
+| Ordinary, read fresh | 2048, 4096, 6144, 7708, 8220, 8224 |
+| Rooted, now | 2048, 4096, 6144, 7708, 8220, 8224 |
 
-The cache resumes where the last prompt ended, as llama-server's does. So an ordinary follow-up can itself have two
-answers at temperature 0, depending on what was cached. Whether it does has not been measured. The fair reference for a
-rooted follow-up is a fresh read. Making all three agree would mean resuming only at cuts a fresh read would also make,
-which would no longer match a plain llama-server that reuses its cache. That is not changed here.
+**This probably explains the report's second miss**, which this branch does not change. It was a follow-up that restored
+the root (`prompt_n` 4239), compared with an ordinary follow-up that had resumed from the cache. A rooted follow-up should
+be compared with a fresh read. Making all three agree would mean resuming only at cuts a fresh read would also make, which
+would no longer match a plain llama-server that reuses its cache.
 
-This holds when the root is a multiple of 2,048 and more than 516 tokens follow it. Any other root still adds one cut.
-That the cuts caused the reported mismatch is inferred from the code, and still needs the run on hardware.
+The fix holds when the root is a multiple of 2,048 and more than 516 tokens follow it. Any other root still adds one cut.
 
 ## Q4 explicit root: unresolved
 
@@ -89,23 +103,23 @@ from its raw token IDs:
 It shows no regression from #334, #342, #335 or #337 on this path. It does not explain the reported miss: there was no arm
 without #333, carried rounds were again not logged, the history was synthetic, and the root was seeded but never restored.
 
-**Leading theory: carried undrafted rounds.** A request can start with up to four, left over from the previous one. In
-#333's host harness, which runs the shipped runner source, output first differs at token `carry + 1`:
+**Carried undrafted rounds: a real bug, but it does not look like this miss.** A request can start with up to four, left
+over from the previous one. Measured on our RTX 3090 with an 8,192-token prompt, first token that differs from plain:
 
 | Undrafted rounds carried in | 0 | 1 | 2 | 3 | 4 |
 |---|---|---|---|---|---|
-| First differing token, without #333 | none | 2 | 3 | 4 | 5 |
-| First differing token, with #333 | none | none | none | none | none |
+| Without #333, with and without a root | none | 2 | 3 | 4 | 5 |
+| With #333, with and without a root | none | none | none | none | none |
 
-Seeding a root first gives the same table.
+This is what #333's host harness predicts, `carry + 1`, and it proves that fix on hardware. A root makes no difference.
 
-- A carry of 2 gives token 3, the reported position. The stale draft would put `` ``` `` where the newline belongs, so
-  the model would see `` ```python``` ``. A newline is a plausible next token, with no visible replay.
-- On our card, all 18 short misses without #333 first differ at token 5, a carry of 4.
-- *Inference, not a measurement:* the worker without #333 matched all 192 tokens of the rooted request, so its carry was
-  probably 0. That run then never tested this theory, and does not count against it.
+- **For:** a carry of 2 gives token 3, the reported position.
+- **Against:** the text is wrong. At a carry of 2 our worker wrote `` ```python\npython\nimport re ``, repeating a token it
+  had already written, and it repeated one at every carry from 1 to 4. The report shows an extra newline and no repeat.
+- The position alone proves nothing: the native root case also first differs at token 3, and that worker has no such draft.
 
-The position alone proves nothing: the native root case also first differs at token 3, and that worker has no such draft.
+So the reported miss is still unexplained, and #333 still gets no credit for it. Limits: our prompt was 8,192 tokens and
+synthetic, not the tester's 240K history.
 
 ## What was looked at
 
@@ -119,15 +133,18 @@ The position alone proves nothing: the native root case also first differs at to
 | HTTP 504 | The door's limit: #334. The limits in front of it: #338 |
 | Memory pressure | Nothing in this repository reads it. The abort came from the tester's own guard, and its cause was not traced |
 
-## Not yet run on hardware
+## What the runs cover
 
-These checks are waiting for time on an RTX 3090. On a shared machine, pass `ls-worker-llamacpp` an explicit `--threads`:
-with some layers on the CPU it otherwise starts one thread per core. Afterwards, release the model files from the file
-cache.
+They used the proof tree `fb16e472e`: main `009eced18` with #334, #342, #335 and #337 at `12db3f380`. After the rebase onto
+`e8d4633a` the native code of #337 is identical to it. They do not cover #343 or the single `nvidia-smi` query, which came
+later and only change the layer budget.
 
-**What the runs planned for the night of 2026-12-23 cover:** #337 at `12db3f380`, built from the proof tree `fb16e472e`
-(main `009eced18` with #334, #342, #335 and #337). They do not cover #343, which was merged into #337 later and acts only
-when the card has no memory left.
+`carry.py` and `native_root.py` ran the checks. `carry.py` needs a splice-core built with `reflex-log.diff`, a logging
+change for that test build only. To repeat them:
+
+- Read the model files into memory first. From a cold disk our 30 GB model took over 5 minutes, and the launcher gives up
+  on a worker after 120 s. The first try without #337 failed that way and was run again.
+- On a shared machine, give the native worker a `--threads` value, and release the model files from the file cache afterwards.
 
 **Files for the Q4 check**, hashed by the #333 lane on 2026-12-23:
 
@@ -138,14 +155,6 @@ when the card has no memory left.
 | `qwen4-dflash2-q8-clean.pack` | `11d6984d` | only that lane's own reading at noon, before the disk filled; no published hash known |
 | `tokenizer.json` | `a5cd9732` | the same |
 
-1. **Q4 carried rounds: not yet run.** On the worker without #333, send a request that leaves a carry of 2, then the
-   rooted request. Repeat for carries 0 to 4, with and without a root, then with #333. The theory holds if a carry of 2
-   first differs at token 3 with and without the root, and 0 matches. #333's `panel.py` cannot set the carry and does not
-   log round widths. `carry.py` does both, with a splice-core built with `reflex-log.diff`, a logging change for that
-   test build only.
-2. **Native root at 8K: not yet run.** A 4,096 root, seeded and restored, against fresh ordinary reads on the same worker,
-   with the cached follow-up reported beside them.
-   Compare raw token IDs, before and after this branch: `ba974dc7` is the proof tree without #337, `fb16e472e` with it.
-   `native_root.py` runs this.
-3. **Native root at 240K: not yet run.** The same with a 241,664 root. It needs #334 first, or the prompt may run into the
-   door's 300 s limit.
+## Not yet run on hardware
+
+**Native root at 240K.** The same check with a 241,664-token root, now that #334 is merged.
