@@ -1242,7 +1242,7 @@ fn runPipelineHooked(
             if (q4_managed)
                 try driver.resetOwnedWorkerKv(session.drv_in, r.owner, r.epoch)
             else
-                try driver.resetWorkerKv(session.drv_in);
+                try driver.resetForSeed(session.drv_in, ids.len);
             const ack = try driver.rootSeed(alloc, &scratch, session.drv_in, session.stage_out, ids[0..r.n], null, &hooks);
             if (ev) |e| {
                 e.status = ack.status;
@@ -2627,6 +2627,25 @@ test "a client that hung up is not decoded for, and the worker is not restarted"
     // No record went to the worker, so there is no round in flight and nothing to restart.
     try std.testing.expectEqual(0, try w.spawnCount(a));
     try std.testing.expectError(error.Timeout, w.session.drv_in.wait(0.02));
+}
+
+test "a root seed tells the worker how long the whole prompt is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w: SilentWorker = undefined;
+    try w.init(a);
+    defer w.deinit();
+    // No restart: the reset must still be in the channel when the request gives up.
+    w.cfg.worker_cmd = null;
+    var sink = TextSink{ .alloc = a, .io = std.testing.io, .client = &w.client, .cfg = &w.cfg, .id = 1, .stops = &.{} };
+    const root = RootReq{ .n = 2, .digest = rootDigest(&.{ 1, 2 }), .epoch = 0, .owner = rootOwner("s") };
+    if (driveWithRecovery(&w.door, a, std.testing.io, &w.cfg, &.{ 1, 2, 3 }, 4, &sink, root, null, null, false)) |_| return error.TestUnexpectedResult else |_| {}
+    try w.session.drv_in.wait(0.02);
+    const rec = w.session.drv_in.peek();
+    try std.testing.expect(rec.flags & mailbox.FLAG_RESET != 0);
+    try std.testing.expectEqual([3]u32{ 1, 2, 0 }, rec.shape);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&[_]u32{ 0xFFFFFFFF, 3 }), rec.payload[0..8]);
 }
 
 test "a buffered request that runs out of time is answered 504 once, not re-run" {
