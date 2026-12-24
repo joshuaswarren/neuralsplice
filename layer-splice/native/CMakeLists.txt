@@ -6,6 +6,21 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+option(LS_QUALIA_Q4 "Build the experimental Qualia raw-FP32 Q4 CUDA dispatcher (SM80 only)" OFF)
+if(LS_QUALIA_Q4)
+    if(CMAKE_VERSION VERSION_LESS 3.18)
+        message(FATAL_ERROR "LS_QUALIA_Q4 requires CMake 3.18 or newer")
+    endif()
+    enable_language(CUDA)
+    add_library(ls_qualia_q4_verify STATIC qualia_q4_verify.cu)
+    target_include_directories(ls_qualia_q4_verify PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_target_properties(ls_qualia_q4_verify PROPERTIES
+        CUDA_ARCHITECTURES 80-real
+        CUDA_STANDARD 17
+        CUDA_STANDARD_REQUIRED ON
+    )
+endif()
+
 # LSP1 shared-memory mailbox library (Linux, macOS, Win32).
 add_library(lsp1 STATIC lsp1.c)
 target_include_directories(lsp1 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
