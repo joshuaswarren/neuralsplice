@@ -87,12 +87,40 @@ def test_install_applies_and_builds(tmp_path):
     assert "ls-worker-strata-q4" in ran[2]
 
 
+@pytest.mark.parametrize("reported, arch", [
+    ("8.6", "86"),
+    ("12.0\n8.6", "86;120"),  # two unlike cards: the worker may run on either
+    ("8.6\n8.6", "86"),
+    ("13.0", "130"),
+    ("[N/A]\n8.9", "89"),
+    ("[N/A]", ""),
+    ("", ""),
+])
+def test_the_build_covers_every_gpu_the_driver_lists(tmp_path, monkeypatch, reported, arch):
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text(f"#!/bin/sh\necho '{reported}'\n")
+    smi.chmod(0o755)
+    monkeypatch.setattr(strata_sdk.shutil, "which", lambda _name: str(smi))
+    assert strata_sdk.cuda_arch() == arch
+
+
+def test_a_build_with_no_gpu_to_ask_wants_the_architecture_named(tmp_path, monkeypatch):
+    strata, root, err = make_strata(tmp_path), make_root(tmp_path, PATCH), io.StringIO()
+    monkeypatch.setattr(strata_sdk, "cuda_arch", lambda: "")
+    plan, rc = strata_sdk.install(strata, root=root, run=lambda *a: pytest.fail("built for a guessed card"),
+                                  err=err)
+    assert (plan, rc) == (None, 2) and "--cuda-arch" in err.getvalue()
+    assert (strata / "engine/src/q4lite/flag.txt").read_text() == "old\n"  # stopped before any patch
+    plan, rc = strata_sdk.install(strata, root=root, dry_run=True)
+    assert rc == 0 and any("--cuda-arch" in note for note in plan["notes"])
+
+
 def test_install_is_idempotent(tmp_path):
     strata = make_strata(tmp_path)
     root = make_root(tmp_path, PATCH)
     strata_sdk.install(strata, root=root, no_build=True)
     plan, rc = strata_sdk.install(
-        strata, root=root, run=lambda *a: None)
+        strata, root=root, cuda_arch_arg="86", run=lambda *a: None)
     assert rc == 0
     assert plan["applied"] == []          # every patch detected as applied
     assert [p["state"] for p in plan["patches"]] == ["applied"] * len(strata_sdk.PATCHES)
@@ -102,7 +130,7 @@ def test_install_conflict_refuses(tmp_path):
     strata = make_strata(tmp_path)
     root = make_root(tmp_path, PATCH)
     (strata / "engine/src/q4lite/flag.txt").write_text("changed\n")
-    plan, rc = strata_sdk.install(strata, root=root, dry_run=False,
+    plan, rc = strata_sdk.install(strata, root=root, cuda_arch_arg="86",
                                   run=lambda *a: pytest.fail("no build on conflict"))
     assert rc == 3
     assert plan["applied"] == []

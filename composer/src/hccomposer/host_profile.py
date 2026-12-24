@@ -150,11 +150,11 @@ class HostProfile:
         )
 
 
-_CHIP = re.compile(r"\bApple\s+(M[1-6])(?:\s+(Ultra|Max|Pro|base))?\b", re.IGNORECASE)
+_CHIP = re.compile(r"\bApple\s+(M\d+)(?:\s+(Ultra|Max|Pro|base))?\b", re.IGNORECASE)
 # Linux's devicetree `model` names the machine and puts the chip in parentheses
 # ("Apple Mac mini (M6)", "Apple MacBook Pro (16-inch, M1 Max, 2021)"), so the
 # "Apple <M-number>" form above never appears in the only chip label an M6 has.
-_CHIP_IN_PARENS = re.compile(r"\((?:[^()]*?,\s*)?(M[1-6])(?:\s+(Ultra|Max|Pro|base))?\b", re.IGNORECASE)
+_CHIP_IN_PARENS = re.compile(r"\((?:[^()]*?,\s*)?(M\d+)(?:\s+(Ultra|Max|Pro|base))?\b", re.IGNORECASE)
 
 
 def chip_tier(label: str | None) -> tuple[str | None, Tier | None]:
@@ -162,8 +162,8 @@ def chip_tier(label: str | None) -> tuple[str | None, Tier | None]:
 
     Accepts every form the three probes print: macOS's brand string ("Apple M3 Max"),
     system_profiler's GPU line ("Apple M3 Max GPU (30-core)") and Linux's devicetree
-    model, whose chip sits in parentheses ("Apple Mac mini (M6)"). An M number this
-    code does not know is not a tier; it is unknown.
+    model, whose chip sits in parentheses ("Apple Mac mini (M6)"). The M number is
+    whatever the system reports, so a later chip needs no change here.
     """
     match = _CHIP.search(label or "") or _CHIP_IN_PARENS.search(label or "")
     if not match:

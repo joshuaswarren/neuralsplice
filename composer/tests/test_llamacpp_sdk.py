@@ -129,6 +129,16 @@ def test_no_build_skips_commands(tmp_path):
     assert plan["applied"] == [llamacpp_sdk.PATCH]
 
 
+def test_with_nvcc_and_no_gpu_to_ask_llamacpp_picks_its_own_architectures(tmp_path, monkeypatch):
+    monkeypatch.setattr(llamacpp_sdk.shutil, "which", lambda name: "/x/nvcc" if name == "nvcc" else None)
+    cuda, arch = llamacpp_sdk.cuda_enabled(None)
+    assert (cuda, arch) == (True, "")
+    configure = llamacpp_sdk.plan(make_llama(tmp_path), tmp_path, build=tmp_path / "b",
+                                  cuda=cuda, cuda_arch=arch, jobs=1)["commands"][0]
+    assert "-DGGML_CUDA=ON" in configure and "-UCMAKE_CUDA_ARCHITECTURES" in configure
+    assert not any(a.startswith("-DCMAKE_CUDA_ARCHITECTURES") for a in configure)
+
+
 def test_cuda_enabled_values(monkeypatch):
     assert llamacpp_sdk.cuda_enabled("off") == (False, "")
     assert llamacpp_sdk.cuda_enabled("none") == (False, "")

@@ -116,8 +116,8 @@ class RankedEngine:
     min_vram_gb: int | None = None
     # GiB of GPU memory over the whole host, for a model that is served across several GPUs.
     min_total_gb: int | None = None
-    # GPU generations whose kernels run the published weights; empty means any.
-    gens: tuple[str, ...] = ()
+    # GPU instruction sets this engine's kernels are built for (see runs_on_isa); empty means any.
+    isas: tuple[str, ...] = ()
     # Container image to serve from while the engine's released package lacks this model.
     image: str = ""
 
@@ -127,7 +127,7 @@ class HwClass:
     cls: str            # apple-silicon, apple-silicon-linux, nvidia-cuda, ...
     chip: str           # human label: "Apple M4 Pro", "NVIDIA GB10 (sm_121)"
     accel_note: str = ""
-    gen: str = ""       # gpu generation key into the rank matrix: blackwell, ampere, ...
+    isa: str = ""       # what the GPU's driver reports: "sm_121", "gfx1201"; "" when it reports none
 
 
 @dataclass(frozen=True)
@@ -776,17 +776,17 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
                 "vllm",
                 "MXFP8 weights as published (780 GB) with DFlash2 or MTP drafts; "
                 "vLLM's recipe asks for 936 GB, e.g. one 4-GPU GB300 tray",
-                "upstream", min_total_gb=872, gens=("blackwell",), image="vllm/vllm-openai:glm54",
+                "upstream", min_total_gb=872, isas=("sm_100+",), image="vllm/vllm-openai:glm54",
             ),
             RankedEngine(
                 "sglang", "NVFP4 experts (RadixArk/GLM-5.4-NVFP4, 466 GB of weights before the KV cache)",
-                "upstream", min_total_gb=435, gens=("blackwell",), image="lmsysorg/sglang:glm-5.4",
+                "upstream", min_total_gb=435, isas=("sm_100+",), image="lmsysorg/sglang:glm-5.4",
             ),
         ),
         # Lead row for a discrete card with <=12 GiB dedicated VRAM — the
         # batched-serving engines' gains need concurrent KV headroom these
         # cards do not have; GGUF quants are the honest fit. Surfaced ahead
-        # of the family/gen rows in recommendations().
+        # of the family rows in recommendations().
         "small-vram": (
             RankedEngine(
                 "llamacpp",
@@ -803,6 +803,14 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
             ),
         ),
         "*": (
+            # The published binary is SM86-only; _supports() keeps it to the
+            # Qwen4/Inkling families it actually accelerates.
+            RankedEngine(
+                "betelgeuse",
+                "Qwen4-35B-A3B specialist: VMM expert bank + BasinKV NVFP4 host KV + "
+                "DFlash2 draft; upstream-validated on RTX 30-series SM86",
+                "upstream", isas=("sm_86",),
+            ),
             RankedEngine(
                 "vllm", "paged continuous batching; ~2x serving throughput vs llama.cpp on CUDA (upstream benches)",
                 "upstream", gain=2.0, gain_scope="batched CUDA serving throughput vs llama.cpp",
@@ -816,43 +824,9 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
                 "tqllm", "TurboQuant C++ path for Qwen4/Inkling/Gemma/Nemotron-H",
                 "upstream",
             ),
-            RankedEngine("llamacpp", "portable baseline", "tier1"),
-        ),
-        "blackwell": (
-            RankedEngine(
-                "vllm", "paged continuous batching; ~2x serving throughput vs llama.cpp on CUDA (upstream benches)",
-                "upstream", gain=2.0, gain_scope="batched CUDA serving throughput vs llama.cpp",
-                min_vram_gb=15,
-            ),
-            RankedEngine("sglang", "Tier-1 CUDA adapter", "tier1", min_vram_gb=15),
-            RankedEngine(
-                "tqllm", "TurboQuant C++ path for Qwen4/Inkling/Gemma/Nemotron-H",
-                "upstream",
-            ),
             RankedEngine(
                 "bare", "GB10-only pure-Rust sm_121a runtime (DGX Spark, Ascent GX10)",
-                "upstream",
-            ),
-            RankedEngine("llamacpp", "portable baseline", "tier1"),
-        ),
-        "ampere": (
-            # SM86 is Betelgeuse's published Tier-1 target; _supports() keeps
-            # it to the Qwen4/Inkling families it actually accelerates.
-            RankedEngine(
-                "betelgeuse",
-                "Qwen4-35B-A3B specialist: VMM expert bank + BasinKV NVFP4 host KV + "
-                "DFlash2 draft; upstream-validated on RTX 30-series SM86",
-                "upstream",
-            ),
-            RankedEngine(
-                "vllm", "paged continuous batching; ~2x serving throughput vs llama.cpp on CUDA (upstream benches)",
-                "upstream", gain=2.0, gain_scope="batched CUDA serving throughput vs llama.cpp",
-                min_vram_gb=15,
-            ),
-            RankedEngine("sglang", "Tier-1 CUDA adapter", "tier1", min_vram_gb=15),
-            RankedEngine(
-                "tqllm", "TurboQuant C++ path for Qwen4/Inkling/Gemma/Nemotron-H",
-                "upstream",
+                "upstream", isas=("sm_121",),
             ),
             RankedEngine("llamacpp", "portable baseline", "tier1"),
         ),
@@ -861,26 +835,20 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
         "glm_loop": (
             RankedEngine(
                 "vllm", "MXFP8 weights as published (780 GB); vLLM's recipe uses one 8-GPU MI350X node",
-                "upstream", min_total_gb=872, gens=("cdna4",), image="vllm/vllm-openai-rocm:glm54",
+                "upstream", min_total_gb=872, isas=("gfx950",), image="vllm/vllm-openai-rocm:glm54",
             ),
         ),
-        "rdna4": (
+        "*": (
             RankedEngine(
                 "plasm",
                 "bare-metal gfx1201 kernels over /dev/kfd; upstream reports 462 tok/s EXL3-INT8 on R9700",
-                "upstream",
+                "upstream", isas=("gfx1201",),
             ),
-            RankedEngine("llamacpp", "Vulkan fallback", "tier1"),
-        ),
-        "rdna3.5": (
             RankedEngine(
                 "plasm",
                 "Strix Halo gfx1151 kernels: QSA long-context, chunked prefill, WMMA GEMM over /dev/kfd",
-                "upstream",
+                "upstream", isas=("gfx1151",),
             ),
-            RankedEngine("llamacpp", "Vulkan fallback", "tier1"),
-        ),
-        "*": (
             RankedEngine("llamacpp", "only verified engine on RDNA today (Vulkan backend)", "receipt"),
         ),
     },
@@ -898,39 +866,18 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
 
 # --------------------------------------------------------- classification ---
 
-# The generation a driver reports, by instruction set. These are architectures, not products: a card released
-# later with the same instruction set is covered. One that is not listed gets the generic rows, not a guess.
-_CUDA_GENERATIONS = {(8, 0): "ampere", (8, 6): "ampere", (8, 7): "ampere", (8, 9): "ada", (9, 0): "hopper"} | {
-    (major, minor): "blackwell" for major in (10, 11, 12) for minor in range(10)}
-_GFX_GENERATIONS = {"gfx95": "cdna4", "gfx120": "rdna4", "gfx115": "rdna3.5", "gfx110": "rdna3"}
+def runs_on_isa(isa: str, wanted: Sequence[str]) -> bool:
+    """Whether an engine with kernels for the instruction sets in `wanted` runs on a GPU that reports `isa`.
 
-# Names decide only where the driver does not report the instruction set (no nvidia-smi or an old one, no ROCm).
-_APPLE_CHIP = re.compile(r"Apple\s+(M\d)(\s+(?:Pro|Max|Ultra))?", re.IGNORECASE)
-_NVIDIA_CLASSES: tuple[tuple[re.Pattern, str], ...] = tuple(
-    (re.compile(pat, re.IGNORECASE), cls)
-    for pat, cls in (
-        (r"(RTX\s*50\d|GB10|GB200|B[123]00|sm_12|Blackwell)", "blackwell"),
-        (r"(RTX\s*40\d|L40|Ada|sm_89)", "ada"),
-        (r"(H[12]00|H800|sm_90|Hopper)", "hopper"),
-        (r"(RTX\s*30\d|A10|A40|A100|A800|sm_8[06]|Ampere)", "ampere"),
-    )
-)
-_AMD_CLASSES: tuple[tuple[re.Pattern, str], ...] = tuple(
-    (re.compile(pat, re.IGNORECASE), cls)
-    for pat, cls in (
-        (r"(MI35\d|gfx950|CDNA\s*4)", "cdna4"),
-        (r"(RX\s*9\d{3}|gfx120|RDNA\s*4)", "rdna4"),
-        (r"(Strix\s*Halo|gfx115|RDNA\s*3\.5)", "rdna3.5"),
-        (r"(RX\s*7\d{3}|gfx110|RDNA\s*3)", "rdna3"),
-    )
-)
-_INTEL_CLASSES: tuple[tuple[re.Pattern, str], ...] = tuple(
-    (re.compile(pat, re.IGNORECASE), cls)
-    for pat, cls in (
-        (r"(Arc\s*B\d|Battlemage|Xe2)", "xe2"),
-        (r"(Arc\s*A\d|Alchemist|Xe)", "xe"),
-    )
-)
+    "sm_86" means that one only, "sm_100+" that CUDA compute capability or a later one. An empty `wanted` runs
+    on any GPU, and it is all that matches a GPU whose driver reports no instruction set."""
+    def matches(want: str) -> bool:
+        if not want.endswith("+"):
+            return isa == want
+        return isa.startswith("sm_") and int(isa[3:]) >= int(want[3:-1])
+
+    return not wanted or any(matches(want) for want in wanted)
+
 
 # Model id substring -> family class used by the matrix + tqllm support table.
 _MODEL_FAMILIES: tuple[tuple[re.Pattern, str], ...] = tuple(
@@ -969,17 +916,6 @@ def _label(vendor: str, name: str) -> str:
     return name if name.lower().startswith(vendor.lower()) else f"{vendor} {name}"
 
 
-def _generation(gpu: Accelerator) -> str:
-    """The GPU's generation from the instruction set its driver reports, else from its name."""
-    if gpu.compute_capability:
-        major, _, minor = gpu.compute_capability.partition(".")
-        return _CUDA_GENERATIONS.get((int(major), int(minor)), "nvidia")
-    if gpu.gfx_target:
-        return next((cls for prefix, cls in _GFX_GENERATIONS.items() if gpu.gfx_target.startswith(prefix)), "amd")
-    table = {"nvidia": _NVIDIA_CLASSES, "amd": _AMD_CLASSES, "intel": _INTEL_CLASSES}[gpu.vendor]
-    return next((cls for pat, cls in table if pat.search(gpu.name)), gpu.vendor)
-
-
 def _largest(accelerators: Sequence[Accelerator], vendor: str) -> Accelerator | None:
     """The vendor's GPU with the most memory of its own; the first in bus order when they are level."""
     gpus = [a for a in accelerators if a.vendor == vendor and a.kind == "gpu"]
@@ -993,23 +929,16 @@ def classify_host(inv: HostInventory) -> HwClass:
     graphics is served by its NVIDIA class, not by 'cpu'. Of several GPUs
     of one vendor, the one with the most memory speaks for the host."""
     accels = list(inv.accelerators)
-    if top := _largest(accels, "nvidia"):
-        gen = _generation(top)
-        return HwClass("nvidia-cuda", f"{_label('NVIDIA', top.name)} ({gen})", gen=gen)
-    if top := _largest(accels, "amd"):
-        gen = _generation(top)
-        return HwClass("amd-vulkan", f"{_label('AMD', top.name)} ({gen})", gen=gen)
-    if top := _largest(accels, "intel"):
-        return HwClass("intel-xe", f"{_label('Intel', top.name)} ({_generation(top)})")
+    for vendor, cls, label in (("nvidia", "nvidia-cuda", "NVIDIA"), ("amd", "amd-vulkan", "AMD"),
+                               ("intel", "intel-xe", "Intel")):
+        if top := _largest(accels, vendor):
+            name = _label(label, top.name)
+            return HwClass(cls, f"{name} ({top.isa})" if top.isa else name, isa=top.isa)
     apples = [a for a in accels if a.vendor == "apple"]
     if apples or (inv.os == "darwin" and inv.machine == "arm64"):
-        chip = ""
-        match = _APPLE_CHIP.search(inv.cpu_model or "")
-        if match:
-            chip = f"Apple {match[0].removeprefix('Apple ').strip()}"
         ane = any(a.kind == "npu" and "Neural Engine" in a.name for a in accels)
         cls = "apple-silicon" if inv.os == "darwin" else "apple-silicon-linux"
-        return HwClass(cls, chip or "Apple Silicon",
+        return HwClass(cls, inv.cpu_model or "Apple Silicon",
                        "ANE present" if ane else "no ANE detected")
     return HwClass("cpu", inv.cpu_model or platform.machine() or "generic CPU")
 
@@ -1044,7 +973,7 @@ def _discrete_vram_gb(host: HostInventory) -> float | None:
     return best
 
 
-# Families only their own rows can serve: the generic, per-generation and weight-format rows
+# Families only their own rows can serve: the generic and weight-format rows
 # would name engines that cannot load them, or cards that cannot hold them.
 OWN_ROWS_ONLY = frozenset({"glm_loop"})
 
@@ -1080,11 +1009,15 @@ def no_fit_note(host: HostInventory, model_family: str, model_path: str | Path |
     model_family = _own_rows_family(model_path) or model_family
     if model_family not in OWN_ROWS_ONLY or recommendations(host, (), model_family):
         return ""
-    smallest = min(r.min_total_gb or 0 for rows in _MATRIX.values() for r in rows.get(model_family, ()))
+    own = [r for rows in _MATRIX.values() for r in rows.get(model_family, ())]
+    smallest = min(r.min_total_gb or 0 for r in own)
+    wanted = ", ".join(dict.fromkeys(isa.replace("+", " or later") for r in own for isa in r.isas))
     total = _total_gpu_gb(host)
-    have = f"; this host has {total:.0f} GiB" if total else ""
-    return (f"no engine can serve {model_family} here: its published weights need Blackwell or MI350X-class GPUs "
-            f"on Linux with at least {smallest} GiB in total{have}")
+    have = f"{total:.0f} GiB" if total else "an unknown amount"
+    reported = classify_host(host).isa or "no instruction set"
+    return (f"no engine can serve {model_family} here: its published weights need Linux and GPUs of one of these "
+            f"instruction sets ({wanted}) with at least {smallest} GiB in total; this host has {have} and its GPU "
+            f"driver reports {reported}")
 
 
 def recommendations(
@@ -1105,21 +1038,20 @@ def recommendations(
     model_family = _own_rows_family(model_path) or model_family
     hw = classify_host(host)
     vram_gb = _discrete_vram_gb(host)
-    rows = _MATRIX.get(hw.cls, _MATRIX["cpu"])
+    rows = {key: tuple(r for r in row if runs_on_isa(hw.isa, r.isas))
+            for key, row in _MATRIX.get(hw.cls, _MATRIX["cpu"]).items()}
+    present = {f.lower() for f in present_families}
     ranked = rows.get(model_family) or rows.get("*", ())
-    if hw.gen and isinstance(rows.get(hw.gen), tuple):
-        # gpu-generation rows (e.g. blackwell) outrank the class's generic row
-        gen_ranked = rows.get(hw.gen)
-        if not any(r.family in {f.lower() for f in present_families} for r in gen_ranked[:1]):
-            ranked = gen_ranked
+    if ranked and ranked[0].isas and ranked[0].family in present:
+        # An installed specialist serves only its own models, so it does not end the list as a general engine does.
+        ranked = ranked[1:]
     if hw.cls == "nvidia-cuda" and vram_gb is not None and vram_gb <= SMALL_DISCRETE_VRAM_GB:
         # An 8-12 GB card cannot run the serving engines' batched
         # workload; the portable llama.cpp path (and its packaged sibling)
-        # leads whatever family/gen row survived, which fills in behind it.
+        # leads whatever family row survived, which fills in behind it.
         lead = rows.get("small-vram", ())
         seen = {r.family for r in lead}
         ranked = tuple(lead) + tuple(r for r in ranked if r.family not in seen)
-    present = {f.lower() for f in present_families}
     total_gb = _total_gpu_gb(host)
 
     # The weight format names its native engines first — the match is the
@@ -1167,8 +1099,6 @@ def recommendations(
             # have — same honesty rule as min_mem_gb.
             continue
         if r.min_total_gb is not None and total_gb is not None and total_gb < r.min_total_gb:
-            continue
-        if r.gens and hw.gen not in r.gens:
             continue
         info = ENGINE_CATALOG.get(r.family)
         if info is None or not _supports(info, model_family):

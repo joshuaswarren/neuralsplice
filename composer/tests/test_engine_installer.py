@@ -75,7 +75,7 @@ def test_linux_nvidia_probe_flows_into_a_resolvable_plan(tmp_path):
     inv = probe(tmp_path, dict(NVIDIA_SMI_ROWS))
 
     hw = recommend.classify_host(inv)
-    assert (hw.cls, hw.gen) == ("nvidia-cuda", "ampere")
+    assert (hw.cls, hw.isa) == ("nvidia-cuda", "sm_86")
 
     recs = recommend.recommendations(inv, [], "*")
     assert [r.engine for r in recs] == ["vllm", "sglang", "llamacpp"]
