@@ -771,6 +771,21 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
         ),
     },
     "nvidia-cuda": {
+        "inkling": (
+            RankedEngine(
+                "tensorfold", "v1.4.7+ native MTP/DFlash2 on CUDA with zero-conflict delegation", "upstream",
+            ),
+            RankedEngine(
+                "betelgeuse", "DFlash2 MXFP4 draft (sagittarius-a) for Qwen4-35B-A3B targets; SM86 binary", "upstream",
+                # The published binary is SM86-only, as in the ampere row.
+                gens=("ampere",),
+            ),
+            RankedEngine(
+                "llamacpp",
+                "native --spec-type draft-dflash2 measured 1.304x/1.298x plain on DGX Spark GB10",
+                "receipt", gain=1.304, gain_scope="GB10 DFlash2 managed decode vs plain (held-out, ABBA)",
+            ),
+        ),
         "glm_loop": (
             RankedEngine(
                 "vllm",
@@ -1107,8 +1122,9 @@ def recommendations(
     vram_gb = _discrete_vram_gb(host)
     rows = _MATRIX.get(hw.cls, _MATRIX["cpu"])
     ranked = rows.get(model_family) or rows.get("*", ())
-    if hw.gen and isinstance(rows.get(hw.gen), tuple):
-        # gpu-generation rows (e.g. blackwell) outrank the class's generic row
+    if hw.gen and isinstance(rows.get(hw.gen), tuple) and (model_family == "*" or model_family not in rows):
+        # gpu-generation rows (e.g. blackwell) outrank the class's generic row;
+        # a named family row (inkling, glm_loop) is more specific and wins.
         gen_ranked = rows.get(hw.gen)
         if not any(r.family in {f.lower() for f in present_families} for r in gen_ranked[:1]):
             ranked = gen_ranked
