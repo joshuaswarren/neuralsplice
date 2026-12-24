@@ -501,6 +501,19 @@ def test_free_memory_on_darwin_is_reclaimable_pages(tmp_path: Path):
     assert free_model_memory(system="darwin", root=mac, run=fake_run({})) is None
 
 
+@pytest.mark.parametrize(("stats", "expected"), [
+    ("", None),
+    ("Pages free: 10.\nPages speculative: 50.\nPages purgeable: 25.\n", None),
+    ("Pages free: 10.\nPages inactive: -1.\nPages speculative: 50.\nPages purgeable: 25.\n", None),
+    ("Pages free: 10.\nPages inactive: ?.\nPages speculative: 50.\nPages purgeable: 25.\n", None),
+    ("Pages free: 10.\nPages free: 10.\nPages inactive: 10.\nPages speculative: 50.\nPages purgeable: 25.\n", None),
+    ("Pages free: 0.\nPages inactive: 0.\nPages speculative: 0.\nPages purgeable: 0.\n", 0),
+], ids=["empty", "partial", "negative", "nonnumeric", "duplicate", "zero"])
+def test_darwin_memory_requires_a_complete_measurement(stats, expected):
+    run = fake_run({("vm_stat",): stats, ("sysctl", "-n", "hw.pagesize"): "16384\n"})
+    assert free_model_memory(system="darwin", run=run) == expected
+
+
 def test_m6_ane_driver_is_an_apple_npu(tmp_path: Path):
     # The M6 binds its Neural Engine to `ane_h18` (read from
     # /sys/class/accel/accel{0,1}/device/driver on the M6 mini, kernel
