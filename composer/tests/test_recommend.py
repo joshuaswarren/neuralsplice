@@ -1,4 +1,6 @@
 import json
+import socket
+import threading
 
 import pytest
 
@@ -341,6 +343,28 @@ def test_run_install_executes_spec():
         which=lambda tool: f"/usr/bin/{tool}",
         run=lambda argv, t: ran.append(tuple(argv)))
     assert rc == 0 and ran == [("pipx", "install", "vllm")]
+
+
+def test_run_install_reports_a_tool_that_cannot_start(capsys):
+    def run(argv, timeout_s):
+        raise OSError(8, "Exec format error", argv[0])
+
+    _plan, rc = recommend.run_install(
+        "vllm", auto=True, dry_run=False, which=lambda tool: f"/usr/bin/{tool}", run=run)
+    assert rc == 5
+    assert "Exec format error" in capsys.readouterr().err
+
+
+def test_health_probe_of_a_port_that_does_not_speak_http():
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        def answer():
+            peer, _ = server.accept()
+            with peer:
+                peer.recv(4096)
+                peer.sendall(b"SSH-2.0-OpenSSH_9.9\r\n")
+
+        threading.Thread(target=answer, daemon=True).start()
+        assert recommend.health_probe(server.getsockname()[1]) is False
 
 
 def test_run_install_manual_refuses():

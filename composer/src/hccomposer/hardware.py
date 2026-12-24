@@ -96,6 +96,8 @@ def _run_tool(run: CommandRunner, notes: list[str], *argv: str) -> str:
         notes.append(f"{argv[0]}: timed out")
     except subprocess.CalledProcessError as error:
         notes.append(f"{argv[0]}: exit {error.returncode}")
+    except OSError as error:  # it is there and cannot start: no permission, or built for another CPU
+        notes.append(f"{argv[0]}: {error.strerror}")
     return ""
 
 
@@ -451,7 +453,7 @@ def free_model_memory(
         rows = run(("nvidia-smi", *NVIDIA_SMI_FREE)).split()
     except FileNotFoundError:
         rows = []
-    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+    except (OSError, subprocess.SubprocessError):
         return None
     if rows and all(row.isdigit() for row in rows):
         return max(map(int, rows)) * 2**20
