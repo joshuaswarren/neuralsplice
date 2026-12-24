@@ -168,6 +168,8 @@ def _sysfs_gpus(root: Path) -> list[Accelerator]:
     gpus = []
     for node in sorted((root / "sys/class/drm").glob("renderD*")):
         device, driver = _sysfs_device(node)
+        if not device.is_dir():  # the render node's device may have disappeared during hot-unplug
+            continue
         vendor_id, vram = _hex(_read(device / "vendor")), _read(device / "mem_info_vram_total")
         vendor = PCI_VENDORS.get(vendor_id or 0) or SOC_GPU_DRIVERS.get(driver, "unknown")
         gpus.append(
@@ -255,16 +257,26 @@ def _vulkan_devices(summary: str) -> list[dict[str, str]]:
 
 def _add_vulkan(gpus: list[Accelerator], run: CommandRunner, notes: list[str]) -> None:
     apple = [i for i, gpu in enumerate(gpus) if gpu.vendor == "apple"]
+    seen = set()
     for device in _vulkan_devices(_run_tool(run, notes, "vulkaninfo", "--summary")):
         device_type = device.get("deviceType", "")
         if device_type == "PHYSICAL_DEVICE_TYPE_CPU":
             continue
+        # A card is listed once for each driver that can run it: AMDVLK beside RADV, or a Mesa in /usr/local beside
+        # the distribution's. Vulkan gives a device one UUID under every driver, and no two devices the same one.
+        uuid = device.get("deviceUUID", "")
+        if uuid in seen:
+            continue
+        if uuid.strip("0-"):  # all zeros is a driver that does not say
+            seen.add(uuid)
         name = device.get("deviceName", "")
         vendor_id = _hex(device.get("vendorID"))
         pci_id = _pci_id(vendor_id, _hex(device.get("deviceID")))
         unmerged = [i for i, gpu in enumerate(gpus) if "vulkan" not in gpu.sources]
         index = next((i for i in unmerged if pci_id and gpus[i].pci_id == pci_id), None)
-        if index is None and name.startswith("Apple") and len(apple) == 1 and apple[0] in unmerged:
+        if index is None and name.startswith("Apple") and len(apple) == 1:
+            if apple[0] not in unmerged:
+                continue  # a chip has one GPU, and two versions of Mesa can hash its UUID differently
             index = apple[0]
         if index is None:  # nvidia-smi gives no PCI id, so without sysfs (Windows, a container) the name decides
             index = next((i for i in unmerged if gpus[i].pci_id is None and gpus[i].name == name), None)
@@ -400,7 +412,7 @@ def _sysfs_vram_free(root: Path) -> int | None:
         device = (node / "device").resolve()
         total = _read(device / "mem_info_vram_total")
         used = _read(device / "mem_info_vram_used")
-        if not (total and total.isdigit() and used and used.isdigit()):
+        if not (total and total.isdigit() and int(total) > 0 and used and used.isdigit()):
             continue
         free = max(0, int(total) - int(used))
         best = free if best is None else max(best, free)
@@ -453,30 +465,33 @@ def free_model_memory(
 ) -> int | None:
     """Bytes one more model load can take right now, or None when this host cannot say.
 
-    NVIDIA with its own memory: the emptiest GPU. Other dedicated-VRAM cards
-    (AMD and friends): the roomiest sysfs pool. No GPU memory pool (CPU only,
-    or a unified-memory GPU that prints [N/A], as GB10 does): MemAvailable on
-    Linux, available physical memory on Windows, reclaimable pages on macOS.
+    Use the roomiest measured dedicated pool across nvidia-smi and sysfs.
+    With no dedicated GPU memory (CPU only or unified-memory GPUs that print
+    [N/A]): MemAvailable on Linux, available physical memory on Windows,
+    reclaimable pages on macOS.
     """
     system = system or platform.system().lower()
     if system == "darwin":
         return _darwin_free_memory(run)
     if system not in ("linux", "windows"):
         return None
+    sysfs = _sysfs_vram_free(root) if system == "linux" else None
     try:
         rows = run(("nvidia-smi", *NVIDIA_SMI_FREE)).split()
     except FileNotFoundError:
         rows = []
     except (OSError, subprocess.SubprocessError):
+        return sysfs  # independent measurement; system RAM would still be a guess
+    valid = all(row == "[N/A]" or row.isdigit() for row in rows)
+    nvidia = max((int(row) * 2**20 for row in rows if row.isdigit()), default=None) if valid else None
+    measured = max((pool for pool in (sysfs, nvidia) if pool is not None), default=None)
+    if measured is not None:
+        return measured
+    if not valid:
         return None
-    if rows and all(row.isdigit() for row in rows):
-        return max(map(int, rows)) * 2**20
     if system == "windows":
-        return _windows_memory()[1] if all(row == "[N/A]" for row in rows) else None
-    vram = _sysfs_vram_free(root)
-    if vram is not None:
-        return vram
-    if any(row != "[N/A]" for row in rows) or any(gpu.dedicated_memory_bytes for gpu in _sysfs_gpus(root)):
+        return _windows_memory()[1]
+    if any(gpu.dedicated_memory_bytes for gpu in _sysfs_gpus(root)):
         return None
     for line in (_read(root / "proc/meminfo") or "").splitlines():
         if line.startswith("MemAvailable:"):

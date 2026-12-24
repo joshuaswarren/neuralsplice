@@ -546,7 +546,13 @@ def test_engines_install_sushi_dry_run_cli(capsys):
 
 # -------------------------------------------------------------------- cli ---
 
-def test_engines_recommend_json(capsys):
+@pytest.fixture
+def cpu_inventory(monkeypatch):
+    # These are CLI contract tests, not a request to enumerate the test host's GPUs.
+    monkeypatch.setattr("hccomposer.cli.probe_host", lambda: host(os="linux", machine="x86_64", cpu="Fixture CPU"))
+
+
+def test_engines_recommend_json(capsys, cpu_inventory):
     code = main(["engines", "recommend"])
     out = json.loads(capsys.readouterr().out)
     assert code == 0
@@ -554,7 +560,7 @@ def test_engines_recommend_json(capsys):
     assert isinstance(out["recommendations"], list)
 
 
-def test_engines_recommend_forced_family(capsys):
+def test_engines_recommend_forced_family(capsys, cpu_inventory):
     code = main(["engines", "recommend", "--model-family", "qwen4"])
     out = json.loads(capsys.readouterr().out)
     assert code == 0 and out["model_family"] == "qwen4"

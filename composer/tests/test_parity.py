@@ -278,7 +278,8 @@ def test_missing_logprobs_fail_a_required_delta_check():
 
 
 def test_gate_needs_two_runs_per_engine():
-    with pytest.raises(ValueError):
+    """the refusal names what was given, so a traceback says which knob to move"""
+    with pytest.raises(ValueError, match=r"got repeats=1"):
         gate(Scripted(_generation([1], None)), Scripted(_generation([1], None)), repeats=1)
 
 
