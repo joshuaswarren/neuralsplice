@@ -76,9 +76,9 @@ def _worker_logs(err):
 # ---- the split and its failure reports --------------------------------------
 
 
-@pytest.fixture
-def waiting(parity, tmp_path, monkeypatch):
-    """Run the split with loaded workers that never get a token.
+@pytest.fixture(params=HARNESSES)
+def waiting(request, run_script, parity, tmp_path, monkeypatch):
+    """Run each script's split with loaded workers that never get a token.
 
     Calls on_wait(workers) once both of them are past loading. From then on
     main is on their stack, whichever call they have reached.
@@ -97,7 +97,7 @@ def waiting(parity, tmp_path, monkeypatch):
             on_wait(workers)
             return next_record(chan, workers, last)
         monkeypatch.setattr(parity, "next_record", hooked)
-        parity.run_split("smoke", "smoke", 8, PROMPT)
+        run_script(request.param, "--split-only")
     return run
 
 

@@ -7,6 +7,8 @@ import numpy as np
 
 def cache_digest(mx, cache):
     """Hash logical state, not spare KV capacity."""
+    from mlx_lm.models.cache import KVCache
+
     digest = hashlib.sha256()
 
     def walk(node):
@@ -25,7 +27,10 @@ def cache_digest(mx, cache):
         digest.update(np.asarray(mx.contiguous(node).view(mx.uint8)))
 
     for layer in cache:
-        walk(layer.state)
+        if isinstance(layer, KVCache):  # In mlx-lm 0.32 state is the whole buffer, trimmed rows included.
+            walk((layer.keys[..., :layer.offset, :], layer.values[..., :layer.offset, :]))
+        else:
+            walk(layer.state)
     return digest.hexdigest()
 
 
@@ -37,7 +42,7 @@ def restore(cache, checkpoints, keep):
         if isinstance(layer, KVCache):
             layer.trim(len(checkpoints) - keep)
         else:
-            layer.state = next(states)
+            layer.cache = next(states)  # What exact_rows copied. mlx-lm 0.32 keeps more than this in state.
 
 
 def check_rows(model, prompt, width):
