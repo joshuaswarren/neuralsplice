@@ -1,4 +1,6 @@
 #pragma once
+#include "lsp1.h"
+
 #include <algorithm>
 
 // Rows in the next batch of a recurrent model's prompt. These are llama-server's checkpoint cuts:
@@ -11,4 +13,12 @@ static inline int prompt_batch_rows(int frame, int prompt, int n_batch, int n_ub
         if (prompt > offset) return std::min(frame, std::min(cap, prompt - offset));
     }
     return std::min(frame, prompt);
+}
+
+// Rows in the whole prompt, announced by the reset before a root seed (ABI.md), or 0. Only its exact two
+// words count: in an owner reset the word after the first is a digest, and a plain reset has no second word.
+static inline uint32_t announced_prompt_rows(uint32_t flags, const uint32_t shape[3], const uint32_t * words) {
+    const bool seed = (flags & LSP1_RESET) && !(flags & LSP1_RESET_OWNER) &&
+                      shape[0] == 1 && shape[1] == 2 && shape[2] == 0;
+    return seed ? words[1] : 0;
 }

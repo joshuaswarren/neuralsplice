@@ -1393,7 +1393,8 @@ int main(int argc, char ** argv) {
             const uint32_t n_trim = *(const uint32_t *) buf.data();
             root_live = false; /* RESET and COMMIT both move the live seq off the image */
             root_tail = false;
-            prompt_total = (flags & LSP1_RESET) && nb >= 8 ? ((const uint32_t *) buf.data())[1] : 0;
+            // Only a whole-model worker cuts by it. One stage forwards word 0 alone, so the next has no second word.
+            prompt_total = first && last ? announced_prompt_rows(flags, shape, (const uint32_t *) buf.data()) : 0;
             if ((flags & LSP1_RESET) || n_trim == UINT32_MAX) {
                 /* LCP-eligible worker: RESET becomes a soft request boundary.
                    The seq, token history and checkpoint ring stay alive so the

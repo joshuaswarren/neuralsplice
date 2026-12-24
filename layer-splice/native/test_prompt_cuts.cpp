@@ -35,5 +35,14 @@ int main() {
         assert(std::find(ends.begin(), ends.end(), root) != ends.end() && ends.back() == 8192);
         for (size_t i = 1; i < ends.size(); i++) assert(ends[i] > ends[i - 1]);
     }
+    // The length comes from the reset before a root seed and from no other record.
+    const uint32_t reset = LSP1_COMMIT | LSP1_RESET, seed[3] = { 1, 2, 0 }, plain[3] = { 1, 1, 0 }, owner[3] = { 1, 11, 0 };
+    const uint32_t words[11] = { UINT32_MAX, 8192, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    assert(announced_prompt_rows(reset, seed, words) == 8192);
+    assert(announced_prompt_rows(reset, plain, words) == 0);
+    assert(announced_prompt_rows(reset | LSP1_RESET_OWNER, owner, words) == 0);
+    assert(announced_prompt_rows(reset | LSP1_RESET_OWNER, seed, words) == 0);
+    assert(announced_prompt_rows(reset, owner, words) == 0);
+    assert(announced_prompt_rows(LSP1_COMMIT, seed, words) == 0);
     puts("PASS prompt cuts");
 }
