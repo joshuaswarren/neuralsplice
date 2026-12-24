@@ -648,7 +648,7 @@ class Children:
               log: str = "", weights: str = "") -> subprocess.Popen:
         fd = (os.open(log,
                       os.O_WRONLY | os.O_CREAT | os.O_APPEND
-                      | os.O_NOFOLLOW, 0o644)
+                      | getattr(os, "O_NOFOLLOW", 0), 0o644)
               if log else os.open(os.devnull, os.O_WRONLY))
         with os.fdopen(fd, "ab") as f:
             p = subprocess.Popen(argv, env=os.environ | env if env else None, stdin=subprocess.DEVNULL,
@@ -727,6 +727,8 @@ class Children:
             fd = os.pidfd_open(pid) if hasattr(os, "pidfd_open") else None
         except (FileNotFoundError, ProcessLookupError):
             return None
+        if not hasattr(os, "getpgid"):
+            return None
         with suppress(ProcessLookupError):
             if os.getpgid(pid) == door:
                 if fd is None or not select.select([fd], [], [], 0)[0]:
@@ -767,7 +769,10 @@ class Children:
         for p in self.procs.values():
             if p.poll() is None:
                 with suppress(ProcessLookupError):
-                    os.killpg(p.pid, signal.SIGTERM)
+                    if hasattr(os, "killpg"):
+                        os.killpg(p.pid, signal.SIGTERM)
+                    else:
+                        p.terminate()
         grace = 5.0
         with suppress(ValueError):
             seconds = float(os.environ.get("LS_STOP_GRACE_S", "5"))
@@ -779,7 +784,10 @@ class Children:
                 p.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 with suppress(ProcessLookupError):
-                    os.killpg(p.pid, signal.SIGKILL)
+                    if hasattr(os, "killpg"):
+                        os.killpg(p.pid, signal.SIGKILL)
+                    else:
+                        p.kill()
                 p.wait()
         # Waiting for the door alone does not wait for its replacement worker.
         if self.target_fd is not None:
