@@ -374,6 +374,47 @@ def test_windows_sees_every_vendor_and_no_card_twice(tmp_path):
     assert nvidia.sources == ("nvidia-smi", "vulkan") and nvidia.dedicated_memory_bytes == 12 << 30
 
 
+RTX3090 = ("0x10de", "0x2204", "NVIDIA GeForce RTX 3090", "9d3a2c51-0000-0000-0000-000000000001")
+# Mesa's Dozen runs Vulkan on Direct3D 12. It hashes the card's ids into a UUID of its own.
+DOZEN = (*RTX3090[:2], "Microsoft Direct3D12 (NVIDIA GeForce RTX 3090)", "5e0c7d14-0000-0000-0000-000000000002")
+
+
+def smi_3090() -> dict:
+    from hccomposer.hardware import NVIDIA_SMI_QUERY
+
+    return {("nvidia-smi", *NVIDIA_SMI_QUERY): "00000000:01:00.0, NVIDIA GeForce RTX 3090, 24576, 580.1"}
+
+
+@pytest.mark.parametrize("smi", [True, False])
+@pytest.mark.parametrize("cards", [(RTX3090, DOZEN), (DOZEN, RTX3090)])
+def test_a_card_that_dozen_lists_again_is_one_card(tmp_path, cards, smi):
+    tools = smi_3090() if smi else {}
+    once = probe(tmp_path, {**tools, **vulkan_summary(RTX3090)}, "windows")
+    both = probe(tmp_path, {**tools, **vulkan_summary(*cards)}, "windows")
+    assert both.accelerators == once.accelerators and len(once.accelerators) == 1
+    assert hardware_signature(both) == hardware_signature(once)
+
+
+def test_in_wsl_the_card_that_only_dozen_drives_is_the_one_nvidia_smi_names(tmp_path):
+    make_linux_base(tmp_path)
+    inventory = probe(tmp_path, {**smi_3090(), **vulkan_summary(DOZEN)})
+    (card,) = inventory.accelerators
+    assert (card.name, card.dedicated_memory_bytes) == ("NVIDIA GeForce RTX 3090", 24 << 30)
+    out = found(inventory, ("Vulkan0", DOZEN[2], 24400, 24000), root=tmp_path)
+    assert out.devices[0].accelerators == (0,) and out.undriven == ()
+
+
+@pytest.mark.parametrize("cards, count", [
+    ((DOZEN, DOZEN), 2),  # two equal cards without a driver of their own
+    ((RTX3090, DOZEN, DOZEN), 2),  # one of the two has one
+    ((RTX3090, (*RTX3090[:3], "9d3a2c51-0000-0000-0000-000000000009"), DOZEN, DOZEN), 2),
+    ((DOZEN, ("0x8086", "0x56a0", "Microsoft Direct3D12 (Intel(R) Arc(TM) A770 Graphics)",
+              "5e0c7d14-0000-0000-0000-000000000003")), 2),
+])
+def test_a_card_that_only_dozen_sees_is_kept(tmp_path, cards, count):
+    assert len(probe(tmp_path, vulkan_summary(*cards), "windows").accelerators) == count
+
+
 # ---- the command --------------------------------------------------------------------------------------
 
 def test_the_command_joins_a_linux_host_with_an_egpu_and_an_npu(tmp_path, monkeypatch, capsys):

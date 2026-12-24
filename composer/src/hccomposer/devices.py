@@ -21,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from hccomposer.hardware import Accelerator, HostInventory, _pci_address, _read, probe_host
+from hccomposer.hardware import Accelerator, HostInventory, _pci_address, _read, card_name, probe_host
 from hccomposer.onboard import BUILD_DIRS
 from hccomposer.system import CommandRunner, run_command
 
@@ -125,8 +125,8 @@ def _plain(name: str) -> str:
 def _matches(device: Device, accelerators: tuple[Accelerator, ...]) -> tuple[int, ...]:
     """The GPUs a backend's device can be. Backends and tools word one card alike up to a suffix:
     `Apple M4 Max` and `Apple M4 Max GPU (40-core)`, `... 7900 XTX` and `... 7900 XTX (RADV NAVI31)`."""
-    wanted = _plain(device.name)
-    names = {i: _plain(a.name) for i, a in enumerate(accelerators) if a.kind == "gpu"}
+    wanted = _plain(card_name(device.name))
+    names = {i: _plain(card_name(a.name)) for i, a in enumerate(accelerators) if a.kind == "gpu"}
     exact = tuple(i for i, name in names.items() if name == wanted)
     # `... RX 7600 (RADV NAVI33)` is the RX 7600. `... RX 7600 XT (RADV NAVI33)` starts the same and is another card.
     same = tuple(i for i, name in names.items()
