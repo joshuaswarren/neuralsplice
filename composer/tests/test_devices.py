@@ -71,7 +71,7 @@ def test_every_backend_line_is_read_and_a_cpu_library_is_not_a_device():
 
 
 def test_a_gpu_nobody_has_heard_of_is_found_like_any_other(tmp_path):
-    """The point of #17082: no list of GPUs decides what is used."""
+    """No list of GPUs decides what is used."""
     bus = pci_path(tmp_path, ("0000:00:01.0", "32.0 GT/s PCIe", "16"), ("0000:01:00.0", "32.0 GT/s PCIe", "16"))
     unheard = gpu("Zyx Photon 9900 QX", "unknown", bus)
     (device,) = found(host(unheard), ("Vulkan0", "Zyx Photon 9900 QX", 65536, 65000), root=tmp_path).devices
