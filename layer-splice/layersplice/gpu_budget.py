@@ -51,19 +51,22 @@ def _env_vram_bytes() -> int:
         return 0
 
 
-def _smi_mib(field: str) -> list[int]:
-    """One nvidia-smi memory field for each GPU; empty without a usable nvidia-smi."""
+def _smi_mib(*fields: str) -> list[list[int | None]]:
+    """These nvidia-smi memory fields for each GPU, None where it cannot say; empty without a usable nvidia-smi."""
     smi = shutil.which("nvidia-smi")
     if not smi:
         return []
     try:
         out = subprocess.run(
-            [smi, f"--query-gpu={field}", "--format=csv,noheader,nounits"],
+            [smi, f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=15,
         )
-        return [int(line.strip().split(".")[0]) for line in out.stdout.strip().splitlines()]
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
+    gpus = [[cell.strip().split(".")[0] for cell in line.split(",")] for line in out.stdout.strip().splitlines()]
+    if any(len(gpu) != len(fields) for gpu in gpus):
+        return []  # an error message, not a table
+    return [[int(mib) if mib.isdecimal() else None for mib in gpu] for gpu in gpus]
 
 
 def probe_vram_bytes() -> int | None:
@@ -78,10 +81,11 @@ def probe_vram_bytes() -> int | None:
     """
     if env := _env_vram_bytes():
         return env
-    mib = _smi_mib("memory.total")
-    if mib and mib[0] > 0:
-        used = _smi_mib("memory.used")
-        return max(0, mib[0] - (used[0] if used else 0)) * _MIB
+    # One query: a second one for the used memory could fail and make a busy card look empty.
+    gpus = _smi_mib("memory.total", "memory.used")
+    if gpus and gpus[0][0]:
+        total, used = gpus[0]
+        return max(0, total - (used or 0)) * _MIB
     root = Path("/sys/class/drm")
     if not root.is_dir():
         return None
@@ -96,8 +100,9 @@ def probe_free_vram_bytes() -> int | None:
     """
     if env := _env_vram_bytes():
         return env
-    if mib := _smi_mib("memory.free"):
-        return min(mib) * _MIB
+    gpus = _smi_mib("memory.free")
+    if gpus and [None] not in gpus:
+        return min(gpus)[0] * _MIB
     return _sysfs_vram_bytes(Path("/sys/class/drm"), free=True)
 
 
