@@ -1132,7 +1132,11 @@ fn runPipelineHooked(
             draft_arm = ix;
         }
     }
-    var lease = driver.Lease.init(deadline_us, @intFromFloat(cfg.timeout_s * 1e6), session.stage_out);
+    var lease = driver.Lease.init(deadline_us, @intFromFloat(cfg.timeout_s * 1e6), .{
+        session.stage_out,
+        if (session.drafter) |d| d.out else null,
+        if (session.alt_target) |at| at.out_ch else null,
+    });
     lease.inputs = .{
         session.drv_in,
         if (session.drafter) |d| d.inp else null,
@@ -2594,6 +2598,68 @@ test "a buffered request that runs out of time is answered 504 once, not re-run"
     try std.testing.expect(failed == error.Timeout or failed == error.Deadline);
     // One restart drops the round still in flight; re-running it would only time out again.
     try std.testing.expectEqual(1, try w.spawnCount(a));
+}
+
+/// Reads its prompt for longer than the request's limit without a report, then answers it.
+fn answerLate(in_ch: *mailbox.Channel, out_ch: *mailbox.Channel) void {
+    while (true) {
+        in_ch.wait(2) catch return;
+        const reset = in_ch.peek().flags & mailbox.FLAG_RESET != 0;
+        in_ch.ack();
+        if (!reset) break;
+    }
+    sleepNs(900 * std.time.ns_per_ms);
+    _ = out_ch.produce(std.mem.sliceAsBytes(&[_]u32{7}), .{ 1, 1, 0 }, 0, false) catch return;
+}
+
+fn reportFor(out_ch: *mailbox.Channel) void {
+    for (0..100) |_| {
+        out_ch.noteProgress();
+        sleepNs(10 * std.time.ns_per_ms);
+    }
+}
+
+test "a request outlasts its limit while any of its workers reports, and only then" {
+    // The one that reports: the target, the separate drafter, the alternate target, nobody.
+    for (0..4) |reporter| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var w: SilentWorker = undefined;
+        try w.init(a);
+        defer w.deinit();
+        w.cfg.timeout_s = 0.3;
+        w.cfg.spec_k = 2;
+        try mailbox.createChannelsSpec(a, w.cfg.session_name, "d2w:u32:1x64;w2d:u32:1x64;d2t:u32:1x64;t2d:u32:1x64");
+        // The door's end of each channel, then the worker's, as a second process would map it.
+        const names = [_][]const u8{ "drv2a", "b2drv", "d2w", "w2d", "d2t", "t2d" };
+        var ours: [names.len]*mailbox.Channel = undefined;
+        var theirs: [names.len]*mailbox.Channel = undefined;
+        for (names, 0..) |name, i| {
+            ours[i] = try mailbox.attachNamed(a, w.cfg.session_name, name, 1);
+            theirs[i] = try mailbox.attachNamed(a, w.cfg.session_name, name, 1);
+        }
+        defer for (ours, theirs) |x, y| {
+            x.close();
+            y.close();
+        };
+        var drafter = driver.Drafter{ .inp = ours[2], .out = ours[3], .alloc = a };
+        w.session.drafter = &drafter;
+        w.session.alt_target = .{ .in_ch = ours[4], .out_ch = ours[5] };
+
+        const target = try std.Thread.spawn(.{}, answerLate, .{ theirs[0], theirs[1] });
+        defer target.join();
+        const draft = try std.Thread.spawn(.{}, answerLate, .{ theirs[2], theirs[3] });
+        defer draft.join();
+        const reports: ?std.Thread = if (reporter < 3) try std.Thread.spawn(.{}, reportFor, .{theirs[2 * reporter + 1]}) else null;
+        defer if (reports) |t| t.join();
+        const limit = nowUs() + 300 * std.time.us_per_ms;
+        const res = runPipelineHooked(a, &w.cfg, &w.session, &.{ 1, 2, 3 }, 1, null, null, limit, null, null, null, false);
+        if (reporter < 3)
+            try std.testing.expectEqualSlices(u32, &.{7}, (try res).tokens)
+        else
+            try std.testing.expectError(error.Timeout, res);
+    }
 }
 
 test "a retry-exhausted failure leaves no round in flight for the next request" {

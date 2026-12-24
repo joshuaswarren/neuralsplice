@@ -9,10 +9,11 @@ import stat
 import struct
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from layersplice import auto_router, persist_state, splice_cli
+from layersplice import admission, auto_router, persist_state, splice_cli
 
 
 def _gguf_kv_str(key: str, value: str) -> bytes:
@@ -649,6 +650,27 @@ def test_iq4_xs_serves_no_unchecked_native_speculation(tmp_path, monkeypatch, ar
         assert "--spec-type" not in doc["native_candidates"][0]
         # The in-worker drafter is still offered: its worker verifies one row at a time.
         assert doc["draft_candidates"] == [{"method": m, "path": p} for m, p in candidates]
+
+
+def test_native_speculation_recorded_before_the_upgrade_is_not_served_again(tmp_path, monkeypatch, capsys):
+    """The Conductor replays its last decision. An upgraded RTX 3090 can still hold one for ngram-simple."""
+    commands = _dry_run(tmp_path, monkeypatch, "--n-ctx", "262144")[1]["native_candidates"]
+    old = [*commands[0], "--spec-type", "ngram-simple"]
+    timed = {"us_per_token": 13711, "holdout_us": 1133696, "ids": list(range(128)), "samples": []}
+    record = tmp_path / "record.json"
+    state = {"power": None, "thermal": None}
+    admission.save(record, {"choice": "native", "native_cmd": old, "native": timed, "winner": timed},
+                   signature="card", state=state, files={})
+    assert admission.load(record, signature="card", files={})[0]["native_cmd"] == old
+    probed = []
+    monkeypatch.setattr(splice_cli, "probe_native", lambda core, cmd, timeout: probed.append(cmd) or timed)
+    monkeypatch.setattr(splice_cli, "live_signature", lambda: "card")
+    monkeypatch.setattr(admission, "run_state", lambda path: state)
+    launch = Mock(core="core", args=argparse.Namespace(ready_wait=10), draft_candidates=[])
+    launch.probe_door.return_value = None
+    decision = splice_cli.conduct(launch, commands, record, {})
+    assert decision["native_cmd"] == commands[0] and probed == commands
+    assert "its native reference is no longer offered" in capsys.readouterr().err
 
 
 def test_a_drafter_takes_no_layers_from_a_native_arm_that_loads_none(tmp_path, monkeypatch):
