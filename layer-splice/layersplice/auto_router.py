@@ -974,7 +974,7 @@ def emit_plan(p: ModelProfile, r: Route, session: str,
     kv_k = kv_v = "f16"
     n_ctx_b = n_ctx
     draft_bytes = 0
-    if gpu and gpu.get("vram_bytes"):
+    if gpu and gpu.get("vram_bytes") is not None:
         # gpu["headroom"] is extra slack on top of the module default; the
         # budgeted value already nets it out of vram_bytes here.
         gpu_left = int(gpu["vram_bytes"]) - int(
