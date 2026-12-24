@@ -332,7 +332,7 @@ def test_a_final_record_is_not_a_successful_worker_shutdown(parity, monkeypatch,
     monkeypatch.setattr(parity, "chan_path", lambda name: str(tmp_path / "channels" / name))
     monkeypatch.setenv("LOGDIR", str(tmp_path))
     channel = SimpleNamespace(produce=lambda *a, **k: None,
-                              consume=lambda _: (b"\x2a\0\0\0", (1, 1), 0))
+                              consume=lambda _: (b"\x2a\0\0\0", (1, 1, 0), lsp1py.LSP1_END_OF_SESSION))
     monkeypatch.setattr(parity.lsp1py.Channel, "create", lambda *a, **k: channel)
 
     exits = iter(codes)
@@ -362,6 +362,48 @@ def test_a_final_record_is_not_a_successful_worker_shutdown(parity, monkeypatch,
         with pytest.raises(SystemExit, match=f"split failed after final record: {failure}"):
             parity.run_split("fixture", "fixture", 2, [1])
         assert capfd.readouterr().err.count("fixture worker log") == 2
+
+
+@pytest.mark.parametrize("count", [0, 11, 13], ids=["empty", "short", "extra"])
+@pytest.mark.parametrize("name", HARNESSES)
+def test_matching_incomplete_runs_do_not_pass(run_script, parity, monkeypatch, capfd, name, count):
+    tokens = [7] * count
+    monkeypatch.setattr(parity, "run_split", lambda *args: tokens)
+    with pytest.raises(SystemExit) as done:
+        run_script(name, reference=lambda *args: tokens)
+    assert done.value.code == 1
+    assert f"expected {parity.NSTEPS} tokens" in capfd.readouterr().out
+
+
+@pytest.mark.parametrize("record,steps,reason", [
+    ((b"\x07", (1, 1, 0), 1), 1, "invalid token record"),
+    ((b"\x07" * 8, (1, 1, 0), 1), 1, "invalid token record"),
+    ((b"\x07" * 4, (1, 2, 0), 1), 1, "invalid token record"),
+    ((b"\x07" * 4, (1, 1, 0), 1), 2, "unexpected end of session"),
+    ((b"\x07" * 4, (1, 1, 0), 0), 1, "missing end of session"),
+    ((b"\x07" * 4, (1, 1, 0), 1 | lsp1py.LSP1_SEND_LOGITS), 1, "unexpected record flags"),
+], ids=["short", "extra", "shape", "early-end", "missing-end", "flags"])
+@pytest.mark.parametrize("name", HARNESSES)
+def test_bad_mailbox_reply_fails_and_reaps_both_workers(
+        run_script, parity, monkeypatch, capfd, name, record, steps, reason):
+    pending, signalled, waited = [], [], []
+
+    def popen(*args, **kwargs):
+        proc = SimpleNamespace(
+            poll=lambda: None, send_signal=signalled.append,
+            wait=lambda timeout: waited.append(timeout))
+        pending.append(proc)
+        return proc
+
+    monkeypatch.setattr(parity.subprocess, "Popen", popen)
+    monkeypatch.setattr(lsp1py.Channel, "produce", lambda *args, **kwargs: 1)
+    monkeypatch.setattr(parity, "next_record", lambda *args: record)
+    parity.NSTEPS = steps
+    with pytest.raises(SystemExit, match=f"split failed at step 0: {reason}"):
+        run_script(name, "--split-only")
+    assert len(pending) == len(waited) == 2
+    assert signalled == [signal.SIGABRT, signal.SIGABRT]
+    _worker_logs(capfd.readouterr().err)
 
 
 @pytest.mark.parametrize("name", HARNESSES)

@@ -193,10 +193,17 @@ def run_split(engine, model, n_layers, prompt_ids, engine_args=()):
             buf = struct.pack("<%dI" % len(ids), *ids)
             a_in.produce(buf, shape=(1, len(ids)), end=last)
             try:
-                rec, _, _ = next_record(b_out, workers, last)
+                payload, shape, flags = next_record(b_out, workers, last)
+                if shape != (1, 1, 0) or len(payload) != 4:
+                    raise WorkerFailure(f"invalid token record: shape={shape}, bytes={len(payload)}")
+                eos = lsp1py.LSP1_END_OF_SESSION
+                if flags & ~eos:
+                    raise WorkerFailure(f"unexpected record flags: {flags:#x}")
+                if bool(flags & eos) != last:
+                    raise WorkerFailure("missing end of session" if last else "unexpected end of session")
             except WorkerFailure as e:
                 sys.exit(f"split failed at step {step}: {e}")
-            tok = struct.unpack("<I", rec[:4])[0]
+            tok = struct.unpack("<I", payload)[0]
             toks.append(tok)
             ids = [tok]
     finally:
@@ -286,4 +293,7 @@ def main(doc, engine, run_reference, run_inproc, engine_args=(),
     n = min(len(ref), len(toks))
     diff = [i for i in range(n) if ref[i] != toks[i]]
     print(f"PARITY {n}/{NSTEPS} steps compared, mismatches={diff}")
-    sys.exit(0 if len(ref) == len(toks) and not diff else 1)
+    if len(ref) != NSTEPS or len(toks) != NSTEPS:
+        print(f"expected {NSTEPS} tokens from each run; reference={len(ref)}, split={len(toks)}")
+        sys.exit(1)
+    sys.exit(1 if diff else 0)
