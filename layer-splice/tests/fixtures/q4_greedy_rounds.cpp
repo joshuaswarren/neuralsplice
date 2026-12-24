@@ -3,7 +3,7 @@
 // from the tracked Strata patches into Q4_GREEDY_ROUNDS_INC; nothing here re-implements them.
 //
 // The target token is a hash of every token in the KV, so one wrong row changes the output.
-// Usage: q4_greedy_rounds sweep | q4_greedy_rounds K,K,K... [CONTEXT]
+// Usage: q4_greedy_rounds sweep | window | resident | K,K,K... [CONTEXT]
 // CONTEXT limits the hash to the last tokens, as a language model mostly follows recent text.
 #include <algorithm>
 #include <chrono>
@@ -32,6 +32,8 @@ static int cudaStreamSynchronize(cudaStream_t) {
     return cudaSuccess;
 }
 
+static int g_max_ctx = 4096;  // rows the KV holds
+static int g_block = 0;       // a drafted round may not cross a multiple of this many rows; 0 = no such limit
 static size_t g_context = SIZE_MAX;
 static int target(const std::vector<int32_t>& kv) {
     uint32_t h = 2166136261u;
@@ -79,7 +81,7 @@ static void k_q4_df2_pack_rb(const int32_t* keep, const int32_t* next_anchor, co
 }
 
 struct Q4Engine {
-    struct { int device = 0, max_ctx = 4096; } opt;
+    struct { int device = 0, max_ctx = g_max_ctx; } opt;
     struct SpecDev { const int* p0; };
     std::vector<int32_t> kv;   // what the device decoded
     std::vector<int32_t> fed;  // what the host believes it decoded
@@ -87,12 +89,19 @@ struct Q4Engine {
 
     int pos() const { return static_cast<int>(fed.size()); }
     cudaStream_t stream() const { return 0; }
-    bool window_ok(int) const { return true; }
+    bool window_ok(int n) const { return !g_block || pos() % g_block + n <= g_block; }
+    // A real round writes every row it launches, rejected ones too.
+    void claim(int n, bool drafted) const {
+        if (pos() + n <= opt.max_ctx && (!drafted || window_ok(n))) return;
+        std::fprintf(stderr, "a round of %d rows at %d does not fit\n", n, pos());
+        std::abort();
+    }
     const float* taps_dev() const { return nullptr; }
     float* taps_win_dev() const { return nullptr; }
     SpecDev spec_dev() const { return {&p0}; }
 
     bool forward(const int* ids, int n, int, std::vector<float>*, std::string&, int* next) {
+        claim(n, false);
         kv.insert(kv.end(), ids, ids + n);
         fed.insert(fed.end(), ids, ids + n);
         *next = target(kv);
@@ -101,6 +110,7 @@ struct Q4Engine {
     template <class Post>
     bool spec_launch_tree(const gpu::BwTree16Dev& tr, int N, const int*, const int*, const Post& post,
                           std::string& err, int) {
+        claim(N, true);
         p0 = pos();
         int keep = 0;
         do {
@@ -165,36 +175,83 @@ static constexpr int kDecode = 40;
 
 struct Run { std::vector<int32_t> toks; bool synced; };
 
+// What a resident worker keeps from one request to the next.
+struct Worker {
+    Q4Engine eng;
+    Q4Dflash2 df2{eng};
+    Q4Dflash2Runner run;
+};
+
 // One request as the worker and runManagedPipeline drive it: prefill, the draft prepared behind
 // the prefill reply, then one round per K. Past the end of `ks` every round asks for the ceiling.
-static Run decode(const std::vector<int>& ks, bool prepared) {
-    Q4Engine eng;
-    Q4Dflash2 df2(eng);
-    Q4Dflash2Runner run;
+// `capped`: the door never asks for more rows than the request has tokens left. Without that, only
+// the runner's own checks keep a round inside the window.
+static Run decode(Worker& w, const std::vector<int>& ks, bool prepared, int first = 11, size_t want = kDecode,
+                  bool capped = true) {
+    auto& [eng, df2, run] = w;
+    eng.kv.clear();
+    eng.fed.clear();
     std::string err;
-    const int prompt[4] = {11, 22, 33, 44};
+    const int prompt[4] = {first, 22, 33, 44};
     int tok = 0;
     eng.forward(prompt, 4, 1, nullptr, err, &tok);
     run.begin_greedy(eng, tok, 8, -1.0f);
     if (prepared && !run.prepare_initial_async(eng, df2, err)) std::abort();
     std::vector<int32_t> out{tok};
-    for (size_t round = 0; out.size() < kDecode; ++round) {
-        const int ceiling = std::min<int>(7, kDecode - static_cast<int>(out.size()) - 1);
+    for (size_t round = 0; out.size() < want; ++round) {
+        const int ceiling = capped ? std::min<int>(7, static_cast<int>(want - out.size()) - 1) : 7;
         const int k = round < ks.size() ? std::min(ks[round], ceiling) : ceiling;
         int got[16], n = 0, offered = 0, rows = 0;
         uint32_t draft_us = 0, verify_us = 0;
         if (!run.step_greedy(eng, df2, out.back(), k, got, n, offered, rows, draft_us, verify_us, err)) std::abort();
         out.insert(out.end(), got, got + n);
     }
+    out.resize(want);
     return {out, eng.kv == eng.fed};
+}
+
+static Run decode(const std::vector<int>& ks, bool prepared, int first = 11, bool capped = true) {
+    Worker w;
+    return decode(w, ks, prepared, first, kDecode, capped);
+}
+
+// Two requests on one worker. The first ends right after its prompt, or some rounds later, and leaves a
+// prepared draft, a tree or a copy in flight behind. The second must decode as on a new worker.
+static int resident() {
+    const int widths[4] = {0, 1, 3, 7};
+    const auto schedule = [&](int code) {
+        return std::vector<int>{widths[code % 4], widths[code / 4 % 4], widths[code / 16]};
+    };
+    const std::vector<int32_t> plain = decode(std::vector<int>(kDecode, 0), false, 12).toks;
+    int runs = 0, diverged = 0, desynced = 0;
+    for (size_t want : {1, 2, 5, 9})
+        for (int before = 0; before < 64; ++before)
+            for (int code = 0; code < 64; ++code)
+                for (bool prepared : {false, true}) {
+                    Worker w;
+                    decode(w, schedule(before), true, 11, want);
+                    const Run got = decode(w, schedule(code), prepared, 12);
+                    ++runs;
+                    diverged += got.toks != plain;
+                    desynced += !got.synced;
+                }
+    std::printf("%d %d %d\n", runs, diverged, desynced);
+    return 0;
 }
 
 int main(int argc, char** argv) {
     if (argc != 2 && argc != 3) return 2;
     if (argc == 3) g_context = std::strtoul(argv[2], nullptr, 10);
+    const std::string mode = argv[1];
+    if (mode == "resident") return resident();
+    const bool window = mode == "window";
+    if (window) {
+        g_max_ctx = 4 + kDecode;  // the smallest context the door admits this request to
+        g_block = 16;
+    }
     const std::vector<int> plain_ks(kDecode, 0);
     const std::vector<int32_t> plain = decode(plain_ks, false).toks;
-    if (std::string(argv[1]) != "sweep") {
+    if (mode != "sweep" && !window) {
         std::vector<int> ks;
         for (char* p = argv[1]; *p;) {
             ks.push_back(static_cast<int>(std::strtol(p, &p, 10)));
@@ -213,7 +270,7 @@ int main(int argc, char** argv) {
         for (int code = 0; code < 1024; ++code) {
             std::vector<int> ks;
             for (int r = 0, c = code; r < 5; ++r, c /= 4) ks.push_back(widths[c % 4]);
-            const Run got = decode(ks, prepared != 0);
+            const Run got = decode(ks, prepared != 0, 11, !window);
             ++runs;
             diverged += got.toks != plain;
             desynced += !got.synced;
