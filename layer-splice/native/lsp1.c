@@ -103,6 +103,7 @@ extern int __ulock_wake(uint32_t operation, void *addr,
 #define OFF_NAME      24
 #define OFF_W_WAITERS 48
 #define OFF_R_WAITERS 52
+#define OFF_PROGRESS  56
 #define OFF_WSEQ      64
 #define OFF_RSEQ      128
 #define OFF_SHAPE     192
@@ -123,6 +124,7 @@ LSP1_STATIC_ASSERT(OFF_CAP == 16);
 LSP1_STATIC_ASSERT(OFF_NAME == 24);
 LSP1_STATIC_ASSERT(OFF_W_WAITERS == 48);
 LSP1_STATIC_ASSERT(OFF_R_WAITERS == 52);
+LSP1_STATIC_ASSERT(OFF_PROGRESS == 56);
 LSP1_STATIC_ASSERT(OFF_WSEQ == 64);
 LSP1_STATIC_ASSERT(OFF_RSEQ == 128);
 LSP1_STATIC_ASSERT(OFF_SHAPE == 192);
@@ -655,6 +657,7 @@ lsp1_channel *lsp1_channel_create(const char *path, const char *name,
     memset(ch->mm + OFF_NAME, 0, 24);
     if (name)
         memcpy(ch->mm + OFF_NAME, name, strlen(name) < 23 ? strlen(name) : 23);
+    wr32(ch, OFF_PROGRESS, 0);
     wr32(ch, OFF_W_WAITERS, 0);
     wr32(ch, OFF_R_WAITERS, 0);
     memcpy(ch->mm + OFF_CAP, &capacity, sizeof capacity);
@@ -824,6 +827,10 @@ int lsp1_consume(lsp1_channel *ch, void *dst, uint64_t dst_cap,
 
 void lsp1_ack(lsp1_channel *ch) {
     publish_and_wake(ch, OFF_RSEQ, ch->seen); /* release: producer may reuse slot */
+}
+
+void lsp1_progress(lsp1_channel *ch) {
+    store_rel(ch, OFF_PROGRESS, load_acq(ch, OFF_PROGRESS) + 1);
 }
 
 char *lsp1_session_dir(char *buf, const char *session_id) {

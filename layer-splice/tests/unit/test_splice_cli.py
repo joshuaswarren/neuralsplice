@@ -99,13 +99,19 @@ class NativeFloor(unittest.TestCase):
              mock.patch.object(splice_cli, "http_ok", return_value=True), \
              mock.patch.object(splice_cli, "profile_http", side_effect=[
                  {"us_per_token": 33}, TimeoutError(), {"us_per_token": 19}]), \
-             mock.patch.object(os, "execvp") as execute:
+             mock.patch.object(os, "execvpe") as execute:
             children.return_value.spawn.return_value.poll.return_value = None
             cost, cmd = splice_cli.fastest_native("core", commands, 10)
             self.assertEqual(cost["us_per_token"], 19)
             self.assertEqual(children.return_value.stop_all.call_count, 3)
             splice_cli.exec_native(cmd, 8123)
-            execute.assert_called_once_with("fast", ["fast", "--port", "8123"])
+            self.assertEqual(execute.call_args.args[:2], ("fast", ["fast", "--port", "8123"]))
+            # The trial and the served process both skip llama.cpp's fit: --n-gpu-layers is already sized,
+            # so all it could do is warn "n_gpu_layers already set by user".
+            self.assertEqual(execute.call_args.args[2]["LLAMA_ARG_FIT"], "off")
+            self.assertEqual(execute.call_args.args[2]["PATH"], os.environ["PATH"])
+            for spawned in children.return_value.spawn.call_args_list:
+                self.assertEqual(spawned.args[2], {"LLAMA_ARG_FIT": "off"})
 
     def test_native_spec_cannot_win_without_a_matching_plain_control(self):
         base = ['server']

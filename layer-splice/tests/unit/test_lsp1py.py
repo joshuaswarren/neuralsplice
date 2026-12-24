@@ -6,6 +6,7 @@ correctly (round-trip, EOS, peek/ack backpressure, skip_existing), and
 directions (py-producer -> C-consumer and back).
 """
 
+import ctypes
 import os
 import struct
 import threading
@@ -163,6 +164,24 @@ def test_cross_impl_py_producer_c_consumer(_lib):
     w.send_frame(b"\x00" * 4, (1, 1, 1), mb.FLAG_END_OF_SESSION)
     _d, _s, f2 = r.consume(5.0)
     assert f2 & lsp1py.LSP1_END_OF_SESSION
+
+
+def test_prompt_progress_is_the_word_the_door_reads(_lib):
+    """ls-worker-llamacpp reports with the C call and the door reads offset 56 (ABI.md) in Zig. If they disagree,
+    a 240K prompt ends in a 504 again and every one-language test still passes."""
+    path = Path(lsp1py.channel_path("lspy_progress", "ch").decode())
+    report = _lib.lsp1_progress
+    report.argtypes, report.restype = [ctypes.c_void_p], None
+    with _mk("lspy_progress") as ch:
+        before = path.read_bytes()[:mb.HEADER_SIZE]
+        assert before[56:60] == bytes(4)
+        for _ in range(3):
+            report(ch._h)
+        assert path.read_bytes()[:mb.HEADER_SIZE] == before[:56] + struct.pack("<I", 3) + before[60:]
+        ch.produce(b"\0" * 4, (1, 1), 0)
+        assert struct.unpack_from("<I", path.read_bytes(), 56) == (3,)  # a reply does not clear it
+    with _mk("lspy_progress"):
+        assert path.read_bytes()[56:60] == bytes(4)  # a replacement worker's channel starts over
 
 
 def test_cross_impl_c_producer_py_consumer(_lib):

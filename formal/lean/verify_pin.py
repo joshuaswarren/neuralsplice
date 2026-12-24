@@ -10,11 +10,14 @@ PINS = {
     # Chunks.exact_plane, but the recognizer does not model them (tests/unit/test_loop_cache.py does).
     "xkv-bridge/xkv/wire.py": "dce00438f5326e2e7e5e2c5392cb7fc4a4b231623e09431c020393d39079684a",
     "layer-splice/layersplice/spec_verify_batch.py": "77269b06a0eb7c80a4e5ea39a41f5e419de454b740d17b76788976fe0b0db7ff",
-    "layer-splice/native/splice-core/src/driver.zig": "50b47a0ae07e3161ab51fe65ec4d4ce25010e8a0d29c814dceae72963f544703",
+    # The models cover commits, rollback and sampling. The request deadline (Lease) is not modelled: it decides
+    # how long a wait may last, never which tokens are committed.
+    "layer-splice/native/splice-core/src/driver.zig": "c8b9d2745bf70c4b81a24702f19bdf3e8b70e05146c01a16002587ffcc55d185",
     "layer-splice/native/ls_q4_rejection.h": "1526bc5ff1accede9b7be9154f4cd58c80172f6245aa97564779d2e19a4f00c0",
     "layer-splice/native/ls_q4_sample_window.h": "10df7e7fe1db08985574ae1c05dd4dacaf1e6f8d122d803bf902edb8e14d14c2",
     "layer-splice/layersplice/ls_bench.py": "9253dea0f2e8ac726cda138402f74b3abec49a40432c5efa4b31ac08eed12d1b",
-    "layer-splice/native/ls_worker_llamacpp.cpp": "a1d0cb1e6b8ff282b946928be2c9e2d036e234e6516b3655fc4618bf5035f902",
+    # lsp1_progress() in the prompt loop bumps a counter the models do not have; no row or commit depends on it.
+    "layer-splice/native/ls_worker_llamacpp.cpp": "880ba7cc2e0e2ff596f15f70c0d4274143a46fac07f655de256585173366bdd3",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     "layer-splice/native/verify_rows.h": "2a063222d3887f717800926a4fd09702e94404ca529516b4b0314cb1f56a077d",
