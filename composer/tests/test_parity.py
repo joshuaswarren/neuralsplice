@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import random
@@ -636,3 +637,45 @@ def test_a_receipt_pruned_during_a_read_does_not_expose_the_pass_before_it(tmp_p
     assert ledger.active_fingerprints() == set()
     assert not failure.exists()
 
+
+def test_the_ledger_tolerates_a_receipt_pruned_mid_scan_and_gives_up_after_ten(tmp_path):
+    """Another process pruning while the ledger scans is a race, not an error: retry. Ten failures in a
+    row raise, rather than quietly skipping receipts."""
+    import hashlib
+
+    from hccomposer.parity import ParityLedger
+
+    ledger = ParityLedger(tmp_path)
+    body = json.dumps({"passed": True, "created_at": datetime.now(UTC).isoformat()}).encode()
+    real = tmp_path / f"{hashlib.sha256(body).hexdigest()}.json"
+    real.write_bytes(body)
+
+    class _Ghost(type(real)):
+        def read_bytes(self):
+            raise FileNotFoundError(self)
+
+    class _FlakyDir(type(real)):
+        """The first scan lists a receipt that vanishes before it can be read; the second is clean."""
+
+        def glob(self, pattern):
+            self.calls += 1
+            paths = list(super().glob(pattern))
+            return [_Ghost(p) for p in paths + [self / "ghost.json"]] if self.calls == 1 else paths
+
+    flaky = _FlakyDir(tmp_path)
+    flaky.calls = 0
+    ghost_ledger = ParityLedger.__new__(ParityLedger)
+    ghost_ledger.directory = flaky
+    receipts, sizes = ghost_ledger._read()
+    assert flaky.calls == 2 and list(receipts) == [real] and sizes == {real: len(body)}
+
+    class _Vanishing(type(real)):
+        def glob(self, pattern):
+            return [_Ghost(p) for p in super().glob(pattern)] or [_Ghost(tmp_path / "ghost.json")]
+
+    empty = tmp_path / "nothing-here"
+    empty.mkdir()
+    gone_ledger = ParityLedger.__new__(ParityLedger)
+    gone_ledger.directory = _Vanishing(empty)
+    with pytest.raises(FileNotFoundError):
+        gone_ledger._read()
