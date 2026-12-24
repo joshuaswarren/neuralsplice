@@ -91,8 +91,20 @@ def test_a_tool_that_is_missing_or_fails_is_a_note_and_not_a_crash(monkeypatch):
     def failing(argv):
         raise subprocess.CalledProcessError(1, argv)
 
-    assert "--list-devices failed: CalledProcessError" in discover(inventory=card, bench=BENCH, run=failing).notes[-1]
-    assert "without a GPU backend" in found(card).notes[-1]
+    out = discover(inventory=card, bench=BENCH, run=failing)
+    assert "--list-devices failed: CalledProcessError" in out.notes[-1]
+    assert out.undriven == ()  # a failed query establishes nothing
+    out = discover(inventory=card, bench=BENCH, run=fake_run({LIST: "unexpected tool output\n"}))
+    assert out.undriven == () and "no recognizable device list" in out.notes[-1]
+
+
+def test_a_successful_empty_device_list_reports_installed_accelerators_as_undriven():
+    card = gpu("Future eGPU")
+    ane = Accelerator("npu", "apple", "Apple Neural Engine", "ane")
+    out = found(host(card, ane), ("BLAS", "OpenBLAS", 0, 0))
+    assert out.devices == ()
+    assert out.undriven == (card.name, ane.name)
+    assert "without a GPU backend" in out.notes[-1]
 
 
 def test_llama_bench_is_looked_for_beside_the_server(tmp_path, monkeypatch):
@@ -129,6 +141,19 @@ def test_a_name_that_starts_like_another_card_is_not_that_card():
     assert [d.accelerators for d in out.devices] == [(1,), (0,)]
     xt = host(gpu("AMD Radeon RX 7900 XTX (RADV NAVI31)", "amd"))
     assert found(xt, ("ROCm0", "AMD Radeon RX 7900 XT", 20000, 1)).devices[0].accelerators == ()
+
+
+def test_a_card_is_told_from_its_bigger_sibling_when_the_tools_word_them_differently():
+    pair = host(gpu("AMD Radeon RX 7600 XT (RADV NAVI33)", "amd"), gpu("AMD Radeon RX 7600 (RADV NAVI33)", "amd"))
+    out = found(pair, ("ROCm0", "AMD Radeon RX 7600", 8176, 1))
+    assert [d.accelerators for d in out.devices] == [(1,)]
+    assert out.undriven == ("AMD Radeon RX 7600 XT (RADV NAVI33)",)
+    # The other way round: the engine adds the suffix, and the inventory has none.
+    bare = host(gpu("AMD Radeon RX 7600 XT", "amd"), gpu("AMD Radeon RX 7600", "amd"))
+    assert found(bare, ("Vulkan0", "AMD Radeon RX 7600 (RADV NAVI33)", 8176, 1)).devices[0].accelerators == (1,)
+    # Two products that the engine does not tell apart stay two candidates.
+    intel = host(gpu("Intel(R) Graphics (BMG G21)", "intel"), gpu("Intel(R) Graphics (ADL GT2)", "intel"))
+    assert found(intel, ("SYCL0", "Intel(R) Graphics", 12000, 1)).devices[0].accelerators == (0, 1)
 
 
 def test_a_card_only_sysfs_knows_is_matched_by_the_backend_of_its_vendor():
@@ -251,6 +276,53 @@ def test_twins_on_unlike_links_get_the_slower_rate(tmp_path):
 
 
 # ---- the OS inventory under it -----------------------------------------------------------------------
+
+def vulkan_summary(*cards: tuple[str, str, str, str]) -> dict:
+    """What `vulkaninfo --summary` prints for (vendor id, device id, name, device UUID) of each card."""
+    return {("vulkaninfo", "--summary"): "Devices:\n========\n" + "".join(
+        f"GPU{i}:\n\tvendorID           = {vendor}\n\tdeviceID           = {device}\n"
+        f"\tdeviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n\tdeviceName         = {name}\n"
+        f"\tdriverName         = radv\n\tdeviceUUID         = {uuid}\n"
+        for i, (vendor, device, name, uuid) in enumerate(cards))}
+
+
+RX7600 = ("0x1002", "0x7480", "AMD Radeon RX 7600 (RADV NAVI33)", "00000000-0300-0000-0000-000000000000")
+
+
+def test_a_card_that_two_vulkan_drivers_list_is_one_card(tmp_path):
+    """One RX 7600 with two Mesa installs, as in https://github.com/KhronosGroup/Vulkan-Tools/issues/1195"""
+    make_linux_base(tmp_path)
+    bus = pci_path(tmp_path, ("0000:00:01.0", "16.0 GT/s PCIe", "8"), ("0000:03:00.0", "16.0 GT/s PCIe", "8"))
+    make_pci_gpu(tmp_path, bus, "amdgpu", RX7600[0], RX7600[1])
+    once, twice = (probe(tmp_path, vulkan_summary(*[RX7600] * n)) for n in (1, 2))
+    assert twice.accelerators == once.accelerators and len(once.accelerators) == 1
+    assert hardware_signature(twice) == hardware_signature(once)
+    # The second listing had no bus, so it hid the card's own rate, and it was called unusable.
+    out = found(twice, ("Vulkan0", RX7600[2], 8176, 8000), root=tmp_path)
+    assert out.undriven == () and out.devices[0].link.Bps == pytest.approx(8 * GEN4_LANE)
+
+
+def test_two_cards_of_one_model_stay_two(tmp_path):
+    make_linux_base(tmp_path)
+    other = (*RX7600[:3], "00000000-0400-0000-0000-000000000000")
+    silent = (*RX7600[:3], "00000000-0000-0000-0000-000000000000")  # a driver that gives no UUID
+    for cards in ((RX7600, other), (silent, silent)):
+        assert len(probe(tmp_path, vulkan_summary(*cards)).accelerators) == 2
+
+
+@pytest.mark.parametrize("second", ["6d657361-0000-0000-0000-000000000001", "6d657361-0000-0000-0000-000000000002"])
+def test_an_apple_gpu_with_two_mesa_installs_is_one_gpu(tmp_path, second):
+    make_linux_base(tmp_path)
+    render = tmp_path / "sys/class/drm/renderD128"
+    device, driver = tmp_path / "sys/devices/platform/406400000.gpu", tmp_path / "sys/bus/platform/drivers/asahi"
+    for folder in (render, device, driver):
+        folder.mkdir(parents=True)
+    (render / "device").symlink_to(device)
+    (device / "driver").symlink_to(driver)
+    card = ("0x10005", "0x0", "Apple M1 Max (G13C C0)", "6d657361-0000-0000-0000-000000000001")
+    (apple,) = probe(tmp_path, vulkan_summary(card, (*card[:3], second))).accelerators
+    assert (apple.name, apple.bus) == (card[2], "406400000.gpu")
+
 
 def kfd_node(root: Path, number: int, **properties: int) -> None:
     node = root / f"sys/class/kfd/kfd/topology/nodes/{number}"

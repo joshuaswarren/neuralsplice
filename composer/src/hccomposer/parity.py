@@ -177,7 +177,7 @@ def run_parity_gate(
     tie_margin: float = 0.1,
 ) -> ParityReceipt:
     if repeats < 2:
-        raise ValueError("determinism needs at least two runs per engine")
+        raise ValueError(f"determinism needs at least two runs per engine; got repeats={repeats!r}")
     if not prompts:
         raise ValueError("the gate needs at least one prompt")
     results = tuple(

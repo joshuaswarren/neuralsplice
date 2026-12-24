@@ -80,6 +80,16 @@ def probe(root: Path, outputs: dict[tuple[str, ...], str], system: str = "linux"
     )
 
 
+def test_an_unplugged_render_node_does_not_add_a_phantom_gpu(tmp_path):
+    make_linux_base(tmp_path)
+    make_pci_gpu(tmp_path, "0000:01:00.0", "amdgpu", vendor="0x1002")
+    gone = tmp_path / "sys/class/drm/renderD129"
+    gone.mkdir()
+    (gone / "device").symlink_to(tmp_path / "sys/devices/unplugged")
+    (gpu,) = probe(tmp_path, {}).accelerators
+    assert gpu.bus == "0000:01:00.0"
+
+
 def test_linux_apple_silicon_laptop(tmp_path: Path):
     root = tmp_path
     make_linux_base(root)
@@ -342,6 +352,19 @@ def test_free_memory_on_nvidia_is_the_emptiest_gpu(tmp_path: Path):
     assert free_memory(tmp_path, {NVIDIA_FREE: "1200\n20000\n"}) == 20000 * 2**20
 
 
+@pytest.mark.parametrize("rows", ["[N/A]\n20000\n", "20000\n[N/A]\n"])
+def test_unified_nvidia_does_not_hide_the_discrete_pool(tmp_path, rows):
+    assert free_memory(tmp_path, {NVIDIA_FREE: rows}) == 20000 * 2**20
+
+
+@pytest.mark.parametrize(("nvidia", "expected"), [(1024, 12), (16384, 16)])
+def test_free_memory_compares_pools_across_vendors(tmp_path, nvidia, expected):
+    addr = "0000:03:00.0"
+    make_pci_gpu(tmp_path, addr, "amdgpu", vendor="0x1002", vram=str(16 << 30))
+    (tmp_path / f"sys/devices/pci0000:00/{addr}/mem_info_vram_used").write_text(str(4 << 30))
+    assert free_memory(tmp_path, {NVIDIA_FREE: str(nvidia)}) == expected << 30
+
+
 def test_free_memory_on_unified_nvidia_is_mem_available(tmp_path: Path):
     # GB10 prints [N/A] for GPU memory: the model lands in system RAM.
     make_pci_gpu(tmp_path, "0000:01:00.0", "nvidia", vendor="0x10de", device="0x0000")
@@ -379,6 +402,71 @@ def test_a_tool_that_cannot_start_does_not_stop_the_probe(tmp_path: Path, broken
     assert inv.notes == (f"nvidia-smi: {broken.strerror}", f"vulkaninfo: {broken.strerror}")
     # The tool is there, so a GPU may be too: host memory would be a guess.
     assert free_model_memory(system="linux", root=tmp_path, run=run) is None
+
+
+def test_a_malformed_kfd_properties_file_does_not_stop_the_probe(tmp_path: Path):
+    # A value-less key with a trailing space ("domain "), or a half-written
+    # properties file, reads as no answer for that node, not as a crash.
+    make_linux_base(tmp_path)
+    make_pci_gpu(tmp_path, "0000:03:00.0", "amdgpu", vendor="0x1002", device="0x7550")
+    nodes = tmp_path / "sys/class/kfd/kfd/topology/nodes/0"
+    nodes.mkdir(parents=True)
+    (nodes / "properties").write_text(
+        "domain \nlocation_id  \n   \ngarbage \ndomain 0\ngfx_target_version 120001\nlocation_id 768\n"
+    )
+    inv = probe(tmp_path, {})
+    (gpu,) = [a for a in inv.accelerators if a.kind == "gpu"]
+    assert gpu.gfx_target == "gfx1201"
+    assert gpu.bus == "0000:03:00.0"
+
+
+def test_a_truncated_vulkan_block_invents_no_gpu(tmp_path: Path):
+    # "GPU0:" with no facts under it is not a device; GPU1 beside it is kept whole.
+    make_linux_base(tmp_path)
+    summary = (
+        "Devices:\n========\nGPU0:\nGPU1:\n"
+        "\tvendorID = 0x8086\n\tdeviceID = 0xe211\n"
+        "\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+        "\tdeviceName = Intel(R) Graphics (BMG G21)\n\tdriverName = d\n\tdriverInfo = Mesa 25.0\n"
+    )
+    inv = probe(tmp_path, {("vulkaninfo", "--summary"): summary})
+    (intel,) = inv.accelerators
+    assert intel.name == "Intel(R) Graphics (BMG G21)"
+    assert intel.vendor == "intel"
+    assert intel.sources == ("vulkan",)
+
+
+def test_vulkan_keys_that_lost_their_tabs_are_still_read(tmp_path: Path):
+    # vulkaninfo prints tabs; output that came back space-indented (a filter, a
+    # relay) must not turn every GPU into a nameless phantom device.
+    make_linux_base(tmp_path)
+    summary = (
+        "Devices:\n========\nGPU0:\n"
+        "    vendorID = 0x8086\n    deviceID = 0xe211\n"
+        "    deviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+        "    deviceName = Intel(R) Graphics (BMG G21)\n"
+        "    driverName = d\n    driverInfo = Mesa 25.0\n"
+    )
+    inv = probe(tmp_path, {("vulkaninfo", "--summary"): summary})
+    (intel,) = inv.accelerators
+    assert intel.name == "Intel(R) Graphics (BMG G21)"
+    assert intel.vendor == "intel"
+    assert intel.driver_version == "Mesa 25.0"
+    assert intel.unified_memory is False
+
+
+def test_a_malformed_meminfo_reads_unknown_rather_than_crashing(tmp_path: Path):
+    # A truncated or non-numeric MemTotal/MemAvailable (a fake root, a chroot, a
+    # container without procfs mounted) reads as unknown, like every other
+    # unparseable input here; it must not crash the probe or the free-memory check.
+    make_linux_base(tmp_path)
+    (tmp_path / "proc/meminfo").write_text("MemTotal:\nMemAvailable:\n")
+    inv = probe(tmp_path, {})
+    assert inv.ram_bytes is None
+    assert inv.accelerators == ()
+    assert free_memory(tmp_path / "no-value", {}, meminfo="MemTotal: 32614400 kB\nMemAvailable:\n") is None
+    assert free_memory(tmp_path / "not-a-number", {}, meminfo="MemTotal: lots kB\n") is None
+    assert free_memory(tmp_path / "both", {}, meminfo="MemTotal:\nMemAvailable: eight kB\n") is None
 
 
 def test_free_memory_on_amd_is_vram_total_minus_used(tmp_path: Path):

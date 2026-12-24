@@ -277,7 +277,8 @@ def test_missing_logprobs_fail_a_required_delta_check():
 
 
 def test_gate_needs_two_runs_per_engine():
-    with pytest.raises(ValueError):
+    """the refusal names what was given, so a traceback says which knob to move"""
+    with pytest.raises(ValueError, match=r"got repeats=1"):
         gate(Scripted(_generation([1], None)), Scripted(_generation([1], None)), repeats=1)
 
 
@@ -634,3 +635,4 @@ def test_a_receipt_pruned_during_a_read_does_not_expose_the_pass_before_it(tmp_p
     monkeypatch.setattr(Path, "read_bytes", pruned_meanwhile)
     assert ledger.active_fingerprints() == set()
     assert not failure.exists()
+
