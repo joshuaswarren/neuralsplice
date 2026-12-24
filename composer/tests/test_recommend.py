@@ -1,3 +1,4 @@
+import dataclasses
 import json
 
 import pytest
@@ -974,6 +975,46 @@ def test_unknown_vram_never_gates():
     # signal, so the serving rows keep their normal order
     recs = recommend.recommendations(cuda_host(), [], "*")
     assert recs[0].engine == "vllm"
+
+
+@pytest.mark.parametrize("beside", [
+    gpu("intel", "intel i915 GPU"),  # sysfs reports no memory for it
+    gpu("intel", "Intel Graphics", unified_memory=True),  # with vulkaninfo installed
+    gpu("amd", "AMD Radeon Graphics", dedicated_memory_bytes=512 << 20, unified_memory=True),
+    gpu("amd", "AMD Radeon RX 7900 XTX", dedicated_memory_bytes=24 << 30, gfx_target="gfx1100"),
+], ids=["igpu-sysfs", "igpu-vulkan", "amd-igpu", "24-gb-radeon"])
+@pytest.mark.parametrize("family", ["*", "qwen4exp", "glm_loop"])
+def test_another_vendors_gpu_does_not_change_what_fits(beside, family):
+    """CUDA engines cannot use the memory of an iGPU or a Radeon: beside one, an NVIDIA card gets the same advice."""
+    card = gpu("nvidia", "x", dedicated_memory_bytes=8 << 30, compute_capability="12.0")
+
+    def machine(*accels):
+        return dataclasses.replace(host(os="linux", machine="x86_64", cpu="x86", accels=accels), ram_bytes=1024 << 30)
+
+    def advice(inv):
+        return [r.engine for r in recommend.recommendations(inv, [], family)], recommend.no_fit_note(inv, family)
+
+    alone = advice(machine(card))
+    assert "vllm" not in alone[0]  # the serving row asks for 15 GiB, GLM-5.4 for 872
+    assert "this host has 8 GiB" in alone[1] or family != "glm_loop"
+    assert advice(machine(card, beside)) == advice(machine(beside, card)) == alone
+
+
+def test_an_integrated_gpu_does_not_speak_for_a_card_of_any_vendor():
+    """The order of the vendors decides between cards, not between a card and the processor's own graphics."""
+    def cls(*accels):
+        return {recommend.classify_host(host(os="linux", machine="x86_64", cpu="x86", accels=order)).cls
+                for order in (accels, accels[::-1])}
+
+    igpu = gpu("amd", "AMD Radeon Graphics", dedicated_memory_bytes=512 << 20, unified_memory=True)
+    arc = gpu("intel", "Intel Arc B580", unified_memory=False)
+    assert cls(igpu, arc) == {"intel-xe"}
+    assert cls(igpu) == {"amd-vulkan"}
+    # Without vulkaninfo nothing says which one is integrated, and between two cards the order still decides.
+    assert cls(dataclasses.replace(igpu, unified_memory=None), arc) == {"amd-vulkan"}
+    assert cls(gpu("nvidia", "x"), gpu("amd", "y", unified_memory=False)) == {"nvidia-cuda"}
+    # GB10 is unified memory and has no card beside it.
+    assert cls(gpu("nvidia", "NVIDIA GB10", unified_memory=True)) == {"nvidia-cuda"}
 
 
 def test_unified_memory_not_counted_as_discrete_vram():

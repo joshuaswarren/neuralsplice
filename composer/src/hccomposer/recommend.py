@@ -922,16 +922,33 @@ def _largest(accelerators: Sequence[Accelerator], vendor: str) -> Accelerator | 
     return max(gpus, key=lambda a: a.dedicated_memory_bytes or 0, default=None)
 
 
+# GPU vendor, serving class and label, in the order in which one vendor speaks for a host that has several.
+# A GPU that is known to be integrated yields to a card of any vendor: see _class_gpus.
+_VENDOR_CLASSES = (("nvidia", "nvidia-cuda", "NVIDIA"), ("amd", "amd-vulkan", "AMD"), ("intel", "intel-xe", "Intel"))
+
+
+def _class_gpus(inv: HostInventory) -> list[Accelerator]:
+    """The GPUs that speak for the host: one vendor's, or all of them on a host without a vendor listed above.
+
+    An engine for one vendor's GPUs cannot put a model on another's, and an integrated GPU beside a card is not
+    what serves, so only these count toward what fits."""
+    gpus = [a for a in inv.accelerators if a.kind == "gpu"]
+    for pool in ([a for a in gpus if not a.unified_memory], gpus):
+        for vendor, _, _ in _VENDOR_CLASSES:
+            if found := [a for a in pool if a.vendor == vendor]:
+                return found
+    return gpus
+
+
 def classify_host(inv: HostInventory) -> HwClass:
     """Collapse the probe's accelerator list into one serving class.
 
     Discrete accelerators outrank the SoC — an RTX host with integrated
     graphics is served by its NVIDIA class, not by 'cpu'. Of several GPUs
     of one vendor, the one with the most memory speaks for the host."""
-    accels = list(inv.accelerators)
-    for vendor, cls, label in (("nvidia", "nvidia-cuda", "NVIDIA"), ("amd", "amd-vulkan", "AMD"),
-                               ("intel", "intel-xe", "Intel")):
-        if top := _largest(accels, vendor):
+    accels, serving = list(inv.accelerators), _class_gpus(inv)
+    for vendor, cls, label in _VENDOR_CLASSES:
+        if top := _largest(serving, vendor):
             name = _label(label, top.name)
             return HwClass(cls, f"{name} ({top.isa})" if top.isa else name, isa=top.isa)
     apples = [a for a in accels if a.vendor == "apple"]
@@ -956,14 +973,14 @@ SMALL_DISCRETE_VRAM_GB = 12
 
 
 def _discrete_vram_gb(host: HostInventory) -> float | None:
-    """Largest dedicated VRAM across the host's non-unified GPUs, in GiB.
+    """Largest dedicated VRAM across the non-unified GPUs the host is classified by, in GiB.
 
     Unified-memory accelerators (Apple Silicon, GB10's LPDDR pool) report
     through host RAM, not this field; an accelerator that reports no
     dedicated bytes is skipped — unknown VRAM never gates."""
     best: float | None = None
-    for accel in host.accelerators:
-        if accel.kind != "gpu" or accel.unified_memory:
+    for accel in _class_gpus(host):
+        if accel.unified_memory:
             continue
         if accel.dedicated_memory_bytes is None or accel.dedicated_memory_bytes <= 0:
             continue
@@ -995,8 +1012,8 @@ def _own_rows_family(model_path: str | Path | None) -> str:
 
 
 def _total_gpu_gb(host: HostInventory) -> float | None:
-    """GiB of GPU memory over the whole host; None when a GPU does not report its size."""
-    gpus = [a for a in host.accelerators if a.kind == "gpu"]
+    """GiB of memory over the GPUs the host is classified by; None when one does not report its size."""
+    gpus = _class_gpus(host)
     if any(a.unified_memory for a in gpus):
         return host.ram_bytes / (1 << 30) if host.ram_bytes else None
     if any(not a.dedicated_memory_bytes for a in gpus):
