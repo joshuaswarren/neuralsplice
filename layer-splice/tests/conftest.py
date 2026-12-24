@@ -37,6 +37,20 @@ def _liblsp1_built():
         ["make", "-C", _NATIVE, "liblsp1.so"],
         check=True, capture_output=True, text=True)
 
+
+@pytest.fixture
+def private_shm(tmp_path, monkeypatch):
+    """A mailbox directory of this test's own, for liblsp1, mailbox.py and child processes.
+
+    Under /dev/shm a session name is shared by every pytest worker and every run on the host,
+    so tests that reuse a name delete or answer each other's channels.
+    """
+    from layersplice import mailbox
+
+    monkeypatch.setenv("LSP1_SHM_DIR", str(tmp_path))
+    monkeypatch.setattr(mailbox, "_SHM_DIR", str(tmp_path))
+
+
 # Live gates (test_*_live.py) need real hardware, pinned model checkouts and
 # engine sources; several of them fail loudly at import or first fixture when
 # those inputs are absent, which used to abort the whole collection. A bare
