@@ -37,7 +37,8 @@ GROUPS = dict(
 WIDTHS = (0, 1, 2, 3, 4)   # what every host gets. Deeper drafts lost on an M1 Ultra (8-row p50
                            # 37ms vs ~18ms at 4, mac-desktop 2026-12-19): see paying_widths
 MAX_WIDTH = 7              # exact_rows verifies at most 8 rows; the score row has 8 width slots
-WIDE_ACCEPT = 0.95         # a deep draft is only picked while nearly every token is accepted
+WIDE_ACCEPT = 0.95         # a host gets a deeper width if it pays while nearly every token is accepted
+ACCEPT_MEMORY = 0.9        # what each round leaves of the older evidence for the live acceptance rate
 PREFETCH = (0, 1, 2)          # rescore blocks ahead of demand
 SOURCES = ('auto', 'bank', 'mlp', 'none')
 BUDGETS = (4, 8, 12, 16, 24, 32, 48, 64)
@@ -86,19 +87,20 @@ class Decision:
 DEFAULT = Decision(width=3, source='auto', prefetch=0, budget=16)
 
 
-def paying_widths(verify_ms: Mapping[int, float]) -> tuple[int, ...]:
+def paying_widths(verify_ms: Mapping[int, float], accept: float = WIDE_ACCEPT) -> tuple[int, ...]:
     """WIDTHS plus every deeper width that this host's own verify times make worthwhile.
 
     verify_ms maps a row count, the anchor plus its drafts, to the wall time of one verify
     batch. A deeper width stays only if it commits more tokens per ms than every shallower
-    one at WIDE_ACCEPT. The chip's name is not evidence: the cap of 4 was measured on an Ultra.
+    one when each token is accepted with probability accept. The chip's name is not evidence:
+    the cap of 4 was measured on an Ultra.
     """
     rate = {}
     for width in range(MAX_WIDTH + 1):
         elapsed = verify_ms[width + 1]
         if not (np.isfinite(elapsed) and elapsed > 0):
             raise ValueError('verify times must be positive and finite')
-        rate[width] = sum(WIDE_ACCEPT ** k for k in range(width + 1)) / elapsed
+        rate[width] = sum(accept ** k for k in range(width + 1)) / elapsed
     deeper = range(WIDTHS[-1] + 1, MAX_WIDTH + 1)
     return WIDTHS + tuple(w for w in deeper if rate[w] > max(rate[v] for v in range(w)))
 
@@ -250,6 +252,7 @@ class LiveStats:
     def __init__(self):
         self.entropy = 1.0
         self.accept_ema = 0.5
+        self.kept = self.tried = 0.0  # draft tokens accepted, and compared with the target
         self.last_commit = 1
         self.kv_pending = 0
         self.phase = 0
@@ -262,8 +265,20 @@ class LiveStats:
         # acceptance evidence, so it must not move the EMA either direction.
         if offered:
             self.accept_ema = 0.75 * self.accept_ema + 0.25 * (accepted / offered)
+            # The first rejected token is compared, the ones behind it are not.
+            self.kept = ACCEPT_MEMORY * self.kept + accepted
+            self.tried = ACCEPT_MEMORY * self.tried + min(accepted + 1, offered)
         self.last_commit = committed
         self.entropy = entropy
+
+    @property
+    def token_accept(self) -> float:
+        """How likely the target is to accept one more draft token. Zero until a draft was compared.
+
+        accept_ema is the accepted share of a whole draft, which falls as drafts get deeper
+        even when the drafter is no worse. Break-even widths need the rate per token.
+        """
+        return self.kept / self.tried if self.tried else 0.0
 
 
 class _Source:
@@ -283,9 +298,10 @@ class Conductor:
     """The owner of every boundary decision. Fail-closed: any miss lands on DEFAULT."""
 
     def __init__(self, policy: Policy, project, sources=None, *, miss_limit=MISS_LIMIT,
-                 sleep_rounds=SLEEP_ROUNDS):
+                 sleep_rounds=SLEEP_ROUNDS, verify_ms: Mapping[int, float] | None = None):
         self.policy = policy
         self.project = project
+        self.verify_ms = verify_ms  # this host's time per row count. Without it no draft passes WIDTHS.
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='conductor')
         self.miss_limit = miss_limit
         self.sleep_rounds = sleep_rounds
@@ -323,6 +339,19 @@ class Conductor:
             self._row_ms = ratio if self._row_ms is None else 0.9 * self._row_ms + 0.1 * ratio
         if self._step_ms is not None and self._row_ms is not None:
             self.policy._width_cost = max(0.05, min(4.0, self._row_ms))
+
+    def _paying(self, width: int) -> int:
+        """The deepest width up to this one that pays at the acceptance seen so far.
+
+        The policy's own width scores do not know this host's break-even points. Left alone they
+        keep drafting deep on a repetitive prompt whose drafts are mostly rejected.
+        """
+        if width <= WIDTHS[-1]:
+            return width
+        if self.verify_ms is None:
+            return WIDTHS[-1]
+        paying = paying_widths(self.verify_ms, min(self.live.token_accept, WIDE_ACCEPT))
+        return max(w for w in paying if w <= width)
 
     def __enter__(self):
         return self
@@ -377,6 +406,7 @@ class Conductor:
                 decision = self.policy.decide(scores)
             except ValueError:
                 decision = DEFAULT
+            decision = replace(decision, width=self._paying(decision.width))
         if decision.width == 0:
             self._refusal_streak += 1
             if self._refusal_streak >= self._probe_wait:

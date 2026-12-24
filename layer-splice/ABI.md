@@ -311,6 +311,14 @@ produce(buf):                        consume():
   `d` excluded. Each other token `i` thus has probability
   `(1-p(d)) * p(i)/(1-p(d)) = p(i)`. All accepted rows earn one target draw.
 
+- A `COMMIT | RESET` before a root seed is `[1,2,0]`: `0xffffffff`, then the
+  row count of the whole prompt. The root arrives as its own record, so a
+  worker whose output depends on batch shape needs the count to cut the root
+  as it would inside the full prompt. Other workers read word 0 only.
+  `ls-worker-llamacpp` on a recurrent model then matches an unrooted request
+  batch for batch when `root_prefix` is a multiple of 2048 and more than 516
+  rows follow it. Any other root adds one cut at the root.
+
 - `RESET_OWNER` (bit 22) extends `COMMIT | RESET` to `[1,11,0]`:
   `0xffffffff`, the 32-byte session digest, and the u64 root epoch.
   Plain resets select the anonymous cache. A hit also requires exact token IDs.

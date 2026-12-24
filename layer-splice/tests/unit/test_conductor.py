@@ -39,9 +39,9 @@ class Scorer:
         return tuple(self.drafts.pop(0))[:limit]
 
 
-def conductor(project=None, sources=None):
-    policy = Policy(PROMPT)
-    return Conductor(policy, project or policy.cpu, sources)
+def conductor(project=None, sources=None, widths=WIDTHS, **options):
+    policy = Policy(PROMPT, widths=widths)
+    return Conductor(policy, project or policy.cpu, sources, **options)
 
 
 def test_policy_tile_is_fp16_finite_and_prompt_shaped():
@@ -128,6 +128,75 @@ def test_a_confident_wide_policy_drafts_to_its_deepest_width():
         policy = Policy(PROMPT, widths=widths)
         picked.append(policy.decide(policy.cpu(policy.features((), live))).width)
     assert picked == [4, 7]
+
+
+RISING = {rows: 10 + rows for rows in range(1, MAX_WIDTH + 2)}  # each extra row costs a tenth of a plain step
+EVERY_WIDTH = (*WIDTHS, 5, 6, 7)
+
+
+def ask_for_seven(verify_ms, kept, tried):
+    """The width a round gets when the policy asks for 7 and this many draft tokens were accepted so far."""
+    scores = np.full(WIDTH, -9.0, dtype=np.float16)
+    scores[7] = 9.0
+    with conductor(lambda x: scores, {'a': Scorer([range(7)])}, EVERY_WIDTH, verify_ms=verify_ms) as c:
+        c.live.kept, c.live.tried = kept, tried
+        c.begin([3, 7])
+        c.pending.result(timeout=3)
+        draft, decision = c.commit((8,), 0.1)
+        assert len(draft) == decision.width
+        return decision.width
+
+
+@pytest.mark.parametrize(('verify_ms', 'kept', 'tried', 'width'), [
+    (RISING, 19, 20, 7),
+    (RISING, 16, 20, 6),    # at 80% the seventh token no longer pays for its row
+    (RISING, 6, 20, 4),
+    (FLAT, 6, 20, 7),       # extra rows are free here, so even poor drafts may be deep
+    (RISING, 0, 0, 4),      # nothing was compared yet
+    (None, 20, 20, 4),      # nobody timed this host
+])
+def test_a_deep_draft_has_to_pay_at_the_live_acceptance(verify_ms, kept, tried, width):
+    assert ask_for_seven(verify_ms, kept, tried) == width
+
+
+def test_live_acceptance_is_per_token_whatever_the_draft_depth():
+    """accept_ema calls the same drafter worse when it drafts deeper. token_accept must not."""
+    rates = {}
+    for width in (1, 4, 7):
+        live, rng = policy_live(), np.random.default_rng(3)
+        seen = []
+        for _ in range(4000):
+            kept = int(np.argmin(np.append(rng.random(width) < 0.8, False)))
+            live.note_outcome(kept, width, kept + 1, 0.1)
+            seen.append((live.token_accept, live.accept_ema))
+        rates[width] = np.mean(seen, axis=0)
+    assert [rates[w][0] for w in rates] == pytest.approx([0.8] * 3, abs=0.03)
+    assert rates[1][1] - rates[7][1] > 0.25
+
+
+@pytest.mark.parametrize('accept', [0.3, 0.7, 0.95])
+def test_measured_deep_widths_do_not_lose_to_the_cap_of_four(accept):
+    """Whole rounds on a repetitive prompt, whose statistics always ask for the deepest draft."""
+    def tokens_per_ms(widths):
+        policy = Policy(PROMPT * 8, widths=widths)
+        rng, tokens, ms, draft = np.random.default_rng(5), 0, 0, ()
+        with Conductor(policy, policy.cpu, {'a': Scorer([[1] * 7] * 400)}, verify_ms=RISING) as c:
+            for _ in range(400):
+                c.begin(PROMPT[-3:])
+                c.pending.result(timeout=3)
+                elapsed = RISING[len(draft) + 1]
+                c.observe_round(elapsed, len(draft))
+                kept = int(np.argmin(np.append(rng.random(len(draft)) < accept, False)))
+                committed = (1,) * kept + (2,)
+                c.settle(committed, 0.3)
+                tokens, ms = tokens + len(committed), ms + elapsed
+                draft, _ = c.commit(committed, 0.3)
+        return tokens / ms
+
+    capped, deep = tokens_per_ms(WIDTHS), tokens_per_ms(EVERY_WIDTH)
+    assert deep > 0.97 * capped
+    if accept == 0.95:
+        assert deep > 1.15 * capped
 
 
 def test_decide_rejects_bad_scores():

@@ -709,6 +709,15 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
             ),
             RankedEngine("llamacpp", "portable baseline", "tier1"),
         ),
+        "hy_v4_flash": (
+            RankedEngine(
+                "sushi", "STQ/EXL3 packs; its arch registry claims hy_v4_flash natively", "upstream",
+            ),
+            RankedEngine(
+                "tensorfold", "v1.4.7+ native hy4_flash family + DFly2 speculation", "upstream",
+            ),
+            RankedEngine("llamacpp", "portable baseline", "tier1"),
+        ),
         "deepseek_v41": (
             RankedEngine(
                 "mlx-serve", "Tier-1 native Metal engine; runs the ddalcu lossless pack in stock mlx-serve",
@@ -769,8 +778,20 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
             ),
             RankedEngine("llamacpp", "Vulkan path", "tier1"),
         ),
+        "hy_v4_flash": (
+            RankedEngine(
+                "tensorfold", "v1.4.7+ native hy4_flash family + DFly2 speculation on Vulkan", "upstream",
+            ),
+            RankedEngine("llamacpp", "Vulkan path", "tier1"),
+        ),
     },
     "nvidia-cuda": {
+        "hy_v4_flash": (
+            RankedEngine(
+                "tensorfold", "v1.4.7+ native hy4_flash family + DFly2 speculation on CUDA", "upstream",
+            ),
+            RankedEngine("llamacpp", "portable baseline", "tier1"),
+        ),
         "inkling": (
             RankedEngine(
                 "tensorfold", "v1.4.7+ native MTP/DFlash2 on CUDA with zero-conflict delegation", "upstream",
@@ -898,6 +919,7 @@ _MODEL_FAMILIES: tuple[tuple[re.Pattern, str], ...] = tuple(
     (re.compile(pat, re.IGNORECASE), cls)
     for pat, cls in (
         (r"deepseek[-_]?v?4\.1|deepseek[-_]?v?41", "deepseek_v41"),
+        (r"hy[-_ ]?v?4(?:\.\d+)?[-_ ]?flash|hy_v4_flash|hy4_flash", "hy_v4_flash"),
         (r"muse[-_ ]?glimmer", "muse_glimmer"),
         (r"nemo[-_ ]?chonk", "nemochonk"),
         (r"mistral[-_ ]?5(?!\d)", "mistral5"),

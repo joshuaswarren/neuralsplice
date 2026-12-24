@@ -109,8 +109,13 @@ def test_stalled_workers_log_their_python_stack(waiting, capfd):
 
 
 def test_native_crash_logs_the_python_stack(waiting, capfd):
+    def crash(workers):
+        workers["B"].send_signal(signal.SIGSEGV)
+        # On a busy machine it can outlive the 0.5s that `waiting` allows.
+        workers["B"].wait(timeout=60)
+
     with pytest.raises(SystemExit, match="worker B exited with code -11"):
-        waiting(lambda workers: workers["B"].send_signal(signal.SIGSEGV))
+        waiting(crash)
     log = _worker_logs(capfd.readouterr().err)["B"]
     assert "Segmentation fault" in log and "in main" in log
 
@@ -161,6 +166,64 @@ def test_next_record_after_a_worker_exits(parity, codes, last, record, failure):
     else:
         with pytest.raises(parity.WorkerFailure, match=failure):
             parity.next_record(chan, workers, last)
+
+
+def test_no_workers_is_not_both_workers_exited(parity):
+    """`all()` over nothing is true, so an empty split used to report two exits that never happened."""
+    chan = SimpleNamespace(consume=lambda timeout_s: None)
+    with pytest.raises(parity.WorkerFailure, match="no workers were started"):
+        parity.next_record(chan, {}, last=False)
+
+
+def test_a_timeout_names_the_worker_that_already_exited(parity):
+    """A clean exit on the last step is not a failure, so the timeout has to say who is gone."""
+    workers = {
+        "A": SimpleNamespace(poll=lambda: 0),  # handed on its record and exited
+        "B": SimpleNamespace(poll=lambda: None),  # alive, and never produces
+    }
+    chan = SimpleNamespace(consume=lambda timeout_s: None)
+    with pytest.raises(parity.WorkerFailure) as failed:
+        parity.next_record(chan, workers, last=True, timeout_s=0.05, poll_s=0.01)
+    message = str(failed.value)
+    assert "no token within 0.05s" in message
+    assert "worker A already exited with code 0" in message
+    assert "worker B still running" in message
+
+
+def test_dump_logs_names_a_missing_log_and_still_dumps_the_other(
+        parity, tmp_path, capfd):
+    """A dump that raised would hide the failure that asked for it, and lose the logs after the bad one."""
+    gone, kept = tmp_path / "wA.log", tmp_path / "wB.log"
+    kept.write_text("worker B said something\n")
+    parity.dump_logs({"A": str(gone), "B": str(kept)})
+    err = capfd.readouterr().err
+    assert f"===== worker A: no log at {gone}" in err
+    assert "worker B said something" in err
+    assert "===== end of worker B =====" in err
+
+
+def test_dump_logs_says_how_each_worker_ended(parity, tmp_path, capfd):
+    log = tmp_path / "wA.log"
+    log.write_text("a line\n")
+    parity.dump_logs({"A": str(log)}, {"A": SimpleNamespace(poll=lambda: -11)})
+    assert "(exited with code -11)" in capfd.readouterr().err
+    parity.dump_logs({"A": str(log)}, {"A": SimpleNamespace(poll=lambda: None)})
+    assert "(still running)" in capfd.readouterr().err
+
+
+def test_the_harness_prints_its_stack_on_a_native_crash():
+    """The workers get PYTHONFAULTHANDLER; the harness itself needs the same."""
+    code = f"""
+import sys
+sys.path.insert(0, {TESTS!r})
+import faulthandler
+import spark_parity
+print(faulthandler.is_enabled())
+"""
+    done = subprocess.run([sys.executable, "-c", code], text=True,
+                          capture_output=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "True"
 
 
 # ---- time limit of the reference and --inproc runs --------------------------

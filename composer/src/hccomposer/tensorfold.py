@@ -345,6 +345,8 @@ def probe_capabilities(
         mechs.append("mtp")
     if _has_mechanism(health, status, metrics, "dflash2", ("tensorfold:dflash2_drafted_total", "tensorfold:dflash2_accepted_total")):
         mechs.append("dflash2")
+    if _has_mechanism(health, status, metrics, "dfly", ("tensorfold:dfly_drafted_total", "tensorfold:dfly_accepted_total")):
+        mechs.append("dfly")
     if _has_mechanism(health, status, metrics, "spec_arbiter", ("tensorfold:spec_arbiter_rounds_total",)):
         mechs.append("spec_arbiter")
 

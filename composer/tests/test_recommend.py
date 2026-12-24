@@ -171,9 +171,28 @@ def test_cpu_only_fallback():
     ("gemma-3-4b", "gemma"),
     ("llama-3.1-8b", "*"),
     ("DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless", "deepseek_v41"),
+    ("tencent/Hy4.1-flash", "hy_v4_flash"),
+    ("AngelSlim/Hy4.1-flash-GGUF", "hy_v4_flash"),
+    ("Xylolabs/Hy4-flash-DFly2-STQ", "hy_v4_flash"),
+    ("hy_v4_flash", "hy_v4_flash"),
+    ("hy4_flash", "hy_v4_flash"),  # TensorFold's family-dir spelling
+    ("HyV4-flash-UD-Q4_K_XL.gguf", "hy_v4_flash"),
+    ("hypothesis/Hy3-flash", "*"),
 ])
 def test_classify_model(model, family):
     assert recommend.classify_model(model) == family
+
+
+def test_hy_v4_flash_recommends_native_doors_not_just_sushi():
+    """The family matrix routes beyond the macOS-only door: TensorFold (DFly2)
+    and llama.cpp are claimed on every platform the matrix covers."""
+    ranked = [r.engine for r in recommend.recommendations(mac(), ["llamacpp"], "hy_v4_flash")]
+    assert ranked[0] == "sushi"
+    assert "tensorfold" in ranked
+    assert "llamacpp" not in ranked  # already installed is not a recommendation
+    cuda = [getattr(r, "engine", r) for r in recommend.recommendations(cuda_host(), [], "hy_v4_flash")]
+    assert cuda[0] == "tensorfold"
+    assert set(cuda) == {"tensorfold", "llamacpp"}
 
 
 def test_deepseek_v41_recommends_native_metal_packs():
