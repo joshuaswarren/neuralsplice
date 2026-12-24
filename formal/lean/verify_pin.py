@@ -17,7 +17,7 @@ PINS = {
     "layer-splice/native/ls_q4_sample_window.h": "10df7e7fe1db08985574ae1c05dd4dacaf1e6f8d122d803bf902edb8e14d14c2",
     "layer-splice/layersplice/ls_bench.py": "9253dea0f2e8ac726cda138402f74b3abec49a40432c5efa4b31ac08eed12d1b",
     # lsp1_progress() in the prompt loop bumps a counter the models do not have; no row or commit depends on it.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "880ba7cc2e0e2ff596f15f70c0d4274143a46fac07f655de256585173366bdd3",
+    "layer-splice/native/ls_worker_llamacpp.cpp": "f8492c513dfe849ee51c4cc4485bd9f8d2fdc941092ae7dd2c68fa9c41c32934",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     "layer-splice/native/verify_rows.h": "2a063222d3887f717800926a4fd09702e94404ca529516b4b0314cb1f56a077d",
