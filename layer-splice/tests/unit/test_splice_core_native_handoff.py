@@ -130,6 +130,24 @@ def test_a_connection_that_is_still_sending_holds_up_the_switch():
         assert proc.wait(5) == splice_cli.NATIVE_HANDOFF
 
 
+def test_a_client_that_keeps_retrying_does_not_hold_up_the_switch():
+    """Every retry used to restart a 250 ms wait: the switch took its 5 s limit, then cut off the client it had."""
+    with _door() as (port, proc):
+        assert _ask(port, 3)[0] == 200
+        start, told = time.monotonic(), 0
+        while proc.poll() is None:
+            assert time.monotonic() - start < 3, "still not switched"
+            try:
+                status, body = _ask(port, 3)
+            except ConnectionRefusedError:
+                break  # the door is gone
+            assert status == 200 or (status == 503 and "retry" in body)
+            told += status == 503
+            time.sleep(0.15)  # with shorter pauses the old door sometimes got away
+        assert told
+        assert proc.wait(5) == splice_cli.NATIVE_HANDOFF
+
+
 def test_a_silent_client_cannot_block_the_switch():
     with _door() as (port, proc):
         with closing(socket.create_connection(("127.0.0.1", port), timeout=20)):

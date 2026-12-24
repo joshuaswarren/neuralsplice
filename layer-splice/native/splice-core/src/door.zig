@@ -777,7 +777,8 @@ pub fn serve(_: std.mem.Allocator, io: std.Io, cfg: *const Config, session: *Ses
         if (builtin.os.tag != .windows and ticking) {
             servePass(&door, io, session, persist, host_profile_path);
             var fds = [_]std.posix.pollfd{.{ .fd = server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (std.posix.poll(&fds, 250) catch continue == 0) continue;
+            // While draining, look often: the switch must fit between two retries of the same client.
+            if (std.posix.poll(&fds, if (door.draining.load(.seq_cst)) 10 else 250) catch continue == 0) continue;
         }
         const stream = server.accept(io) catch continue;
         if (door.connections.fetchAdd(1, .monotonic) >= 32) {
