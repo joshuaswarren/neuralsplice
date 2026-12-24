@@ -34,10 +34,9 @@ static int verify_rows(int vocab, std::initializer_list<int> prefixes, int max_r
             reset();
             if (!submit(0, prefix, false)) return -1;
             const int verify = width == 1 ? max_rows : width;
-            const int rows = verify + continuation;
-            for (int base = 0; base < rows;) {
-                // Stop the VERIFY at its logical width before submitting the scalar
-                // continuation, even if the VERIFY itself needed several KV blocks.
+            for (int base = 0; base < verify + continuation;) {
+                // The next token is a separate submit even if a KV boundary
+                // cut the tried VERIFY into smaller batches.
                 const int remaining = base < verify ? std::min(width, verify - base) : 1;
                 const int n = kv_blocks ? kv_block_rows(prefix + base, remaining) : remaining;
                 if (!submit(prefix + base, n, true)) return -1;

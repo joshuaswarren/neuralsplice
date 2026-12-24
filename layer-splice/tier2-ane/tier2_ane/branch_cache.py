@@ -6,7 +6,7 @@ proposes exactly what a retrained one would, because training is a pure function
 window and the draft width.
 """
 
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from contextlib import ExitStack
 from dataclasses import dataclass
 from time import perf_counter_ns as clock
@@ -19,9 +19,7 @@ from .horizon import WIDTH
 # continuations at width 3, a net this stale needed 2% more verify rounds than a fresh one. At 32
 # tokens it was 12% more, and at 96 44%: one edit prompt went from 36 rounds to 82.
 MAX_STALE = 16
-# Different conversations can have the same exact training window at different
-# lengths. Keep a small LRU of those positions without retaining their histories.
-MAX_ANCHORS = 8
+MAX_EXACT_ENDS = 4  # Bounded evidence per loaded net when conversations share a training window.
 
 
 @dataclass(frozen=True)
@@ -39,7 +37,7 @@ class Drafter:
 @dataclass
 class _Entry:
     window: tuple[int, ...]
-    ends: deque[int]  # exact prompt lengths ending with this training window, least recent first
+    ends: list[int]  # recently seen exact prompt lengths, oldest first
     net: BranchMLP
     project: Any
     device: ExitStack
@@ -68,18 +66,20 @@ class BranchCache:
 
     def _find(self, prompt, window):
         """The matching entry that has missed the fewest tokens, and that count."""
-        length = len(prompt)
         if window in self.entries:
             entry = self.entries[window]
-            if length in entry.ends:
-                entry.ends.remove(length)
-            entry.ends.append(length)
+            end = len(prompt)
+            if end in entry.ends:
+                entry.ends.remove(end)
+            entry.ends.append(end)
+            del entry.ends[:-MAX_EXACT_ENDS]
             return entry, 0
         matches = []
         for entry in self.entries.values():
+            # Two prompts can end with the same training window at different
+            # lengths. A prefix hit doesn't add evidence that the net saw its tail.
             for end in entry.ends:
-                stale = length - end
-                # Only an exact match adds an anchor. A prefix hit must not move the staleness baseline.
+                stale = len(prompt) - end
                 if (0 < stale <= self.max_stale
                         and tuple(prompt[end - len(entry.window):end]) == entry.window):
                     matches.append((entry, stale))
@@ -101,5 +101,5 @@ class BranchCache:
         with ExitStack() as device:
             project = device.enter_context(self.load(net))
             loaded = clock()
-            self.entries[window] = _Entry(window, deque([len(prompt)], maxlen=MAX_ANCHORS), net, project, device.pop_all())
+            self.entries[window] = _Entry(window, [len(prompt)], net, project, device.pop_all())
         return Drafter(net, project, 'miss', 0, (trained - start) / 1e6, (loaded - trained) / 1e6)

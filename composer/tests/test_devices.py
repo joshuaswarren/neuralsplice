@@ -91,8 +91,20 @@ def test_a_tool_that_is_missing_or_fails_is_a_note_and_not_a_crash(monkeypatch):
     def failing(argv):
         raise subprocess.CalledProcessError(1, argv)
 
-    assert "--list-devices failed: CalledProcessError" in discover(inventory=card, bench=BENCH, run=failing).notes[-1]
-    assert "without a GPU backend" in found(card).notes[-1]
+    out = discover(inventory=card, bench=BENCH, run=failing)
+    assert "--list-devices failed: CalledProcessError" in out.notes[-1]
+    assert out.undriven == ()  # a failed query establishes nothing
+    out = discover(inventory=card, bench=BENCH, run=fake_run({LIST: "unexpected tool output\n"}))
+    assert out.undriven == () and "no recognizable device list" in out.notes[-1]
+
+
+def test_a_successful_empty_device_list_reports_installed_accelerators_as_undriven():
+    card = gpu("Future eGPU")
+    ane = Accelerator("npu", "apple", "Apple Neural Engine", "ane")
+    out = found(host(card, ane), ("BLAS", "OpenBLAS", 0, 0))
+    assert out.devices == ()
+    assert out.undriven == (card.name, ane.name)
+    assert "without a GPU backend" in out.notes[-1]
 
 
 def test_llama_bench_is_looked_for_beside_the_server(tmp_path, monkeypatch):
