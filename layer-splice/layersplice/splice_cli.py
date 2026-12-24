@@ -262,11 +262,18 @@ def tune(args) -> int:
         if "unmeasured" in note:
             print(f"  note:         {note}")
     doors = _doors_reading(path)
-    for pid in doors:
-        with suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGUSR1)
-    print(f"[splice] {len(doors)} running door{'' if len(doors) == 1 else 's'} re-reading it"
-          if doors else "[splice] no door is running; the next `splice serve` or `splice up MODEL` reads it")
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    if sigusr1 is not None:
+        for pid in doors:
+            with suppress(ProcessLookupError):
+                os.kill(pid, sigusr1)
+        print(f"[splice] {len(doors)} running door{'' if len(doors) == 1 else 's'} re-reading it"
+              if doors else "[splice] no door is running; the next `splice serve` or `splice up MODEL` reads it")
+    elif doors:
+        print(f"[splice] {len(doors)} running door{'' if len(doors) == 1 else 's'} not signaled (SIGUSR1 unavailable on Windows); "
+              "restart `splice serve` or `splice up MODEL` to apply")
+    else:
+        print("[splice] no door is running; the next `splice serve` or `splice up MODEL` reads it")
     moved = admission.measured_elsewhere(persist_state.state_root(), profile.get("hardware_signature") or "")
     if moved:
         print(f"[splice] {moved} recorded launch decision{'' if moved == 1 else 's'} measured on other hardware; "
@@ -2121,9 +2128,13 @@ def run_plan(args, p, r, plan, door_cmd, door_env, tok_port, tok_bin, tok_kind, 
         while door.poll() is None:
             kids.respawn_dead()
             if power_profile and power_due() and _signal_power_change(power_profile):
-                print(f"[splice] power mode changed; door re-reading {power_profile}", file=sys.stderr)
-                with suppress(ProcessLookupError, OSError):
-                    door.send_signal(signal.SIGUSR1)
+                sigusr1 = getattr(signal, "SIGUSR1", None)
+                if sigusr1 is not None:
+                    print(f"[splice] power mode changed; door re-reading {power_profile}", file=sys.stderr)
+                    with suppress(ProcessLookupError, OSError):
+                        door.send_signal(sigusr1)
+                else:
+                    print(f"[splice] power mode changed; restart door to re-read {power_profile} (SIGUSR1 unavailable on Windows)", file=sys.stderr)
             with suppress(subprocess.TimeoutExpired):
                 door.wait(timeout=1)
         print(f"[splice] door exited rc={door.returncode}", file=sys.stderr)
