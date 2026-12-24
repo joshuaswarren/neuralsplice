@@ -16,6 +16,7 @@ Evidence labels, most to least authoritative:
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import platform
@@ -24,7 +25,6 @@ import shutil
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -1219,7 +1219,7 @@ def health_probe(port: int, *, timeout_s: float = 2.0) -> bool:
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=timeout_s) as resp:
             return resp.status == 200
-    except (OSError, urllib.error.URLError, ValueError):
+    except (OSError, http.client.HTTPException, ValueError):
         return False
 
 
@@ -1452,7 +1452,7 @@ def run_install(
               f"after {INSTALL_TIMEOUT_S:.0f}s — retry or check the network",
               file=err)
         return spec_plan, 4
-    except RuntimeError as error:
+    except (OSError, RuntimeError) as error:
         print(f"splice engines install: {error}", file=err)
         return spec_plan, 5
     return spec_plan, 0

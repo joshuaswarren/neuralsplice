@@ -310,6 +310,7 @@ def _default_run(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="replace",
         bufsize=1,
     )
     assert proc.stdout is not None
@@ -509,7 +510,7 @@ def install(
             print(f"splice install strata: {exc.filename or argv[0]!r} not found — "
                   "cmake, make and (optionally) zig must be on PATH", file=err)
             return result, 4
-        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             print(f"splice install strata: build failed: {exc}", file=err)
             return result, 4
     elif result["zig"]:

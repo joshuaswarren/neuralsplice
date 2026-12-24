@@ -6,7 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fake_engine import FP, VOCAB, http_json, make_stack
+from fake_engine import FP, VOCAB, FakeUpstream, http_json, make_stack
 
 
 @pytest.fixture()
@@ -79,3 +79,17 @@ def test_state_topology_advertises_kvqsa_without_gguf(stack):
         "swa_window_tokens": None,
         "swa_global_pattern": None,
     }
+
+
+def test_an_engine_that_dies_while_it_answers(stack, monkeypatch):
+    def cut(self, obj, status=200):
+        self.send_response(status)
+        self.send_header("Content-Length", "500")
+        self.end_headers()
+        self.wfile.write(b'{"data"')
+
+    monkeypatch.setattr(FakeUpstream, "_json", cut)
+    status, error = http_json(stack + "/completion", {"prompt": "x"})
+    assert status == 502 and "upstream unreachable" in str(error)
+    status, caps = http_json(stack + "/.well-known/oecp")
+    assert status == 200 and caps["models"] == []

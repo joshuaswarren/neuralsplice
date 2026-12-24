@@ -9,6 +9,7 @@ adapter cannot substantiate stay at their fail-closed defaults.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import platform
 import subprocess
@@ -49,13 +50,15 @@ _ARCH_TOPOLOGY = {
 def http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = TIMEOUT_S) -> Any:
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read())
+    except http.client.HTTPException as exc:  # a cut or non-HTTP reply raises these; they are not OSErrors
+        raise OSError(f"the reply from {url} failed: {exc!r}") from exc
 
 
 def http_get(url: str, timeout: float = TIMEOUT_S) -> Any:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return json.loads(resp.read())
+    return http_json(url, timeout=timeout)
 
 
 def _gpu_summary() -> dict[str, Any]:
