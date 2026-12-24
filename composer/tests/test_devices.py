@@ -98,6 +98,16 @@ def test_a_tool_that_is_missing_or_fails_is_a_note_and_not_a_crash(monkeypatch):
     assert out.undriven == () and "no recognizable device list" in out.notes[-1]
 
 
+@pytest.mark.parametrize("rows", [(), (("CUDA0", "A known GPU", 2048, 1900),)])
+def test_an_unreadable_device_row_does_not_imply_a_gpu_is_undriven(rows):
+    inventory = host(gpu("A known GPU"), gpu("A second GPU"))
+    output = listing(*rows) + "  Vulkan1: A second GPU (memory report unavailable)\n"
+    out = discover(inventory=inventory, bench=BENCH, run=fake_run({LIST: output}))
+    assert [device.id for device in out.devices] == [row[0] for row in rows]
+    assert out.undriven == ()
+    assert "unreadable device row" in out.notes[-1]
+
+
 def test_a_successful_empty_device_list_reports_installed_accelerators_as_undriven():
     card = gpu("Future eGPU")
     ane = Accelerator("npu", "apple", "Apple Neural Engine", "ane")

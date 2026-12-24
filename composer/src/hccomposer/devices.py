@@ -28,6 +28,7 @@ from hccomposer.system import CommandRunner, run_command
 MIB = 2**20
 # `  CUDA0: NVIDIA GeForce RTX 3090 (24124 MiB, 23806 MiB free)`, from llama.cpp's common_print_available_devices.
 _DEVICE_LINE = re.compile(r"\s+(\S+): (.*) \((\d+) MiB, (\d+) MiB free\)\s*")
+_DEVICE_ROW = re.compile(r"\s+[A-Za-z][\w-]*\d+:")
 _PCI_NAME = re.compile(r"[0-9a-f]{4,}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 _LINK_WIDTHS = frozenset({1, 2, 4, 8, 12, 16, 32})
 # Backends that drive one vendor's GPUs only.
@@ -186,8 +187,13 @@ def discover(
             notes.append(f"{bench} --list-devices failed: {type(error).__name__}")
         else:
             found = parse_devices(listing)
-            listed = bool(found) or any(line.strip() == "Available devices:" for line in listing.splitlines())
-            if not listed:
+            lines = listing.splitlines()
+            listed = bool(found) or any(line.strip() == "Available devices:" for line in lines)
+            if any(_DEVICE_ROW.match(line) and not _DEVICE_LINE.fullmatch(line) for line in lines):
+                # Keep good rows, but a partial listing does not prove a card is unsupported.
+                listed = False
+                notes.append(f"{bench} --list-devices returned an unreadable device row")
+            elif not listed:
                 notes.append(f"{bench} --list-devices returned no recognizable device list")
             elif not found:
                 notes.append(f"{bench} was built without a GPU backend, or its driver shows no device")
