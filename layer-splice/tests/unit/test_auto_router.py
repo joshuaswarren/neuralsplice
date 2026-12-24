@@ -560,7 +560,27 @@ def test_public_qwen4_moe_explicit_spec_and_exact_token_map(tmp_path, monkeypatc
     assert splice_cli.main(["serve", "--model", str(target), "--dry-run"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert "0:40" in out["plan"]["stages"][0]["argv"]
-    assert any("draft-mtp" in cmd for cmd in out["native_candidates"])
+    # Its recurrent layers rule out llama-server speculation, embedded MTP head included.
+    assert out["native_candidates"] and not any("--spec-type" in cmd for cmd in out["native_candidates"])
+
+
+def test_recurrent_models_are_told_apart_from_dense_ones(tmp_path):
+    def profile(name, arch, extra=()):
+        _mk_gguf(tmp_path / name, arch, n_layers=8, extra=extra)
+        return ar.profile_model(str(tmp_path / name))
+
+    assert not profile("dense.gguf", "qwen3").is_recurrent
+    assert profile("default-interval.gguf", "qwen4exp").is_recurrent
+    assert profile("interval.gguf", "qwen35", [("qwen35.full_attention_interval", 4, 4)]).is_recurrent
+    # These families ship no mask or interval. Only the state they size gives them away.
+    for arch, key in (("nemotron_h", "ssm.state_size"), ("falcon-h1", "ssm.state_size"), ("mamba", "ssm.state_size"),
+                      ("rwkv7", "wkv.head_size"), ("lfm2", "shortconv.l_cache")):
+        assert profile(f"{arch}.gguf", arch, [(f"{arch}.{key}", 4, 16)]).is_recurrent, arch
+    assert ar.ModelProfile(path="", fmt="gguf", n_layers=8, attention_layers=2, recurrent_layers=6).is_recurrent
+    # Sliding-window layers are still K/V caches, and a looped trunk counts its passes as layers.
+    assert not ar.ModelProfile(path="", fmt="gguf", n_layers=8, attention_layers=2, sliding_layers=6).is_recurrent
+    assert not ar.ModelProfile(path="", fmt="gguf", n_layers=12, attention_layers=8, loop_start=0, loop_end=4,
+                               loop_count=2).is_recurrent
 
 
 def test_public_gguf_plan_includes_native_spec_controls(tmp_path, monkeypatch, capsys):

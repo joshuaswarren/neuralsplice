@@ -1196,6 +1196,7 @@ int main(int argc, char ** argv) {
                 if (drafter && !(restore && managed_round && mparams.load_mtp))
                     drafter->observe((const int32_t *) history.data() + start, (int) rows, pos);
                 pos += (llama_pos) rows;
+                lsp1_progress(out); // a replay from row 0 takes as long as the prompt did
             }
             history.resize(keep);
             snap_pos = -1; /* re-base at the resolved boundary */
@@ -1799,7 +1800,10 @@ int main(int argc, char ** argv) {
             if (lcp_snap) lcp_capture(pos + (llama_pos) end);
 #endif
             if (drafter && is_tok) drafter->observe((const int32_t *) ids + base, end - base, pos + base);
-            if (prefill && end < S) continue;
+            if (prefill && end < S) {
+                lsp1_progress(out); // the door's deadline must not count a prompt still being read
+                continue;
+            }
             // Each submit replaces llama's output views. Gather before the next one.
             if (!is_last) {
                 for (int i = base; i < end; i++) {
