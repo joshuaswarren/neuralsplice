@@ -6,6 +6,9 @@
     native_root.py release FILE...                            drop model files from the file cache
     native_root.py self-test
 
+A follow-up has two ordinary answers. Resumed from the cache, it is cut where the first prompt ended; read fresh, it is
+cut like a rooted one. So a rooted row is judged against the fresh read, and the cached one is reported beside it.
+
 Run it for a checkout without the batching fix and one with it. Each needs its own built worker and splice-core: the fix
 is in both. Needs panel.py from receipts/2026-12-23-rtx3090-q4-short-panel (#333) beside this checkout's receipts.
 Run each arm under `flock /tmp/opus-ns-3090.lock` on an otherwise idle card, and `release` the model files afterwards.
@@ -62,34 +65,43 @@ def arm(a):
         try:
             result["ready_s"] = round(gate.wait_ready(a.port, [proc], None, timeout_s=900), 1)
             base = {"model": a.model.stem, "temperature": 0}
+            turn0, follow_up = cases
             for epoch in (1, 2):
-                for rooted in (False, True):
-                    lease = {"session": "native-root", "root_prefix": root, "root_epoch": epoch} if rooted else {}
-                    for case, ids, cap in cases:
-                        got = panel.buffered(a.port, {**base, "prompt_token_ids": ids, "max_tokens": cap, **lease})
-                        result["rows"].append({"case": case, "rooted": rooted, "epoch": epoch, **got})
-                        path.write_text(json.dumps(result))
-                        print(a.name, case, "rooted" if rooted else "ordinary", epoch, got["timings"], flush=True)
+                for how, (case, ids, cap) in (("fresh", turn0), ("cached", follow_up), ("fresh", follow_up),
+                                              ("rooted", turn0), ("rooted", follow_up)):
+                    if how == "fresh":  # a prompt with another first token leaves nothing to resume from
+                        panel.buffered(a.port, {**base, "prompt_token_ids": ids[1:65], "max_tokens": 1})
+                    lease = ({"session": "native-root", "root_prefix": root, "root_epoch": epoch}
+                             if how == "rooted" else {})
+                    got = panel.buffered(a.port, {**base, "prompt_token_ids": ids, "max_tokens": cap, **lease})
+                    result["rows"].append({"case": case, "how": how, "epoch": epoch, **got})
+                    path.write_text(json.dumps(result))
+                    print(a.name, case, how, epoch, got.get("timings"), flush=True)
             result["stats"] = gate.http_get_json(a.port, "/v1/splice/stats")[1]
         finally:
             gate.kill_group(proc)
             path.write_text(json.dumps(result))
 
 
+def first_difference(ref, ids):
+    at = next((i for i, (x, y) in enumerate(zip(ref, ids)) if x != y), None)
+    return min(len(ref), len(ids)) if at is None and len(ref) != len(ids) else at
+
+
 def verdicts(rows):
-    """Every rooted row against the ordinary answer to the same prompt, and whether it restored the root."""
-    ordinary = {}
+    """Where each answer first differs from the first fresh read of its prompt, and from the first cached one."""
+    refs = {}
     for r in rows:
-        if not r["rooted"]:
-            ordinary.setdefault(r["case"], r["ids"])
+        refs.setdefault((r["case"], r["how"]), r["ids"])
     out = []
     for r in rows:
-        ref, ids = ordinary[r["case"]], r["ids"]
-        at = next((i for i, (x, y) in enumerate(zip(ref, ids)) if x != y), None)
-        if at is None and len(ref) != len(ids):
-            at = min(len(ref), len(ids))
-        out.append({"case": r["case"], "rooted": r["rooted"], "epoch": r["epoch"],
-                    "restored": (r.get("timings") or {}).get("restored"), "first_difference": at})
+        fresh, cached = refs.get((r["case"], "fresh")), refs.get((r["case"], "cached"))
+        v = {"case": r["case"], "how": r["how"], "epoch": r["epoch"],
+             "restored": (r.get("timings") or {}).get("restored"),
+             "from_fresh": first_difference(fresh, r["ids"]) if fresh is not None else "no reference"}
+        if cached is not None:
+            v["from_cached"] = first_difference(cached, r["ids"])
+        out.append(v)
     return out
 
 
@@ -113,13 +125,16 @@ def release(files):
 
 
 def self_test():
-    def row(rooted, ids, restored=None):
-        return {"case": "turn0", "rooted": rooted, "epoch": 1, "ids": ids, "timings": {"restored": restored}}
+    def row(case, how, ids, restored=None):
+        return {"case": case, "how": how, "epoch": 1, "ids": ids, "timings": {"restored": restored}}
 
-    got = verdicts([row(False, [1, 2, 3, 4]), row(False, [1, 2, 3, 4]), row(True, [1, 2, 3, 9], False),
-                    row(True, [1, 2], True)])
-    assert [v["first_difference"] for v in got] == [None, None, 3, 2]
-    assert [v["restored"] for v in got] == [None, None, False, True]
+    got = verdicts([row("turn0", "fresh", [1, 2, 3, 4]), row("follow-up", "cached", [5, 6, 7]),
+                    row("follow-up", "fresh", [5, 6, 8]), row("turn0", "rooted", [1, 2, 3, 9], False),
+                    row("follow-up", "rooted", [5, 6, 8], True), row("turn0", "rooted", [1, 2], False)])
+    assert [v["from_fresh"] for v in got] == [None, 2, None, 3, None, 2]
+    assert [v.get("from_cached", "none sent") for v in got] == ["none sent", None, 2, "none sent", 2, "none sent"]
+    assert [v["restored"] for v in got] == [None, None, None, False, True, False]
+    assert verdicts([row("follow-up", "cached", [5])])[0]["from_fresh"] == "no reference"  # an arm that stopped early
     with tempfile.NamedTemporaryFile() as f:
         f.write(b"x" * 4096)
         f.flush()
@@ -137,7 +152,7 @@ def main():
         r.add_argument(flag, type=Path, required=True)
     r.add_argument("--threads", type=int, required=True)
     r.add_argument("--vram-bytes", type=int, required=True,
-                   help="memory the layer budget may use; give every arm the same, because #337 also changes the budget")
+                   help="memory the layer budget may use; give every arm the same, as #337 also changes the budget")
     r.add_argument("--n-ctx", type=int, default=262144, help="the retest used 262144")
     r.add_argument("--port", type=int, default=18192)
     for name in ("report", "release"):
