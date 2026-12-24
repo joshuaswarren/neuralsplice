@@ -123,19 +123,23 @@ __global__ void q4_gemm(const unsigned char * __restrict__ w, const float * __re
 
 int launch(Format format, int m, int n, int k, const unsigned char * w, const float * x, float * y,
            cudaStream_t stream) {
-    if (!valid_buffers(w, x, y, k, n)) return cudaErrorInvalidValue;
-    return dispatch(format, m, [&](auto fmt, auto width) -> int {
+    return dispatch_launch(format, m, n, k, w, x, y, stream, cudaErrorInvalidValue, []() -> int {
+        // Do not enqueue a kernel and then report an error left by the caller.
+        auto err = cudaPeekAtLastError();
+        if (err != cudaSuccess) return err;
         int device;
-        auto err = cudaGetDevice(&device);
+        err = cudaGetDevice(&device);
         if (err != cudaSuccess) return err;
         cudaDeviceProp props;
         err = cudaGetDeviceProperties(&props, device);
         if (err != cudaSuccess) return err;
-        if (!supported_arch(props.major, props.minor)) return cudaErrorNotSupported;
-        q4_gemm<decltype(fmt)::value, decltype(width)::value><<<n / rows_per_block, threads, 0, stream>>>(
-            w, x, y, n, k / block_k);
-        return cudaPeekAtLastError();
-    }, cudaErrorInvalidValue);
+        return supported_arch(props.major, props.minor) ? cudaSuccess : cudaErrorNotSupported;
+    }, [](auto fmt, auto width, int grid, int columns, int blocks_k, const unsigned char * weights,
+          const float * input, float * output, cudaStream_t caller_stream) -> int {
+        q4_gemm<decltype(fmt)::value, decltype(width)::value><<<grid, threads, 0, caller_stream>>>(
+            weights, input, output, columns, blocks_k);
+        return cudaGetLastError();
+    });
 }
 
 } // namespace ls_qualia_q4

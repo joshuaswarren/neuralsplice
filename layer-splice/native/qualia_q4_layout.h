@@ -78,6 +78,19 @@ int dispatch(Format fmt, int m, const Run & run, int unsupported) {
     }
 }
 
+// Keep the host admission and the argument forwarding shared by the CUDA
+// launcher and the CPU mock. The preflight must not enqueue any work.
+template<typename Preflight, typename Enqueue>
+int dispatch_launch(Format format, int m, int n, int k, const unsigned char * w, const float * x, float * y,
+                    CUstream_st * stream, int invalid, const Preflight & preflight, const Enqueue & enqueue) {
+    if (!valid_buffers(w, x, y, k, n)) return invalid;
+    return dispatch(format, m, [&](auto fmt, auto width) -> int {
+        const int status = preflight();
+        if (status != 0) return status;
+        return enqueue(fmt, width, n / rows_per_block, n, k / block_k, w, x, y, stream);
+    }, invalid);
+}
+
 } // namespace ls_qualia_q4
 
 #undef LS_QUALIA_HD
