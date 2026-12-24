@@ -1196,6 +1196,7 @@ int main(int argc, char ** argv) {
                 if (drafter && !(restore && managed_round && mparams.load_mtp))
                     drafter->observe((const int32_t *) history.data() + start, (int) rows, pos);
                 pos += (llama_pos) rows;
+                lsp1_progress(out); // a replay from row 0 takes as long as the prompt did
             }
             history.resize(keep);
             snap_pos = -1; /* re-base at the resolved boundary */
