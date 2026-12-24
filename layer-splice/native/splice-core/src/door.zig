@@ -283,30 +283,40 @@ fn naivePrompt(alloc: std.mem.Allocator, msgs: []const std.json.Value) ![]const 
     return b.written();
 }
 
+const think_open = "<think>";
+const think_close = "</think>";
+
 /// The assistant message the model's text encodes, tool calls and reasoning
 /// split out by the same template that rendered the prompt. Null unless it
-/// carries either: with an older tokenizer, a plain answer, or a malformed
-/// call (which the lenient parser drops), the caller returns the text as is.
-fn parseChat(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: *const Config, req: ChatReq, reply: []const u8) ?std.json.Value {
+/// carries either: with an older tokenizer or a plain answer the caller keeps
+/// the text. Also null when tools were offered and none was called: the lenient
+/// parser drops a call it cannot read, and splitThought keeps that text.
+fn parseChat(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg: *const Config, req: ChatReq, thinking: ?bool, reply: []const u8) ?std.json.Value {
     const url = parseChatUrl(alloc, cfg.template_url orelse return null) orelse return null;
-    const payload = templatePayload(alloc, req, reply) catch return null;
+    // The parser takes an opener that repeats the prompt's for thinking.
+    const repeated = !cfg.strata_chat and (thinking orelse false) and std.mem.startsWith(u8, reply, think_open);
+    const payload = templatePayload(alloc, req, if (repeated) reply[think_open.len..] else reply) catch return null;
     const body = postJson(alloc, io, client, url, payload) catch return null;
     const parsed = std.json.parseFromSliceLeaky(struct { message: std.json.Value }, alloc, body, .{ .ignore_unknown_fields = true }) catch return null;
     if (parsed.message != .object) return null;
-    return if (cfg.strata_chat or toolCalls(parsed.message) != 0 or hasReasoning(parsed.message)) parsed.message else null;
+    if (cfg.strata_chat or toolCalls(parsed.message) != 0) return parsed.message;
+    return if (hasReasoning(parsed.message) and (thinking == null or !offersTools(req))) parsed.message else null;
 }
 
-/// A reply that ended inside its <think> block (max_tokens, a stop) is all thinking, as a stream sends it.
-/// The template's parser finds no closed block there, so it leaves the text in the answer or refuses it.
-fn unfinishedThought(alloc: std.mem.Allocator, thinking: ?bool, reply: []const u8) !?std.json.Value {
-    const opener = "<think>"; // a few models repeat it even when the prompt ends with it
-    const repeated = std.mem.startsWith(u8, reply, opener);
+/// The split a stream makes, for a reply parseChat returned nothing for: thinking up to the first </think>, or to
+/// the end when max_tokens or a stop came first, then the answer. Null when the reply has no <think> block.
+fn splitThought(alloc: std.mem.Allocator, thinking: ?bool, reply: []const u8) !?std.json.Value {
+    const repeated = std.mem.startsWith(u8, reply, think_open); // a few models do, even when the prompt ends with it
     const open = thinking orelse return null;
-    if (reply.len == 0 or !(open or repeated) or std.mem.indexOf(u8, reply, "</think>") != null) return null;
+    if (reply.len == 0 or !(open or repeated)) return null;
+    const text = if (repeated) reply[think_open.len..] else reply;
+    const end = std.mem.indexOf(u8, text, think_close) orelse text.len;
+    const thought = std.mem.trim(u8, text[0..end], " \t\r\n");
+    const answer = std.mem.trim(u8, text[@min(text.len, end + think_close.len)..], " \t\r\n");
     var message: std.json.ObjectMap = .empty;
     try message.put(alloc, "role", .{ .string = "assistant" });
-    try message.put(alloc, "content", .{ .string = "" });
-    try message.put(alloc, "reasoning_content", .{ .string = if (repeated) reply[opener.len..] else reply });
+    try message.put(alloc, "content", .{ .string = answer });
+    if (thought.len != 0) try message.put(alloc, "reasoning_content", .{ .string = thought });
     return .{ .object = message };
 }
 
@@ -1046,7 +1056,7 @@ const TextSink = struct {
         if (self.hold) return;
         if (self.bw != null and self.reasoning != null) {
             // A few models repeat the opener even when the prompt prefills it.
-            const opener = "<think>";
+            const opener = think_open;
             var data = self.text.items[self.sent..end];
             if (!self.prefix_checked) {
                 if (data.len < opener.len and std.mem.startsWith(u8, opener, data)) return;
@@ -1058,7 +1068,7 @@ const TextSink = struct {
                 }
             }
             if (self.reasoning.?) {
-                const close = "</think>";
+                const close = think_close;
                 const b = boundary(data, &.{close});
                 try self.emitField(data[0..b.len], true);
                 self.sent += b.len;
@@ -1955,9 +1965,9 @@ fn route(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *Door, 
         "";
     const visible = if (stops.len > 0) res.tokens[0..sink.ends.items.len] else res.tokens;
     const returned = try tokenIds(alloc, visible, res.stats.terminal_id);
-    const message: ?std.json.Value = if (structured) parseChat(alloc, io, client, cfg, parsed, text) orelse
+    const message: ?std.json.Value = if (structured) parseChat(alloc, io, client, cfg, parsed, thinking, text) orelse
         return writeJson(req, .bad_gateway, "{\"error\":\"Strata response parser failed\"}") else if (tools != null or (is_chat and thinking != null))
-        parseChat(alloc, io, client, cfg, parsed, text) orelse try unfinishedThought(alloc, thinking, text)
+        parseChat(alloc, io, client, cfg, parsed, thinking, text) orelse try splitThought(alloc, thinking, text)
     else
         null;
     var out = std.Io.Writer.Allocating.init(alloc);
@@ -2012,7 +2022,7 @@ fn streamRespond(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door:
     try sink.finish();
     var message: ?std.json.Value = null;
     if (tools) |t| {
-        message = parseChat(alloc, io, sink.client, cfg, t, sink.text.items);
+        message = parseChat(alloc, io, sink.client, cfg, t, sink.reasoning, sink.text.items);
         if (cfg.strata_chat and message == null) {
             try bw.writer.writeAll("data: {\"error\":{\"message\":\"Strata response parser failed\"}}\n\ndata: [DONE]\n\n");
             try bw.end();
@@ -2027,7 +2037,7 @@ fn streamRespond(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door:
             }
         };
         sink.hold = false;
-        // No call and no closed block to parse: send it as a tool-free stream would.
+        // No call: send it as a tool-free stream would.
         if (message) |m| sink.frame(null, m, null, null) catch return else try sink.finish();
     }
 
