@@ -1230,14 +1230,13 @@ int main(int argc, char ** argv) {
     std::vector<float> h_out;
     std::vector<uint32_t> vtoks;
     std::vector<uint16_t> vgaps;
-#ifdef HAVE_LLAMA_TOP2
-    // The top-2 tie fallback rewinds a whole 4-row submit, one row deeper than the ring keeps.
-    bool compact = verify_limit == CUDA_VERIFY_DENSE_ROWS && !q4_ring && !snap_state;
-    // Dense CUDA VERIFY was calibrated one KV pad block at a time; the Qwen4 ring needs its whole last batch,
-    // so on Vulkan a managed round stops its draft at the pad block instead.
+    // These backends calibrate each physical VERIFY submit inside a KV pad block.
     const bool kv_blocks = bonsai || chonk_mtp || (cuda && !q4_ring) || (q4_ring && q4_vulkan);
     // A managed round may verify more proposals than one ring block holds, in chained blocks.
     const bool chain = q4_ring && draft_chain;
+#ifdef HAVE_LLAMA_TOP2
+    // The top-2 tie fallback rewinds a whole 4-row submit, one row deeper than the ring keeps.
+    bool compact = verify_limit == CUDA_VERIFY_DENSE_ROWS && !q4_ring && !snap_state;
     llama_sampler * sampler = nullptr;
     auto detach = [&] {
         llama_synchronize(ctx);
