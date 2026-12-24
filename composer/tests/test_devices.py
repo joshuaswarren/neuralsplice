@@ -108,6 +108,17 @@ def test_an_unreadable_device_row_does_not_imply_a_gpu_is_undriven(rows):
     assert "unreadable device row" in out.notes[-1]
 
 
+@pytest.mark.parametrize("total,free", [(2048, 8192), (0, 512)])
+def test_an_impossible_memory_row_does_not_admit_or_classify_a_device(total, free):
+    inventory = host(gpu("A known GPU"), gpu("A second GPU"))
+    output = listing(("CUDA0", "A known GPU", 4096, 3800),
+                     ("Vulkan1", "A second GPU", total, free))
+    out = discover(inventory=inventory, bench=BENCH, run=fake_run({LIST: output}))
+    assert [device.id for device in out.devices] == ["CUDA0"]
+    assert out.undriven == ()
+    assert "unreadable device row" in out.notes[-1]
+
+
 def test_a_successful_empty_device_list_reports_installed_accelerators_as_undriven():
     card = gpu("Future eGPU")
     ane = Accelerator("npu", "apple", "Apple Neural Engine", "ane")

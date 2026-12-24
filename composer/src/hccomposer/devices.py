@@ -140,17 +140,29 @@ def _matches(device: Device, accelerators: tuple[Accelerator, ...]) -> tuple[int
     return exact or same or unnamed
 
 
-def parse_devices(listing: str) -> list[Device]:
-    """The devices in the output of llama.cpp's `--list-devices`. One without memory of its own (a BLAS
-    library) computes for the CPU and cannot hold a model, so it is left out."""
+def _device_rows(listing: str) -> tuple[list[Device], bool]:
+    """Return the usable rows and whether any apparent device could not be read."""
     devices = []
+    partial = False
     for line in listing.splitlines():
         match = _DEVICE_LINE.fullmatch(line)
-        if match and int(match[3]):
-            backend = re.match(r"[A-Za-z]*", match[1])
-            devices.append(Device(match[1], backend[0] if backend else "", match[2],
-                                  int(match[3]) * MIB, int(match[4]) * MIB))
-    return devices
+        if match is None:
+            partial |= _DEVICE_ROW.match(line) is not None
+            continue
+        selector, name, total_mib, free_mib = match.groups()
+        total, free = int(total_mib), int(free_mib)
+        if free > total:
+            partial = True
+            continue
+        if total:  # CPU libraries such as BLAS report (0, 0), not GPU capacity.
+            backend = re.match(r"[A-Za-z]*", selector)
+            devices.append(Device(selector, backend[0] if backend else "", name, total * MIB, free * MIB))
+    return devices, partial
+
+
+def parse_devices(listing: str) -> list[Device]:
+    """Devices with usable memory reports from llama.cpp's `--list-devices`."""
+    return _device_rows(listing)[0]
 
 
 def find_llama_bench(which: Callable[[str], str | None] = shutil.which) -> str | None:
@@ -185,10 +197,9 @@ def discover(
         except (OSError, subprocess.SubprocessError) as error:
             notes.append(f"{bench} --list-devices failed: {type(error).__name__}")
         else:
-            found = parse_devices(listing)
-            lines = listing.splitlines()
-            listed = bool(found) or any(line.strip() == "Available devices:" for line in lines)
-            if any(_DEVICE_ROW.match(line) and not _DEVICE_LINE.fullmatch(line) for line in lines):
+            found, partial = _device_rows(listing)
+            listed = bool(found) or any(line.strip() == "Available devices:" for line in listing.splitlines())
+            if partial:
                 # Keep good rows, but a partial listing does not prove a card is unsupported.
                 listed = False
                 notes.append(f"{bench} --list-devices returned an unreadable device row")
