@@ -1,12 +1,15 @@
 """Bitwise verification outside the timed decode. Check every possible cut, not just accepted rows."""
 
 import hashlib
+from time import perf_counter_ns as clock
 
 import numpy as np
 
 
 def cache_digest(mx, cache):
     """Hash logical state, not spare KV capacity."""
+    from mlx_lm.models.cache import KVCache
+
     digest = hashlib.sha256()
 
     def walk(node):
@@ -25,7 +28,10 @@ def cache_digest(mx, cache):
         digest.update(np.asarray(mx.contiguous(node).view(mx.uint8)))
 
     for layer in cache:
-        walk(layer.state)
+        if isinstance(layer, KVCache):  # In mlx-lm 0.32 state is the whole buffer, trimmed rows included.
+            walk((layer.keys[..., :layer.offset, :], layer.values[..., :layer.offset, :]))
+        else:
+            walk(layer.state)
     return digest.hexdigest()
 
 
@@ -37,7 +43,7 @@ def restore(cache, checkpoints, keep):
         if isinstance(layer, KVCache):
             layer.trim(len(checkpoints) - keep)
         else:
-            layer.state = next(states)
+            layer.cache = next(states)  # What exact_rows copied. mlx-lm 0.32 keeps more than this in state.
 
 
 def check_rows(model, prompt, width):
@@ -75,3 +81,31 @@ def check_rows(model, prompt, width):
             if cache_digest(mx, cache) != hashes[keep - 1]:
                 raise RuntimeError(f'cache differs at width {size}, cut {keep}; reject verifier')
     return dict(rows=list(range(2, len(ids) + 1)), max_ulp=0, serial_cache_sha256=hashes)
+
+
+def time_rows(model, prompt, width, repeats=5):
+    """Median wall time in ms of one verify batch per row count, up to width + 1 rows."""
+    import mlx.core as mx
+    from mlx_lm.models.cache import make_prompt_cache
+
+    from .exact_rows import exact_rows, row_entropies
+
+    cache = make_prompt_cache(model)
+    model(mx.array([prompt[:-1]], dtype=mx.uint32), cache=cache)
+    mx.eval([c.state for c in cache])
+    ids = [prompt[-1], *(prompt[i % len(prompt)] for i in range(width))]
+    samples = {size: [] for size in range(1, width + 2)}
+    for trial in range(repeats + 1):
+        for size, times in samples.items():
+            start = clock()
+            if size == 1:
+                logits = model(mx.array([ids[:1]], dtype=mx.uint32), cache=cache)
+            else:
+                logits, checkpoints = exact_rows(model, ids[:size], cache)
+            mx.eval(mx.argmax(logits[0], axis=-1), row_entropies(logits[0]))
+            if trial:  # The first trial compiles the kernels.
+                times.append((clock() - start) / 1e6)
+            if size > 1:
+                restore(cache, checkpoints, 1)
+            mx.eval([c.state for c in cache])
+    return {size: float(np.median(times)) for size, times in samples.items()}

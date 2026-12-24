@@ -1,0 +1,247 @@
+"""What the spark_*_parity.py harnesses share: the split over two
+ls_worker_gpu processes, its failure reports, and the command line.
+
+  MODEL_DIR             compare the split with the engine's own greedy decode
+  MODEL_DIR --split-only
+  MODEL_DIR --inproc    chain both halves in this process, compare bitwise
+
+Environment: DTYPE (default bfloat16), LOGDIR (default /tmp) and REF_TIMEOUT,
+the seconds allowed for the reference or --inproc run (default 1800).
+
+Worker output goes to $LOGDIR/wA.log and $LOGDIR/wB.log. If the split does not
+finish, the end of both logs is printed here. A worker that is still running
+then is stopped with SIGABRT, so its log ends with its stack.
+"""
+import contextlib
+import faulthandler
+import json
+import os
+import resource
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+from collections import deque
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+os.environ.setdefault("LSP1_LIB", os.path.join(ROOT, "native", "liblsp1.so"))
+
+from layersplice import lsp1py  # noqa: E402
+
+NSTEPS = 12
+N_CTX = 2048  # engines refuse a length above the model's; TinyLlama has 2048
+DTYPE = os.environ.get("DTYPE", "bfloat16")
+PROMPT_TEXT = "The capital of France is"
+SID = "p1"
+CAP = 1 << 22
+STEP_TIMEOUT_S = 600.0  # the first step includes both model loads
+REF_TIMEOUT_S = float(os.environ.get("REF_TIMEOUT", "1800"))
+LOG_TAIL_LINES = 200
+
+
+class WorkerFailure(Exception):
+    """A split worker died, or no token arrived in time."""
+
+
+def chan_path(name):
+    return lsp1py.channel_path(SID, name)
+
+
+def dead_worker(workers, last):
+    """Describe a worker that can no longer do its part, or return None.
+
+    On the last step each worker exits 0 after it hands on its record, so a
+    clean exit counts as dead only on an earlier step.
+    """
+    for name, proc in workers.items():
+        code = proc.poll()
+        if code is not None and (code != 0 or not last):
+            return f"worker {name} exited with code {code}"
+    if all(proc.poll() is not None for proc in workers.values()):
+        return "both workers exited"
+    return None
+
+
+def next_record(chan, workers, last, timeout_s=STEP_TIMEOUT_S, poll_s=1.0):
+    """Next record from chan; WorkerFailure once it can no longer arrive."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        # Look before the read: a worker may exit right after it produces.
+        dead = dead_worker(workers, last)
+        rec = chan.consume(poll_s)
+        if rec is not None:
+            return rec
+        if dead:
+            raise WorkerFailure(dead)
+        if time.monotonic() >= deadline:
+            raise WorkerFailure(
+                f"no token within {timeout_s:g}s, workers still running")
+
+
+def stop_workers(workers, finished):
+    """Let finished workers exit by themselves; stop the others now."""
+    if not finished:
+        for name, proc in workers.items():
+            if proc.poll() is None:
+                print(f"stopping worker {name} with SIGABRT to log its stack",
+                      file=sys.stderr)
+                proc.send_signal(signal.SIGABRT)
+    for name, proc in workers.items():
+        try:
+            proc.wait(timeout=60 if finished else 10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:  # stuck inside the GPU driver
+                print(f"worker {name} (pid {proc.pid}) survived SIGKILL",
+                      file=sys.stderr)
+
+
+def dump_logs(logs):
+    for name, path in logs.items():
+        with open(path, errors="replace") as f:
+            tail = deque(f, maxlen=LOG_TAIL_LINES)
+        print(f"===== worker {name}: last {len(tail)} lines of {path} =====",
+              file=sys.stderr)
+        sys.stderr.writelines(tail)
+        print(f"===== end of worker {name} =====", file=sys.stderr, flush=True)
+
+
+def run_split(engine, model, n_layers, prompt_ids, engine_args=()):
+    """Greedy tokens from layers 0:N/2 and N/2:N in two worker processes."""
+    sdir = os.path.dirname(chan_path("x"))
+    if os.path.isdir(sdir):
+        shutil.rmtree(sdir)
+    os.makedirs(sdir, exist_ok=True)
+
+    a_in = lsp1py.Channel.create(chan_path("a_in"), "a_in", CAP,
+                                 lsp1py.LSP1_DTYPE_U32, 2)
+    a_out = lsp1py.Channel.create(chan_path("a_out"), "a_out", CAP,
+                                  lsp1py.LSP1_DTYPE_FP32, 3)
+    b_out = lsp1py.Channel.create(chan_path("b_out"), "b_out", CAP,
+                                  lsp1py.LSP1_DTYPE_U32, 2)
+
+    half = n_layers // 2
+    logdir = os.environ.get("LOGDIR", "/tmp")
+    # Unbuffered, so a stopped worker's log holds everything it printed.
+    # faulthandler adds the Python stack on SIGABRT and on a native crash.
+    env = dict(os.environ, PYTHONPATH=ROOT, PYTHONUNBUFFERED="1",
+               PYTHONFAULTHANDLER="1")
+    base = [sys.executable,
+            os.path.join(ROOT, "layersplice", "ls_worker_gpu.py"),
+            "--engine", engine, "--model", model,
+            "--n-ctx", str(N_CTX),
+            "--session", SID]
+    for arg in (f"dtype={DTYPE}", *engine_args):
+        base += ["--engine-arg", arg]
+    stages = {
+        "A": ["--layers", f"0:{half}", "--first",
+              "--chan-in", "a_in", "--chan-out", "a_out"],
+        "B": ["--layers", f"{half}:{n_layers}", "--last",
+              "--chan-in", "a_out", "--chan-out", "b_out"],
+    }
+    logs = {name: os.path.join(logdir, f"w{name}.log") for name in stages}
+
+    workers, toks = {}, []
+    try:
+        for name, args in stages.items():
+            with open(logs[name], "w") as log:
+                workers[name] = subprocess.Popen(
+                    base + args, stdout=log, stderr=subprocess.STDOUT,
+                    env=env)
+        ids = list(prompt_ids)
+        for step in range(NSTEPS):
+            last = step == NSTEPS - 1
+            buf = struct.pack("<%dI" % len(ids), *ids)
+            a_in.produce(buf, shape=(1, len(ids)), end=last)
+            try:
+                rec, _, _ = next_record(b_out, workers, last)
+            except WorkerFailure as e:
+                sys.exit(f"split failed at step {step}: {e}")
+            tok = struct.unpack("<I", rec[:4])[0]
+            toks.append(tok)
+            ids = [tok]
+    finally:
+        finished = len(toks) == NSTEPS
+        stop_workers(workers, finished)
+        if not finished:
+            dump_logs({name: logs[name] for name in workers})
+    return toks
+
+
+@contextlib.contextmanager
+def time_limit(seconds, what, grace_s=60.0):
+    """Raise TimeoutError in the block once it has run for `seconds`.
+
+    The exception shows where it was, and unwinding lets an engine stop its
+    own processes. Python cannot raise inside a native call that never
+    returns: `grace_s` later, print every thread's stack and exit instead.
+    """
+    def expired(signum, frame):
+        raise TimeoutError(f"{what} did not finish within {seconds:g}s")
+
+    before = signal.signal(signal.SIGALRM, expired)
+    faulthandler.dump_traceback_later(seconds + grace_s, exit=True)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        faulthandler.cancel_dump_traceback_later()
+        signal.signal(signal.SIGALRM, before)
+
+
+def main(doc, engine, run_reference, run_inproc, engine_args=(),
+         split_first=False):
+    """Run one harness. The engine-specific runs are called as
+    run(model, n_layers, prompt_ids)."""
+    if len(sys.argv) < 2:
+        sys.exit(f"{doc}\n{__doc__}")
+    # A worker stopped with SIGABRT must not also write a core file.
+    _, hard = resource.getrlimit(resource.RLIMIT_CORE)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
+
+    model = sys.argv[1]
+    with open(os.path.join(model, "config.json")) as f:
+        cfg = json.load(f)
+    n_layers = cfg["num_hidden_layers"]
+    print(f"model n_layers={n_layers} arch={cfg['architectures']}",
+          flush=True)
+
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(model)
+    prompt_ids = tok(PROMPT_TEXT, add_special_tokens=True)["input_ids"]
+    print("prompt ids:", prompt_ids, flush=True)
+
+    if "--inproc" in sys.argv:
+        with time_limit(REF_TIMEOUT_S, "the --inproc run"):
+            ok = run_inproc(model, n_layers, prompt_ids)
+        sys.exit(0 if ok else 1)
+
+    def split():
+        toks = run_split(engine, model, n_layers, prompt_ids, engine_args)
+        print("split   :", toks, flush=True)
+        return toks
+
+    def reference():
+        with time_limit(REF_TIMEOUT_S, "the reference run"):
+            toks = run_reference(model, n_layers, prompt_ids)
+        print("baseline:", toks, flush=True)
+        return toks
+
+    if "--split-only" in sys.argv:
+        split()
+        return
+    if split_first:
+        toks, ref = split(), reference()
+    else:
+        ref, toks = reference(), split()
+
+    n = min(len(ref), len(toks))
+    diff = [i for i in range(n) if ref[i] != toks[i]]
+    print(f"PARITY {n}/{NSTEPS} steps compared, mismatches={diff}")
+    sys.exit(0 if len(ref) == len(toks) and not diff else 1)

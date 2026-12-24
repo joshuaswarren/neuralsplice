@@ -393,6 +393,23 @@ def test_default_run_streams_progress_to_stderr(tmp_path):
     assert "[100%] Built target q4lite_gpu" in out
 
 
+def test_install_reports_a_build_tool_that_cannot_start(tmp_path):
+    def run(argv, cwd, timeout_s):
+        raise PermissionError(13, "Permission denied", argv[0])
+
+    err = io.StringIO()
+    _plan, rc = strata_sdk.install(
+        make_strata(tmp_path), root=make_root(tmp_path, PATCH), cuda_arch_arg="86", run=run, err=err)
+    assert rc == 4
+    assert "Permission denied: 'cmake'" in err.getvalue()
+
+
+def test_a_build_that_prints_other_than_utf8_goes_on(tmp_path):
+    err = io.StringIO()
+    strata_sdk._default_run(["printf", r"caf\351.c: warning\n"], tmp_path, 30, err=err)
+    assert "caf\N{REPLACEMENT CHARACTER}.c: warning" in err.getvalue()
+
+
 def test_package_version_matches_pyproject():
     import tomllib
     import hccomposer

@@ -1,5 +1,7 @@
 import dataclasses
 import json
+import socket
+import threading
 
 import pytest
 
@@ -343,6 +345,28 @@ def test_run_install_executes_spec():
         which=lambda tool: f"/usr/bin/{tool}",
         run=lambda argv, t: ran.append(tuple(argv)))
     assert rc == 0 and ran == [("pipx", "install", "vllm")]
+
+
+def test_run_install_reports_a_tool_that_cannot_start(capsys):
+    def run(argv, timeout_s):
+        raise OSError(8, "Exec format error", argv[0])
+
+    _plan, rc = recommend.run_install(
+        "vllm", auto=True, dry_run=False, which=lambda tool: f"/usr/bin/{tool}", run=run)
+    assert rc == 5
+    assert "Exec format error" in capsys.readouterr().err
+
+
+def test_health_probe_of_a_port_that_does_not_speak_http():
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        def answer():
+            peer, _ = server.accept()
+            with peer:
+                peer.recv(4096)
+                peer.sendall(b"SSH-2.0-OpenSSH_9.9\r\n")
+
+        threading.Thread(target=answer, daemon=True).start()
+        assert recommend.health_probe(server.getsockname()[1]) is False
 
 
 def test_run_install_manual_refuses():
@@ -1100,6 +1124,23 @@ def test_glm_5_4_is_offered_only_where_it_fits(inv, engines, tmp_path):
     assert recommend.no_fit_note(inv, "qwen3") == ""
 
 
+def test_a_same_vendor_cards_memory_counts_only_where_its_isa_serves():
+    """A card that cannot run a row's kernels does not add its memory to it: the sm_100 row sees only sm_100 cards."""
+    def machine(*accels):
+        return dataclasses.replace(
+            host(os="linux", machine="x86_64", cpu="x86", accels=accels), ram_bytes=1024 << 30)
+
+    big = gpu("nvidia", "NVIDIA B200", dedicated_memory_bytes=256 * GIB, compute_capability="10.0")
+    small = gpu("nvidia", "NVIDIA A100", dedicated_memory_bytes=64 * GIB, compute_capability="8.0")
+    mixed = machine(big, small, small, small)
+    # 448 GiB over every NVIDIA card looks like a fit for the 435 GiB sm_100+ row; only 256 GiB can run it.
+    assert [r.engine for r in recommend.recommendations(mixed, [], "glm_loop")] == []
+    assert "this host has 256 GiB" in recommend.no_fit_note(mixed, "glm_loop")
+    # Two sm_100 cards do reach the row: memory counts where the instruction set serves.
+    pair = machine(big, big, small, small, small)
+    assert [r.engine for r in recommend.recommendations(pair, [], "glm_loop")] == ["sglang"]
+
+
 def test_the_cli_says_why_glm_5_4_has_no_engine_here(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("hccomposer.cli.probe_host", lambda: server("nvidia", "NVIDIA GeForce RTX 3090", "8.6", 1, 24))
     monkeypatch.chdir(tmp_path)
@@ -1111,5 +1152,5 @@ def test_the_cli_says_why_glm_5_4_has_no_engine_here(tmp_path, monkeypatch, caps
         assert main(["engines", "recommend", "--state", str(tmp_path / "none.json"), *args]) == 0
         out = capsys.readouterr()
         assert json.loads(out.out)["recommendations"] == []
-        assert "(sm_100 or later, gfx950) with at least 435 GiB in total; this host has 24 GiB" in out.err
+        assert "(sm_100 or later, gfx950) with at least 435 GiB in total; this host has 0 GiB" in out.err
         assert "reports sm_86" in out.err

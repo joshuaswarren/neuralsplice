@@ -2,6 +2,7 @@
 
 import struct
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -80,6 +81,19 @@ def test_async_batch_and_late_row_bind_to_same_verified_cut(net):
             assert worker.finish(worker.start(history), (999,), 3) == ()
             assert len(worker.times) == (1 if arm == 'mlp_late' else 2)
             assert min(worker.times) > 0
+
+
+def test_audit_refuses_ane_scores_that_differ_from_the_cpu(net):
+    from tier2_ane.branch_mlp import BranchWorker
+
+    def propose(scores):
+        with BranchWorker(net, 'mlp_ane', lambda _: nullcontext(scores), audit=True) as worker:
+            return worker.finish(worker.start([7, 8, 9]), (10,), 3)
+
+    scores = net.cpu(net.inputs([7, 8, 9])).astype(np.float16)
+    assert propose(scores) == (41, 42, 43)
+    with pytest.raises(AssertionError, match='tolerance'):
+        propose(np.roll(scores, 1, axis=0))
 
 
 def test_mirrors_balance_arm_positions_without_fixed_neighbors():

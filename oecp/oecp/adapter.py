@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import json
 import time
 import urllib.error
@@ -203,7 +204,7 @@ class OecpHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
-        except (urllib.error.URLError, OSError) as exc:
+        except (http.client.HTTPException, OSError) as exc:
             st.errors_total += 1
             self._send_oecp_error(
                 OecpError(OECP_ERR_INTERNAL, f"upstream unreachable: {exc}"),
