@@ -42,7 +42,7 @@ enum llama_process_type { LLAMA_PROCESS_TYPE_DECODE };
 #define GGML_API   // ls_llama_kv.h looks for it
 
 static constexpr int FAKE_VOCAB = 512;
-inline bool fault(const char * name) {   // stock wide deep after replay refuse
+inline bool fault(const char * name) {   // stock wide deep deeper after replay refuse refuse_late
     const char * f = getenv("FAKE_LLAMA_FAULT");
     return f && !strcmp(f, name);
 }
@@ -90,7 +90,7 @@ struct fake_memory {
         if (fault("after") && !trimmed && !pending.empty()) state = fake_mix(state, 7);
         const int kv_len = ((int) kv.size() + n + 255) / 256 * 256;
         const int head = fault("wide") && exact && n >= 5;   // wrong logits over a right state
-        if (fault("deep") && kv_len > 4096) exact = false;
+        if ((fault("deep") && kv_len > 4096) || (fault("deeper") && kv_len > 8192)) exact = false;
         const int shape = exact ? 1 : n;
         pending.clear();
         std::vector<uint64_t> out;
@@ -112,7 +112,8 @@ struct fake_memory {
     bool trim(int keep) {
         const int drop = (int) tokens.size() - keep;
         if (drop <= 0) return true;
-        if (drop > budget || fault("refuse")) return false;
+        // refuse_late: past every prefix the startup check trims at, so only a request meets it.
+        if (drop > budget || fault("refuse") || (fault("refuse_late") && keep > 512)) return false;
         pending.resize(pending.size() - drop);
         kv.resize(keep);
         tokens.resize(keep);
@@ -208,9 +209,10 @@ inline int32_t llama_process(llama_context * c, llama_process_type, llama_batch_
     const int n = (int) b->ids.size(), keep = c->params.n_rs_seq ? (int) c->params.n_rs_seq + 1 : 0;
     for (int i = 0; i < n; ++i)
         if (b->pos[i] != (llama_pos) c->mem.tokens.size() + i || b->pos[i] >= (llama_pos) c->params.n_ctx) return -1;
-    // llama-cuda-verify.patch: a 2-9 row batch with every row output, under the flag, runs each row as a one-row decode.
+    // llama-cuda-verify.patch: a 2-8 row batch (Qwen4: 9) with every row output, under the flag, runs each row as a
+    // one-row decode.
     const char * flag = getenv("LS_Q4_SPLIT_VERIFY");
-    const bool verify = !fault("stock") && c->hybrid() && n > 1 && n <= 9 && flag && !strcmp(flag, "1") &&
+    const bool verify = !fault("stock") && c->hybrid() && n > 1 && n <= (c->pads() ? 8 : 9) && flag && !strcmp(flag, "1") &&
                         std::count(b->out.begin(), b->out.end(), 1) == n && c->params.n_rs_seq < 8;
     const int ubatch = verify ? std::min(8, (int) c->params.n_ubatch) : (int) c->params.n_ubatch;
     static FILE * trace = getenv("FAKE_LLAMA_TRACE") ? fopen(getenv("FAKE_LLAMA_TRACE"), "a") : nullptr;

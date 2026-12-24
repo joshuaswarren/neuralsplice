@@ -30,6 +30,15 @@ inline int verify_deep_prefix(int n_ctx) {
     return prefix > 255 ? prefix : -1;
 }
 
+// The deepest such prefix that leaves room for the probe's nine rows. verify_deep_prefix stops at half the context, so
+// the kernels that only the second half reaches go unchecked: CUDA attention changes at 4096 KV cells, and on Ada or
+// newer with 128-wide heads and more than four of them per KV head again at 8192 (ggml-cuda/fattn.cu, fb8774a7).
+// Only a last pad block of eight cells or fewer stays unchecked, as in a 3841 to 3848-token context.
+inline int verify_last_prefix(int n_ctx) {
+    const int prefix = std::min(16384, n_ctx - 8) / 256 * 256 - 1;
+    return prefix > 255 ? prefix : -1;
+}
+
 // A recurrent batch can match every current row but leave a different state for the next token.
 template<class Reset, class Submit, class Logits>
 static int verify_rows(int vocab, std::initializer_list<int> prefixes, int max_rows, bool kv_blocks,

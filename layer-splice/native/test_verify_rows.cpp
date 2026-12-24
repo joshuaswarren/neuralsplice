@@ -52,5 +52,14 @@ int main() {
         const int p = verify_deep_prefix(n_ctx);
         if (p > 0) assert(p % 256 == 255);
     }
+    assert(verify_last_prefix(519) == -1 && verify_last_prefix(520) == 511);
+    assert(verify_last_prefix(8192) == 7935 && verify_last_prefix(1 << 20) == 16383);
+    for (int n_ctx = 520; n_ctx < 40000; ++n_ctx) {
+        const int p = verify_last_prefix(n_ctx);
+        assert(p % 256 == 255 && p + 9 <= n_ctx);                  // the probe fits: eight rows and the one after
+        const int probed = p + 1 + 256, reached = (n_ctx + 255) / 256 * 256;   // padded KV lengths
+        const int last_block = n_ctx - (reached - 256);
+        for (int change : {4096, 8192}) assert(last_block <= 8 || (probed >= change) == (reached >= change));
+    }
     puts("PASS verify rows");
 }

@@ -726,7 +726,7 @@ index 54b30f8..3fccf3b 100644
 +            const char * flag = std::getenv("LS_Q4_SPLIT_VERIFY");
 +            const auto & rows = batch_inp.tokens;
 +            const bool verify = flag && !strcmp(flag, "1") && !embd_all && !balloc->has_spans() &&
-+                n_outputs_all == n_tokens_all && physical_batch >= 4 && cparams.n_rs_seq < 8 &&
++                n_outputs_all == n_tokens_all && (n_tokens_all <= 8 || model.arch == LLM_ARCH_QWEN4EXP) && physical_batch >= 4 && cparams.n_rs_seq < 8 &&
 +                rows.front().seq_ids.size() == 1 && std::all_of(rows.begin(), rows.end(),
 +                    [&](const auto & row) { return row.seq_ids == rows.front().seq_ids; });
 +            scope.prev = scope.set(verify ? 1 : -1);

@@ -9,12 +9,23 @@ static constexpr int CUDA_VERIFY_DENSE_ROWS = 4;
 
 // Compare teacher-forced rows, not just winners. Caller owns an empty context.
 // kv_blocks: submit as the dense worker does, never across a KV pad block.
+// copy_prefix: read a prefix once and start every width from a host copy of the state it left, serial rows included.
 static int cuda_verify_failures(llama_context * ctx, llama_batch_ext * batch, int vocab,
                                 std::initializer_list<int> prefixes, int max_rows = CUDA_VERIFY_ROWS,
-                                bool kv_blocks = false, bool continuation = false) {
+                                bool kv_blocks = false, bool continuation = false, bool copy_prefix = false) {
+#ifdef HAVE_LLAMA_STATE_SEQ
+    std::vector<uint8_t> image;
+    int image_rows = 0;
+#else
+    (void) copy_prefix;
+#endif
     // Only the probed rows need logits. Requesting them on a deep prefix would
     // pin prefix*vocab floats on the host for a pass whose output is discarded.
     auto submit = [&](int pos, int n, bool logits) {
+#ifdef HAVE_LLAMA_STATE_SEQ
+        const bool copy = copy_prefix && !pos && !logits;
+        if (copy && image_rows == n) return llama_state_seq_set_data(ctx, image.data(), image.size(), 0) != 0;
+#endif
         llama_batch_ext_clear(batch);
         for (int i = 0; i < n; ++i) {
             llama_pos p = pos + i;
@@ -24,6 +35,23 @@ static int cuda_verify_failures(llama_context * ctx, llama_batch_ext * batch, in
             llama_batch_ext_set_output_logits(batch, idx, logits);
         }
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) return false;
+#ifdef HAVE_LLAMA_STATE_SEQ
+        if (copy) {
+            // Some memories report less than they write. One larger try, else every width reads the prefix itself.
+            image_rows = 0;
+            size_t need = llama_state_seq_get_size(ctx, 0);
+            for (int i = 0; need && i < 2 && !image_rows; ++i, need *= 2) {
+                image.resize(need);
+                image.resize(llama_state_seq_get_data(ctx, image.data(), image.size(), 0));
+                if (!image.empty()) image_rows = n;
+            }
+            // The first width starts from the copy too, so no width differs in how its prefix got there.
+            if (image_rows) {
+                llama_memory_clear(llama_get_memory(ctx), true);
+                return llama_state_seq_set_data(ctx, image.data(), image.size(), 0) != 0;
+            }
+        }
+#endif
         return true;
     };
     return verify_rows(vocab, prefixes, max_rows, kv_blocks, continuation,

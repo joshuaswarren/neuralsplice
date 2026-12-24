@@ -116,14 +116,19 @@ def test_batched_rounds_give_the_tokens_of_plain_decode(start, arch, miss):
     (("--kv-int8",), {}, False),
     ((), {"LS_Q4_SPLIT_VERIFY": "0"}, False),
     ((), {"FAKE_LLAMA_FAULT": "wide"}, True),
-    ((), {"FAKE_LLAMA_FAULT": "wide", "n_ctx": 900}, True),
+    ((), {"FAKE_LLAMA_FAULT": "wide", "n_ctx": 500}, True),
     ((), {"FAKE_LLAMA_FAULT": "deep"}, True),
+    ((), {"FAKE_LLAMA_FAULT": "deep", "n_ctx": 4200}, True),
+    ((), {"FAKE_LLAMA_FAULT": "deeper", "n_ctx": 32768}, True),
+    ((), {"FAKE_LLAMA_FAULT": "deeper", "n_ctx": 8400}, True),
     ((), {"FAKE_LLAMA_FAULT": "after"}, True),
     ((), {"FAKE_LLAMA_FAULT": "replay"}, True),
     ((), {"FAKE_LLAMA_FAULT": "refuse"}, True),
 ], ids=["unpatched llama.cpp", "int8 KV", "opted out", "5 rows round differently",
         "the same in a context too short for the deep check", "rows differ past 4096 cells",
-        "a batch leaves another state", "a trim replays wrong rows", "trims refused"])
+        "the same in a context that ends just past them", "rows differ past 8192 cells",
+        "the same in a context that ends just past those", "a batch leaves another state",
+        "a trim replays wrong rows", "trims refused"])
 def test_a_target_that_fails_the_check_keeps_one_row_per_pass(start, extra, env, tried):
     want = plain(start, PROMPT[:300], 60)
     with start(*DRAFT, *extra, FAKE_DRAFT_MISS=3, **env) as worker:
@@ -131,6 +136,32 @@ def test_a_target_that_fails_the_check_keeps_one_row_per_pass(start, extra, env,
         assert out == want and stats[1] > 0
         assert limit(worker) == 1
         assert ("-> off, snapshot path" in worker.text()) == tried
+
+
+def test_the_startup_check_reads_each_deep_prompt_once(start):
+    """Reading it again for every width would cost 8 x 20,000 rows of startup."""
+    with start(*DRAFT, n_ctx=32768) as worker:
+        worker.start([0])  # answered once the startup check is over
+        assert limit(worker) == 8
+        long_reads = [sum(batch) for batch in worker.batches() if sum(batch) > 255]
+        assert long_reads == [4095, 16383]
+
+
+def test_a_refused_trim_replays_the_request(start):
+    """The startup check passes, then llama.cpp refuses every trim. A managed round keeps no snapshot to go back to."""
+    want = plain(start, PROMPT[:600], 60)
+    with start(*DRAFT, FAKE_DRAFT_MISS=3, FAKE_LLAMA_FAULT="refuse_late") as worker:
+        worker.start([0])  # answered once the startup check is over
+        before = len(worker.batches())
+        out, stats, _ = worker.managed(PROMPT[:600], 60, 7)
+        assert out == want and stats[1] < stats[0]
+        assert limit(worker) == 8 and "refused at pos" in worker.text()
+        # Every replay reads the prompt in the batches it was first read in.
+        reads = [sum(batch) for batch in worker.batches()[before:]]
+        cuts = reads[:reads.index(4) + 1]
+        assert sum(cuts) == 600
+        starts = [i for i, rows in enumerate(reads) if rows == cuts[0]]
+        assert len(starts) > 1 and all(reads[i:i + len(cuts)] == cuts for i in starts)
 
 
 @pytest.mark.parametrize("arch", ["qwen35", "qwen4exp"])
@@ -177,13 +208,18 @@ def test_a_wire_verify_over_two_submits_can_be_trimmed_without_reading_the_promp
 REQUESTS = [PROMPT[:700], [*PROMPT[:700], 9, 8, 7], PROMPT[:300], PROMPT[:700]]
 
 
-def test_a_rewind_after_a_round_keeps_the_tokens(start):
-    """The ring allows one trim per batch. A second one, from the wire, has to rebuild the state.
-
-    Prompt reuse is off: a rebuild reads the prompt from row 0, in other batches than a resumed prompt had."""
-    want = [plain(start, prompt, 80) for prompt in REQUESTS]
-    with start(*DRAFT, FAKE_DRAFT_MISS=3, LS_LCP="0") as worker:
+@pytest.mark.parametrize("reuse", ["0", "1"], ids=["prompts read afresh", "prompts resumed from the cache"])
+def test_a_rewind_after_a_round_keeps_the_tokens(start, reuse):
+    """The ring allows one trim per batch. A second one, from the wire, has to rebuild the state."""
+    want = []
+    with start(LS_LCP=reuse) as worker:
+        for prompt in REQUESTS:
+            worker.start(prompt)
+            want.append(worker.plain(prompt, 80))
+    with start(*DRAFT, FAKE_DRAFT_MISS=3, LS_LCP=reuse) as worker:
+        worker.start(REQUESTS[0])
         for prompt, tokens in zip(REQUESTS, want, strict=True):
+            worker.start(prompt)
             assert worker.managed(prompt, 80, 7, rollback=True)[0] == tokens
         assert limit(worker) == 8 and "replaying history" in worker.text()
 
@@ -224,6 +260,9 @@ def test_the_patch_batches_every_architecture_the_worker_tries():
     """The worker asks for batches; llama-cuda-verify.patch has to run them row by row for the same models."""
     patch = (NATIVE / "llama-cuda-verify.patch").read_text(encoding="utf-8")
     gate = next(line for line in patch.splitlines() if line.startswith("+") and "n_tokens_all <= 9" in line)
+    # Nine rows were only ever measured on Qwen4. The startup check covers CUDA_VERIFY_ROWS.
+    checked = re.search(r"CUDA_VERIFY_ROWS = (\d+);", (NATIVE / "cuda_verify.h").read_text(encoding="utf-8"))[1]
+    assert f"(n_tokens_all <= {checked} || model.arch == LLM_ARCH_QWEN4EXP)" in patch
     tried = set(re.findall(r'!strcmp\(arch, "(\w+)"\)', (NATIVE / "verify_limit.h").read_text(encoding="utf-8")))
     assert tried == {"qwen4exp", "qwen35", "qwen35moe"}
     assert {name.lower() for name in re.findall(r"LLM_ARCH_(\w+)", gate)} == tried
