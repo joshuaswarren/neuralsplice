@@ -8,7 +8,8 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -58,7 +59,7 @@ def wait_listening(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> 
 
 def complete(port, body, stream):
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=12)) as conn:
-        conn.request("POST", "/v1/chat/completions", json.dumps(dict(body, stream=stream, max_tokens=200)),
+        conn.request("POST", "/v1/chat/completions", json.dumps({"max_tokens": 200, **body, "stream": stream}),
                      {"Content-Type": "application/json"})
         r = conn.getresponse()
         assert r.status == 200, r.read()
@@ -80,6 +81,55 @@ def complete(port, body, stream):
         return msg, reason
 
 
+@contextmanager
+def door(handler, detokenize, *flags):
+    """The real door in front of `handler`'s tokenizer service. Yields its port and replay(text), which
+    plays the worker for one request: it answers with those bytes and returns the prompt it was sent."""
+    sess = "chat-http-" + uuid.uuid4().hex[:12]
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    srv = _ThreadingServer(("127.0.0.1", 0), handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+    proc = subprocess.Popen([CORE, "serve", "--session", sess, "--listen", f"127.0.0.1:{port}",
+                             "--chans", "drv2a:u32:1x4096;b2drv:u32:1x32", "--metacontroller", "off",
+                             *flags, "--timeout", "8", "--template-url", base + "/apply-template",
+                             "--detokenize-url", base + "/detokenize", "--tokenize-url", base + "/tokenize"])
+    try:
+        wait_listening(port, proc)
+        with closing(mb.ChannelReader.open(sess, "drv2a", timeout_s=5)) as incoming, \
+             closing(mb.ChannelWriter.attach(sess, "b2drv", timeout_s=5)) as outgoing:
+            def replay(response, cut=False):
+                """`cut`: max_tokens ends the reply, so the door never asks for the end-of-text token."""
+                prompt = None
+                for token in response.encode() if cut else [*response.encode(), 0]:
+                    while True:
+                        data, _, flags, _ = incoming.recv_frame(5_000_000_000)
+                        if not flags & mb.FLAG_COMMIT:
+                            break
+                    if prompt is None:
+                        prompt = detokenize([x[0] for x in struct.iter_unpack("=I", data)])
+                    # Production workers return inline UTF-8 pieces; split every delimiter byte.
+                    piece = struct.pack("=II64s", token, 1, bytes([token]))
+                    outgoing.send_frame(piece, (1, 1, 18), 512 | (0 if token else 1 << 16), 5_000_000_000)
+                return prompt
+
+            yield port, replay
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        srv.shutdown()
+        srv.server_close()
+        th.join()
+        mb.destroy(sess)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_two_turn_http_wire(tmp_path, stream):
     enc, _ = _build_byte_tables()
@@ -92,58 +142,103 @@ def test_two_turn_http_wire(tmp_path, stream):
         "added_tokens": [],
     }))
     tok = StrataTokenizer(file)
-    sess = "q4-http-" + uuid.uuid4().hex[:12]
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    srv = _ThreadingServer(("127.0.0.1", 0), make_handler(tok))
-    th = threading.Thread(target=srv.serve_forever, daemon=True)
-    th.start()
-    base = f"http://127.0.0.1:{srv.server_port}"
-    proc = subprocess.Popen([CORE, "serve", "--session", sess, "--listen", f"127.0.0.1:{port}",
-                             "--chans", "drv2a:u32:1x4096;b2drv:u32:1x32", "--metacontroller", "off",
-                             "--strata-chat", "--timeout", "8", "--template-url", base + "/apply-template",
-                             "--detokenize-url", base + "/detokenize", "--tokenize-url", base + "/tokenize"])
-    wait_listening(port, proc)
-    try:
-        with closing(mb.ChannelReader.open(sess, "drv2a", timeout_s=5)) as incoming, \
-             closing(mb.ChannelWriter.attach(sess, "b2drv", timeout_s=5)) as outgoing:
-            def replay(response):
-                prompt = None
-                for token in [*response.encode(), 0]:
-                    while True:
-                        data, _, flags, _ = incoming.recv_frame(5_000_000_000)
-                        if not flags & mb.FLAG_COMMIT:
-                            break
-                    if prompt is None:
-                        prompt = tok.detokenize([x[0] for x in struct.iter_unpack("=I", data)])
-                    # Production workers return inline UTF-8 pieces; split every delimiter byte.
-                    piece = struct.pack("=II64s", token, 1, bytes([token]))
-                    outgoing.send_frame(piece, (1, 1, 18), 512 | (0 if token else 1 << 16), 5_000_000_000)
-                return prompt
+    with door(make_handler(tok), tok.detokenize, "--strata-chat") as (port, replay), \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        messages = [{"role": "user", "content": "Read the code"}]
+        first = pool.submit(replay, "inspect</think>" + CALL)
+        msg, reason = complete(port, {"messages": messages, "tools": [TOOL]}, stream)
+        assert "read_code" in first.result() and reason == "tool_calls"
+        assert msg["reasoning_content"] == "inspect" and not msg["content"]
+        call, = msg["tool_calls"]
+        assert json.loads(call["function"]["arguments"]) == {} and call["id"]
+        messages.extend([msg, {"role": "tool", "tool_call_id": call["id"], "content": "code: 419"}])
+        second = pool.submit(replay, "consider</think>419")
+        answer, reason = complete(port, {"messages": messages}, stream)
+        prompt = second.result()
+        assert CALL in prompt and "<|im_start|>tool\ncode: 419" in prompt
+        assert reason == "stop" and answer["content"] == "419" and answer["reasoning_content"] == "consider"
 
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                messages = [{"role": "user", "content": "Read the code"}]
-                first = pool.submit(replay, "inspect</think>" + CALL)
-                msg, reason = complete(port, {"messages": messages, "tools": [TOOL]}, stream)
-                assert "read_code" in first.result() and reason == "tool_calls"
-                assert msg["reasoning_content"] == "inspect" and not msg["content"]
-                call, = msg["tool_calls"]
-                assert json.loads(call["function"]["arguments"]) == {} and call["id"]
-                messages.extend([msg, {"role": "tool", "tool_call_id": call["id"], "content": "code: 419"}])
-                second = pool.submit(replay, "consider</think>419")
-                answer, reason = complete(port, {"messages": messages}, stream)
-                prompt = second.result()
-                assert CALL in prompt and "<|im_start|>tool\ncode: 419" in prompt
-                assert reason == "stop" and answer["content"] == "419" and answer["reasoning_content"] == "consider"
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        srv.shutdown()
-        srv.server_close()
-        th.join()
-        mb.destroy(sess)
+
+def ls_tokenizer(seen, *, old=False, refuses=False):
+    """ls-tokenizer's wire contract, one token per byte. `old` is a build from before thinking_open.
+    `refuses` answers /parse-chat with the 400 ls-tokenizer sends when llama.cpp's parser throws."""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append((self.path, body))
+            thinks = body.get("reasoning_effort") != "none"
+            if self.path == "/tokenize":
+                out = {"tokens": list(body["content"].encode())}
+            elif self.path == "/detokenize":
+                out = {"content": bytes(body["tokens"]).decode()}
+            elif self.path == "/apply-template":
+                out = {"prompt": "ask<think>" if thinks else "ask<think></think>"}
+                if not old:
+                    out["thinking_open"] = thinks
+            else:
+                thought, close, text = body["content"].rpartition("</think>")
+                message = {"role": "assistant", "content": text}
+                if close and not old:
+                    message["reasoning_content"] = thought
+                if CALL in text:
+                    message.update(content="", tool_calls=[{"index": 0, "id": "c1", "type": "function",
+                                                            "function": {"name": "read_code", "arguments": "{}"}}])
+                out = {"message": message}
+            raw = json.dumps(out).encode()
+            self.send_response(400 if refuses and self.path == "/parse-chat" else 200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+    return Handler
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_native_chat_splits_reasoning_and_tool_calls(stream):
+    """RTX 3090 retest, 2026-12-23: the llama.cpp door sent thinking and calls to the client inside the answer."""
+    seen = []
+    ask = {"messages": [{"role": "user", "content": "7 times 13?"}]}
+    with door(ls_tokenizer(seen), lambda ids: bytes(ids).decode()) as (port, replay), \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        def turn(reply, **extra):
+            worker = pool.submit(replay, reply)
+            msg, reason = complete(port, {**ask, **extra}, stream)
+            worker.result()
+            return msg.get("reasoning_content") or "", msg["content"], reason, msg.get("tool_calls")
+
+        assert turn("7*13=91</think>91") == ("7*13=91", "91", "stop", None)
+        assert turn("91", reasoning_effort="none") == ("", "91", "stop", None)
+        assert seen[-1][1].get("reasoning_effort", "none") == "none"
+        thought, content, reason, calls = turn("look</think>" + CALL, tools=[TOOL])
+        assert (thought, content, reason) == ("look", "", "tool_calls") and calls[0]["function"]["name"] == "read_code"
+        # Tools offered, none called: the thinking still leaves the answer.
+        assert turn("no need</think>91", tools=[TOOL]) == ("no need", "91", "stop", None)
+
+
+@pytest.mark.parametrize("parser", ["plain", "refuses"])
+@pytest.mark.parametrize("tools", [{}, {"tools": [TOOL]}])
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_reply_cut_off_while_thinking_is_all_reasoning(stream, tools, parser):
+    """max_tokens ends the reply before </think>. The parser finds no closed block: it returns the text as the
+    answer or refuses it, and neither may hand the client half a thought as the answer."""
+    thought = "7 times 10 is 70, and"
+    ask = {"messages": [{"role": "user", "content": "7 times 13?"}], "max_tokens": len(thought), **tools}
+    with door(ls_tokenizer([], refuses=parser == "refuses"), lambda ids: bytes(ids).decode()) as (port, replay), \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(replay, thought, cut=True)
+        msg, reason = complete(port, ask, stream)
+        worker.result()
+        assert (msg.get("reasoning_content"), msg["content"], reason) == (thought, "", "length")
+        assert not msg.get("tool_calls")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_tokenizer_from_before_thinking_open_keeps_the_text_whole(stream):
+    with door(ls_tokenizer([], old=True), lambda ids: bytes(ids).decode()) as (port, replay), \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(replay, "7*13=91</think>91")
+        msg, reason = complete(port, {"messages": [{"role": "user", "content": "7 times 13?"}]}, stream)
+        worker.result()
+        assert (msg["content"], reason) == ("7*13=91</think>91", "stop") and not msg.get("reasoning_content")
