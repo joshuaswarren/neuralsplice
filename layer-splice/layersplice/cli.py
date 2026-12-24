@@ -140,8 +140,35 @@ def _cmd_bench(args) -> int:
     return 0 if ok else 1
 
 
+class MatrixError(ValueError):
+    """A MATRIX.json that does not match the schema in the module docstring."""
+
+
+def _load_matrix(path: Path) -> dict:
+    """Read MATRIX.json and name the first schema problem, instead of a KeyError two layers down."""
+    doc = json.loads(Path(path).read_text())
+    if not isinstance(doc, dict):
+        raise MatrixError("the matrix must be a JSON object")
+    for key in ("stages", "engines", "lat_us", "parity"):
+        if key not in doc:
+            raise MatrixError(f"the matrix is missing {key!r}")
+    if not doc["stages"] or not doc["engines"]:
+        raise MatrixError("the matrix needs at least one stage and one engine")
+    for i, stage in enumerate(doc["stages"]):
+        if not isinstance(stage, dict) or "layer" not in stage or "component" not in stage:
+            raise MatrixError(f"stages[{i}] needs 'layer' and 'component'")
+    for key in ("lat_us", "parity"):
+        bad = [k for k in doc[key] if ":" not in str(k)]
+        if bad:
+            raise MatrixError(f"{key} keys must be '<stage>:<engine>', got {bad[0]!r}")
+    for k in doc.get("switch_us", {}):
+        if k.count(":") != 1:
+            raise MatrixError(f"switch_us keys must be '<from>:<to>', got {k!r}")
+    return doc
+
+
 def _cmd_solve(args) -> int:
-    doc = json.loads(Path(args.matrix).read_text())
+    doc = _load_matrix(args.matrix)
     stages = [planner.Stage(s["layer"], s["component"]) for s in doc["stages"]]
     engines = doc["engines"]
     lat = {(int(k.split(":")[0]), k.split(":", 1)[1]): v for k, v in doc["lat_us"].items()}
@@ -186,7 +213,11 @@ def main(argv=None) -> int:
     d.add_argument("--out", default=f"/tmp/layersplice-{os.getpid()}")
     d.set_defaults(fn=_cmd_demo)
     args = ap.parse_args(argv)
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except MatrixError as e:
+        print(f"layersplice_plan: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
