@@ -1806,6 +1806,23 @@ int main(int argc, char ** argv) {
             if (q4_ring && prompt_all_rows) ls_setenv("LS_Q4_SPLIT_VERIFY", verify ? "1" : "0");
             if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0)
                 die("llama_process failed");
+            bool have_pairs = false;
+#ifdef HAVE_LLAMA_TOP2
+            if (sampler && is_last && !(prefill && end < S)) {
+                for (int i = base; i < (verify ? end : 1); ++i) {
+                    if (read_top2(ctx, verify ? i - base : -1, n_vocab, vtoks[i],
+                                  flags & LSP1_SEND_LOGITS ? &vgaps[i] : nullptr)) continue;
+                    // Replay before publishing the hidden rows: the drafter can only consume this submit once.
+                    detach();
+                    if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, pos + base, -1) ||
+                        llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0)
+                        die("top-k replay failed");
+                    fprintf(stderr, "ls-worker-llamacpp: ambiguous top-k, using full logits\n");
+                    break;
+                }
+                have_pairs = sampler != nullptr;
+            }
+#endif
 #ifdef HAVE_LLAMA_STATE_SEQ
             if (lcp_snap) lcp_capture(pos + (llama_pos) end);
             if (is_tok && snap_state && (size_t) pos + end <= prompt_rows) {
@@ -1826,24 +1843,6 @@ int main(int argc, char ** argv) {
                     memcpy(h_out.data() + (size_t) i * n_resid, e, (size_t) n_resid * sizeof(float));
                 }
             } else {
-                bool have_pairs = false;
-#ifdef HAVE_LLAMA_TOP2
-                if (sampler) {
-                    for (int i = base; i < (verify ? end : 1); ++i) {
-                        if (read_top2(ctx, verify ? i - base : -1, n_vocab, vtoks[i],
-                                      flags & LSP1_SEND_LOGITS ? &vgaps[i] : nullptr)) continue;
-                        // Undo exactly this submit, then replay it once with scalar tie-breaking.
-                        detach();
-                        if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, pos + base, -1) ||
-                            llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0)
-                            die("top-k replay failed");
-                        if (drafter && is_tok) drafter->observe((const int32_t *) ids + base, end - base, pos + base);
-                        fprintf(stderr, "ls-worker-llamacpp: ambiguous top-k, using full logits\n");
-                        break;
-                    }
-                }
-                have_pairs = sampler != nullptr;
-#endif
                 if (!verify) {
                     // With every row output (draft-mtp) -1 is not this submit's last row: index it.
                     if (!have_pairs) vtoks[0] = argmax_f32(llama_get_logits_ith(ctx, prompt_all_rows ? end - base - 1 : -1), n_vocab);
