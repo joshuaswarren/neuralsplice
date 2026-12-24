@@ -296,6 +296,20 @@ fn parseChat(alloc: std.mem.Allocator, io: std.Io, client: *std.http.Client, cfg
     return if (cfg.strata_chat or toolCalls(parsed.message) != 0 or hasReasoning(parsed.message)) parsed.message else null;
 }
 
+/// A reply that ended inside its <think> block (max_tokens, a stop) is all thinking, as a stream sends it.
+/// The template's parser finds no closed block there, so it leaves the text in the answer or refuses it.
+fn unfinishedThought(alloc: std.mem.Allocator, thinking: ?bool, reply: []const u8) !?std.json.Value {
+    const opener = "<think>"; // a few models repeat it even when the prompt ends with it
+    const repeated = std.mem.startsWith(u8, reply, opener);
+    const open = thinking orelse return null;
+    if (reply.len == 0 or !(open or repeated) or std.mem.indexOf(u8, reply, "</think>") != null) return null;
+    var message: std.json.ObjectMap = .empty;
+    try message.put(alloc, "role", .{ .string = "assistant" });
+    try message.put(alloc, "content", .{ .string = "" });
+    try message.put(alloc, "reasoning_content", .{ .string = if (repeated) reply[opener.len..] else reply });
+    return .{ .object = message };
+}
+
 /// /parse-chat lives beside /apply-template on the tokenizer service.
 fn parseChatUrl(alloc: std.mem.Allocator, template_url: []const u8) ?[]const u8 {
     const suffix = "/apply-template";
@@ -932,8 +946,8 @@ const TextSink = struct {
     /// Keep the text back from the stream: a reply that may be a tool call is
     /// sent once, parsed, when it is complete.
     hold: bool = false,
-    // For a tool-free stream of a model with a <think> block only. Keep a delimiter
-    // prefix between token pieces, not an ever-growing copy of a long reasoning trace.
+    // For a stream of a model with a <think> block only. Keep a delimiter prefix
+    // between token pieces, not an ever-growing copy of a long reasoning trace.
     reasoning: ?bool = null,
     prefix_checked: bool = false,
     writing_reasoning: bool = false,
@@ -1014,7 +1028,7 @@ const TextSink = struct {
             try self.text.appendSlice(self.alloc, "\u{fffd}");
         }
         try self.flush(self.text.items.len);
-        if (self.bw != null and self.reasoning != null and self.sent < self.text.items.len) {
+        if (self.bw != null and !self.hold and self.reasoning != null and self.sent < self.text.items.len) {
             try self.emitField(self.text.items[self.sent..], self.reasoning.?);
             self.sent = self.text.items.len;
         }
@@ -1269,6 +1283,7 @@ fn driveWithRecovery(door: *Door, alloc: std.mem.Allocator, io: std.Io, cfg: *co
     const sink = driver.StepSink{ .ctx = text, .emit = TextSink.emit };
     const use_sink = text.needsPieces();
     const cancel: ?driver.Cancel = if (text.peer != null) .{ .ctx = text, .gone = TextSink.gone } else null;
+    const reasoning = text.reasoning; // what the prompt left open; the sink clears it when the block closes
     var attempt: usize = 0;
     while (true) {
         // each attempt gets the full request budget: a respawned worker's
@@ -1300,7 +1315,7 @@ fn driveWithRecovery(door: *Door, alloc: std.mem.Allocator, io: std.Io, cfg: *co
             }
             // The worker is about to be killed: its own log will not say why.
             std.debug.print("door: request failed ({s}); restarting the worker\n", .{@errorName(e)});
-            if (retryable) text.* = .{ .alloc = alloc, .io = io, .client = text.client, .cfg = cfg, .stops = text.stops, .id = text.id, .bw = text.bw, .is_chat = text.is_chat, .hold = text.hold, .peer = text.peer, .sampled = text.sampled };
+            if (retryable) text.* = .{ .alloc = alloc, .io = io, .client = text.client, .cfg = cfg, .stops = text.stops, .id = text.id, .bw = text.bw, .is_chat = text.is_chat, .hold = text.hold, .reasoning = reasoning, .peer = text.peer, .sampled = text.sampled };
             while (attempt < cfg.respawn_max) {
                 attempt += 1;
                 const backoff_ns = @min(
@@ -1919,7 +1934,7 @@ fn route(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *Door, 
     const root_ev: ?*RootEvidence = if (root != null) &rev else null;
     var sink = TextSink{ .alloc = alloc, .io = io, .client = client, .cfg = cfg, .stops = stops, .id = req_id, .is_chat = is_chat, .peer = peer, .sampled = sampled != null };
     const tools: ?ChatReq = if (is_chat and parsed.messages != null and offersTools(parsed)) parsed else null;
-    if (parsed.stream and tools == null and is_chat) sink.reasoning = thinking;
+    if (parsed.stream and is_chat) sink.reasoning = thinking;
     if (parsed.stream) return streamRespond(alloc, io, cfg, door, &sink, req, ids, n_max, started, root, tools, sampled, parsed.ignore_eos);
 
     door.lockGeneration();
@@ -1941,7 +1956,10 @@ fn route(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door: *Door, 
     const visible = if (stops.len > 0) res.tokens[0..sink.ends.items.len] else res.tokens;
     const returned = try tokenIds(alloc, visible, res.stats.terminal_id);
     const message: ?std.json.Value = if (structured) parseChat(alloc, io, client, cfg, parsed, text) orelse
-        return writeJson(req, .bad_gateway, "{\"error\":\"Strata response parser failed\"}") else if (tools != null or (is_chat and thinking != null)) parseChat(alloc, io, client, cfg, parsed, text) else null;
+        return writeJson(req, .bad_gateway, "{\"error\":\"Strata response parser failed\"}") else if (tools != null or (is_chat and thinking != null))
+        parseChat(alloc, io, client, cfg, parsed, text) orelse try unfinishedThought(alloc, thinking, text)
+    else
+        null;
     var out = std.Io.Writer.Allocating.init(alloc);
     try sink.beginChoice(&out.writer);
     if (message) |m|
@@ -2009,7 +2027,8 @@ fn streamRespond(alloc: std.mem.Allocator, io: std.Io, cfg: *const Config, door:
             }
         };
         sink.hold = false;
-        if (message) |m| sink.frame(null, m, null, null) catch return else try sink.flush(sink.text.items.len);
+        // No call and no closed block to parse: send it as a tool-free stream would.
+        if (message) |m| sink.frame(null, m, null, null) catch return else try sink.finish();
     }
 
     sink.chunk(null, finishReason(res.stats.finishReason(), message), Usage.init(ids.len, res.tokens.len + @intFromBool(res.stats.terminal_id != null))) catch return;
@@ -2623,6 +2642,22 @@ test "a retry-exhausted failure leaves no round in flight for the next request" 
     try std.testing.expectError(error.Timeout, w.session.stage_out.wait(0.02));
     // The cleanup restart spends no attempt: exactly one replacement.
     try std.testing.expectEqual(1, try w.spawnCount(a));
+}
+
+test "a retried reply still keeps its thinking out of the answer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var w: SilentWorker = undefined;
+    try w.init(a);
+    defer w.deinit();
+    w.cfg.respawn_max = 1;
+    const too_long: [65]u32 = @splat(1); // as above: fails before a byte is sent, so the door retries
+    for ([_]?bool{ true, false, null }) |thinking| {
+        var sink = TextSink{ .alloc = a, .io = std.testing.io, .client = &w.client, .cfg = &w.cfg, .id = 1, .stops = &.{}, .is_chat = true, .reasoning = thinking };
+        try std.testing.expectError(error.RecordTooBig, driveWithRecovery(&w.door, a, std.testing.io, &w.cfg, &too_long, 4, &sink, null, null, null, false));
+        try std.testing.expectEqual(thinking, sink.reasoning);
+    }
 }
 
 test "a final restart that fails leaves the session refused, not reading a dead worker's channel" {

@@ -59,7 +59,7 @@ def wait_listening(port: int, proc: subprocess.Popen, timeout: float = 15.0) -> 
 
 def complete(port, body, stream):
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=12)) as conn:
-        conn.request("POST", "/v1/chat/completions", json.dumps(dict(body, stream=stream, max_tokens=200)),
+        conn.request("POST", "/v1/chat/completions", json.dumps({"max_tokens": 200, **body, "stream": stream}),
                      {"Content-Type": "application/json"})
         r = conn.getresponse()
         assert r.status == 200, r.read()
@@ -101,9 +101,10 @@ def door(handler, detokenize, *flags):
         wait_listening(port, proc)
         with closing(mb.ChannelReader.open(sess, "drv2a", timeout_s=5)) as incoming, \
              closing(mb.ChannelWriter.attach(sess, "b2drv", timeout_s=5)) as outgoing:
-            def replay(response):
+            def replay(response, cut=False):
+                """`cut`: max_tokens ends the reply, so the door never asks for the end-of-text token."""
                 prompt = None
-                for token in [*response.encode(), 0]:
+                for token in response.encode() if cut else [*response.encode(), 0]:
                     while True:
                         data, _, flags, _ = incoming.recv_frame(5_000_000_000)
                         if not flags & mb.FLAG_COMMIT:
@@ -158,8 +159,9 @@ def test_two_turn_http_wire(tmp_path, stream):
         assert reason == "stop" and answer["content"] == "419" and answer["reasoning_content"] == "consider"
 
 
-def ls_tokenizer(seen, *, old=False):
-    """ls-tokenizer's wire contract, one token per byte. `old` is a build from before thinking_open."""
+def ls_tokenizer(seen, *, old=False, refuses=False):
+    """ls-tokenizer's wire contract, one token per byte. `old` is a build from before thinking_open.
+    `refuses` answers /parse-chat with the 400 ls-tokenizer sends when llama.cpp's parser throws."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -186,7 +188,7 @@ def ls_tokenizer(seen, *, old=False):
                                                             "function": {"name": "read_code", "arguments": "{}"}}])
                 out = {"message": message}
             raw = json.dumps(out).encode()
-            self.send_response(200)
+            self.send_response(400 if refuses and self.path == "/parse-chat" else 200)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -213,6 +215,23 @@ def test_native_chat_splits_reasoning_and_tool_calls(stream):
         assert (thought, content, reason) == ("look", "", "tool_calls") and calls[0]["function"]["name"] == "read_code"
         # Tools offered, none called: the thinking still leaves the answer.
         assert turn("no need</think>91", tools=[TOOL]) == ("no need", "91", "stop", None)
+
+
+@pytest.mark.parametrize("parser", ["plain", "refuses"])
+@pytest.mark.parametrize("tools", [{}, {"tools": [TOOL]}])
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_reply_cut_off_while_thinking_is_all_reasoning(stream, tools, parser):
+    """max_tokens ends the reply before </think>. The parser finds no closed block: it returns the text as the
+    answer or refuses it, and neither may hand the client half a thought as the answer."""
+    thought = "7 times 10 is 70, and"
+    ask = {"messages": [{"role": "user", "content": "7 times 13?"}], "max_tokens": len(thought), **tools}
+    with door(ls_tokenizer([], refuses=parser == "refuses"), lambda ids: bytes(ids).decode()) as (port, replay), \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(replay, thought, cut=True)
+        msg, reason = complete(port, ask, stream)
+        worker.result()
+        assert (msg.get("reasoning_content"), msg["content"], reason) == (thought, "", "length")
+        assert not msg.get("tool_calls")
 
 
 @pytest.mark.parametrize("stream", [False, True])
