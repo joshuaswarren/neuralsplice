@@ -19,3 +19,11 @@ def test_native_managed_verify(tmp_path):
     subprocess.run([CXX, "-std=c++17", "-O2", NATIVE / "test_managed.cpp", lsp1,
                     "-pthread", "-o", exe], check=True, timeout=60)
     subprocess.run([exe], check=True, timeout=60)
+
+
+@pytest.mark.skipif(not CXX, reason="needs a C++ compiler")
+@pytest.mark.parametrize("name", ["test_verify_limit", "test_verify_rows"])
+def test_cpu_verify_calibration_contract(tmp_path, name):
+    exe = tmp_path / name
+    subprocess.run([CXX, "-std=c++17", "-O2", NATIVE / f"{name}.cpp", "-o", exe], check=True, timeout=60)
+    subprocess.run([exe], check=True, timeout=60)
