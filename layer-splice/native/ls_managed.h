@@ -138,8 +138,11 @@ struct LsSpecDrafter final : LsDrafter {
 
     void observe(const int32_t * ids, int n, int32_t pos0) override {
         if ((size_t) pos0 > history.size()) synced = false;
-        if (synced && (size_t) pos0 < history.size()) rewind(pos0);
-        if (!synced) return; // A failed rewind cannot be cured by processing rows at the wrong position.
+        if (!synced) return;
+        if ((size_t) pos0 < history.size()) {
+            rewind(pos0);
+            if (!synced) return;
+        }
         seen.clear();
         for (int i = 0; i < n; ++i) seen.add(ids[i], pos0 + i, 0, false);
         synced = common_speculative_process(spec.get(), seen);
@@ -179,11 +182,11 @@ struct LsSpecDrafter final : LsDrafter {
         dp.result = &draft;
         dp.result_q = nullptr;
         common_speculative_draft(spec.get());
-        // As llama-server does: drop what the drafter decoded past the committed
-        // boundary. VERIFY feeds the same rows back through observe().
+        // VERIFY feeds the rows back through observe(); if the draft cache
+        // cannot rewind, let this round decode the anchor without proposals.
         if (dft && !llama_memory_seq_rm(llama_get_memory(dft), 0, pos, -1)) {
             synced = false;
-            return 0; // The target can still decode its anchor, but this draft cannot be replayed.
+            return 0;
         }
         offered = (int) std::min<size_t>(draft.size(), k);
         std::copy_n(draft.begin(), offered, out);
@@ -191,7 +194,8 @@ struct LsSpecDrafter final : LsDrafter {
     }
 
     void accept(int n) override {
-        if (synced && offered) common_speculative_accept(spec.get(), 0, (uint16_t) n);
+        if (!synced) offered = 0; // observe() could not replay the target rows.
+        if (offered) common_speculative_accept(spec.get(), 0, (uint16_t) n);
         offered = 0;
     }
 };

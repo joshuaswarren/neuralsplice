@@ -12,6 +12,7 @@ from hccomposer.hardware import (
     _meminfo_ram,
     _run_tool,
     free_model_memory,
+    hardware_signature,
     probe_host,
 )
 from hccomposer.system import run_command
@@ -96,6 +97,37 @@ def test_an_unplugged_render_node_does_not_add_a_phantom_gpu(tmp_path):
     (gone / "device").symlink_to(tmp_path / "sys/devices/unplugged")
     (gpu,) = probe(tmp_path, {}).accelerators
     assert gpu.bus == "0000:01:00.0"
+
+
+def test_removed_accel_node_does_not_pollute_the_next_inventory(tmp_path):
+    make_linux_base(tmp_path)
+    make_pci_gpu(tmp_path, "0000:01:00.0", "amdgpu", vendor="0x1002")
+    make_accel(tmp_path, "ane_t6021")
+
+    def run(argv):
+        if argv[0] == "nvidia-smi":
+            raise subprocess.TimeoutExpired(argv, 2)
+        raise FileNotFoundError(argv[0])
+
+    def inventory():
+        return probe_host(system="linux", root=tmp_path, run=run)
+
+    before = inventory()
+    assert [(dev.kind, dev.vendor) for dev in before.accelerators] == [
+        ("gpu", "amd"), ("npu", "apple"),
+    ]
+    # During hot-unplug the class directory can outlive its device link target.
+    device = tmp_path / "sys/devices/platform/accel-dev"
+    (device / "driver").unlink()
+    device.rmdir()
+    after = inventory()
+    assert after.accelerators == before.accelerators[:1]
+    assert hardware_signature(after) != hardware_signature(before)
+
+    node = tmp_path / "sys/class/accel/accel0"
+    (node / "device").unlink()
+    node.rmdir()
+    assert hardware_signature(after) == hardware_signature(inventory())
 
 
 def test_linux_apple_silicon_laptop(tmp_path: Path):
