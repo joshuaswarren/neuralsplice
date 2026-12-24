@@ -9,12 +9,6 @@ from mlx_lm.models.activations import swiglu
 from mlx_lm.models.base import scaled_dot_product_attention
 from mlx_lm.models.gated_delta import gated_delta_update
 
-try:
-    from mlx_lm.models.gated_delta import normalize_qk
-except ImportError:  # mlx-lm before 0.32, which did not scale eps
-    def normalize_qk(q, k, *, inv_scale, eps):
-        return inv_scale**2 * mx.fast.rms_norm(q, None, eps), inv_scale * mx.fast.rms_norm(k, None, eps)
-
 
 @cache
 def _metal_rows():
@@ -55,8 +49,9 @@ def _delta(a, x, state, checkpoints):
     z = project(a.in_proj_z, x).reshape(1, rows, a.num_v_heads, a.head_v_dim)
     alpha, beta = project(a.in_proj_a, x), project(a.in_proj_b, x)
     q, k, v = mx.split(silu(a.conv1d(conv)), [a.key_dim, 2 * a.key_dim], axis=-1)
-    heads = (1, rows, a.num_k_heads, a.head_k_dim)
-    q, k = normalize_qk(q.reshape(heads), k.reshape(heads), inv_scale=a.head_k_dim ** -0.5, eps=1e-6)
+    inv = a.head_k_dim ** -0.5
+    q = inv**2 * mx.fast.rms_norm(q.reshape(1, rows, a.num_k_heads, a.head_k_dim), None, 1e-6)
+    k = inv * mx.fast.rms_norm(k.reshape(1, rows, a.num_k_heads, a.head_k_dim), None, 1e-6)
     v = v.reshape(1, rows, a.num_v_heads, a.head_v_dim)
     outputs = []
     for i, checkpoint in enumerate(checkpoints):

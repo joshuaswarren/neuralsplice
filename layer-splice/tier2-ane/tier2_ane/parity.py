@@ -25,10 +25,7 @@ def cache_digest(mx, cache):
         digest.update(np.asarray(mx.contiguous(node).view(mx.uint8)))
 
     for layer in cache:
-        if hasattr(layer, 'cache'):  # ArraysCache
-            walk(layer.cache)
-        else:  # KVCache. Its `state` holds the spare capacity too since mlx-lm 0.32.
-            walk((layer.keys[..., :layer.offset, :], layer.values[..., :layer.offset, :]))
+        walk(layer.state)
     return digest.hexdigest()
 
 
@@ -40,7 +37,7 @@ def restore(cache, checkpoints, keep):
         if isinstance(layer, KVCache):
             layer.trim(len(checkpoints) - keep)
         else:
-            layer.cache = next(states)
+            layer.state = next(states)
 
 
 def check_rows(model, prompt, width):
