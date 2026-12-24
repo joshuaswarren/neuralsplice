@@ -245,6 +245,7 @@ def test_probe_free_vram_reads_nvidia_smi(tmp_path, monkeypatch, reply, free):
     ("24576", "1025", "23095", 23551),  # two other processes
     ("24576\n2048", "0\n2000", "24119\n0", 24576),  # a busy second GPU takes nothing from the first
     ("24576", "", "", 24576),  # a driver that cannot say what is used
+    ("24576", "24576", "0", 0),  # full, with the driver's own share counted as used
 ])
 def test_vram_budget_leaves_out_what_other_processes_hold(tmp_path, monkeypatch, total, used, free, left):
     smi = tmp_path / "nvidia-smi"
@@ -259,6 +260,15 @@ def test_vram_budget_leaves_out_what_other_processes_hold(tmp_path, monkeypatch,
     # RTX 3090 it was still planned at 99 layers, and llama-server ran out of memory on its compute buffer.
     layers = gpu_budget.layers_for(_prof(size_bytes=22286 << 20, n_kv=0), n_ctx=262144)
     assert (layers == 99) == (left > 24334), layers
+
+
+def test_a_full_sysfs_card_is_zero_and_no_card_is_unknown(tmp_path):
+    assert gpu_budget._sysfs_vram_bytes(tmp_path, free=True) is None
+    dev = tmp_path / "card0" / "device"
+    dev.mkdir(parents=True)
+    for name in ("mem_info_vram_total", "mem_info_vram_used"):
+        (dev / name).write_text(str(24 << 30))
+    assert gpu_budget._sysfs_vram_bytes(tmp_path, free=True) == 0
 
 
 def test_probe_free_vram_env_override(monkeypatch):
