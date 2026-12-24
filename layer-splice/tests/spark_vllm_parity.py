@@ -109,8 +109,7 @@ def dump_logs(logs):
         print(f"===== end of worker {name} =====", file=sys.stderr, flush=True)
 
 
-def run_split(n_layers, prompt_ids, engine=None, extra=()):
-    """Greedy tokens from two workers; the other spark_* harnesses use it too."""
+def run_split(n_layers, prompt_ids):
     import shutil
     sdir = os.path.dirname(chan_path("x"))
     if os.path.isdir(sdir):
@@ -132,7 +131,7 @@ def run_split(n_layers, prompt_ids, engine=None, extra=()):
                PYTHONFAULTHANDLER="1")
     base = [sys.executable,
             os.path.join(ROOT, "layersplice", "ls_worker_gpu.py"),
-            "--engine", engine or ENGINE, "--model", MODEL,
+            "--engine", ENGINE, "--model", MODEL,
             "--engine-arg", f"dtype={DTYPE}",
             "--n-ctx", str(N_CTX),
             "--session", SID]
@@ -149,7 +148,7 @@ def run_split(n_layers, prompt_ids, engine=None, extra=()):
         for name, args in stages.items():
             with open(logs[name], "w") as log:
                 workers[name] = subprocess.Popen(
-                    [*base, *extra, *args], stdout=log, stderr=subprocess.STDOUT,
+                    base + args, stdout=log, stderr=subprocess.STDOUT,
                     env=env)
         ids = list(prompt_ids)
         for step in range(NSTEPS):
