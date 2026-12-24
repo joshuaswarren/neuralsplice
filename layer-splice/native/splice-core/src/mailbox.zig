@@ -421,6 +421,23 @@ test "replacement consumer resumes from the last ack, not sequence zero" {
     try std.testing.expectError(error.Timeout, replacement.wait(0.01));
 }
 
+test "progress is the word at offset 56, and nothing else in the header moves" {
+    var tbuf: [lsp1.LSP1_PATH_MAX]u8 = undefined;
+    var buf: [lsp1.LSP1_PATH_MAX]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/lsp-progress-{d}-{d}", .{ os.tempDir(&tbuf), os.getpid(), nowNs() }, 0);
+    var ch = try Channel.create(path, "progress", 4, DTYPE_U32, 3);
+    defer os.unlink(path);
+    defer ch.close();
+    var want: [HEADER]u8 = undefined;
+    @memcpy(&want, ch.mm[0..HEADER]);
+    // As lsp1_progress() writes it (test_lsp1py.py pins the C side to the same offset).
+    std.mem.writeInt(u32, ch.mm[56..60], 41, .little);
+    try std.testing.expectEqual(41, ch.progress());
+    ch.noteProgress();
+    std.mem.writeInt(u32, want[56..60], 42, .little);
+    try std.testing.expectEqualSlices(u8, &want, ch.mm[0..HEADER]);
+}
+
 test "dtypeFromName maps the --chans vocabulary" {
     try std.testing.expectEqual(DTYPE_U32, try dtypeFromName("u32"));
     try std.testing.expectEqual(DTYPE_FP16, try dtypeFromName("fp16"));
