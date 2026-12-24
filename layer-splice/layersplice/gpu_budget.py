@@ -51,8 +51,8 @@ def _env_vram_bytes() -> int:
         return 0
 
 
-def _smi_mib(field: str) -> list[int]:
-    """One nvidia-smi memory field for each GPU; empty without a usable nvidia-smi."""
+def _smi_mib(field: str) -> list[int | None]:
+    """One nvidia-smi memory field for each GPU, None for one that cannot say; empty without a usable nvidia-smi."""
     smi = shutil.which("nvidia-smi")
     if not smi:
         return []
@@ -61,9 +61,10 @@ def _smi_mib(field: str) -> list[int]:
             [smi, f"--query-gpu={field}", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=15,
         )
-        return [int(line.strip().split(".")[0]) for line in out.stdout.strip().splitlines()]
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
+    whole = [line.strip().split(".")[0] for line in out.stdout.strip().splitlines()]
+    return [int(mib) if mib.isdecimal() else None for mib in whole]
 
 
 def probe_vram_bytes() -> int | None:
@@ -79,9 +80,9 @@ def probe_vram_bytes() -> int | None:
     if env := _env_vram_bytes():
         return env
     mib = _smi_mib("memory.total")
-    if mib and mib[0] > 0:
+    if mib and mib[0]:
         used = _smi_mib("memory.used")
-        return max(0, mib[0] - (used[0] if used else 0)) * _MIB
+        return max(0, mib[0] - ((used[0] if used else 0) or 0)) * _MIB
     root = Path("/sys/class/drm")
     if not root.is_dir():
         return None
@@ -96,7 +97,8 @@ def probe_free_vram_bytes() -> int | None:
     """
     if env := _env_vram_bytes():
         return env
-    if mib := _smi_mib("memory.free"):
+    mib = _smi_mib("memory.free")
+    if mib and None not in mib:
         return min(mib) * _MIB
     return _sysfs_vram_bytes(Path("/sys/class/drm"), free=True)
 

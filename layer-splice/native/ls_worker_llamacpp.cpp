@@ -846,6 +846,7 @@ int main(int argc, char ** argv) {
     bool root_live = false;
     size_t prompt_total = 0;  // whole prompt, announced by the RESET before a root seed; 0 = the next record is all of it
     bool   root_tail = false; // the next token record continues the prompt whose root was just parked or restored
+    size_t root_cut = 0;      // rows of that root: its record ended a batch there, so a replay must too; 0 = no root
     /* A RESET on an LCP-eligible worker defers its wipe to the next ingest:
        the seq, history and checkpoint ring stay alive so the incoming
        prompt can reuse the deepest matching prefix. */
@@ -1175,8 +1176,9 @@ int main(int argc, char ** argv) {
             }
             while (pos < goal) {
                 // Match prefill then single-token recurrence, not a different batched reduction.
+                const size_t record = (size_t) pos < root_cut ? root_cut : prompt_rows;
                 const size_t rows = (size_t) pos < prompt_rows
-                    ? (size_t) prefill_rows(std::min(keep, prompt_rows) - pos, prompt_rows - pos) : 1;
+                    ? (size_t) prefill_rows(std::min(keep, record) - pos, prompt_rows - pos) : 1;
                 const size_t start = keep - (goal - pos);
                 llama_batch_ext_clear(batch);
                 for (size_t i = 0; i < rows; i++) {
@@ -1360,6 +1362,7 @@ int main(int argc, char ** argv) {
             }
             // A refused SNAP leaves the seq at the root too: only the suffix follows either way.
             root_tail = (flags & LSP1_ROOT_SNAP) || ((flags & LSP1_ROOT_RESTORE) && status == 0);
+            if (root_tail) root_cut = (size_t) pos;
             const uint32_t reply[2] = { status, (uint32_t) std::max(pos, 0) };
             const uint32_t rshape[3] = { 1, 2, 1 };
             if (!lsp1_produce(out, reply, sizeof(reply), rshape,
@@ -1396,6 +1399,7 @@ int main(int argc, char ** argv) {
             // Only a whole-model worker cuts by it. One stage forwards word 0 alone, so the next has no second word.
             prompt_total = first && last ? announced_prompt_rows(flags, shape, (const uint32_t *) buf.data()) : 0;
             if ((flags & LSP1_RESET) || n_trim == UINT32_MAX) {
+                root_cut = 0;
                 /* LCP-eligible worker: RESET becomes a soft request boundary.
                    The seq, token history and checkpoint ring stay alive so the
                    next prompt ingest can restore the deepest matching prefix

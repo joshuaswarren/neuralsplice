@@ -224,6 +224,7 @@ def test_context_for_never_grows_on_a_guess(unknown):
     ("20000\n512\n", 512 << 20),  # CUDA may number the GPUs differently, so the fullest one decides
     ("0\n", 0),
     ("[N/A]\n", None),
+    ("20000\n[N/A]\n", None),  # the unread one may be the fullest
     ("", None),
 ])
 def test_probe_free_vram_reads_nvidia_smi(tmp_path, monkeypatch, reply, free):
@@ -241,6 +242,8 @@ def test_probe_free_vram_reads_nvidia_smi(tmp_path, monkeypatch, reply, free):
 @pytest.mark.parametrize("total,used,free,left", [
     ("24576", "0", "24119", 24576),  # empty: full offload fits
     ("24576", "736", "23383", 23840),  # one other process
+    ("24576\n[N/A]", "736\n[N/A]", "23383\n[N/A]", 23840),  # and a second GPU that cannot say
+    ("24576", "[N/A]", "[N/A]", 24576),
     ("24576", "768", "23353", 23808),
     ("24576", "1025", "23095", 23551),  # two other processes
     ("24576\n2048", "0\n2000", "24119\n0", 24576),  # a busy second GPU takes nothing from the first
