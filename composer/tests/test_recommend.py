@@ -1,4 +1,6 @@
 import json
+import socket
+import threading
 
 import pytest
 
@@ -84,6 +86,54 @@ def test_amd_generations_classify_rdna(name, gen):
     hw = recommend.classify_host(rdna_host(name))
     assert hw.cls == "amd-vulkan"
     assert hw.gen == gen
+
+
+@pytest.mark.parametrize("name, capability, gen", [
+    ("NVIDIA GeForce RTX 5090", "12.0", "blackwell"),
+    ("NVIDIA RTX PRO 6000 Blackwell", "12.0", "blackwell"),
+    ("NVIDIA GB10", "12.1", "blackwell"),
+    ("NVIDIA B200", "10.0", "blackwell"),
+    ("NVIDIA RTX 5000 Ada Generation", "8.9", "ada"),  # its name read as an RTX 50 card, so Blackwell
+    ("Quadro RTX 5000", "7.5", "nvidia"),              # a Turing card, read as Blackwell too
+    ("Quadro RTX 4000", "7.5", "nvidia"),              # and this one as Ada
+    ("NVIDIA RTX A2000 12GB", "8.6", "ampere"),        # these three had no generation at all
+    ("NVIDIA RTX A5000", "8.6", "ampere"),
+    ("NVIDIA GeForce MX570", "8.6", "ampere"),
+    ("NVIDIA GH200 480GB", "9.0", "hopper"),
+    ("NVIDIA GeForce GTX 1080 Ti", "6.1", "nvidia"),
+    ("A card from next year", "13.0", "nvidia"),       # unknown is the generic rows, not a guess
+])
+def test_the_reported_instruction_set_decides_and_not_the_name(name, capability, gen):
+    card = Accelerator("gpu", "nvidia", name, "nvidia", compute_capability=capability)
+    assert recommend.classify_host(host(os="linux", machine="x86_64", accels=(card,))).gen == gen
+
+
+@pytest.mark.parametrize("name, target, gen", [
+    ("AMD Radeon Pro W7900", "gfx1100", "rdna3"),
+    ("amd amdgpu GPU", "gfx1201", "rdna4"),
+    ("AMD Radeon Graphics", "gfx1151", "rdna3.5"),
+    ("AMD Instinct MI350X", "gfx950", "cdna4"),
+    ("AMD Radeon RX 6800", "gfx1030", "amd"),
+])
+def test_an_amd_card_is_placed_by_the_rocm_drivers_target(name, target, gen):
+    card = Accelerator("gpu", "amd", name, "amdgpu", gfx_target=target)
+    assert recommend.classify_host(host(os="linux", machine="x86_64", accels=(card,))).gen == gen
+
+
+def test_the_card_with_the_most_memory_speaks_for_the_host_whatever_slot_it_is_in():
+    def card(name, capability, gib):
+        return Accelerator("gpu", "nvidia", name, "nvidia", compute_capability=capability,
+                           dedicated_memory_bytes=gib << 30)
+
+    small, large = card("NVIDIA GeForce RTX 3050", "8.6", 8), card("NVIDIA GeForce RTX 5090", "12.0", 32)
+    for order in ((small, large), (large, small)):
+        assert recommend.classify_host(host(os="linux", machine="x86_64", accels=order)).gen == "blackwell"
+    # An iGPU first on the bus does not speak for the card beside it.
+    igpu = Accelerator("gpu", "amd", "AMD Radeon Graphics", "amdgpu", gfx_target="gfx1036",
+                       dedicated_memory_bytes=1 << 29)
+    dgpu = Accelerator("gpu", "amd", "AMD Radeon RX 9070 XT", "amdgpu", gfx_target="gfx1201",
+                       dedicated_memory_bytes=16 << 30)
+    assert recommend.classify_host(host(os="linux", machine="x86_64", accels=(igpu, dgpu))).gen == "rdna4"
 
 
 def test_discrete_beats_integrated():
@@ -293,6 +343,28 @@ def test_run_install_executes_spec():
         which=lambda tool: f"/usr/bin/{tool}",
         run=lambda argv, t: ran.append(tuple(argv)))
     assert rc == 0 and ran == [("pipx", "install", "vllm")]
+
+
+def test_run_install_reports_a_tool_that_cannot_start(capsys):
+    def run(argv, timeout_s):
+        raise OSError(8, "Exec format error", argv[0])
+
+    _plan, rc = recommend.run_install(
+        "vllm", auto=True, dry_run=False, which=lambda tool: f"/usr/bin/{tool}", run=run)
+    assert rc == 5
+    assert "Exec format error" in capsys.readouterr().err
+
+
+def test_health_probe_of_a_port_that_does_not_speak_http():
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        def answer():
+            peer, _ = server.accept()
+            with peer:
+                peer.recv(4096)
+                peer.sendall(b"SSH-2.0-OpenSSH_9.9\r\n")
+
+        threading.Thread(target=answer, daemon=True).start()
+        assert recommend.health_probe(server.getsockname()[1]) is False
 
 
 def test_run_install_manual_refuses():
@@ -962,3 +1034,60 @@ def test_installable_flag_marks_brew_specs_off_windows():
     by_engine = {r.engine: r for r in recs}
     assert by_engine["llamacpp"].installable is True  # Windows winget install spec
     assert by_engine["ollama"].installable is False  # brew-only spec has no Windows path
+
+
+# --------------------------------------------------------------- GLM-5.4 ---
+
+GIB = 1 << 30
+
+
+def server(vendor, name, count, gib, os="linux"):
+    return host(os=os, machine="x86_64", accels=[gpu(vendor, name, dedicated_memory_bytes=gib * GIB)] * count)
+
+
+@pytest.mark.parametrize("name,family", [
+    ("zai-org/GLM-5.4", "glm_loop"), ("RadixArk/GLM-5.4-NVFP4", "glm_loop"), ("GLM-5.4-Q2_K.gguf", "glm_loop"),
+    ("glm_loop", "glm_loop"), ("zai-org/GLM-5.3", "*"), ("zai-org/GLM-4.5", "*"), ("GLM-5.40", "*"),
+])
+def test_glm_5_4_is_its_own_family(name, family):
+    assert recommend.classify_model(name) == family
+
+
+@pytest.mark.parametrize("inv,engines", [
+    (server("nvidia", "NVIDIA GB300", 4, 277), ["vllm", "sglang"]),
+    (server("nvidia", "NVIDIA B300", 8, 277), ["vllm", "sglang"]),
+    (server("nvidia", "NVIDIA B200", 4, 180), ["sglang"]),  # NVFP4 fits, MXFP8 does not
+    (server("amd", "AMD Instinct MI350X", 8, 288), ["vllm"]),
+    # The published weights need Blackwell or MI350X kernels, whatever the memory.
+    (server("nvidia", "NVIDIA H200", 8, 141), []),
+    (server("amd", "AMD Radeon RX 9070", 1, 16), []),
+    (server("nvidia", "NVIDIA GeForce RTX 5090", 1, 32), []),
+    (server("nvidia", "NVIDIA GeForce RTX 5060", 1, 8), []),
+    (server("nvidia", "NVIDIA B300", 8, 277, os="windows"), []),
+    (host(accels=(gpu("apple", "Apple M4 Pro", unified_memory=True), npu())), []),
+])
+def test_glm_5_4_is_offered_only_where_it_fits(inv, engines, tmp_path):
+    # A weight format on disk must not bring the generic engines back.
+    (tmp_path / "model.safetensors").touch()
+    for path in (None, tmp_path):
+        recs = recommend.recommendations(inv, [], "glm_loop", path)
+        assert [r.engine for r in recs] == engines
+    # The released packages cannot load the model yet, so nothing is installed automatically.
+    assert not any(r.installable for r in recs)
+    assert all(r.install_command.startswith("docker pull ") for r in recs)
+    assert bool(recommend.no_fit_note(inv, "glm_loop")) == (not engines)
+    assert recommend.no_fit_note(inv, "qwen3") == ""
+
+
+def test_the_cli_says_why_glm_5_4_has_no_engine_here(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("hccomposer.cli.probe_host", lambda: server("nvidia", "NVIDIA GeForce RTX 3090", 1, 24))
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / "weights"
+    folder.mkdir()
+    (folder / "config.json").write_text(json.dumps({"model_type": "glm_loop"}))
+    (folder / "model.safetensors").touch()
+    for args in (["--model-family", "glm_loop"], ["--model-path", str(folder)], ["--model-path", "GLM-5.4-NVFP4"]):
+        assert main(["engines", "recommend", "--state", str(tmp_path / "none.json"), *args]) == 0
+        out = capsys.readouterr()
+        assert json.loads(out.out)["recommendations"] == []
+        assert "at least 435 GiB in total; this host has 24 GiB" in out.err

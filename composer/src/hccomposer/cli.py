@@ -19,6 +19,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 from hccomposer import (
+    autosplit,
+    devices,
     discovery,
     drafters,
     hardware,
@@ -50,6 +52,72 @@ def _now() -> str:
 
 def _emit(value: Any) -> None:
     print(json.dumps(value, indent=2, ensure_ascii=False))
+
+
+def _devices(args: argparse.Namespace) -> int:
+    """What the engine can run on here: 1 when it can drive nothing but the CPU."""
+    found = devices.discover(bench=args.llama_bench)
+    _emit({
+        "devices": [asdict(device) for device in found.devices],
+        "undriven": found.undriven,
+        "notes": found.notes,
+        "hardware_signature": hardware.hardware_signature(found.inventory),
+    })
+    return 0 if found.devices else 1
+
+
+def _bus_rate(text: str) -> tuple[str, float]:
+    name, _, rate = text.rpartition("=")
+    try:
+        Bps = float(rate)
+    except ValueError:
+        Bps = 0.0
+    if not name or not 0 < Bps < float("inf"):
+        raise argparse.ArgumentTypeError(f"expected DEVICE=BYTES_PER_SECOND, got {text!r}")
+    return name, Bps
+
+
+def _seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        value = -1.0
+    if not 0 <= value < float("inf"):
+        raise argparse.ArgumentTypeError(f"expected seconds, got {text!r}")
+    return value
+
+
+def _auto_plan(args: argparse.Namespace) -> int:
+    """Measure the model on every device that can hold it, and plan which one reads and which one writes."""
+    bench = args.llama_bench or devices.find_llama_bench()
+    if bench is None:
+        raise SystemExit("auto-plan needs llama-bench, which was not found: build llama.cpp, or pass --llama-bench")
+    found = devices.discover(bench=bench)
+    try:
+        size = autosplit.footprint(args.model)
+        result = autosplit.plan(found.devices, args.model, size, bench=bench, context=args.context,
+                                output_tokens=args.output, bus_Bps=dict(args.bus_bps), handoff_s=args.handoff_s)
+    except autosplit.NothingFits as error:
+        _emit({"error": "no device here can run this model", "left_out": error.reasons,
+               "undriven": found.undriven, "notes": found.notes})
+        return 1
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"auto-plan: {error}") from None
+    if args.plan_out:
+        args.plan_out.write_text(json.dumps(autosplit.to_plan_file(result, size), indent=2) + "\n", encoding="utf-8")
+    _emit({
+        "context": result.context,
+        "output_tokens": result.output_tokens,
+        "measured_to_tokens": result.measured_to_tokens,
+        "modes": [mode.label for mode in result.modes],
+        "serve_now": [asdict(s) for s in result.single_segments],
+        "after_parity": [asdict(s) for s in result.segments],
+        "left_out": result.left_out,
+        "undriven": found.undriven,
+        "notes": found.notes,
+        "plan_file": str(args.plan_out) if args.plan_out else None,
+    })
+    return 0
 
 
 def _probe_host(args: argparse.Namespace) -> int:
@@ -1286,6 +1354,8 @@ def _engines_recommend(args: argparse.Namespace) -> int:
             "hint": recommend.hint_line(recs),
         }
     )
+    if note := recommend.no_fit_note(host, family, model_path):
+        print(f"splice: {note}", file=sys.stderr)
     if modes["mode_note"]:
         print(f"splice: {modes['mode_note']}", file=sys.stderr)
     line = recommend.hint_line(recs)
@@ -1513,6 +1583,26 @@ def _parser() -> argparse.ArgumentParser:
                          help="where the storage probe writes its scratch file (default: home; it lands on the "
                               "disk the profile is read from)")
     command.set_defaults(run=_profile_host)
+    command = commands.add_parser(
+        "devices", help="list every device the engine can use here: free memory, bus link, eGPU or not"
+    )
+    command.add_argument("--llama-bench", help="the llama-bench to ask (default: PATH, then the usual build folders)")
+    command.set_defaults(run=_devices)
+
+    command = commands.add_parser(
+        "auto-plan", help="measure a model on every device here and plan which reads the prompt and which writes"
+    )
+    command.add_argument("model", type=Path, help="GGUF file")
+    command.add_argument("--context", type=int, default=8192, help="tokens of context every device must have room for")
+    command.add_argument("--output", type=int, default=256, help="tokens to write per request")
+    command.add_argument("--bus-bps", type=_bus_rate, action="append", default=[], metavar="DEVICE=BYTES_PER_SECOND",
+                         help="measured copy rate of a device's bus, for one the OS does not report (Thunderbolt)")
+    command.add_argument("--handoff-s", type=_seconds, default=autosplit.HANDOFF_S,
+                         help="fixed cost of one handoff between two servers, if measured (default: %(default)s)")
+    command.add_argument("--plan-out", type=Path, help="write the plan file for `splice plan` and `splice route` here")
+    command.add_argument("--llama-bench", help="the llama-bench to use (default: PATH, then the usual build folders)")
+    command.set_defaults(run=_auto_plan)
+
     command = commands.add_parser("probe-host", help="list this host's GPUs and NPUs as JSON")
     command.set_defaults(run=_probe_host)
 

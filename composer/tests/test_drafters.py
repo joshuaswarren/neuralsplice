@@ -138,3 +138,58 @@ def test_offline_loose_gguf_and_invalid_ids_do_not_make_requests(tmp_path, monke
     draft = _snapshot(tmp_path, DRAFT, CARD) / "weights.gguf"
     draft.touch()
     assert drafters.discover(model, hf_repo=BASE)[0]["gguf"] == str(draft)
+
+
+GLM = "zai-org/GLM-5.4"
+GLM_DRAFT = "Inferact/GLM-5.4-DFlash2"
+SHA = "0d3d1fac54db32ef609e4f1c57f97fec4a4cf74a"
+# The live Hub answer: the card names the target's old repo and no relation, the Hub's tags resolve both.
+GLM_HIT = {"id": GLM_DRAFT, "sha": SHA, "tags": ["speculative-decoding", "dflash", "dflash2", "speculators", "vllm",
+                                                 f"base_model:{GLM}", f"base_model:drafter:{GLM}"],
+           "cardData": {"base_model": "zai-org/GLM-5.4-OPD-MXFP8",
+                        "tags": ["speculative-decoding", "dflash", "dflash2", "speculators", "vllm"]}}
+GLM_CONFIG = {"speculators_model_type": "dflash2",
+              "speculators_config": {"proposal_methods": [{"proposal_type": "greedy", "speculative_tokens": 7}]}}
+
+
+def _hub(monkeypatch, config, hit=GLM_HIT):
+    seen = []
+
+    def response(url, timeout):
+        seen.append(url)
+        return io.BytesIO(json.dumps([hit] if "/api/models?" in url else config).encode())
+
+    monkeypatch.setattr(drafters.urllib.request, "urlopen", response)
+    return seen
+
+
+def test_glm_5_4_drafter_comes_with_its_vllm_flag(monkeypatch):
+    seen = _hub(monkeypatch, GLM_CONFIG)
+    [row] = drafters.discover(GLM)
+    assert (row["repo"], row["spec"], row["gguf"]) == (GLM_DRAFT, "draft-dflash2", "")
+    flag, _, value = row["state"].partition("--speculative-config ")
+    assert flag == "vLLM: "
+    assert json.loads(value.strip("'")) == {"method": "dflash", "model": GLM_DRAFT, "num_speculative_tokens": 7}
+    assert seen[1:] == [f"https://huggingface.co/{GLM_DRAFT}/resolve/{SHA}/config.json"]  # pinned, metadata only
+
+
+@pytest.mark.parametrize("config", [
+    {}, [], {"speculators_model_type": "eagle3"}, {"speculators_model_type": "dflash2"},
+    {"speculators_model_type": "dflash2", "speculators_config": {"proposal_methods": [{"speculative_tokens": 0}]}},
+])
+def test_an_unreadable_drafter_config_gives_no_flag(monkeypatch, config):
+    _hub(monkeypatch, config)
+    assert [r["state"] for r in drafters.discover(GLM)] == ["needs GGUF"]
+
+
+def test_a_gguf_target_is_not_offered_a_vllm_drafter(tmp_path, monkeypatch):
+    seen = _hub(monkeypatch, GLM_CONFIG)
+    target = tmp_path / "GLM-5.4-Q2_K.gguf"
+    target.touch()
+    assert [r["state"] for r in drafters.discover(target, hf_repo=GLM)] == ["needs GGUF"]
+    assert len(seen) == 1
+
+
+def test_a_drafter_for_another_model_is_still_refused(monkeypatch):
+    _hub(monkeypatch, GLM_CONFIG, {**GLM_HIT, "tags": ["dflash2", "base_model:drafter:zai-org/GLM-5.3"]})
+    assert drafters.discover(GLM) == []

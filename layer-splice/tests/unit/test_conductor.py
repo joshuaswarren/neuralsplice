@@ -9,7 +9,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tier2-ane'))
 from tier2_ane.conductor import (  # noqa: E402
-    BUDGETS, DEFAULT, Conductor, Policy, PROBE_EVERY, PROBE_WIDTH, WIDTHS, row_entropy,
+    BUDGETS, DEFAULT, MAX_WIDTH, Conductor, Policy, PROBE_EVERY, PROBE_WIDTH, WIDTHS,
+    paying_widths, row_entropy,
 )
 from tier2_ane.horizon import WIDTH  # noqa: E402
 
@@ -82,6 +83,51 @@ def test_decide_reads_each_action_group_by_argmax():
     scores[19] = 1.0   # budget group: BUDGETS[4] == 24
     decision = policy.decide(scores)
     assert (decision.width, decision.prefetch, decision.source, decision.budget) == (3, 1, 'mlp', 24)
+
+
+# Row count -> verify ms. The M1 Ultra receipt of 2026-12-19 has only ~18 ms at 4 and 37 ms at 8,
+# plus 88.8 tok/s for plain decode. The other counts are filled in between them, not measured.
+ULTRA_2026_12_19 = {1: 11, 2: 14, 3: 16, 4: 18, 5: 22, 6: 27, 7: 32, 8: 37}
+FLAT = dict.fromkeys(range(1, MAX_WIDTH + 2), 10)
+
+
+@pytest.mark.parametrize(('verify_ms', 'deeper'), [
+    (ULTRA_2026_12_19, ()),
+    (FLAT, (5, 6, 7)),
+    ({**FLAT, 6: 30, 7: 30}, (7,)),  # only a full batch pays
+    ({**FLAT, 6: 12.5, 7: 14, 8: 15.5}, ()),  # wins only if every token is accepted
+])
+def test_deeper_widths_need_a_measured_win(verify_ms, deeper):
+    assert paying_widths(verify_ms) == WIDTHS + deeper
+
+
+@pytest.mark.parametrize('bad', [0, -1, float('nan'), float('inf')])
+def test_bad_verify_times_are_rejected(bad):
+    with pytest.raises(ValueError, match='positive and finite'):
+        paying_widths({**FLAT, 3: bad})
+
+
+@pytest.mark.parametrize('widths', [
+    (0, 1, 2, 3), (0, 1, 2, 3, 4, 8), (0, 1, 2, 3, 4, 6, 5), (0, 1, 2, 3, 4, 5, 5)])
+def test_a_policy_rejects_widths_the_verifier_or_tile_cannot_hold(widths):
+    with pytest.raises(ValueError, match='increasing widths'):
+        Policy(PROMPT, widths=widths)
+
+
+def test_deeper_widths_add_columns_and_leave_the_rest_of_the_tile_alone():
+    base, wide = Policy(PROMPT), Policy(PROMPT, widths=(*WIDTHS, 5, 7))
+    changed = np.flatnonzero((base.weights != wide.weights).any(axis=0))
+    assert changed.tolist() == [5, 6]
+
+
+def test_a_confident_wide_policy_drafts_to_its_deepest_width():
+    live = policy_live()
+    live.entropy, live.accept_ema, live.last_commit, live.confidence = 0.01, 1.0, 8, 1.0
+    picked = []
+    for widths in (WIDTHS, (*WIDTHS, 5, 6, 7)):
+        policy = Policy(PROMPT, widths=widths)
+        picked.append(policy.decide(policy.cpu(policy.features((), live))).width)
+    assert picked == [4, 7]
 
 
 def test_decide_rejects_bad_scores():

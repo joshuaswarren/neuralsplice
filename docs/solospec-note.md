@@ -44,10 +44,25 @@ the engine's internal overlap do the work (see Routing below).
   door runs monolith_direct (no n-gram fallback, no draft-worker
   pairing, no KV export) and the engine's internal speculation carries
   the speedup. The door arms the flag from the served model identity
-  (`servesSelfDraft`: `solospec` substring on `--model`/`--model-id`,
-  mirroring the discovery rule). Door-side verification stays the
+  (`servesSelfDraft`: `solospec` or `fusespec` substring on
+  `--model`/`--model-id`, mirroring the discovery rule). Door-side verification stays the
   authority for acceptance; the engine's internal accept is its own
   business.
+
+## FuseSpec
+
+[FuseSpec](https://arxiv.org/abs/2612.37709) is the same team's next step: one
+forward pass verifies the current proposal and drafts up to M next ones, each
+from a different guess of where the proposal will be accepted. NVIDIA plans to
+serve it with a SGLang patch and to publish `nvidia/FuseSpec-*` checkpoints.
+
+- **Discovery and routing** match SoloSpec: family `fusespec` on `:30000`, told
+  apart by the served_by stamp or a `fusespec` model id. The door stands its own
+  drafting down, so a FuseSpec engine is never drafted for twice.
+- **Draft budget**: the paper's rule for choosing M and the proposal length from
+  acceptance and measured latency (Eq. 9, 21-24) is ported in `draft_budget.zig`.
+  [What it means on consumer cards](moe-verify-cost-model.md#how-many-next-round-drafts-pay)
+  covers the numbers and the `--draft-budget` flag.
 
 ## Honest scoping (what this PR does NOT do)
 

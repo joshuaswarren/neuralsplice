@@ -1,5 +1,6 @@
 """Tests for hccomposer.llamacpp_sdk — `splice install llamacpp`."""
 
+import io
 import subprocess
 from pathlib import Path
 
@@ -81,6 +82,17 @@ def test_install_applies_patch_and_builds(tmp_path):
     kinds = [a[0] for a in ran]
     assert kinds == ["cmake", "cmake", "make"]
     assert "llama-server" in ran[1] and "ls-worker-llamacpp" in ran[2]
+
+
+def test_install_reports_a_build_tool_that_cannot_start(tmp_path):
+    def run(argv, cwd, timeout_s):
+        raise PermissionError(13, "Permission denied", argv[0])
+
+    err = io.StringIO()
+    _plan, rc = llamacpp_sdk.install(
+        make_llama(tmp_path), root=make_root(tmp_path, PATCH), cuda_arch_arg="86", run=run, err=err)
+    assert rc == 4
+    assert "Permission denied: 'cmake'" in err.getvalue()
 
 
 def test_install_is_idempotent(tmp_path):

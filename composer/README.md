@@ -15,6 +15,8 @@ PYTHONPATH=src python3 -m hccomposer.cli <command>
 | command | result |
 |---|---|
 | `probe-host` | GPUs and NPUs as JSON: vendor, driver and version, dedicated memory, unified memory, bus, PCI id |
+| `devices` | What llama.cpp can run on here, one entry per backend and GPU: free memory, PCIe link, eGPU or not |
+| `auto-plan MODEL.gguf` | measures the model on each of those devices and plans prefill and decode across them ([below](#automatic-plan)) |
 | `probe-serve --bind LOCAL_IP --allow PEER_IP` | answers link probes; loopback only by default |
 | `probe-link HOST` | RTT min/p50/p99 and goodput in both directions to a peer running `probe-serve`, with the route's interface, speed and link class |
 | `bench URL MODEL --name N [--kv-file F]` | fits prefill (quadratic in prompt length) and decode (linear in context) from an OpenAI-compatible endpoint; every request starts with a fresh tag so no prefix cache applies. Decode comes from llama.cpp's own generation timings when the server reports them (`decode_clock: server`), otherwise from two requests' wall clocks (`client`), which carries their prefill noise. `--kv-file` also times the engine's KV export and import through llama.cpp slot save and restore of a `--kv-tokens` prompt; the server needs `--slot-save-path` and must serve only this bench. A failed or refused slot action records `kv_error` beside the curve |
@@ -62,6 +64,34 @@ scores every drafted token in one forward pass, and `sequential` when it can sco
 llama.cpp does over HTTP without prompt logprobs. With `sequential` scoring SpecFabric never beats the target
 alone; spec-fabric's M2 run (08a0549) measured 0.18 times the target's own speed in that setup. Any other
 `scoring` value is refused when the plan loads.
+
+## Automatic plan
+
+`auto-plan MODEL.gguf --plan-out plan.json` writes a plan file without a hand-kept list of GPUs:
+
+1. It takes the devices from `splice devices`.
+2. On each one with room for the model and `--context` tokens, it runs `llama-bench`: three prompt lengths, and
+   writing at two depths. This loads the model twice on each device, so run it on an idle machine.
+3. It compares every device alone with every pair, where one GPU reads the prompt, the KV state crosses the bus and
+   the other GPU writes. A pair must be at least 1.1 times as fast as the best single device at some prompt length.
+
+`serve_now` is the best single device by prompt length. `after_parity` is the plan with the splits. The splits in the
+file have no `identity`, so they stay gated until you add one and its [parity receipt](#parity-gate) passes.
+
+`left_out` gives a reason for each device and pair that is not in the plan. Common ones:
+
+- **The bus rate is not known.** The OS does not report one for a GPU behind USB4 or Thunderbolt. Measure the copy
+  rate and pass `--bus-bps Vulkan1=2.5e9`.
+- **Two entries may be one GPU.** CUDA and Vulkan can both list a card, and with two identical cards the names do not
+  say which is which.
+
+Two numbers in a split are not measured on your machine, so check a planned split with `bench` before you rely on it:
+
+- A bus rate from the OS is the line rate. Real copies are slower.
+- One handoff counts as 0.2 s besides the bytes. That is the figure measured here for an engine saving and restoring
+  its state through the door, not for two servers. Pass `--handoff-s` if you measured yours.
+
+Prompts past `measured_to_tokens` are extrapolated.
 
 ## Parity gate
 

@@ -279,6 +279,10 @@ def test_run_command_missing_tool_raises():
         run_command(["false"])
 
 
+def test_run_command_reads_output_that_is_not_utf8():
+    assert run_command(["printf", r"\256 GPU"]) == "\N{REPLACEMENT CHARACTER} GPU"
+
+
 NVIDIA_FREE = ("nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits")
 MEMINFO = "MemTotal:       32614400 kB\nMemFree:  100 kB\nMemAvailable:    8388608 kB\n"
 
@@ -358,6 +362,23 @@ def test_free_memory_is_unknown_rather_than_guessed(tmp_path: Path):
     amd = tmp_path / "amd"
     make_pci_gpu(amd, "0000:03:00.0", "amdgpu", vendor="0x1002", device="0x7550", vram="17163091968")
     assert free_memory(amd, {}) is None
+
+
+@pytest.mark.parametrize("broken", [
+    PermissionError(13, "Permission denied"),
+    OSError(8, "Exec format error"),  # a binary for another CPU
+])
+def test_a_tool_that_cannot_start_does_not_stop_the_probe(tmp_path: Path, broken):
+    def run(argv):
+        raise broken
+
+    make_linux_base(tmp_path)
+    (tmp_path / "proc/meminfo").write_text(MEMINFO)
+    inv = probe_host(system="linux", root=tmp_path, run=run)
+    assert inv.cpu_model == "Test CPU 9000"
+    assert inv.notes == (f"nvidia-smi: {broken.strerror}", f"vulkaninfo: {broken.strerror}")
+    # The tool is there, so a GPU may be too: host memory would be a guess.
+    assert free_model_memory(system="linux", root=tmp_path, run=run) is None
 
 
 def test_free_memory_on_amd_is_vram_total_minus_used(tmp_path: Path):

@@ -30,6 +30,7 @@ run of the output engine. Missing IDs or a missing single mode mean unchecked.
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -295,7 +296,7 @@ def _post_json(url: str, body: Mapping[str, Any], timeout: float = 30.0,
             return json.load(resp)
     except urllib.error.HTTPError as error:
         raise RouteError(error.code, f"{url}: HTTP {error.code}") from None
-    except OSError as error:
+    except (OSError, http.client.HTTPException) as error:
         raise RouteError(502, f"{url}: {error}") from None
 
 

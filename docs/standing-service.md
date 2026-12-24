@@ -131,14 +131,17 @@ git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-prefill.patch"
 git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-parity.patch"
 git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-sm86-win-exact.patch"
 git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-prefix-int8.patch"
+git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-greedy-plain-step.patch"
 cmake -S "$STRATA/engine/src/q4lite" -B "$STRATA/build" -DCMAKE_BUILD_TYPE=Release -DQ4LITE_BW_Q4=ON -DQ4LITE_CUDA_ARCH=86
 cmake --build "$STRATA/build" --target q4lite_gpu q4lite_core strata_zstd_dec -j8
 make -B -C layer-splice/native ls-worker-strata-q4 STRATA_SRC="$STRATA/engine" STRATA_Q4_BUILD="$STRATA/build"
 (cd layer-splice/native/splice-core && zig build -Doptimize=ReleaseFast)
 ```
 
-If you already applied the first three patches, apply only the parity patch,
-then rebuild the SDK and relink the worker. Tree8 still drafts and verifies
+If you already applied the earlier patches, apply only the missing ones,
+then rebuild the SDK and relink the worker. Without the plain-step patch, a
+greedy request that opens with undrafted rounds can repeat its first tokens;
+`LS_MANAGED_REFLEX=0` avoids that on an older build. Tree8 still drafts and verifies
 multiple tokens. Exact mode now matches the serial GDN activation and
 shared-expert reduction order. Leave `STRATA_BW_Q4_WIN_TC_EXACT` unset:
 forcing tensor-core verification can change greedy tokens on the 3090.

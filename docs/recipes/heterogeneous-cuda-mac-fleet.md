@@ -113,14 +113,15 @@ ID the door reports.
 
 A buffered (`"stream": false`) request's response head arrives only after
 the upstream finishes the whole generation — tens of seconds on one GPU
-or a long prompt. The door's pre-response deadline defaults to 300 s;
-the fixed 2 s it replaced 502'd exactly these requests. Tune it per door
-when a route legitimately needs more:
+or a long prompt. The door waits 300 s for it, plus a second for every
+400 bytes of request, up to an hour. A 240K-token prompt gets about
+45 minutes, so most routes need no setting. A value you set yourself is
+used as given for every request, long or short:
 
 ```sh
-splice-engine-door route.json 0.0.0.0 18092 --head-timeout 600
+splice-engine-door route.json 0.0.0.0 18092 --head-timeout 3600
 # or
-SPLICE_RELAY_HEAD_TIMEOUT_S=600 splice up ...
+SPLICE_RELAY_HEAD_TIMEOUT_S=3600 splice up ...
 ```
 
 Prefer `"stream": true` for interactive clients: the head wins as soon as

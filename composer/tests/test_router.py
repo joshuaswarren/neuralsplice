@@ -106,7 +106,8 @@ class FakeLlama:
         # "<action>-error" answers that action with 500 (actions: tokenize, complete, save, restore, erase),
         # "<action>-dies" also fails health from then on, "save-short" and "restore-short" miscount the state they
         # moved, "nocache" ignores cache_prompt, "notimings" leaves timings out of completion replies and
-        # "tokenize-nolist" answers /tokenize without a token list.
+        # "tokenize-nolist" answers /tokenize without a token list. "<action>-cut" (complete, save, restore, erase)
+        # closes the connection one byte before the end of the reply.
         self.fault: str | None = None
         self.tokenized = 0
         self.last_prompt: Any = None
@@ -256,7 +257,7 @@ class FakeLlama:
                 if url.path == "/v1/chat/completions":
                     reply = fake.complete({**body, "prompt": body["messages"][-1]["content"]})
                     reply["choices"][0]["message"] = {"role": "assistant", "content": reply["choices"][0].pop("text")}
-                    self._send(200, reply)
+                    self._send(200, reply, cut=fake.fault == "complete-cut")
                     return
                 action = ("complete" if url.path in ("/v1/completions", "/completion")
                           else urllib.parse.parse_qs(url.query)["action"][0])
@@ -268,17 +269,19 @@ class FakeLlama:
                 ):
                     self.send_error(404 if fake.fault == "completions-404" else 500, f"{action} failed")
                 elif action == "complete":
-                    self._send(200, fake.native_complete(body) if url.path == "/completion" else fake.complete(body))
+                    reply = fake.native_complete(body) if url.path == "/completion" else fake.complete(body)
+                    self._send(200, reply, cut=fake.fault == "complete-cut")
                 else:
-                    self._send(200, fake.slot_action(int(url.path.rsplit("/", 1)[1]), action, body))
+                    reply = fake.slot_action(int(url.path.rsplit("/", 1)[1]), action, body)
+                    self._send(200, reply, cut=fake.fault == f"{action}-cut")
 
-            def _send(self, status: int, payload: Mapping[str, Any]) -> None:
+            def _send(self, status: int, payload: Mapping[str, Any], cut: bool = False) -> None:
                 data = json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                self.wfile.write(data[:-1] if cut else data)
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
@@ -399,6 +402,20 @@ def test_a_split_routes_once_it_passes_parity_through_the_router(lab, capsys):
     assert list((lab.root / "slots").iterdir()) == []
 
 
+@pytest.mark.parametrize("fields", [{"prompt": list(range(WORDS))}, {"prompt": PROMPT, "return_tokens": True}])
+def test_a_split_runs_once_when_the_engines_answer_native_completions(lab, fields):
+    """llama.cpp's native /completion reply has tokens_evaluated and no usage block."""
+    lab.activate()
+    _, url = lab.router()
+    status, reply = call(url, {**fields, "max_tokens": 8})
+    assert (status, reply["model"], reply["composer"].get("fallback")) == (200, XKV, None)
+    stages = reply["composer"]["stages"]
+    assert (stages["kv_tokens"], stages["kv_reused_tokens"]) == (WORDS, WORDS - 1)
+    assert [(name, action) for name, action, _ in lab.log] == [
+        ("b60", "complete"), ("b60", "save"), ("apple", "restore"), ("apple", "complete"), ("apple", "erase"),
+    ]
+
+
 def test_a_split_that_changes_the_output_fails_parity_and_stays_gated(lab, capsys):
     lab.engines["b60"].numerics = "b60 rounding"
     _, url = lab.router()
@@ -428,6 +445,7 @@ def test_the_decode_server_keeps_no_kv_state_another_engine_computed(lab):
         ("b60", "save-short", f"saved {WORDS - 2} tokens for a {WORDS}-token prompt", "apple"),
         ("apple", "restore-short", "did not read back", "apple"),
         ("apple", "restore-dies", "restore failed", "b60"),
+        ("b60", "complete-cut", "IncompleteRead", "apple"),
     ],
 )
 def test_a_failed_handoff_falls_back_to_the_best_healthy_single_engine(lab, engine, fault, error, single):
@@ -682,10 +700,11 @@ def test_an_unknown_model_still_404s_with_aliases_configured(lab):
     assert status == 404 and "unknown model" in reply["error"]["message"]
 
 
-def test_a_failed_erase_quarantines_the_decode_engine_until_an_erase_succeeds(lab):
+@pytest.mark.parametrize("fault", ["erase-error", "erase-cut"])
+def test_a_failed_erase_quarantines_the_decode_engine_until_an_erase_succeeds(lab, fault):
     lab.activate()
     apple = lab.engines["apple"]
-    apple.fault = "erase-error"
+    apple.fault = fault
     router, url = lab.router()
     status, reply = call(url, {"prompt": PROMPT, "max_tokens": 8})
     assert (status, reply["model"]) == (200, "single:b60")

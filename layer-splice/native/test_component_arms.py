@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from collections import Counter
 from pathlib import Path
@@ -82,6 +83,15 @@ def run(binary):
         with subprocess.Popen(args) as door:
             try:
                 mb.ChannelReader.open(session, 'out8', timeout_s=3).close()
+                # The door creates its channels before it listens.
+                for attempt in range(100):
+                    try:
+                        socket.create_connection(tuple(address.split(':')), timeout=3).close()
+                        break
+                    except ConnectionRefusedError:
+                        if attempt == 99:
+                            raise
+                        time.sleep(0.05)
                 for thread in threads:
                     thread.start()
                 # This sampler supplies IDs, not pieces. The request must fail without poisoning KV.

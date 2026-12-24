@@ -15,12 +15,14 @@ well-known loopback ports, and any reachable URL is probed the same way.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import http.client
 import json
 import platform
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -81,6 +83,10 @@ ENGINE_PORTS: dict[str, tuple[int, ...]] = {
     # SGLang patch (sglang_qwen38, default port 30000). Per-URL identity
     # via the served_by/model stamp, never the port alone.
     "solospec": (30000,),
+    # FuseSpec (NVIDIA, arXiv:2612.37709): SoloSpec's successor; one forward
+    # pass verifies a proposal and drafts the next ones. Also a SGLang patch,
+    # so it shares the port and is told apart the same way.
+    "fusespec": (30000,),
     # Betelgeuse (Betelgeuse-AI/Betelgeuse, MIT): llama.cpp fork for
     # consumer GPUs; `betelgeuse serve` is OpenAI-compatible on :8080 like
     # llama.cpp — per-URL identity via /betelgeuse/telemetry, never the
@@ -112,9 +118,18 @@ def default_endpoint_urls(host: str = "127.0.0.1") -> tuple[str, ...]:
     return tuple(urls)
 
 
-def _get_json(url: str, timeout_s: float) -> Mapping[str, Any]:
+@contextlib.contextmanager
+def _open(url: str, timeout_s: float) -> Iterator[http.client.HTTPResponse]:
     request = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(request, timeout=timeout_s) as response:
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            yield response
+    except http.client.HTTPException as error:  # a cut or non-HTTP reply raises these; they are not OSErrors
+        raise OSError(f"the reply from {url} failed: {error!r}") from error
+
+
+def _get_json(url: str, timeout_s: float) -> Mapping[str, Any]:
+    with _open(url, timeout_s) as response:
         body = json.loads(response.read())
     if not isinstance(body, Mapping):
         raise ValueError(f"{url} answered JSON that is not an object")
@@ -122,14 +137,12 @@ def _get_json(url: str, timeout_s: float) -> Mapping[str, Any]:
 
 
 def _get_text(url: str, timeout_s: float) -> str:
-    request = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(request, timeout=timeout_s) as response:
+    with _open(url, timeout_s) as response:
         return response.read().decode("utf-8", "replace")
 
 
 def _get_headers(url: str, timeout_s: float) -> Mapping[str, str]:
-    request = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(request, timeout=timeout_s) as response:
+    with _open(url, timeout_s) as response:
         return {str(name).lower(): str(value) for name, value in response.headers.items()}
 
 
@@ -272,8 +285,9 @@ def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _
     if yasakani.is_yasakani_models_reply(models_reply):
         return "yasakani"
     for m in _model_ids(models_reply):
-        if "solospec" in m.lower():
-            return "solospec"
+        for family in ("solospec", "fusespec"):
+            if family in m.lower():
+                return family
     return "openai"
 
 

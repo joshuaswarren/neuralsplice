@@ -262,11 +262,18 @@ def tune(args) -> int:
         if "unmeasured" in note:
             print(f"  note:         {note}")
     doors = _doors_reading(path)
-    for pid in doors:
-        with suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGUSR1)
-    print(f"[splice] {len(doors)} running door{'' if len(doors) == 1 else 's'} re-reading it"
-          if doors else "[splice] no door is running; the next `splice serve` or `splice up MODEL` reads it")
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    if sigusr1 is not None:
+        for pid in doors:
+            with suppress(ProcessLookupError):
+                os.kill(pid, sigusr1)
+        print(f"[splice] {len(doors)} running door{'' if len(doors) == 1 else 's'} re-reading it"
+              if doors else "[splice] no door is running; the next `splice serve` or `splice up MODEL` reads it")
+    elif doors:
+        print(f"[splice] {len(doors)} running door{'' if len(doors) == 1 else 's'} not signaled (SIGUSR1 unavailable on Windows); "
+              "restart `splice serve` or `splice up MODEL` to apply")
+    else:
+        print("[splice] no door is running; the next `splice serve` or `splice up MODEL` reads it")
     moved = admission.measured_elsewhere(persist_state.state_root(), profile.get("hardware_signature") or "")
     if moved:
         print(f"[splice] {moved} recorded launch decision{'' if moved == 1 else 's'} measured on other hardware; "
@@ -648,7 +655,7 @@ class Children:
               log: str = "", weights: str = "") -> subprocess.Popen:
         fd = (os.open(log,
                       os.O_WRONLY | os.O_CREAT | os.O_APPEND
-                      | os.O_NOFOLLOW, 0o644)
+                      | getattr(os, "O_NOFOLLOW", 0), 0o644)
               if log else os.open(os.devnull, os.O_WRONLY))
         with os.fdopen(fd, "ab") as f:
             p = subprocess.Popen(argv, env=os.environ | env if env else None, stdin=subprocess.DEVNULL,
@@ -727,6 +734,8 @@ class Children:
             fd = os.pidfd_open(pid) if hasattr(os, "pidfd_open") else None
         except (FileNotFoundError, ProcessLookupError):
             return None
+        if not hasattr(os, "getpgid"):
+            return None
         with suppress(ProcessLookupError):
             if os.getpgid(pid) == door:
                 if fd is None or not select.select([fd], [], [], 0)[0]:
@@ -767,7 +776,10 @@ class Children:
         for p in self.procs.values():
             if p.poll() is None:
                 with suppress(ProcessLookupError):
-                    os.killpg(p.pid, signal.SIGTERM)
+                    if hasattr(os, "killpg"):
+                        os.killpg(p.pid, signal.SIGTERM)
+                    else:
+                        p.terminate()
         grace = 5.0
         with suppress(ValueError):
             seconds = float(os.environ.get("LS_STOP_GRACE_S", "5"))
@@ -779,7 +791,10 @@ class Children:
                 p.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 with suppress(ProcessLookupError):
-                    os.killpg(p.pid, signal.SIGKILL)
+                    if hasattr(os, "killpg"):
+                        os.killpg(p.pid, signal.SIGKILL)
+                    else:
+                        p.kill()
                 p.wait()
         # Waiting for the door alone does not wait for its replacement worker.
         if self.target_fd is not None:
@@ -870,7 +885,7 @@ def alternate_env(p: auto_router.ModelProfile, r: auto_router.Route, available: 
     # cannot be proven compatible by the v1 KV descriptor: replay on switch.
     if p.arch in release_models.FAMILIES or p.arch in {
             "qwen3next", "qwen35", "qwen35moe", "qwen4exp", "glm4", "glm4moe", "glm5_next",
-            "glm-dsa", "kimi-linear", "inkling2", "inkling2_loop", "deepseek2", "deepseek32", "deepseek4"}:
+            "glm-dsa", "glm_loop", "kimi-linear", "inkling2", "inkling2_loop", "deepseek2", "deepseek32", "deepseek4"}:
         return {"SPLICE_SPECHASH_PRIMARY": "0", "SPLICE_SPECHASH_ALT": "0"}
     if p.arch in {"llama", "llama4", "mistral3", "deepseek"}:
         style = "interleaved"
@@ -913,8 +928,8 @@ def _parked_root_int8_kv(p: auto_router.ModelProfile, n_ctx: int) -> tuple[int, 
     the worker's parked-root snapshot budget but q8_0 fits — INT8 KV is what
     makes large-prefix (240K-class) LSP1_ROOT_SNAP reuse possible for this
     quant. Returns (f16_bytes, q8_bytes, budget) when the gate fires."""
-    if getattr(p, "fmt", "") != "gguf" or n_ctx <= 0:
-        return None
+    if getattr(p, "fmt", "") != "gguf" or n_ctx <= 0 or getattr(p, "latent_kv", 0):
+        return None  # an MLA latent cache is not the K and V planes llama_kv sizes
     f16 = llama_kv.kv_total_bytes(p, n_ctx, "f16", "f16")
     q8 = llama_kv.kv_total_bytes(p, n_ctx, "q8_0", "q8_0")
     budget = llama_kv.host_root_limit()
@@ -1243,7 +1258,8 @@ DFLASH2_TARGETS = {
     "inkling2": r"inkling[-_ ]?2(?!\d)",
     "muse_glimmer": r"muse[-_ ]?glimmer",
     "nemochonk": r"nemo[-_ ]?chonk",
-    "glm5_next": r"glm[-_ ]?5(?!\d)",
+    "glm5_next": r"glm[-_ ]?5(?!\d|[._-]?4(?!\d))",
+    "glm_loop": r"glm[-_ ]?5[._-]?4(?!\d)",
 }
 
 
@@ -1267,10 +1283,12 @@ def _matches_dflash2(path, target):
     vocab = meta.get(f"{arch}.vocab_size_unpadded") or meta.get(f"{arch}.vocab_size") or meta["_token_count"]
     if target.tokenizer_fp and meta["_token_map"] and target.tokenizer_fp != meta["_token_map"]:
         return False
+    # Tap N is the state after N executed layers. A GLM-5.4 drafter also reads the last one (106).
+    last = target.n_layers if target.arch == "glm_loop" else target.n_layers - 1
     return (type(depth) is int and 0 < depth < target.n_layers and (target.arch != "muse_glimmer" or depth == 5)
             and width == target.hidden and (not vocab or vocab == target.vocab)
             and isinstance(taps, list) and bool(taps)
-            and all(type(i) is int and 0 <= i < target.n_layers for i in taps))
+            and all(type(i) is int and 0 <= i <= last for i in taps))
 
 
 def find_dflash2_draft(model, roots):
@@ -2110,9 +2128,13 @@ def run_plan(args, p, r, plan, door_cmd, door_env, tok_port, tok_bin, tok_kind, 
         while door.poll() is None:
             kids.respawn_dead()
             if power_profile and power_due() and _signal_power_change(power_profile):
-                print(f"[splice] power mode changed; door re-reading {power_profile}", file=sys.stderr)
-                with suppress(ProcessLookupError, OSError):
-                    door.send_signal(signal.SIGUSR1)
+                sigusr1 = getattr(signal, "SIGUSR1", None)
+                if sigusr1 is not None:
+                    print(f"[splice] power mode changed; door re-reading {power_profile}", file=sys.stderr)
+                    with suppress(ProcessLookupError, OSError):
+                        door.send_signal(sigusr1)
+                else:
+                    print(f"[splice] power mode changed; restart door to re-read {power_profile} (SIGUSR1 unavailable on Windows)", file=sys.stderr)
             with suppress(subprocess.TimeoutExpired):
                 door.wait(timeout=1)
         print(f"[splice] door exited rc={door.returncode}", file=sys.stderr)

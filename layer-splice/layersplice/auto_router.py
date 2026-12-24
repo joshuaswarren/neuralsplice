@@ -93,6 +93,11 @@ class ModelProfile:
     loop_start: int = 0
     loop_end: int = 0
     loop_count: int = 0
+    loop_window: int = 0           # tokens each later pass caches of its own (GLM-5.4); 0 = every token
+    # MLA latent cache: elements per token per layer (latent + rotary key), and the DSA
+    # indexer keys per token over the whole model. Zero: per-head K/V, no indexer cache.
+    latent_kv: int = 0
+    indexer_kv: int = 0
     file_type: int = -1            # GGUF general.file_type; zero means F32
     context_length: int = 0        # tokens a GGUF was trained for; 0 = unknown
 
@@ -190,6 +195,9 @@ def estimate_params(cfg: dict) -> dict:
         + moe_layers * mlp_moe_full
     active = embed + L * attn + dense_layers * mlp_dense \
         + moe_layers * mlp_moe_act
+    if cfg.get("model_type") == "glm_loop":
+        # Later passes re-run the same weights: no new parameters, but more work per token.
+        active += (int(cfg["loop_cycles"]) - 1) * int(cfg["loop_layers"]) * (attn + mlp_moe_act)
 
     return {
         "n_layers": L, "hidden": H, "vocab": V, "n_kv": n_kv,
@@ -241,6 +249,10 @@ def profile_hf(path: str) -> ModelProfile:
     for k, v in estimate_params(cfg).items():
         setattr(p, k, v)
     qc = cfg.get("quantization_config") or {}
+    if p.model_type == "glm_loop":
+        for k, v in release_models.glm_loop(cfg).items():
+            setattr(p, k, v)
+        p.quant_name, p.quant_bits = release_models.hf_quant(qc)
     if p.model_type in release_models.NANO:
         qc = qc or cfg.get("quantization") or {}
         if not isinstance(qc, dict):
@@ -301,7 +313,7 @@ def read_gguf_meta(path: str, want_arrays: bool = False) -> dict:
                     layout = key.endswith((".attention.head_count", ".attention.head_count_kv",
                                            ".attention.sliding_window_pattern", ".feed_forward_length",
                                            ".expert_feed_forward_length", ".target_layers",
-                                           ".attention.recurrent_layers"))
+                                           ".attention.recurrent_layers", ".attention.indexer.types"))
                     if want_arrays or layout:
                         out[key] = list(struct.unpack(f"<{cnt}{_GGUF_SCALARS[ety]}", data))
                 else:
@@ -364,6 +376,9 @@ def profile_gguf(path: str) -> ModelProfile:
         "first_k_dense_replace": g("leading_dense_block_count"),
         "vocab_size": meta["_token_count"] or g("vocab_size_unpadded") or g("vocab_size"),
     }
+    if arch == "glm_loop":
+        cfg.update(release_models.glm_loop_gguf(fields), model_type=arch, tie_word_embeddings=False)
+        looped = release_models.glm_loop(cfg)
     p = ModelProfile(path=path, fmt="gguf", arch=arch, model_type=arch,
                      size_bytes=os.path.getsize(path), tokenizer_fp=meta["_token_map"], nextn_layers=nextn)
     if extra.get("dwarfstar"):
@@ -382,6 +397,9 @@ def profile_gguf(path: str) -> ModelProfile:
         p.loop_start, p.loop_end, p.loop_count = start, end, passes
         if passes > 1:
             p.n_layers += (passes - 1) * (end - start)
+        if arch == "glm_loop":
+            for k, v in looped.items():
+                setattr(p, k, v)
     if not p.is_looped:
         # KV cache only exists on full-attention layers. The GGUF recurrent
         # mask is authoritative (bool per block, NextN excluded by n_layers);

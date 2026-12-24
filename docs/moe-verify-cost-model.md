@@ -62,6 +62,42 @@ does not buy "multi-x" on this model; fewer rows or a cheaper row would.
 
 Missing receipts are skipped, so it runs on any branch.
 
+## How many next-round drafts pay
+
+FuseSpec ([arXiv:2612.37709](https://arxiv.org/abs/2612.37709)) drafts the next round during VERIFY, from up
+to M guesses of where the proposal will be accepted. It picks M and the verify width by Eq. 9: expected
+accepted tokens, plus the chance that a guess is right, minus a latency penalty per draft.
+
+**On these cards, one.** A further draft adds at most one token to Eq. 9, and in one fused pass it costs its
+own rows. At the fit above, a draft pays only below about 2 rows (1 / 0.47); the paper's 16-row draft costs
+about 7.5 plain steps. `tools/verify_cost_fit.py` prints both. This extends the fit past the 3.5 rows it was
+measured to. The paper's GB200 is the other regime: its extra rows are nearly free, with one request running.
+
+**What the door does with it.** `layer-splice/native/splice-core/src/draft_budget.zig` is the paper's
+O(rows x M) dynamic program and its online latency estimate. `--metacontroller adaptive --draft-budget` uses
+it to choose the draft depth and whether to draft the next round while VERIFY runs, in place of fixed
+acceptance thresholds. No NeuralSplice worker runs several next-round drafts, so the door's M is 0 or 1.
+
+| | Paper | Door |
+|---|---|---|
+| Verified rows | free | each depth at its measured cost |
+| A right guess | one token | the drafting time it saves, measured |
+| Latency penalty | 0.5 tokens per ms, relearned per request | this request's best measured rate, kept across requests |
+| Latency estimate | mean of the first four pairs of rounds, then a 1/8 moving average | median of the last five pairs |
+| Second request live | not covered | no look-ahead, and its rounds teach nothing about latency |
+
+The look-ahead needs a drafter on its own device. With `--shared-gpu`, or with a second request running or
+waiting, the budget picks the depth that `adaptive` picks without it.
+
+The flag is off by default and has no hardware receipt. In the simulation that ships as a test (8 cost shapes,
+4 acceptance mixes) it runs from 1.8% slower to 17.5% faster than the thresholds, 5.1% faster on average.
+
+The median is there for rounds that stall. A stalled round puts its whole stall into one pair; averaged in at
+1/8, 250 ms moves the estimate by 30 ms and takes some 25 more pairs to fade, and the look-ahead choice is
+wrong until then. In the same simulation with one round in 100 losing 250 ms, the budget is 3.7% faster than
+the thresholds on average with the paper's average and 9.2% faster with the median; its worst case goes from
+6.3% slower to 4.4% slower.
+
 ## Strata, same card (receipts/2026-12-17-strata-qwen4-compact-5060ti)
 
 `strata-q4-lite --bench-window` on the Compact build, 100% of routed experts on the card, 20 windows each:
