@@ -633,3 +633,38 @@ def test_discover_bench_records_a_bad_engine_without_losing_the_snapshot(tmp_pat
     assert engine["error"].startswith("bench: ValueError:")
     assert "cost" not in engine
     assert json.loads((tmp_path / "topo.json").read_text())["engines"][0]["url"] == url
+
+
+def test_get_json_refuses_a_non_object_body_and_names_the_url(monkeypatch):
+    """`_get_json` is the trust boundary for every probe reply: an array or a
+    string body must be refused with the url named, so an operator can tell a
+    misrouted port (HTML login page) from a lying JSON API."""
+    class _Reply:
+        def read(self):
+            return b'["not", "an", "object"]'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(
+        discovery.urllib.request, "urlopen",
+        lambda request, timeout: _Reply(), raising=True)
+    with pytest.raises(ValueError, match=r"http://127\.0\.0\.1:9/v1/models answered JSON that is not an object"):
+        discovery._get_json("http://127.0.0.1:9/v1/models", timeout_s=5.0)
+
+
+def test_a_cut_reply_becomes_an_oserror_that_names_the_url(monkeypatch):
+    """http.client.HTTPException (a cut or non-HTTP reply) is not an OSError
+    family member upstream; `_open` must wrap it into an OSError that keeps
+    the url, or the caller's `except OSError` gets to see nothing."""
+    import http.client as _hc
+
+    def boom(request, timeout):
+        raise _hc.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(discovery.urllib.request, "urlopen", boom, raising=True)
+    with pytest.raises(OSError, match=r"the reply from http://127\.0\.0\.1:9/metrics failed:"):
+        discovery._get_json("http://127.0.0.1:9/metrics", timeout_s=5.0)
