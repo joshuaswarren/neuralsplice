@@ -1132,6 +1132,12 @@ fn runPipelineHooked(
             draft_arm = ix;
         }
     }
+    var lease = driver.Lease.init(deadline_us, @intFromFloat(cfg.timeout_s * 1e6), session.stage_out);
+    lease.inputs = .{
+        session.drv_in,
+        if (session.drafter) |d| d.inp else null,
+        if (session.alt_target) |at| at.in_ch else null,
+    };
     const hooks = driver.Hooks{
         .suffix = suffix,
         .sink = sink,
@@ -1139,6 +1145,7 @@ fn runPipelineHooked(
         .watch = if (wd) |*w| w else null,
         .intervene = interveneOk(cfg, session),
         .deadline_us = if (cfg.timeout_s > 0) deadline_us else null,
+        .lease = if (cfg.timeout_s > 0) &lease else null,
         .cancel = cancel,
     };
     // Bound every produce on this attempt's deadline: a dead consumer
