@@ -20,19 +20,19 @@ def host(os="linux", machine="x86_64", cpu="x", accels=()):
         ram_bytes=None, accelerators=tuple(accels), notes=(), probed_at=NOW)
 
 
-def gpu(vendor, name):
-    return Accelerator(kind="gpu", vendor=vendor, name=name, driver="x")
+def gpu(vendor, name, **facts):
+    return Accelerator(kind="gpu", vendor=vendor, name=name, driver="x", **facts)
 
 
 ANE = Accelerator(kind="npu", vendor="apple", name="Apple Neural Engine", driver="coreml", unified_memory=True)
 
 HOSTS = {
-    "nvidia-ampere": host(accels=(gpu("nvidia", "NVIDIA GeForce RTX 3090"),)),
-    "nvidia-blackwell": host(accels=(gpu("nvidia", "NVIDIA GeForce RTX 5090"),)),
+    "nvidia-ampere": host(accels=(gpu("nvidia", "NVIDIA GeForce RTX 3090", compute_capability="8.6"),)),
+    "nvidia-blackwell": host(accels=(gpu("nvidia", "NVIDIA GeForce RTX 5090", compute_capability="12.0"),)),
     "macos-apple-silicon": host("darwin", "arm64", "Apple M4 Pro", (gpu("apple", "Apple M4 Pro"), ANE)),
     "linux-apple-silicon": host(machine="aarch64", cpu="Apple M1 Max", accels=(gpu("apple", "Apple M1 Max"),)),
-    "amd-rdna4": host(accels=(gpu("amd", "AMD Radeon RX 9070"),)),
-    "amd-rdna3": host(accels=(gpu("amd", "AMD Radeon RX 7900 XTX"),)),
+    "amd-rdna4": host(accels=(gpu("amd", "AMD Radeon RX 9070", gfx_target="gfx1201"),)),
+    "amd-rdna3": host(accels=(gpu("amd", "AMD Radeon RX 7900 XTX", gfx_target="gfx1100"),)),
     "intel-xe2": host(accels=(gpu("intel", "Intel Arc B580"),)),
     "cpu-only": host(),
 }
@@ -96,13 +96,13 @@ def test_cpu_only_has_no_pair_and_says_why():
     assert plan["engines"][0]["get"]["steps"], "llama.cpp must still come with build steps"
 
 
-def test_hardware_class_and_generation_per_tier():
+def test_hardware_class_and_instruction_set_per_tier():
     got = {name: onboard.build_plan(h, {})["hardware"] for name, h in HOSTS.items()}
-    assert got["nvidia-ampere"]["class"] == "nvidia-cuda" and got["nvidia-ampere"]["generation"] == "ampere"
-    assert got["nvidia-blackwell"]["generation"] == "blackwell"
+    assert got["nvidia-ampere"]["class"] == "nvidia-cuda" and got["nvidia-ampere"]["isa"] == "sm_86"
+    assert got["nvidia-blackwell"]["isa"] == "sm_120"
     assert got["macos-apple-silicon"]["class"] == "apple-silicon"
     assert got["linux-apple-silicon"]["class"] == "apple-silicon-linux"
-    assert got["amd-rdna4"]["generation"] == "rdna4" and got["intel-xe2"]["class"] == "intel-xe"
+    assert got["amd-rdna4"]["isa"] == "gfx1201" and got["intel-xe2"]["class"] == "intel-xe"
     assert got["cpu-only"]["class"] == "cpu"
 
 
@@ -277,7 +277,7 @@ def test_parity_only_receipts_print_no_speed():
 
 def test_first_run_output_names_hardware_pair_and_next_step():
     text = onboard.render(plan_for("nvidia-ampere", model="Qwen4-35B-A3B"))
-    for needle in ("NeuralSplice first run", "NVIDIA GeForce RTX 3090 (ampere)", "Pair      llama.cpp + Strata",
+    for needle in ("NeuralSplice first run", "NVIDIA GeForce RTX 3090 (sm_86)", "Pair      llama.cpp + Strata",
                    "Qwen4-35B-A3B (qwen4exp family)", "install.sh",
                    "To finish the pair:", "Strata  (Niko1221/Strata)", "run `splice init` again to check the pair"):
         assert needle in text, needle
@@ -336,7 +336,7 @@ def test_init_json_is_the_plan(monkeypatch, capsys, no_tools):
     assert _cli(monkeypatch, "amd-rdna4", {}, ["--json"]) == 1
     plan = json.loads(capsys.readouterr().out)
     assert plan["pair"]["partner"] == "tensorfold" and plan["pair"]["basis"] == "upstream"
-    assert plan["hardware"]["generation"] == "rdna4"
+    assert plan["hardware"]["isa"] == "gfx1201"
 
 
 def test_install_yes_runs_the_automated_command_then_reports_the_rest(monkeypatch, capsys):

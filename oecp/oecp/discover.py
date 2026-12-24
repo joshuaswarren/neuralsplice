@@ -9,6 +9,7 @@ adapter cannot substantiate stay at their fail-closed defaults.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import platform
 import subprocess
@@ -49,13 +50,15 @@ _ARCH_TOPOLOGY = {
 def http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = TIMEOUT_S) -> Any:
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read())
+    except http.client.HTTPException as exc:  # a cut or non-HTTP reply raises these; they are not OSErrors
+        raise OSError(f"the reply from {url} failed: {exc!r}") from exc
 
 
 def http_get(url: str, timeout: float = TIMEOUT_S) -> Any:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return json.loads(resp.read())
+    return http_json(url, timeout=timeout)
 
 
 def _gpu_summary() -> dict[str, Any]:
@@ -75,13 +78,14 @@ def _gpu_summary() -> dict[str, Any]:
         return {"accelerator_kind": "unknown", "device_name": platform.machine()}
     if not out:
         return {"accelerator_kind": "unknown", "device_name": platform.machine()}
-    name, _, mem = out[0].partition(",")
-    kind = "cuda" if "NVIDIA" in name or "GB10" in name or "RTX" in name else "unknown"
-    hardware: dict[str, Any] = {"accelerator_kind": kind, "device_name": name.strip()}
-    digits = "".join(c for c in mem if c.isdigit())
-    if digits:
-        # nvidia-smi reports MiB
-        hardware["memory_total_bytes"] = int(digits) * 1024 * 1024
+    # Of several GPUs, the one with the most memory speaks for the host; the first line is only the lowest bus address.
+    rows = [(name.strip(), int("".join(c for c in mem if c.isdigit()) or 0))
+            for name, _, mem in (line.partition(",") for line in out)]
+    name, mib = max(rows, key=lambda row: row[1])
+    # nvidia-smi lists CUDA devices only, whatever they are called ("Tesla T4" has no vendor in its name).
+    hardware: dict[str, Any] = {"accelerator_kind": "cuda", "device_name": name}
+    if mib:
+        hardware["memory_total_bytes"] = mib * 1024 * 1024
     return hardware
 
 

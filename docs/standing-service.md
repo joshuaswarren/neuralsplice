@@ -121,8 +121,9 @@ splice up Qwen4-35B-A3B-Compact.strata
 ```
 
 The command resolves the checkout from `--strata-src` or `$STRATA`, verifies
-the pinned revision, and picks `Q4LITE_CUDA_ARCH` from `nvidia-smi` (override
-with `--cuda-arch`). It expands to exactly these steps:
+the pinned revision, and sets `Q4LITE_CUDA_ARCH` to the architectures of the
+GPUs `nvidia-smi` lists. Pass `--cuda-arch` to choose them, or to build on a
+machine without the GPU. On an RTX 3090 it expands to exactly these steps:
 
 ```sh
 git -C "$STRATA" apply "$PWD/receipts/2026-12-19-rtx3090-strata-e2e-managed/strata-rtx3090-e2e-defaults.diff"

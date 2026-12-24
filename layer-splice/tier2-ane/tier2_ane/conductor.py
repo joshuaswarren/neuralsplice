@@ -12,7 +12,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from time import perf_counter_ns as clock
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
 
@@ -34,14 +34,15 @@ GROUPS = dict(
 )
 
 # Action layout inside the 256-wide fp16 score row. Argmax is taken per group.
-WIDTHS = (0, 1, 2, 3, 4)   # verify cost is superlinear past ~5 rows on measured hosts
-                           # (8-row p50 37ms vs ~18ms at 4, mac-desktop 2026-12-19), so
-                           # widths above 4 never win wall-clock even at p=1 acceptance
+WIDTHS = (0, 1, 2, 3, 4)   # what every host gets. Deeper drafts lost on an M1 Ultra (8-row p50
+                           # 37ms vs ~18ms at 4, mac-desktop 2026-12-19): see paying_widths
+MAX_WIDTH = 7              # exact_rows verifies at most 8 rows; the score row has 8 width slots
+WIDE_ACCEPT = 0.95         # a deep draft is only picked while nearly every token is accepted
 PREFETCH = (0, 1, 2)          # rescore blocks ahead of demand
 SOURCES = ('auto', 'bank', 'mlp', 'none')
 BUDGETS = (4, 8, 12, 16, 24, 32, 48, 64)
 ACTION_GROUPS = dict(
-    width=(0, len(WIDTHS)),
+    width=(0, MAX_WIDTH + 1),   # a policy uses the first len(widths) slots
     prefetch=(8, 8 + len(PREFETCH)),
     source=(11, 11 + len(SOURCES)),
     budget=(15, 15 + len(BUDGETS)),
@@ -85,6 +86,23 @@ class Decision:
 DEFAULT = Decision(width=3, source='auto', prefetch=0, budget=16)
 
 
+def paying_widths(verify_ms: Mapping[int, float]) -> tuple[int, ...]:
+    """WIDTHS plus every deeper width that this host's own verify times make worthwhile.
+
+    verify_ms maps a row count, the anchor plus its drafts, to the wall time of one verify
+    batch. A deeper width stays only if it commits more tokens per ms than every shallower
+    one at WIDE_ACCEPT. The chip's name is not evidence: the cap of 4 was measured on an Ultra.
+    """
+    rate = {}
+    for width in range(MAX_WIDTH + 1):
+        elapsed = verify_ms[width + 1]
+        if not (np.isfinite(elapsed) and elapsed > 0):
+            raise ValueError('verify times must be positive and finite')
+        rate[width] = sum(WIDE_ACCEPT ** k for k in range(width + 1)) / elapsed
+    deeper = range(WIDTHS[-1] + 1, MAX_WIDTH + 1)
+    return WIDTHS + tuple(w for w in deeper if rate[w] > max(rate[v] for v in range(w)))
+
+
 def _bin(value: float, edges: Sequence[float]) -> int:
     return int(np.searchsorted(np.asarray(edges), value))
 
@@ -122,18 +140,24 @@ def _match_lengths(tokens: Sequence[int]) -> list[tuple[tuple[int, ...], int]]:
 class Policy:
     """One 256x256 fp16 action tile. Same weights on the device and on CPU."""
 
-    def __init__(self, prompt: Sequence[int], *, verify_cost_us: float = 900.0):
+    def __init__(self, prompt: Sequence[int], *, verify_cost_us: float = 900.0,
+                 widths: Sequence[int] = WIDTHS):
         tokens = tuple(prompt)
+        self.widths = tuple(widths)
+        deeper = self.widths[len(WIDTHS):]
+        if (self.widths != WIDTHS + tuple(sorted({*deeper}))
+                or any(not WIDTHS[-1] < w <= MAX_WIDTH for w in deeper)):
+            raise ValueError(f'expected {WIDTHS} plus increasing widths up to {MAX_WIDTH}')
         if len(tokens) < LAGS + 2 or verify_cost_us <= 0:
             raise ValueError('expected a prompt longer than the feature lags and a positive verify cost')
         # Marginal verify cost per proposed row, in decision-score units.
         self._width_cost = 0.4 * verify_cost_us / 1000.0
-        self.weights = self._build(tokens)
+        self.weights = self._build(tokens, self.widths)
         if not np.isfinite(self.weights).all():
             raise ValueError('non-finite policy weights')
 
     @staticmethod
-    def _build(tokens: Sequence[int]) -> np.ndarray:
+    def _build(tokens: Sequence[int], widths: Sequence[int]) -> np.ndarray:
         """score(action | features) = expected accepted tokens minus verify cost.
 
         Suffix rows carry the prompt's own continuation statistics, factored per lag
@@ -149,7 +173,7 @@ class Policy:
             return min(match, width) * 0.5
 
         # Global prior over seen contexts only — keeps unseen suffixes neutral.
-        for col, width in enumerate(WIDTHS):
+        for col, width in enumerate(widths):
             if seen:
                 w[0, col] = 0.5 * float(np.mean([gain(m, width) for m in seen]))
         # Factored per-lag context tables.
@@ -159,18 +183,18 @@ class Policy:
                 if not rows:
                     continue
                 row = lag * SUFFIX_CLASSES + cls
-                for col, width in enumerate(WIDTHS):
+                for col, width in enumerate(widths):
                     w[row, col] = 0.5 * float(np.mean([gain(m, width) for m in rows]))
         # Live priors: concave geometric-acceptance benefit per live feature.
         for name, probs in _BENEFIT_P.items():
             scale = _BENEFIT_SCALE[name]
             for b, p in enumerate(probs):
                 row = GROUPS[name][0] + b
-                for col, width in enumerate(WIDTHS):
+                for col, width in enumerate(widths):
                     w[row, col] = scale * sum(p ** k for k in range(1, width + 1))
         for b in range(8):
             base = GROUPS['miss'][0] + b
-            for col, width in enumerate(WIDTHS):
+            for col, width in enumerate(widths):
                 w[base, col] = _MISS_W[b] * width
         for b in range(4):
             row = GROUPS['pending'][0] + b
@@ -212,10 +236,11 @@ class Policy:
         scores = np.asarray(scores, dtype=np.float32).copy()
         if scores.shape != (WIDTH,) or not np.isfinite(scores).all():
             raise ValueError('invalid policy scores')
-        a, b = ACTION_GROUPS['width']
-        scores[a:b] -= [w * self._width_cost for w in WIDTHS]
-        pick = {name: int(np.argmax(scores[a:b])) for name, (a, b) in ACTION_GROUPS.items()}
-        return Decision(width=WIDTHS[pick['width']], source=SOURCES[pick['source']],
+        groups = {**ACTION_GROUPS, 'width': (0, len(self.widths))}
+        a, b = groups['width']
+        scores[a:b] -= [w * self._width_cost for w in self.widths]
+        pick = {name: int(np.argmax(scores[a:b])) for name, (a, b) in groups.items()}
+        return Decision(width=self.widths[pick['width']], source=SOURCES[pick['source']],
                         prefetch=PREFETCH[pick['prefetch']], budget=BUDGETS[pick['budget']])
 
 

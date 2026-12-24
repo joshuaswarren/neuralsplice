@@ -9,6 +9,7 @@ import pytest
 from hccomposer import cli, devices
 from hccomposer.devices import BusLink, Device, bus_link, discover, find_llama_bench, parse_devices, same_hardware
 from hccomposer.hardware import Accelerator, HostInventory, hardware_signature
+from hccomposer.recommend import recommendations
 from test_hardware import fake_run, make_accel, make_linux_base, make_pci_gpu, probe
 
 BENCH = "/opt/bench/llama-bench"
@@ -232,6 +233,9 @@ def test_the_rocm_driver_names_the_instruction_set_of_each_amd_gpu(tmp_path):
     after = probe(tmp_path, {})
     assert [a.gfx_target for a in before.accelerators] == [None, None]
     assert [a.gfx_target for a in after.accelerators] == ["gfx1201", "gfx1151"]
+    # The probe names these cards by PCI id at best, so only the target can bring up the engine built for it.
+    advice = [[r.engine for r in recommendations(inv, ["llamacpp"], "qwen4")] for inv in (before, after)]
+    assert advice == [[], ["plasm"]]
     # Learned decisions are keyed by the signature, so a fact read for the first time must not change it.
     assert hardware_signature(after) == hardware_signature(before)
 

@@ -9,6 +9,10 @@ or --pack pointing to the output of --emit for the same prompt. Use --dual on du
 For sparse layer replay add --coda 32768 65536 131072 --tokens 16 (see coda_bench.py).
 On macOS add --mlp for prompt-trained branch MLP vs batched and late CPU, lookup and plain.
 Rebuild horizon.dylib first. Training and compilation are reported separately from warm decode.
+Add --then TEXT for a second turn: prompt, reply and TEXT. Its setup line says whether the loaded
+drafter was reused ("hit") and what the lookup cost. Every arm must still match plain greedy.
+A reply longer than --max-stale tokens needs a larger bound to hit.
+--conductor times one verify batch per row count first, and drafts past 4 only where that pays.
 """
 
 from __future__ import annotations
@@ -18,7 +22,8 @@ import fcntl
 import json
 import os
 import tempfile
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 from time import perf_counter_ns as clock
 
@@ -26,11 +31,12 @@ import numpy as np
 from tier2_ane.ane_compiler import DEFAULT_MIL_HWXC
 from tier2_ane.ane_runtime import DEFAULT_LOCK_PATH, _held_lock_fd
 from tier2_ane.backend import bind_banks
-from tier2_ane.branch_mlp import BranchMLP, BranchWorker, emit_mlp
-from tier2_ane.conductor import Conductor, Policy
+from tier2_ane.branch_cache import MAX_STALE, BranchCache
+from tier2_ane.branch_mlp import BranchWorker, emit_mlp
+from tier2_ane.conductor import MAX_WIDTH, WIDTHS, Conductor, Policy, paying_widths
 from tier2_ane.horizon import BANDS, Bank, Horizon, verified
 from tier2_ane.horizon_device import AppleConductorBackend, emit, mac_mlp
-from tier2_ane.parity import cache_digest, check_rows, restore
+from tier2_ane.parity import cache_digest, check_rows, restore, time_rows
 
 
 def percentiles(samples):
@@ -324,19 +330,16 @@ def decode_conducted(model, prompt, eos, count, conductor, audit=False):
     return ids, result
 
 
-def compare_conductor(model, prompt, eos, backend, args, mlp):
+def compare_conductor(model, prompt, eos, backend, args, mlp, widths):
     """plain vs fixed-width ane vs conducted arms, same greedy stream, mirrored schedule."""
-    from tier2_ane.backend import bind_banks
-    from tier2_ane.conductor import Conductor, Policy
-
     net, mlp_project = mlp
-    policy = Policy(prompt)
+    policy = Policy(prompt, widths=widths)
     banks = [Bank(prompt, engine) for engine in range(backend.engines)]
     arms = ('plain', 'fixed', 'conductor')
     reference = None
     results = []
     print(json.dumps({'verifier': 'affine-rows', 'width': args.width, 'warmup': list(arms),
-                      'gate': check_rows(model, prompt, args.width)}), flush=True)
+                      'gate': check_rows(model, prompt, max(args.width, widths[-1]))}), flush=True)
     order = arms + (*arms, *reversed(arms)) * args.pairs
     with ExitStack() as stack:
         engines = stack.enter_context(bind_banks(backend, banks))
@@ -375,6 +378,7 @@ def compare_conductor(model, prompt, eos, backend, args, mlp):
     print(json.dumps(dict(greedy_ids=reference, median_tok_s=medians,
                           conductor_vs_plain=medians['conductor'] / medians['plain'],
                           conductor_vs_fixed=medians['conductor'] / medians['fixed'])))
+    return reference
 
 
 def schedule(arms, pairs):
@@ -426,9 +430,30 @@ def compare(model, prompt, eos, engines, args, mlp=None):
     if mlp:
         ratios = {arm: medians['mlp_ane'] / medians[arm] for arm in arms[:-1]}
         print(json.dumps(dict(greedy_ids=reference, median_tok_s=medians, mlp_ane_vs=ratios)))
-        return
+        return reference
     print(json.dumps(dict(greedy_ids=reference, median_tok_s=medians, ane_vs_plain=medians['ane']/medians['plain'],
                           ane_vs_serial=medians['ane']/medians['serial'], ane_vs_cpu=medians['ane']/medians['cpu'])))
+
+
+@contextmanager
+def load_mlp(net, dylib):
+    with tempfile.TemporaryDirectory() as root, mac_mlp(emit_mlp(Path(root), net), dylib, net) as project:
+        yield project
+
+
+def turns(prompt, tokenizer, args, drafters, decode_turn):
+    """Run decode_turn on the prompt, then on prompt + reply + --then, through one drafter cache."""
+    for text in (args.then, None):
+        start = clock()
+        drafter = drafters.get(prompt)
+        net = drafter.net
+        print(json.dumps(dict(branches=len(net.ids), input=net.shape, weights=[w.shape for w in net.weights],
+                              hit=drafter.hit, stale=drafter.stale, setup_us=(clock() - start) / 1000,
+                              train_ms=drafter.train_ms, load_ms=drafter.load_ms)), flush=True)
+        reply = decode_turn(prompt, (net, drafter.project))
+        if text is None:
+            return
+        prompt = [*prompt, *reply, *tokenizer.encode(text, add_special_tokens=False)]
 
 
 def run(args):
@@ -454,14 +479,10 @@ def run(args):
         if not isinstance(prompt, list) or len(prompt) < 3 or not all(type(i) is int and i >= 0 for i in prompt):
             raise ValueError('expected a JSON array of at least three nonnegative token IDs')
         if args.mlp:
-            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-            start = clock()
-            net = BranchMLP(prompt, args.width)
-            trained = clock()
-            project = stack.enter_context(mac_mlp(emit_mlp(root, net), args.dylib, net))
-            print(json.dumps(dict(branches=len(net.ids), input=net.shape, weights=[w.shape for w in net.weights],
-                                  train_ms=(trained - start) / 1e6, load_ms=(clock() - trained) / 1e6)), flush=True)
-            compare(model, prompt, eos, (), args, (net, project))
+            drafters = stack.enter_context(
+                BranchCache(partial(load_mlp, dylib=args.dylib), args.width, max_stale=args.max_stale))
+            turns(prompt, tokenizer, args, drafters,
+                  lambda ids, mlp: compare(model, ids, eos, (), args, mlp))
             return
         root = args.out or Path(stack.enter_context(tempfile.TemporaryDirectory()))
         backend = AppleConductorBackend(target, root, args.compiler, args.dylib, dual=args.dual, pack=args.pack)
@@ -471,16 +492,15 @@ def run(args):
             benchmark(model, prompt, backend, args)
             return
         if args.conductor:
-            mlp_root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-            start = clock()
-            net = BranchMLP(prompt, args.width)
-            trained = clock()
-            mlp_project = stack.enter_context(mac_mlp(emit_mlp(mlp_root, net), args.dylib, net))
-            print(json.dumps(dict(branches=len(net.ids), input=net.shape,
-                                  weights=[w.shape for w in net.weights],
-                                  train_ms=(trained - start) / 1e6,
-                                  load_ms=(clock() - trained) / 1e6)), flush=True)
-            compare_conductor(model, prompt, eos, backend, args, (net, mlp_project))
+            verify_ms = time_rows(model, prompt, MAX_WIDTH)
+            widths = paying_widths(verify_ms)
+            print(json.dumps(dict(verify_ms=verify_ms, widths=widths)), flush=True)
+            # The net must be able to fill the deepest draft the policy may ask for.
+            deepest = max((args.width, *widths[len(WIDTHS):]))
+            drafters = stack.enter_context(
+                BranchCache(partial(load_mlp, dylib=args.dylib), deepest, max_stale=args.max_stale))
+            turns(prompt, tokenizer, args, drafters,
+                  lambda ids, mlp: compare_conductor(model, ids, eos, backend, args, mlp, widths))
             return
         banks = [Bank(prompt, engine) for engine in range(backend.engines)]
         if any(not b.candidates for b in banks):
@@ -511,6 +531,9 @@ if __name__ == '__main__':
     parser.add_argument('--coda', type=int, nargs='+', choices=[4096, 32768, 65536, 131072])
     parser.add_argument('--model', type=Path)
     parser.add_argument('--text')
+    parser.add_argument('--then', help='second turn, appended to the prompt and its reply')
+    parser.add_argument('--max-stale', type=int, default=MAX_STALE,
+                        help='reuse a loaded drafter for up to this many new prompt tokens')
     parser.add_argument('--ids', type=Path)
     parser.add_argument('--compiler', type=Path, default=DEFAULT_MIL_HWXC)
     parser.add_argument('--dylib', type=Path, default=Path('horizon.dylib'))
@@ -524,6 +547,8 @@ if __name__ == '__main__':
         parser.error('--mlp requires macos and a live local model, without --coda or --out')
     if args.conductor and (args.backend != 'macos' or not args.model or args.coda or args.out or args.mlp):
         parser.error('--conductor requires macos and a live local model, without --coda, --mlp or --out')
+    if args.then is not None and not (args.mlp or args.conductor):
+        parser.error('--then requires --mlp or --conductor')
     if args.coda and (not args.model or args.pack):
         parser.error('--coda requires live model keys, not a prompt pack')
     if args.pairs < 1:

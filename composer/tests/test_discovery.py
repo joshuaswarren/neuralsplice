@@ -1,6 +1,8 @@
 import contextlib
 import json
+import socketserver
 import threading
+import time
 import unittest.mock
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -103,6 +105,39 @@ def test_probe_endpoint_healthy(live):
 def test_probe_endpoint_dead(dead):
     engine = discovery.probe_endpoint(dead, clock=__import__("time").perf_counter, now=NOW)
     assert not engine.healthy and engine.error is not None
+
+
+CUT = b'HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{"data"'
+MODELS = b'HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n{"data":[{"id":"some-model"}]}'
+
+
+@contextlib.contextmanager
+def _raw_server(replies: dict[str, bytes], other: bytes):
+    """Sends these bytes and hangs up, as an engine does that dies while it answers."""
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            path = self.rfile.readline().split()[1].decode()
+            while self.rfile.readline().strip():
+                pass
+            self.wfile.write(replies.get(path, other))
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+        server.shutdown()
+
+
+@pytest.mark.parametrize("reply", [CUT, b"SSH-2.0-OpenSSH_9.9\r\n"])
+def test_probe_endpoint_reply_that_is_cut_or_not_http(reply):
+    with _raw_server({}, reply) as url:
+        engine = discovery.probe_endpoint(url, clock=time.perf_counter, now=NOW)
+    assert not engine.healthy and engine.error is not None
+
+
+def test_probe_endpoint_whose_optional_probes_are_cut():
+    with _raw_server({"/v1/models": MODELS}, CUT) as url:
+        engine = discovery.probe_endpoint(url, clock=time.perf_counter, now=NOW)
+    assert engine.healthy and engine.models == ("some-model",)
 
 
 def test_probe_endpoint_unreachable():

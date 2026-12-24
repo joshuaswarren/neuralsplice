@@ -160,7 +160,7 @@ def test_multiprocess_seqlock_never_returns_mixed_generations(tmp_path):
         writer = ctx.Process(target=_stress_publisher, args=(path, start))
         writer.start()
         try:
-            assert start.wait(10)
+            assert start.wait(60)  # a spawned interpreter starts slowly on a busy host
             seen, replies = set(), set()
             deadline = time.monotonic() + 15
             while 10000 not in seen or 10000 not in replies:

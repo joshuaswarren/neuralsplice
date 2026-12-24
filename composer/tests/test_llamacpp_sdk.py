@@ -1,5 +1,6 @@
 """Tests for hccomposer.llamacpp_sdk — `splice install llamacpp`."""
 
+import io
 import subprocess
 from pathlib import Path
 
@@ -83,6 +84,17 @@ def test_install_applies_patch_and_builds(tmp_path):
     assert "llama-server" in ran[1] and "ls-worker-llamacpp" in ran[2]
 
 
+def test_install_reports_a_build_tool_that_cannot_start(tmp_path):
+    def run(argv, cwd, timeout_s):
+        raise PermissionError(13, "Permission denied", argv[0])
+
+    err = io.StringIO()
+    _plan, rc = llamacpp_sdk.install(
+        make_llama(tmp_path), root=make_root(tmp_path, PATCH), cuda_arch_arg="86", run=run, err=err)
+    assert rc == 4
+    assert "Permission denied: 'cmake'" in err.getvalue()
+
+
 def test_install_is_idempotent(tmp_path):
     llama = make_llama(tmp_path)
     root = make_root(tmp_path, PATCH)
@@ -127,6 +139,16 @@ def test_no_build_skips_commands(tmp_path):
         run=lambda *a: pytest.fail("no build with --no-build"))
     assert rc == 0
     assert plan["applied"] == [llamacpp_sdk.PATCH]
+
+
+def test_with_nvcc_and_no_gpu_to_ask_llamacpp_picks_its_own_architectures(tmp_path, monkeypatch):
+    monkeypatch.setattr(llamacpp_sdk.shutil, "which", lambda name: "/x/nvcc" if name == "nvcc" else None)
+    cuda, arch = llamacpp_sdk.cuda_enabled(None)
+    assert (cuda, arch) == (True, "")
+    configure = llamacpp_sdk.plan(make_llama(tmp_path), tmp_path, build=tmp_path / "b",
+                                  cuda=cuda, cuda_arch=arch, jobs=1)["commands"][0]
+    assert "-DGGML_CUDA=ON" in configure and "-UCMAKE_CUDA_ARCHITECTURES" in configure
+    assert not any(a.startswith("-DCMAKE_CUDA_ARCHITECTURES") for a in configure)
 
 
 def test_cuda_enabled_values(monkeypatch):

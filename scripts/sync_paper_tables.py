@@ -1274,9 +1274,14 @@ def tier2_table(ane, m6, thermal, veto, cond4, cond5, out):
     # Conductor v4: recompute Apple M6 medians and 0-ULP parity from raw measurement rows.
     cp = cond4["runs"]["code_pair"]
     ed = cond4["runs"]["edit"]
-    for run_name, run_obj in (("code_pair", cp), ("edit", ed)):
-        if any(p.get("max_ulp") != 0 for p in run_obj.get("parity", [])):
+    for run_name, run_obj in cond4["runs"].items():  # the table claims 0-ULP over the legs of every suite
+        parity, legs = run_obj.get("parity", []), run_obj["measurements"]
+        if {p["arm"] for p in parity} != {m["arm"] for m in legs} - {"plain"}:
+            raise ValueError(f"CONDUCTORV4 {run_name}: a drafting arm has no parity row")
+        if any(p["max_ulp"] != 0 or not p["raw_rows_checked"] or not p["cache_cuts_checked"] for p in parity):
             raise ValueError(f"CONDUCTORV4 {run_name}: non-zero ULP parity failure")
+        if len({m["cache_sha256"] for m in legs}) != 1:
+            raise ValueError(f"CONDUCTORV4 {run_name}: final caches differ")
     total_legs = sum(len(r["measurements"]) for r in cond4["runs"].values())
 
     def _med_arm(run_obj, arm):

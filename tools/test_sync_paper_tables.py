@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).absolute().parents[1]
 CUDA = "layer-splice/receipts/2026-12-13-public-cuda-14b.json"
 X32 = "xkv-bridge/receipts/2026-12-13-public-32b-vulkan.json"
+COND4 = "receipts/2026-12-19-m6-conductor-v4/measurement.json"
 HQ3 = "layer-splice/receipts/2026-12-14-gap2c-qwen4-specsplit/hq3.json"
 TABLES = (
     "cuda", "engines", "exact", "frozen3", "gap2c", "gaps", "gb10", "gb10veto",
@@ -279,6 +280,19 @@ class PaperSyncTest(unittest.TestCase):
         if first_leg_ids:
             rows[2]["ids"] = first_leg_ids
         return rows
+
+    def test_conductor_parity_must_cover_every_suite_and_drafting_arm(self):
+        def tampered(suite, change):
+            receipt = json.loads((ROOT / COND4).read_text())
+            change(receipt["runs"][suite])
+            self.register(receipt, "CONDUCTORV4", "conductor.json")
+            self.refused(f"CONDUCTORV4 {suite}")
+
+        tampered("raw", lambda run: run.pop("parity"))
+        tampered("copy", lambda run: run["parity"].pop())
+        tampered("python_copy", lambda run: run["parity"][0].update(max_ulp=1))
+        tampered("edit", lambda run: run["parity"][0].update(raw_rows_checked=0))
+        tampered("two_paragraphs", lambda run: run["measurements"][0].update(cache_sha256="0"))
 
     def test_serving_run_accepts_only_a_terminal_id_difference(self):
         self.register(self.serving_rows([3, 5, 7, 11]), "PROOF3", "serving.jsonl")
