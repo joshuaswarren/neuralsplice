@@ -568,8 +568,8 @@ int main(int argc, char ** argv) {
 #ifdef HAVE_LLAMA_RS_SEQ
     if (q4_ring) {
         // Calibrate a throwaway context with the runtime parameters, before the real one exists, so a
-        // mismatch falls back to the snapshot path instead of failing: every logit of every width 2-8,
-        // then every ring rollback of 1-7 rows, at prefixes on both sides of the attention tile.
+        // mismatch falls back to the snapshot path instead of failing: every logit at widths 2-8
+        // and their next scalar row, then every ring rollback of 1-7 rows.
         ls_setenv("LS_Q4_SPLIT_VERIFY", "1");   // the patched llama reads it on each decode
         auto cal = cparams;
         cal.n_rs_seq = CUDA_VERIFY_ROWS - 1;
@@ -580,7 +580,7 @@ int main(int argc, char ** argv) {
                 const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
                 // Submit as VERIFY does. The Vulkan rollback probe must fit one full-width
                 // submit before the pad, not straddle it with a batch production never uses.
-                rows = cuda_verify_failures(c, b, vocab, {48, 255}, CUDA_VERIFY_ROWS, q4_vulkan);
+                rows = cuda_verify_failures(c, b, vocab, {48, 255}, CUDA_VERIFY_ROWS, q4_vulkan, true);
                 if (rows == 0)
                     rolls = cuda_rollback_failures(c, b, vocab, {48, q4_vulkan ? 256 - CUDA_VERIFY_ROWS : 255});
                 llama_batch_ext_free(b);

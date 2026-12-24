@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tier2-ane'))
-from tier2_ane.branch_cache import BranchCache  # noqa: E402
+from tier2_ane.branch_cache import MAX_EXACT_ENDS, BranchCache  # noqa: E402
 from tier2_ane.branch_mlp import BranchMLP  # noqa: E402
 from tier2_ane.horizon import WIDTH, verified  # noqa: E402
 
@@ -111,6 +111,28 @@ def test_an_exact_hit_at_a_new_length_can_be_extended(device, stub_training):
     with BranchCache(device.load, 3, max_stale=4) as cache:
         hits = [cache.get(p).hit for p in (LONG, longer, [*longer, 9])]
     assert hits == ['miss', 'exact', 'prefix']
+
+
+def test_shared_window_keeps_both_conversations_ready_to_extend(device, stub_training):
+    longer = [9] * WIDTH + LONG
+    with BranchCache(device.load, 3, max_stale=4) as cache:
+        first = cache.get(LONG)
+        assert cache.get(longer).hit == 'exact'
+        for prompt in (LONG, longer, LONG):
+            extension = cache.get([*prompt, 9])
+            assert (extension.hit, extension.stale, extension.project) == ('prefix', 1, first.project)
+        assert device.loads == 1
+
+
+def test_only_recent_exact_anchors_are_kept_for_each_loaded_model(device, stub_training):
+    prompts = [[9] * (WIDTH * i) + LONG for i in range(MAX_EXACT_ENDS + 1)]
+    with BranchCache(device.load, 3, max_stale=4) as cache:
+        for prompt in prompts:
+            cache.get(prompt)
+        assert device.loads == 1
+        for prompt in prompts[1:]:
+            assert cache.get([*prompt, 9]).hit == 'prefix'
+        assert cache.get([*prompts[0], 9]).hit == 'miss'
 
 
 def test_the_freshest_matching_net_wins(device, stub_training):

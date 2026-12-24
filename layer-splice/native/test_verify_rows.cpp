@@ -20,5 +20,25 @@ int main() {
         const int p = verify_deep_prefix(n_ctx);
         if (p > 0) assert(p % 256 == 255);
     }
+    // A recurrent state can be poisoned by a batch while all that batch's
+    // logits remain exact. Starting at 255 makes a width-3 VERIFY submit 1+2.
+    // Its next scalar row must read that state, not join the two-row tail.
+    bool poisoned = false;
+    float logits[5] = {};
+    auto probe = [&](bool continuation) {
+        return verify_rows(1, {255}, 4, true, continuation,
+                           [&] { poisoned = false; },
+                           [&](int pos, int n, bool output) {
+                               if (output) {
+                                   for (int i = 0; i < n; ++i)
+                                       logits[i] = float(pos + i + poisoned);
+                                   poisoned = n == 2;
+                               }
+                               return true;
+                           },
+                           [&](int i) { return logits + i; });
+    };
+    assert(probe(false) == 0);
+    assert(probe(true) > 0);
     puts("PASS verify rows");
 }

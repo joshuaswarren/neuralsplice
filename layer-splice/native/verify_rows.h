@@ -33,9 +33,11 @@ static int verify_rows(int vocab, std::initializer_list<int> prefixes, int max_r
         for (int width = 1; width <= max_rows; ++width) {
             reset();
             if (!submit(0, prefix, false)) return -1;
-            const int rows = (width == 1 ? max_rows : width) + continuation;
-            for (int base = 0; base < rows;) {
-                const int remaining = std::min(width, rows - base);
+            const int verify = width == 1 ? max_rows : width;
+            for (int base = 0; base < verify + continuation;) {
+                // The next token is a separate submit even if a KV boundary
+                // cut the tried VERIFY into smaller batches.
+                const int remaining = base < verify ? std::min(width, verify - base) : 1;
                 const int n = kv_blocks ? kv_block_rows(prefix + base, remaining) : remaining;
                 if (!submit(prefix + base, n, true)) return -1;
                 for (int i = 0; i < n; ++i) {

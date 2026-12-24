@@ -47,6 +47,7 @@ def conductor(tmp_path, monkeypatch):
     monkeypatch.setattr(splice_cli.auto_router, "probe_engines", lambda: {
         "llamacpp": {"spawnable": True, "kind": "bin", "verify": True, "kv_precisions": ("fp16", "int8")}})
     monkeypatch.setattr(splice_cli, "_probe_host_profile", probe_host)
+    monkeypatch.setattr(splice_cli.gpu_budget, "probe_vram_bytes", lambda: None)
     monkeypatch.setattr(splice_cli, "_doors_reading", lambda _path: [])
     monkeypatch.setattr(splice_cli, "live_signature", lambda: host["signature"])
     world = {"native": _profile(100), "door": _profile(80)}

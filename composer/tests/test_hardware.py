@@ -80,6 +80,16 @@ def probe(root: Path, outputs: dict[tuple[str, ...], str], system: str = "linux"
     )
 
 
+def test_an_unplugged_render_node_does_not_add_a_phantom_gpu(tmp_path):
+    make_linux_base(tmp_path)
+    make_pci_gpu(tmp_path, "0000:01:00.0", "amdgpu", vendor="0x1002")
+    gone = tmp_path / "sys/class/drm/renderD129"
+    gone.mkdir()
+    (gone / "device").symlink_to(tmp_path / "sys/devices/unplugged")
+    (gpu,) = probe(tmp_path, {}).accelerators
+    assert gpu.bus == "0000:01:00.0"
+
+
 def test_linux_apple_silicon_laptop(tmp_path: Path):
     root = tmp_path
     make_linux_base(root)
@@ -340,6 +350,19 @@ def test_free_memory_without_a_gpu_is_mem_available(tmp_path: Path):
 def test_free_memory_on_nvidia_is_the_emptiest_gpu(tmp_path: Path):
     make_pci_gpu(tmp_path, "0000:01:00.0", "nvidia", vendor="0x10de", device="0x2b85")
     assert free_memory(tmp_path, {NVIDIA_FREE: "1200\n20000\n"}) == 20000 * 2**20
+
+
+@pytest.mark.parametrize("rows", ["[N/A]\n20000\n", "20000\n[N/A]\n"])
+def test_unified_nvidia_does_not_hide_the_discrete_pool(tmp_path, rows):
+    assert free_memory(tmp_path, {NVIDIA_FREE: rows}) == 20000 * 2**20
+
+
+@pytest.mark.parametrize(("nvidia", "expected"), [(1024, 12), (16384, 16)])
+def test_free_memory_compares_pools_across_vendors(tmp_path, nvidia, expected):
+    addr = "0000:03:00.0"
+    make_pci_gpu(tmp_path, addr, "amdgpu", vendor="0x1002", vram=str(16 << 30))
+    (tmp_path / f"sys/devices/pci0000:00/{addr}/mem_info_vram_used").write_text(str(4 << 30))
+    assert free_memory(tmp_path, {NVIDIA_FREE: str(nvidia)}) == expected << 30
 
 
 def test_free_memory_on_unified_nvidia_is_mem_available(tmp_path: Path):
