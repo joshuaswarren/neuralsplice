@@ -14,6 +14,7 @@ from __future__ import annotations
 import itertools
 import json
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -77,16 +78,23 @@ class SplitPlan:
 
 
 def footprint(model: Path) -> Footprint:
-    """Read from the GGUF by the layer budget's own code, so both agree on what fits."""
+    """Read from the GGUF by the layer budget's own code, so both agree on what fits.
+
+    Lanes never import each other: the read happens in a layer-splice subprocess."""
     try:
-        from layersplice import auto_router, gpu_budget
-    except ImportError as error:
-        raise ValueError("reading the model needs the layer-splice package: pip install -e ./layer-splice") from error
-    profile = auto_router.profile_gguf(str(model))
-    kv = gpu_budget.kv_ctx_bytes(profile, 1)
-    if kv <= 0 or (profile.is_looped and not profile.latent_kv):
-        raise ValueError(f"{model}: the size of this model's KV cache is not known, so no plan can say what fits")
-    return Footprint(profile.n_layers, profile.size_bytes, kv, gpu_budget.HEADROOM_BYTES)
+        out = run_bench((sys.executable, "-m", "layersplice.gguf_facts", str(model)))
+    except subprocess.CalledProcessError as error:
+        lines = (error.stderr or "").strip().splitlines()
+        detail = lines[-1][:200] if lines else f"the probe exited {error.returncode}"
+        if "No module named" in detail:
+            detail = "the layer-splice package is not installed: pip install -e ./layer-splice"
+        raise ValueError(f"{model}: {detail}") from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("reading the model needs the layer-splice package: "
+                         "pip install -e ./layer-splice") from error
+    facts = json.loads(out)
+    return Footprint(int(facts["n_layers"]), int(facts["weight_bytes"]),
+                     float(facts["kv_bytes_per_token"]), int(facts["headroom_bytes"]))
 
 
 def run_bench(argv: Sequence[str]) -> str:
