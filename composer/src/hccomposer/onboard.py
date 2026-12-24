@@ -88,7 +88,7 @@ class Pair:
     managed: str = PORTABLE
     families: tuple[str, ...] = ("*",)
     formats: tuple[str, ...] = ()
-    gens: tuple[str, ...] = ()
+    isas: tuple[str, ...] = ()  # see recommend.runs_on_isa
     measured: tuple[Measured, ...] = ()
     model_note: str = ""
 
@@ -142,16 +142,17 @@ PAIRS: dict[str, tuple[Pair, ...]] = {
     ),
     "amd-vulkan": (
         Pair("tensorfold", "TensorFold documents Linux AMD ROCm/HIP and records an R9700 (gfx1201) check; no other AMD "
-             "card is listed", "upstream", gens=("rdna4",), model_note=_TENSORFOLD_NOTE),
+             "card is listed", "upstream", isas=("gfx1201",), model_note=_TENSORFOLD_NOTE),
         Pair("omarchy-mlx", "omarchy-mlx runs on other Vulkan 1.3 GPUs only as a documented development path "
              "(MLX_OMARCHY_ALLOW_NON_APPLE=1); AMD RADV has no recorded hardware run there", "dev",
              model_note=_APPLE_LINUX_NOTE),
         Pair("plasm", "Plasm ships bare-metal kernels for RDNA4 (gfx1201) and Strix Halo (gfx1151) over /dev/kfd",
-             "upstream", gens=("rdna4", "rdna3.5"), families=("qwen3", "qwen4")),
+             "upstream", isas=("gfx1201", "gfx1151"), families=("qwen3", "qwen4")),
         Pair("yasakani", "YASAKANI's source tree carries experimental Wave32 HIP kernels for RDNA3/RDNA4 "
              "(gfx1100/gfx1200/gfx1201/gfx1151) with community reports on R9700 and RX 9070 XT; upstream "
              "marks them compile-verified, not developer-run", "upstream",
-             gens=("rdna4", "rdna3", "rdna3.5"), families=("qwen4exp", "qwen38"), model_note=_YASAKANI_NOTE),
+             isas=("gfx1100", "gfx1200", "gfx1201", "gfx1151"), families=("qwen4exp", "qwen38"),
+             model_note=_YASAKANI_NOTE),
     ),
     "intel-xe": (
         Pair("omarchy-mlx", "omarchy-mlx runs on other Vulkan 1.3 GPUs only as a documented development path "
@@ -276,8 +277,8 @@ def _rows(hw: recommend.HwClass, family: str, fmt: str) -> tuple[list[Pair], lis
         # an unnamed model only matches rows that serve any family
         return "*" in row.families or (family != "*" and family in row.families)
 
-    # a row for another GPU generation is not an alternative at all; only model/format mismatches are listed
-    rows = [r for r in PAIRS.get(hw.cls, ()) if not r.gens or hw.gen in r.gens]
+    # a row for another GPU instruction set is not an alternative at all; only model/format mismatches are listed
+    rows = [r for r in PAIRS.get(hw.cls, ()) if recommend.runs_on_isa(hw.isa, r.isas)]
     return [r for r in rows if applies(r)], [r for r in rows if not applies(r)]
 
 
@@ -318,7 +319,7 @@ def build_plan(host: HostInventory, found: Mapping[str, str], *, model: str = ""
     if partner:
         # the user's choice wins over the ranking, but only among engines the table lists for this hardware
         row = next((r for r in PAIRS.get(hw.cls, ())
-                    if r.partner == partner and (not r.gens or hw.gen in r.gens)), None)
+                    if r.partner == partner and recommend.runs_on_isa(hw.isa, r.isas)), None)
         if row is None:
             listed = sorted({r.partner for r in PAIRS.get(hw.cls, ())})
             have = f"the table has: {', '.join(listed)}" if listed else "no second engine is listed for it yet"
@@ -340,7 +341,7 @@ def build_plan(host: HostInventory, found: Mapping[str, str], *, model: str = ""
     measured = [m for m in (pair.measured if pair else ()) if m.engine in chosen or m.managed]
     partner_speed = any(m.engine == (pair.partner if pair else "") and m.managed and m.ratio for m in measured)
     return {
-        "hardware": {"class": hw.cls, "chip": hw.chip, "generation": hw.gen, "note": hw.accel_note},
+        "hardware": {"class": hw.cls, "chip": hw.chip, "isa": hw.isa, "note": hw.accel_note},
         "model": {"given": model or None, "family": family, "weight_format": fmt},
         "pair": {"managed": managed, "partner": pair.partner, "why": pair.why, "basis": pair.basis,
                  "model_note": pair.model_note} if pair else None,

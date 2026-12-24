@@ -42,80 +42,82 @@ def test_apple_silicon_linux_asahi():
     assert hw.cls == "apple-silicon-linux"
 
 
-@pytest.mark.parametrize("name,cls", [
-    ("NVIDIA GB10", "nvidia-cuda"),
-    ("NVIDIA GeForce RTX 5090", "nvidia-cuda"),
-    ("NVIDIA GeForce RTX 4090", "nvidia-cuda"),
-    ("NVIDIA H100", "nvidia-cuda"),
-    ("NVIDIA GeForce RTX 3090", "nvidia-cuda"),
-])
-def test_nvidia_generations(name, cls):
-    hw = recommend.classify_host(host(os="linux", machine="x86_64",
-                                      accels=(gpu("nvidia", name),)))
-    assert hw.cls == cls
-
-
 @pytest.mark.parametrize("vendor,name,cls", [
+    ("nvidia", "NVIDIA GeForce RTX 3090", "nvidia-cuda"),
     ("amd", "AMD Radeon RX 7900 XTX", "amd-vulkan"),
     ("amd", "AMD Radeon RX 9070", "amd-vulkan"),
     ("intel", "Intel Arc B580", "intel-xe"),
     ("intel", "Intel Arc A770", "intel-xe"),
 ])
-def test_amd_intel_generations(vendor, name, cls):
+def test_each_vendor_has_its_class(vendor, name, cls):
     hw = recommend.classify_host(host(os="linux", machine="x86_64",
                                       accels=(gpu(vendor, name),)))
     assert hw.cls == cls
 
 
-def rdna_host(name):
+def rdna_host(target, name="AMD Radeon Graphics"):
     return host(os="linux", machine="x86_64", cpu="Ryzen AI Max+ 395",
-                accels=(gpu("amd", name),))
+                accels=(gpu("amd", name, gfx_target=target),))
 
 
-@pytest.mark.parametrize("name,gen", [
-    ("AMD Radeon RX 9070 XT", "rdna4"),
-    ("gfx1201", "rdna4"),
-    ("AMD Strix Halo", "rdna3.5"),
-    ("gfx1151", "rdna3.5"),
-    ("AMD Radeon RX 7900 XTX", "rdna3"),
-    ("AMD Radeon Pro W7900", "amd"),
+# Each name reads as another card's: none of them may move a decision.
+NAMES = ("NVIDIA GeForce RTX 3090", "NVIDIA RTX 5000 Ada Generation", "NVIDIA GB10", "AMD Radeon RX 9070 XT",
+         "AMD Instinct MI350X", "A card from next year")
+
+
+@pytest.mark.parametrize("vendor, facts, isa", [
+    ("nvidia", {"compute_capability": "8.6"}, "sm_86"),
+    ("nvidia", {"compute_capability": "12.0"}, "sm_120"),
+    ("nvidia", {"compute_capability": "12.1"}, "sm_121"),
+    ("nvidia", {"compute_capability": "13.0"}, "sm_130"),
+    ("nvidia", {}, ""),
+    ("amd", {"gfx_target": "gfx1201"}, "gfx1201"),
+    ("amd", {"gfx_target": "gfx950"}, "gfx950"),
+    ("amd", {}, ""),
 ])
-def test_amd_generations_classify_rdna(name, gen):
-    hw = recommend.classify_host(rdna_host(name))
-    assert hw.cls == "amd-vulkan"
-    assert hw.gen == gen
+def test_the_driver_places_a_gpu_and_its_name_changes_no_advice(vendor, facts, isa):
+    advice = set()
+    for name in NAMES:
+        card = gpu(vendor, name, dedicated_memory_bytes=300 << 30, **facts)
+        inv = host(os="linux", machine="x86_64", accels=[card] * 4)
+        hw = recommend.classify_host(inv)
+        assert hw.isa == isa and name in hw.chip and (f"({isa})" in hw.chip) == bool(isa)
+        advice.add(tuple(tuple(r.engine for r in recommend.recommendations(inv, ["llamacpp"], family))
+                         for family in ("*", "qwen3", "qwen4", "qwen4exp", "glm_loop")))
+    assert len(advice) == 1
 
 
-@pytest.mark.parametrize("name, capability, gen", [
-    ("NVIDIA GeForce RTX 5090", "12.0", "blackwell"),
-    ("NVIDIA RTX PRO 6000 Blackwell", "12.0", "blackwell"),
-    ("NVIDIA GB10", "12.1", "blackwell"),
-    ("NVIDIA B200", "10.0", "blackwell"),
-    ("NVIDIA RTX 5000 Ada Generation", "8.9", "ada"),  # its name read as an RTX 50 card, so Blackwell
-    ("Quadro RTX 5000", "7.5", "nvidia"),              # a Turing card, read as Blackwell too
-    ("Quadro RTX 4000", "7.5", "nvidia"),              # and this one as Ada
-    ("NVIDIA RTX A2000 12GB", "8.6", "ampere"),        # these three had no generation at all
-    ("NVIDIA RTX A5000", "8.6", "ampere"),
-    ("NVIDIA GeForce MX570", "8.6", "ampere"),
-    ("NVIDIA GH200 480GB", "9.0", "hopper"),
-    ("NVIDIA GeForce GTX 1080 Ti", "6.1", "nvidia"),
-    ("A card from next year", "13.0", "nvidia"),       # unknown is the generic rows, not a guess
+@pytest.mark.parametrize("isa, wanted, runs", [
+    ("sm_86", ("sm_86",), True),
+    ("sm_80", ("sm_86",), False),
+    ("sm_120", ("sm_121",), False),
+    ("sm_90", ("sm_100+",), False),
+    ("sm_100", ("sm_100+",), True),
+    ("sm_130", ("sm_100+",), True),  # later than anything on sale
+    ("gfx1201", ("sm_100+",), False),
+    ("gfx1151", ("gfx1201", "gfx1151"), True),
+    ("gfx1200", ("gfx1201",), False),
+    ("", ("sm_86",), False),
+    ("", ("sm_100+",), False),
+    ("", (), True),
 ])
-def test_the_reported_instruction_set_decides_and_not_the_name(name, capability, gen):
-    card = Accelerator("gpu", "nvidia", name, "nvidia", compute_capability=capability)
-    assert recommend.classify_host(host(os="linux", machine="x86_64", accels=(card,))).gen == gen
+def test_an_engine_runs_where_its_kernels_do(isa, wanted, runs):
+    assert recommend.runs_on_isa(isa, wanted) is runs
 
 
-@pytest.mark.parametrize("name, target, gen", [
-    ("AMD Radeon Pro W7900", "gfx1100", "rdna3"),
-    ("amd amdgpu GPU", "gfx1201", "rdna4"),
-    ("AMD Radeon Graphics", "gfx1151", "rdna3.5"),
-    ("AMD Instinct MI350X", "gfx950", "cdna4"),
-    ("AMD Radeon RX 6800", "gfx1030", "amd"),
+@pytest.mark.parametrize("capability, specialist", [
+    ("8.0", None), ("8.6", "betelgeuse"), ("8.9", None), ("12.0", None), ("12.1", "bare"), (None, None),
 ])
-def test_an_amd_card_is_placed_by_the_rocm_drivers_target(name, target, gen):
-    card = Accelerator("gpu", "amd", name, "amdgpu", gfx_target=target)
-    assert recommend.classify_host(host(os="linux", machine="x86_64", accels=(card,))).gen == gen
+def test_a_specialist_is_offered_only_for_the_one_instruction_set_it_is_built_for(capability, specialist):
+    inv = host(os="linux", machine="x86_64", accels=(gpu("nvidia", "x", compute_capability=capability),))
+    offered = {r.engine for r in recommend.recommendations(inv, ["llamacpp"], "qwen4exp")}
+    assert offered & {"betelgeuse", "bare"} == ({specialist} if specialist else set())
+
+
+def test_an_installed_specialist_does_not_hide_the_general_engines():
+    recs = recommend.recommendations(nvidia_host(), ["betelgeuse", "llamacpp"], "qwen4exp")
+    assert recs[0].engine == "vllm" and "betelgeuse" not in {r.engine for r in recs}
+    assert [r.engine for r in recommend.recommendations(rdna_host("gfx1201"), ["plasm"], "qwen4")] == ["llamacpp"]
 
 
 def test_the_card_with_the_most_memory_speaks_for_the_host_whatever_slot_it_is_in():
@@ -125,13 +127,13 @@ def test_the_card_with_the_most_memory_speaks_for_the_host_whatever_slot_it_is_i
 
     small, large = card("NVIDIA GeForce RTX 3050", "8.6", 8), card("NVIDIA GeForce RTX 5090", "12.0", 32)
     for order in ((small, large), (large, small)):
-        assert recommend.classify_host(host(os="linux", machine="x86_64", accels=order)).gen == "blackwell"
+        assert recommend.classify_host(host(os="linux", machine="x86_64", accels=order)).isa == "sm_120"
     # An iGPU first on the bus does not speak for the card beside it.
     igpu = Accelerator("gpu", "amd", "AMD Radeon Graphics", "amdgpu", gfx_target="gfx1036",
                        dedicated_memory_bytes=1 << 29)
     dgpu = Accelerator("gpu", "amd", "AMD Radeon RX 9070 XT", "amdgpu", gfx_target="gfx1201",
                        dedicated_memory_bytes=16 << 30)
-    assert recommend.classify_host(host(os="linux", machine="x86_64", accels=(igpu, dgpu))).gen == "rdna4"
+    assert recommend.classify_host(host(os="linux", machine="x86_64", accels=(igpu, dgpu))).isa == "gfx1201"
 
 
 def test_discrete_beats_integrated():
@@ -185,7 +187,7 @@ def mac(accels=None):
 
 
 def cuda_host():
-    return host(os="linux", machine="x86_64", accels=(gpu("nvidia", "GB10"),))
+    return host(os="linux", machine="x86_64", accels=(gpu("nvidia", "GB10", compute_capability="12.1"),))
 
 
 def test_mac_with_only_baseline_recommends_better():
@@ -248,41 +250,40 @@ def test_plasm_registered_and_detectable():
         "http://127.0.0.1:18563", {"served_by": "plasm"}, get=lambda *a, **k: {}) == "plasm"
 
 
-def test_plasm_recommended_on_rdna4_and_rdna35():
-    for name in ("AMD Radeon RX 9070 XT", "AMD Strix Halo"):
-        recs = recommend.recommendations(rdna_host(name), ["llamacpp"], "qwen4")
-        assert "plasm" in [r.engine for r in recs]
+def test_plasm_recommended_on_the_two_targets_it_has_kernels_for():
+    for target in ("gfx1201", "gfx1151"):
+        recs = recommend.recommendations(rdna_host(target), ["llamacpp"], "qwen4")
+        assert [r.engine for r in recs] == ["plasm"]
 
 
 def test_plasm_skipped_for_unsupported_families():
-    recs = recommend.recommendations(
-        rdna_host("AMD Radeon RX 9070 XT"), ["llamacpp"], "qwen38")
+    recs = recommend.recommendations(rdna_host("gfx1201"), ["llamacpp"], "qwen38")
     assert "plasm" not in [r.engine for r in recs]
 
 
-def test_unknown_amd_stays_on_llamacpp():
-    recs = recommend.recommendations(rdna_host("AMD Radeon Pro W7900"), [], "*")
-    assert [r.engine for r in recs] == ["llamacpp"]
+def test_other_amd_stays_on_llamacpp():
+    for target in ("gfx1100", None):
+        recs = recommend.recommendations(rdna_host(target), [], "qwen4")
+        assert [r.engine for r in recs] == ["llamacpp"]
 
 
 def test_plasm_hint_silent_without_quantified_gain():
-    recs = recommend.recommendations(
-        rdna_host("AMD Radeon RX 9070 XT"), ["llamacpp"], "qwen4")
+    recs = recommend.recommendations(rdna_host("gfx1201"), ["llamacpp"], "qwen4")
     assert recommend.hint_line(recs) is None
 
 
-def test_betelgeuse_recommended_on_ampere_qwen4exp():
+def test_betelgeuse_recommended_on_sm86_qwen4exp():
     """RTX 30-series (SM86) is Betelgeuse's published Tier-1 target and
     Qwen4-35B-A3B classifies as qwen4exp — the pair it is built for."""
     recs = recommend.recommendations(nvidia_host(), ["llamacpp"], "qwen4exp")
     assert "betelgeuse" in [r.engine for r in recs]
 
 
-def test_betelgeuse_skipped_off_ampere_and_unsupported_families():
-    # GB10 is blackwell — the published binary is SM86-only
+def test_betelgeuse_skipped_off_sm86_and_unsupported_families():
+    # GB10 reports sm_121 — the published binary is SM86-only
     recs = recommend.recommendations(cuda_host(), ["llamacpp"], "qwen4exp")
     assert "betelgeuse" not in [r.engine for r in recs]
-    # ampere hardware, but a family Betelgeuse does not accelerate
+    # SM86 hardware, but a family Betelgeuse does not accelerate
     recs = recommend.recommendations(nvidia_host(), ["llamacpp"], "qwen38")
     assert "betelgeuse" not in [r.engine for r in recs]
 
@@ -757,7 +758,7 @@ def test_detect_unknown_and_missing(tmp_path):
 
 def nvidia_host():
     return host(os="linux", machine="x86_64", cpu="x86",
-                accels=(gpu("nvidia", "NVIDIA GeForce RTX 3090"),))
+                accels=(gpu("nvidia", "NVIDIA GeForce RTX 3090", compute_capability="8.6"),))
 
 
 def test_ptq1_ternary_leads_prism_not_generic_engines(tmp_path):
@@ -876,9 +877,9 @@ def win_cuda_host(vram_gb, name="NVIDIA GeForce RTX 4070"):
                             dedicated_memory_bytes=vram_gb * 2**30),))
 
 
-def small_cuda_host(vram_gb=8, os="linux", name="NVIDIA GeForce RTX 4070"):
-    return host(os=os, machine="x86_64", cpu="x86",
-                accels=(gpu("nvidia", name,
+def small_cuda_host(vram_gb=8, name="NVIDIA GeForce RTX 4070", capability="8.9"):
+    return host(os="linux", machine="x86_64", cpu="x86",
+                accels=(gpu("nvidia", name, compute_capability=capability,
                             dedicated_memory_bytes=vram_gb * 2**30),))
 
 
@@ -915,11 +916,11 @@ def test_small_vram_rank_holds_for_supported_tqllm_families():
     assert recs[1].engine == "ollama"
 
 
-def test_12gb_ampere_keeps_llamacpp_lead_with_specialist_behind():
+def test_12gb_sm86_keeps_llamacpp_lead_with_specialist_behind():
     """A 12 GB RTX 3060 is still small-VRAM; the SM86 specialist fills in
     behind the portable leads for the family it accelerates."""
     recs = recommend.recommendations(
-        small_cuda_host(12, name="NVIDIA GeForce RTX 3060"), [], "qwen4exp",
+        small_cuda_host(12, "NVIDIA GeForce RTX 3060", "8.6"), [], "qwen4exp",
     )
     engines = [r.engine for r in recs]
     assert engines[:2] == ["llamacpp", "ollama"]
@@ -1017,8 +1018,9 @@ def test_installable_flag_marks_brew_specs_off_windows():
 GIB = 1 << 30
 
 
-def server(vendor, name, count, gib, os="linux"):
-    return host(os=os, machine="x86_64", accels=[gpu(vendor, name, dedicated_memory_bytes=gib * GIB)] * count)
+def server(vendor, name, isa, count, gib, os="linux"):
+    facts = {"compute_capability" if vendor == "nvidia" else "gfx_target": isa}
+    return host(os=os, machine="x86_64", accels=[gpu(vendor, name, dedicated_memory_bytes=gib * GIB, **facts)] * count)
 
 
 @pytest.mark.parametrize("name,family", [
@@ -1030,16 +1032,18 @@ def test_glm_5_4_is_its_own_family(name, family):
 
 
 @pytest.mark.parametrize("inv,engines", [
-    (server("nvidia", "NVIDIA GB300", 4, 277), ["vllm", "sglang"]),
-    (server("nvidia", "NVIDIA B300", 8, 277), ["vllm", "sglang"]),
-    (server("nvidia", "NVIDIA B200", 4, 180), ["sglang"]),  # NVFP4 fits, MXFP8 does not
-    (server("amd", "AMD Instinct MI350X", 8, 288), ["vllm"]),
-    # The published weights need Blackwell or MI350X kernels, whatever the memory.
-    (server("nvidia", "NVIDIA H200", 8, 141), []),
-    (server("amd", "AMD Radeon RX 9070", 1, 16), []),
-    (server("nvidia", "NVIDIA GeForce RTX 5090", 1, 32), []),
-    (server("nvidia", "NVIDIA GeForce RTX 5060", 1, 8), []),
-    (server("nvidia", "NVIDIA B300", 8, 277, os="windows"), []),
+    (server("nvidia", "NVIDIA GB300", "10.3", 4, 277), ["vllm", "sglang"]),
+    (server("nvidia", "NVIDIA B300", "10.3", 8, 277), ["vllm", "sglang"]),
+    (server("nvidia", "NVIDIA B200", "10.0", 4, 180), ["sglang"]),  # NVFP4 fits, MXFP8 does not
+    (server("nvidia", "A card from next year", "13.0", 8, 277), ["vllm", "sglang"]),
+    (server("amd", "AMD Instinct MI350X", "gfx950", 8, 288), ["vllm"]),
+    # The published weights need sm_100 or gfx950 kernels, whatever the memory.
+    (server("nvidia", "NVIDIA H200", "9.0", 8, 141), []),
+    (server("nvidia", "NVIDIA B300", None, 8, 277), []),  # an old driver that does not report it
+    (server("amd", "AMD Radeon RX 9070", "gfx1201", 1, 16), []),
+    (server("nvidia", "NVIDIA GeForce RTX 5090", "12.0", 1, 32), []),
+    (server("nvidia", "NVIDIA GeForce RTX 5060", "12.0", 1, 8), []),
+    (server("nvidia", "NVIDIA B300", "10.3", 8, 277, os="windows"), []),
     (host(accels=(gpu("apple", "Apple M4 Pro", unified_memory=True), npu())), []),
 ])
 def test_glm_5_4_is_offered_only_where_it_fits(inv, engines, tmp_path):
@@ -1056,7 +1060,7 @@ def test_glm_5_4_is_offered_only_where_it_fits(inv, engines, tmp_path):
 
 
 def test_the_cli_says_why_glm_5_4_has_no_engine_here(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr("hccomposer.cli.probe_host", lambda: server("nvidia", "NVIDIA GeForce RTX 3090", 1, 24))
+    monkeypatch.setattr("hccomposer.cli.probe_host", lambda: server("nvidia", "NVIDIA GeForce RTX 3090", "8.6", 1, 24))
     monkeypatch.chdir(tmp_path)
     folder = tmp_path / "weights"
     folder.mkdir()
@@ -1066,4 +1070,5 @@ def test_the_cli_says_why_glm_5_4_has_no_engine_here(tmp_path, monkeypatch, caps
         assert main(["engines", "recommend", "--state", str(tmp_path / "none.json"), *args]) == 0
         out = capsys.readouterr()
         assert json.loads(out.out)["recommendations"] == []
-        assert "at least 435 GiB in total; this host has 24 GiB" in out.err
+        assert "(sm_100 or later, gfx950) with at least 435 GiB in total; this host has 24 GiB" in out.err
+        assert "reports sm_86" in out.err

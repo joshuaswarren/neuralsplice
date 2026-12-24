@@ -53,8 +53,7 @@ def cuda_enabled(cuda_arch_arg: str | None) -> tuple[bool, str]:
         return True, cuda_arch_arg.strip().replace(".", "")
     if shutil.which("nvcc") is None:
         return False, ""
-    # Reuse the Strata probe: first GPU's compute capability, else 86.
-    return True, strata_sdk.cuda_arch(Path("."))
+    return True, strata_sdk.cuda_arch()
 
 
 def plan(
@@ -79,7 +78,8 @@ def plan(
         "-DGGML_CUDA=ON" if cuda else "-DGGML_CUDA=OFF",
     ]
     if cuda:
-        cmake.append(f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}")
+        # With no GPU to ask, llama.cpp picks its own list; -U drops the value a reused build dir has cached.
+        cmake.append(f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}" if cuda_arch else "-UCMAKE_CUDA_ARCHITECTURES")
     return {
         "llama": str(llama),
         "build": str(build),

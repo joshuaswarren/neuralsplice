@@ -8,7 +8,7 @@ The Neural Conductor is the optional third tier of control: an advisor that watc
 
 On the first `splice serve`, before the model loads, NeuralSplice profiles the host:
 
-- the chip (Apple M1 to M6 and its tier) and the accelerators it has, with each GPU's memory, CUDA compute capability or core count, and the Neural Engine,
+- the chip (an Apple chip's family and tier, as the system names it) and the accelerators it has, with each GPU's memory, CUDA compute capability or core count, and the Neural Engine,
 - the RAM size and sustained RAM read bandwidth,
 - storage sequential and random read speed,
 - the live power mode and whether the OS is throttling it for heat.
