@@ -351,7 +351,7 @@ test_llama_kv: test_llama_kv.cpp ls_llama_kv.h
 test_verify_limit: test_verify_limit.cpp verify_limit.h
 	$(CXX) $(CXXFLAGS) -o $@ $<
 
-test_prompt_cuts: test_prompt_cuts.cpp prompt_cuts.h
+test_prompt_cuts: test_prompt_cuts.cpp prompt_cuts.h lsp1.h
 	$(CXX) $(CXXFLAGS) -o $@ $<
 
 test_verify_rows: test_verify_rows.cpp verify_rows.h
