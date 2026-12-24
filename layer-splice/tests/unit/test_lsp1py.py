@@ -17,6 +17,8 @@ pytest.importorskip("layersplice.lsp1py", reason="liblsp1.so not built")
 
 from layersplice import lsp1py, mailbox as mb
 
+pytestmark = pytest.mark.usefixtures("private_shm")
+
 
 @pytest.fixture(scope="module")
 def _lib():

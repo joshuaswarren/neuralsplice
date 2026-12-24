@@ -789,7 +789,8 @@ class TestSessionAndSpawnSafety(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "the shm dir lives under /dev/shm")
     def test_planted_shm_symlink_is_unlinked_not_traversed(self):
-        shm = "/dev/shm/layersplice-s0planted"
+        session = f"s0planted-{os.getpid()}"  # another run on this host may be planting its own
+        shm = f"/dev/shm/layersplice-{session}"
         target = tempfile.mkdtemp()
         os.symlink(target, shm)
         try:
@@ -800,7 +801,7 @@ class TestSessionAndSpawnSafety(unittest.TestCase):
                 door = kids.return_value.spawn.return_value
                 door.poll.side_effect = [None, 0]
                 door.returncode = 0
-                plan = dict(session="s0planted", stages=[])
+                plan = dict(session=session, stages=[])
                 splice_cli.run_plan(_args(), None, _route(), plan,
                                     ["core"], {}, 0, "", "")
             self.assertFalse(os.path.lexists(shm))
