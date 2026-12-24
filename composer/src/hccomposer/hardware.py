@@ -8,6 +8,7 @@ import platform
 import re
 import socket
 import subprocess
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -241,6 +242,12 @@ def _add_kfd(gpus: list[Accelerator], root: Path) -> None:
                 gpus[index] = replace(gpu, gfx_target=target)
 
 
+def card_name(name: str) -> str:
+    """The card itself: Mesa's Dozen, which runs Vulkan on Direct3D 12, says `Microsoft Direct3D12 (<card>)`."""
+    layered = re.fullmatch(r"Microsoft Direct3D12 \((.+)\)", name)
+    return layered[1] if layered else name
+
+
 def _vulkan_devices(summary: str) -> list[dict[str, str]]:
     devices: list[dict[str, str]] = []
     for line in summary.partition("Devices:")[2].splitlines():
@@ -258,14 +265,25 @@ def _vulkan_devices(summary: str) -> list[dict[str, str]]:
 def _add_vulkan(gpus: list[Accelerator], run: CommandRunner, notes: list[str]) -> None:
     apple = [i for i, gpu in enumerate(gpus) if gpu.vendor == "apple"]
     seen = set()
-    for device in _vulkan_devices(_run_tool(run, notes, "vulkaninfo", "--summary")):
+    listed = _vulkan_devices(_run_tool(run, notes, "vulkaninfo", "--summary"))
+    # Dozen lists every card once, also one with a driver of its own. It goes last, when those are known, and adds
+    # only the cards of a model that nothing else found.
+    layered: Counter[str] = Counter()
+    for device in sorted(listed, key=lambda device: card_name(device["deviceName"]) != device["deviceName"]):
+        card = card_name(device["deviceName"])
+        by_dozen = card != device["deviceName"]
+        if by_dozen:
+            layered[card] += 1
+            if layered[card] <= sum(gpu.name == card for gpu in gpus):
+                continue
         device_type = device.get("deviceType", "")
         if device_type == "PHYSICAL_DEVICE_TYPE_CPU":
             continue
         # A card is listed once for each driver that can run it: AMDVLK beside RADV, or a Mesa in /usr/local beside
         # the distribution's. Vulkan gives a device one UUID under every driver, and no two devices the same one.
+        # Dozen does neither: it makes the UUID from the card's ids, so two equal cards have the same.
         uuid = device.get("deviceUUID", "")
-        if uuid in seen:
+        if uuid in seen and not by_dozen:
             continue
         if uuid.strip("0-"):  # all zeros is a driver that does not say
             seen.add(uuid)
@@ -326,7 +344,8 @@ def _linux_accelerators(root: Path, run: CommandRunner, notes: list[str]) -> lis
     return gpus + _sysfs_npus(root)
 
 
-def _macos_gpu(entry: dict[str, str]) -> Accelerator:
+def _macos_gpu(reported: dict[str, object]) -> Accelerator:
+    entry = {key: str(value) for key, value in reported.items() if isinstance(value, (str, int))}
     model = entry.get("sppci_model") or entry.get("_name") or "GPU"
     labels = f"{entry.get('spdisplays_vendor', '')} {model}".lower()
     found: list[Vendor] = [v for word, v in MACOS_VENDORS.items() if word in labels]
@@ -346,12 +365,17 @@ def _macos_gpu(entry: dict[str, str]) -> Accelerator:
 
 
 def _macos_accelerators(run: CommandRunner, notes: list[str]) -> list[Accelerator]:
-    displays = _run_tool(run, notes, "system_profiler", "SPDisplaysDataType", "-json")
-    try:
-        accelerators = [_macos_gpu(entry) for entry in json.loads(displays)["SPDisplaysDataType"]] if displays else []
-    except (ValueError, KeyError):
-        notes.append("system_profiler: unparseable output")
-        accelerators = []
+    accelerators = []
+    if displays := _run_tool(run, notes, "system_profiler", "SPDisplaysDataType", "-json"):
+        try:
+            report = json.loads(displays)
+        except ValueError:
+            report = None
+        entries = report.get("SPDisplaysDataType") if isinstance(report, dict) else None
+        readable = [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+        if not isinstance(entries, list) or len(readable) < len(entries):
+            notes.append("system_profiler: unparseable output")
+        accelerators = [_macos_gpu(entry) for entry in readable]
     if _run_tool(run, notes, "sysctl", "-n", "hw.optional.arm64").strip() == "1":
         accelerators.append(
             Accelerator(
