@@ -600,8 +600,9 @@ def test_resolve_kv_cache_auto_int8_strata_stale_worker_falls_back(
             prof, route, argparse.Namespace(**{**vars(args), "kv_int8": True}), stale)
 
 
-def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates=()):
-    """`splice-door serve` with a 24 GiB card, `free_gib` of it unused, and no --n-ctx unless argv has one."""
+def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates=(), vram=24 << 30):
+    """`splice-door serve` with a 24 GiB card, `free_gib` of it unused, and no --n-ctx unless argv has one.
+    `vram` is what the layer budget is told the card has left."""
     model = _write_gguf(tmp_path / "model.gguf", file_type=file_type,
                         extra_kvs=[_gguf_kv_u32("qwen4exp.context_length", 262144)])
     tool = tmp_path / "tool"
@@ -613,7 +614,7 @@ def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates
     monkeypatch.setattr(splice_cli, "collect_draft_candidates", lambda *a: list(candidates))
     monkeypatch.setattr(auto_router, "probe_engines", lambda: {"llamacpp": {
         "spawnable": True, "kind": "bin", "verify": True, "kv_precisions": ("fp16", "int8")}})
-    monkeypatch.setattr(splice_cli.gpu_budget, "probe_vram_bytes", lambda: free_gib and 24 << 30)
+    monkeypatch.setattr(splice_cli.gpu_budget, "probe_vram_bytes", lambda: free_gib and vram)
     monkeypatch.setattr(splice_cli.gpu_budget, "probe_free_vram_bytes", lambda: free_gib and free_gib << 30)
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -636,6 +637,14 @@ def test_zero_flag_iq4_xs_serves_a_240k_context(tmp_path, monkeypatch, capsys):
     assert int(argv[argv.index("--n-gpu-layers") + 1]) >= 40, "a longer context must not push layers off the card"
     said = "context 262144 (2.7 GiB of q8_0 KV) fits 24.0 GiB of free VRAM; --n-ctx overrides"
     assert said in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("vram, on_card", [(24 << 30, True), (600 << 20, False), (0, False)])
+def test_a_full_card_gets_no_layers_not_all_of_them(tmp_path, monkeypatch, vram, on_card):
+    """0 bytes left is a known answer. Read as "no figure", it planned all 99 layers on a card with no room."""
+    doc = _dry_run(tmp_path, monkeypatch, "--n-ctx", "245760", vram=vram)[1]
+    for argv in (doc["plan"]["stages"][0]["argv"], doc["native_candidates"][0]):
+        assert (int(argv[argv.index("--n-gpu-layers") + 1]) > 0) == on_card
 
 
 # This architecture keeps KV on 10 of its 40 layers. At 262,144 tokens that is 2.7 GiB in q8_0 and 5.0 GiB in f16,

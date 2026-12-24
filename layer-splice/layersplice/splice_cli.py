@@ -1863,7 +1863,7 @@ def serve(args) -> int:
         native_draft_bytes = max(native_draft_bytes, gpu_budget.file_size(_gguf))
     if zero_flag_ctx and vram_bytes and not (managed or candidates or draft or embedded_mtp):
         args.n_ctx = _iq4_xs_context(p, r, args, kv_meta)
-    if vram_bytes and r.engine != "llamacpp-cpu":
+    if vram_bytes is not None and r.engine != "llamacpp-cpu":
         budgeted = gpu_budget.layers_for(
             p, n_ctx=args.n_ctx, kv_k=kv_meta["k"], kv_v=kv_meta["v"],
             draft_bytes=native_draft_bytes, vram_bytes=vram_bytes,
@@ -1908,7 +1908,7 @@ def serve(args) -> int:
         print("--hot-experts requires a full CPU worker", file=sys.stderr)
         return 2
     gpu_plan = None
-    if vram_bytes:
+    if vram_bytes is not None:
         gpu_plan = {"vram_bytes": vram_bytes, "kv_k": kv_meta["k"],
                     "kv_v": kv_meta["v"], "headroom": gpu_budget.HEADROOM_BYTES,
                     "draft_bytes": draft_bytes, "n_ctx": args.n_ctx}
