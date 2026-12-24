@@ -74,3 +74,50 @@ def test_a_non_object_matrix_is_named(tmp_path, capsys):
     (tmp_path / "array.json").write_text("[]")
     assert main(["solve", str(tmp_path / "array.json"), "--out", str(tmp_path)]) == 2
     assert "JSON object" in capsys.readouterr().err
+
+
+def looped():
+    """Two passes over a 4-layer trunk: stage 2's pass prefers e1, stage 6's pass prefers e2."""
+    doc = matrix()
+    doc["stages"] = [{"layer": i, "component": "attention"} for i in range(8)]
+    doc["lat_us"] = {}
+    for i in range(8):
+        doc["lat_us"][f"{i}:e1"] = 10.0
+        doc["lat_us"][f"{i}:e2"] = 30.0
+    doc["lat_us"]["2:e2"] = 90.0
+    doc["lat_us"]["6:e2"] = 10.0
+    doc["lat_us"]["6:e1"] = 90.0
+    doc["parity"] = {f"{i}:{e}": True for i in range(8) for e in ("e1", "e2")}
+    return doc
+
+
+def test_unconstrained_plan_splits_the_looped_layer(tmp_path):
+    code, plan = solve(tmp_path, looped())
+    assert code == 0
+    engines = [s["engine"] for s in json.loads(plan.read_text())["stages"]]
+    assert engines[2] == "e1" and engines[6] == "e2"
+
+
+def test_loop_forces_each_pass_of_a_physical_layer_onto_one_engine(tmp_path):
+    m = tmp_path / "MATRIX.json"
+    m.write_text(json.dumps(looped()))
+    out = tmp_path / "out"
+    assert main(["solve", str(m), "--out", str(out), "--loop", "0:4:2"]) == 0
+    engines = [s["engine"] for s in json.loads((out / "plan.json").read_text())["stages"]]
+    assert engines[2] == engines[6]
+
+
+def test_matrix_colocate_groups_force_one_engine(tmp_path):
+    doc = looped()
+    doc["colocate"] = [[0, 4], [1, 5], [2, 6], [3, 7]]
+    code, plan = solve(tmp_path, doc)
+    assert code == 0
+    engines = [s["engine"] for s in json.loads(plan.read_text())["stages"]]
+    assert engines[2] == engines[6]
+
+
+def test_a_malformed_loop_is_named(tmp_path, capsys):
+    m = tmp_path / "m.json"
+    m.write_text(json.dumps(matrix()))
+    assert main(["solve", str(m), "--out", str(tmp_path), "--loop", "bogus"]) == 2
+    assert "--loop" in capsys.readouterr().err

@@ -174,7 +174,16 @@ def _cmd_solve(args) -> int:
     lat = {(int(k.split(":")[0]), k.split(":", 1)[1]): v for k, v in doc["lat_us"].items()}
     sw = {tuple(k.split(":")): v for k, v in doc.get("switch_us", {}).items()}
     par = {(int(k.split(":")[0]), k.split(":", 1)[1]): v for k, v in doc["parity"].items()}
-    result = planner.solve(stages, engines, lat, sw, par)
+    colocate = [tuple(g) for g in doc.get("colocate", ())]
+    if args.loop:
+        try:
+            lo_s, lo_e, lo_c = (int(x) for x in args.loop.split(":"))
+        except ValueError:
+            print(f"--loop {args.loop!r} must be start:end:count", file=sys.stderr)
+            return 2
+        colocate += planner.loop_colocate_groups(stages, lo_s, lo_e, lo_c)
+    result = planner.solve(stages, engines, lat, sw, par,
+                           colocate=colocate or None)
     out = planner.emit_plan(result, doc.get("session", "plan"), Path(args.out) / "plan.json")
     print(json.dumps({"assignment": result.assignment, "total_us": result.total_us,
                       "best_single": result.best_single_engine,
@@ -194,6 +203,10 @@ def main(argv=None) -> int:
     s = sub.add_parser("solve")
     s.add_argument("matrix")
     s.add_argument("--out", default=".")
+    s.add_argument("--loop", default="",
+                   help="looped trunk geometry start:end:count — all passes "
+                        "of each physical layer in [start,end) are forced "
+                        "onto one engine")
     s.set_defaults(fn=_cmd_solve)
     d = sub.add_parser("demo")
     d.add_argument("--layers", type=int, default=4)
