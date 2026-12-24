@@ -179,10 +179,16 @@ def ls_tokenizer(seen, *, old=False, refuses=False):
                 if not old:
                     out["thinking_open"] = thinks
             else:
-                thought, close, text = body["content"].rpartition("</think>")
-                message = {"role": "assistant", "content": text}
-                if close and not old:
-                    message["reasoning_content"] = thought
+                # What llama.cpp's Qwen4 parser does: the first closer counts, both parts lose their outer
+                # white space, an empty thought has no field, and a call it cannot read is dropped.
+                thought, close, text = body["content"].partition("</think>")
+                if not close:
+                    thought, text = "", thought
+                message = {"role": "assistant", "content": body["content"] if old else text.strip()}
+                if thought.strip() and not old:
+                    message["reasoning_content"] = thought.strip()
+                if body.get("tools") and CALL not in text:
+                    message["content"] = message["content"].split("<tool_call>")[0]
                 if CALL in text:
                     message.update(content="", tool_calls=[{"index": 0, "id": "c1", "type": "function",
                                                             "function": {"name": "read_code", "arguments": "{}"}}])
@@ -232,6 +238,33 @@ def test_a_reply_cut_off_while_thinking_is_all_reasoning(stream, tools, parser):
         worker.result()
         assert (msg.get("reasoning_content"), msg["content"], reason) == (thought, "", "length")
         assert not msg.get("tool_calls")
+
+
+@pytest.mark.parametrize("reply,thought,answer", [
+    ("\n</think>\n\n91", "", "91"),  # the model had nothing to think about
+    ("</think>91", "", "91"),
+    ("7*13=91\n</think>\n\n", "7*13=91", ""),  # max_tokens ended it right after the block
+    ("a</think>b</think>c", "a", "b</think>c"),
+    ("<think>\n7*13=91\n</think>\n\n91", "7*13=91", "91"),  # a few models repeat the opener the prompt ends with
+    # A call that is cut off or names no offered tool is not a call. The parser drops it; the client must still see it.
+    ("look\n</think>\n\n<tool_call>\n<function=read_", "look", "<tool_call>\n<function=read_"),
+    ("look\n</think>\n\nReading. <tool_call>\n<function=rm>\n</function>\n</tool_call>", "look",
+     "Reading. <tool_call>\n<function=rm>\n</function>\n</tool_call>"),
+    ("</think><tool_call>\n<function=read_", "", "<tool_call>\n<function=read_"),
+])
+@pytest.mark.parametrize("parser", ["plain", "refuses"])
+@pytest.mark.parametrize("tools", [{}, {"tools": [TOOL]}])
+@pytest.mark.parametrize("stream", [False, True])
+def test_no_thinking_reaches_the_answer_and_no_text_is_lost(stream, tools, parser, reply, thought, answer):
+    ask = {"messages": [{"role": "user", "content": "7 times 13?"}], **tools}
+    with door(ls_tokenizer([], refuses=parser == "refuses"), lambda ids: bytes(ids).decode()) as (port, replay), \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(replay, reply)
+        msg, reason = complete(port, ask, stream)
+        worker.result()
+        assert reason == "stop" and not msg.get("tool_calls")
+        # A stream sends the white space around the block as it comes.
+        assert ((msg.get("reasoning_content") or "").strip(), msg["content"].strip()) == (thought, answer)
 
 
 @pytest.mark.parametrize("stream", [False, True])
