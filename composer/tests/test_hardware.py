@@ -385,6 +385,13 @@ def test_free_memory_on_nvidia_is_the_emptiest_gpu(tmp_path: Path):
     assert free_memory(tmp_path, {NVIDIA_FREE: "1200\n20000\n"}) == 20000 * 2**20
 
 
+@pytest.mark.parametrize("rows", [None, " \n"], ids=["tool-missing", "empty-report"])
+def test_no_nvidia_report_does_not_count_host_ram_as_gpu_memory(tmp_path, rows):
+    # The NVIDIA driver does not publish mem_info_vram_total in DRM sysfs.
+    make_pci_gpu(tmp_path, "0000:01:00.0", "nvidia", vendor="0x10de", device="0x2b85")
+    assert free_memory(tmp_path, {} if rows is None else {NVIDIA_FREE: rows}) is None
+
+
 @pytest.mark.parametrize("rows", ["[N/A]\n20000\n", "20000\n[N/A]\n"])
 def test_unified_nvidia_does_not_hide_the_discrete_pool(tmp_path, rows):
     assert free_memory(tmp_path, {NVIDIA_FREE: rows}) == 20000 * 2**20
