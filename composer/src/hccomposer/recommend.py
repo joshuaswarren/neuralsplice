@@ -16,6 +16,7 @@ Evidence labels, most to least authoritative:
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import platform
@@ -24,7 +25,6 @@ import shutil
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -771,6 +771,20 @@ _MATRIX: dict[str, dict[str, tuple[RankedEngine, ...]]] = {
         ),
     },
     "nvidia-cuda": {
+        "inkling": (
+            RankedEngine(
+                "tensorfold", "v1.4.7+ native MTP/DFlash2 on CUDA with zero-conflict delegation", "upstream",
+            ),
+            RankedEngine(
+                "betelgeuse", "DFlash2 MXFP4 draft (sagittarius-a) for Qwen4-35B-A3B targets; SM86 binary", "upstream",
+                isas=("sm_86",),  # the published binary is SM86-only
+            ),
+            RankedEngine(
+                "llamacpp",
+                "native --spec-type draft-dflash2 measured 1.304x/1.298x plain on DGX Spark GB10",
+                "receipt", gain=1.304, gain_scope="GB10 DFlash2 managed decode vs plain (held-out, ABBA)",
+            ),
+        ),
         "glm_loop": (
             RankedEngine(
                 "vllm",
@@ -1183,7 +1197,7 @@ def health_probe(port: int, *, timeout_s: float = 2.0) -> bool:
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=timeout_s) as resp:
             return resp.status == 200
-    except (OSError, urllib.error.URLError, ValueError):
+    except (OSError, http.client.HTTPException, ValueError):
         return False
 
 
@@ -1416,7 +1430,7 @@ def run_install(
               f"after {INSTALL_TIMEOUT_S:.0f}s — retry or check the network",
               file=err)
         return spec_plan, 4
-    except RuntimeError as error:
+    except (OSError, RuntimeError) as error:
         print(f"splice engines install: {error}", file=err)
         return spec_plan, 5
     return spec_plan, 0

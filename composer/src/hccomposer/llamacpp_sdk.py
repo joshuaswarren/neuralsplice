@@ -181,7 +181,7 @@ def install(
             print(f"splice install llamacpp: {exc.filename or argv[0]!r} not found — "
                   "cmake, make and a C++ toolchain must be on PATH", file=err)
             return result, 4
-        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             print(f"splice install llamacpp: build failed: {exc}", file=err)
             return result, 4
         server = build / "bin" / ("llama-server.exe" if os.name == "nt" else "llama-server")
