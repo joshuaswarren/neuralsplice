@@ -22,7 +22,9 @@ PINS = {
     "layer-splice/native/ls_worker_llamacpp.cpp": "bba31350eae34bbed727798fef4d7bc835cb62a438db5ec6fea57a41d7bf9de3",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
-    "layer-splice/native/verify_rows.h": "2a063222d3887f717800926a4fd09702e94404ca529516b4b0314cb1f56a077d",
+    # The models reason about token-level verdicts (Accepts/stepCommit/dedup); how the
+    # admission probe splits a VERIFY submit around KV blocks is below their abstraction.
+    "layer-splice/native/verify_rows.h": "5f297ac080459650ee9e1e5cebc942e1d74d976c36942cfe81c1eb102541bca9",
     "layer-splice/native/llama-cuda-verify.patch": "ab28e3b06a02ea80cc09b21504fc66d0f28661208631dbccdf41d7429e63e3c1",
 }
 
