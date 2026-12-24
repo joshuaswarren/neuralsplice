@@ -20,6 +20,9 @@ SERIES = ROOT / "receipts/2026-12-19-rtx3090-strata-e2e-managed/strata-rtx3090-e
 FIX = ROOT / "layer-splice/native/strata-q4-greedy-plain-step.patch"
 MODEL = ROOT / "layer-splice/tests/fixtures/q4_greedy_rounds.cpp"
 RUNNER = "engine/src/q4lite/q4_dflash2_bw.cu"
+# The most plain rounds one request can hand to the next (ManagedReflex.beginRequest).
+CARRY = int(re.search(r"pub const cool_first: u32 = (\d+);",
+                      (ROOT / "layer-splice/native/splice-core/src/driver.zig").read_text())[1])
 
 CXX = shutil.which("g++") or shutil.which("clang++")
 pytestmark = pytest.mark.skipif(CXX is None, reason="needs a C++ compiler")
@@ -63,9 +66,20 @@ def test_every_width_schedule_matches_plain_decode(fixed):
     assert (runs, diverged, desynced) == (2048, 0, 0)
 
 
+def test_rounds_that_do_not_fit_the_window_match_plain_decode(fixed):
+    # The runner turns a drafted round into a plain one when its rows would not fit. The model aborts if one
+    # is launched anyway. Every round here asks for a draft up to the last row of the context.
+    [[runs, diverged, desynced]] = _run(fixed, "window")
+    assert (runs, diverged, desynced) == (2048, 0, 0)
+
+
+def test_a_resident_worker_decodes_each_request_as_a_new_one_would(fixed):
+    [[runs, diverged, desynced]] = _run(fixed, "resident")
+    assert (runs, diverged, desynced) == (32768, 0, 0)
+
+
 def test_cooldown_carried_into_a_request_matches_plain_decode(fixed):
-    # ManagedReflex.beginRequest leaves up to cool_first = 4 plain rounds from the last request.
-    plain, managed = _run(fixed, "0,0,0,0,7")
+    plain, managed = _run(fixed, ",".join(["0"] * CARRY + ["7"]))
     assert managed == plain
 
 
@@ -75,7 +89,7 @@ def _first_difference(exe: Path, carry: int) -> int | None:
     return next((i for i, (p, m) in enumerate(zip(plain, managed, strict=True)) if p != m), None)
 
 
-@pytest.mark.parametrize("carry", range(5))
+@pytest.mark.parametrize("carry", range(CARRY + 1))
 def test_no_carry_changes_a_token(fixed, carry):
     assert _first_difference(fixed, carry) is None
 
