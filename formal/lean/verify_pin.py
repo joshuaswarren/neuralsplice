@@ -14,11 +14,11 @@ PINS = {
     "layer-splice/native/ls_q4_rejection.h": "1526bc5ff1accede9b7be9154f4cd58c80172f6245aa97564779d2e19a4f00c0",
     "layer-splice/native/ls_q4_sample_window.h": "10df7e7fe1db08985574ae1c05dd4dacaf1e6f8d122d803bf902edb8e14d14c2",
     "layer-splice/layersplice/ls_bench.py": "9253dea0f2e8ac726cda138402f74b3abec49a40432c5efa4b31ac08eed12d1b",
-    "layer-splice/native/ls_worker_llamacpp.cpp": "a1d0cb1e6b8ff282b946928be2c9e2d036e234e6516b3655fc4618bf5035f902",
+    "layer-splice/native/ls_worker_llamacpp.cpp": "36d77f144b9c7318496d92776914b61c9a15ca879230c37640afba9ec4900a5e",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
-    "layer-splice/native/verify_rows.h": "2a063222d3887f717800926a4fd09702e94404ca529516b4b0314cb1f56a077d",
-    "layer-splice/native/llama-cuda-verify.patch": "ab28e3b06a02ea80cc09b21504fc66d0f28661208631dbccdf41d7429e63e3c1",
+    "layer-splice/native/verify_rows.h": "ce35a82e6fa1a2878de35970790cf7f15557a561163fa17ae2dad5422228378e",
+    "layer-splice/native/llama-cuda-verify.patch": "7587b28f83b4c1d859b845979dee6988abbc1eca93c8e81d4d27a2d9b4b771ce",
 }
 
 if __name__ == "__main__":
