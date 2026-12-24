@@ -12,6 +12,7 @@ native/test_reflex_price
 native/test_managed
 native/test_verify_limit
 native/test_verify_rows
+native/test_prompt_cuts
 native/test_tqllm_worker
 native/test_tqllm_fake_worker
 native/ls-worker-*

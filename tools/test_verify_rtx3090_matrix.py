@@ -67,7 +67,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(opt["--port"])), Handler).serv
 
 SMI = """#!{python}
 import sys
-answers = {{"compute-apps=pid,used_memory,process_name": {apps!r}, "gpu=memory.total": "24576", "gpu=memory.used": "0"}}
+answers = {{"compute-apps=pid,used_memory,process_name": {apps!r}, "gpu=memory.total,memory.used": "24576, 0"}}
 print(next(answers[a[8:]] for a in sys.argv if a.startswith("--query-")))
 """
 

@@ -1,0 +1,26 @@
+diff --git a/layer-splice/native/splice-core/src/driver.zig b/layer-splice/native/splice-core/src/driver.zig
+index d0a2b61..89937bd 100644
+--- a/layer-splice/native/splice-core/src/driver.zig
++++ b/layer-splice/native/splice-core/src/driver.zig
+@@ -1461,6 +1461,10 @@ pub fn runManagedPipeline(alloc: std.mem.Allocator, drv_in: *Channel, stage_out:
+     try prefill(alloc, &scratch, drv_in, stage_out, chunks, null, null, &hooks, &stats, &tokens, n_decode);
+     const t1 = nowUs();
+     reflex.beginRequest();
++    // Test build only (carry.py): one line per request with the width of every round it asked for.
++    var widths: [4096]u8 = undefined;
++    var n_widths: usize = 0;
++    defer std.debug.print("\nreflex-log next={d} widths={s}\n", .{ if (reflex.price) 1 else @min(reflex.cool, ManagedReflex.cool_first), widths[0..n_widths] });
+     // LS_MANAGED_REFLEX=0 opts out: every round asks for the ceiling.
+     const fixed_k = os.getEnvEq("LS_MANAGED_REFLEX", "0");
+     while (!stats.stopped and tokens.items.len < n_decode) {
+@@ -1474,6 +1478,10 @@ pub fn runManagedPipeline(alloc: std.mem.Allocator, drv_in: *Channel, stage_out:
+         const rem = n_decode - tokens.items.len;
+         const ceiling = @min(n_draft, rem - 1);
+         const k = if (stats.spec_disabled) 0 else if (fixed_k) ceiling else reflex.pick(ceiling);
++        if (n_widths < widths.len) {
++            widths[n_widths] = '0' + @as(u8, @intCast(@min(k, 9)));
++            n_widths += 1;
++        }
+         try feed(drv_in, &.{ tokens.items[tokens.items.len - 1], @intCast(k) }, hooks.pieceFlag() | mailbox.lsp1.LSP1_MANAGED, false);
+         const got = try consumeManaged(alloc, &scratch, stage_out, k, &hooks);
+         reflex.observe(got.stats);

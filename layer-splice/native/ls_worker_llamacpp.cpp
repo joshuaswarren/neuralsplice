@@ -26,6 +26,7 @@
 #include "chonk.h"
 #include "econ_gate.h"
 #include "ls_llama_kv.h"
+#include "prompt_cuts.h"
 #include "verify_limit.h"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -860,6 +861,8 @@ int main(int argc, char ** argv) {
     /* pos == root_pos alone is not image identity: the no-op restore shortcut
        is allowed only while no frame has touched the seq since SNAP/RESTORE. */
     bool root_live = false;
+    size_t prompt_total = 0;  // whole prompt, announced by the RESET before a root seed; 0 = the next record is all of it
+    bool   root_tail = false; // the next token record continues the prompt whose root was just parked or restored
     /* A RESET on an LCP-eligible worker defers its wipe to the next ingest:
        the seq, history and checkpoint ring stay alive so the incoming
        prompt can reuse the deepest matching prefix. */
@@ -886,6 +889,7 @@ int main(int argc, char ** argv) {
     // A watchdog rewind can cross a closed snapshot. Retain IDs, not extra KV copies.
     std::vector<uint32_t> history;
     size_t prompt_rows = 0;
+    std::vector<size_t> prompt_ends; // where each batch of that prompt ended. A replay must end its batches there too.
     llama_pos             snap_pos = -1;
     /* ON_DEVICE keeps tensor payloads device-side — the host buf carries
        metadata only. A hybrid-model full-seq snapshot is ~23MB of host
@@ -1052,18 +1056,11 @@ int main(int argc, char ** argv) {
     (void) snap_state;
 #endif
 
-    // Match llama-server's recurrent checkpoint cuts: changing batch shape changes greedy IDs.
-    const auto prefill_rows = [&](int remaining) {
-        if (!snap_state || !first || !last) return remaining;
-        const int batch_cap = std::min(2048, (int) llama_n_batch(ctx));
-        for (int tail : {4 + (int) llama_n_ubatch(ctx), 4}) {
-            const int offset = std::min(batch_cap, tail);
-            if (remaining > offset) {
-                const int rows = std::min(batch_cap, remaining - offset);
-                return q4_ring ? ring_prefill_rows(rows, (int) llama_n_ubatch(ctx), CUDA_VERIFY_ROWS) : rows;
-            }
-        }
-        return remaining;
+    const auto prefill_rows = [&](int frame, int prompt) {
+        if (!snap_state || !first || !last) return frame;
+        const int n_ubatch = (int) llama_n_ubatch(ctx);
+        const int rows = prompt_batch_rows(frame, prompt, (int) llama_n_batch(ctx), n_ubatch);
+        return q4_ring ? ring_prefill_rows(rows, n_ubatch, CUDA_VERIFY_ROWS) : rows;
     };
 
     // component split: parts != all + multi-layer range -> each inbound
@@ -1199,8 +1196,8 @@ int main(int argc, char ** argv) {
             }
             while (pos < goal) {
                 // Match prefill then single-token recurrence, not a different batched reduction.
-                const size_t rows = (size_t) pos < prompt_rows
-                    ? std::min(keep - pos, (size_t) prefill_rows(prompt_rows - pos)) : 1;
+                const auto next = std::upper_bound(prompt_ends.begin(), prompt_ends.end(), (size_t) pos);
+                const size_t rows = next == prompt_ends.end() ? 1 : std::min(keep, *next) - pos;
                 const size_t start = keep - (goal - pos);
                 llama_batch_ext_clear(batch);
                 for (size_t i = 0; i < rows; i++) {
@@ -1282,6 +1279,7 @@ int main(int argc, char ** argv) {
         if (drafter) drafter->rewind(0);
         history.clear();
         prompt_rows = 0;
+        prompt_ends.clear();
         snap_pos = -1;
         lcp_ring.clear();
         lcp_bytes = 0;
@@ -1383,6 +1381,8 @@ int main(int argc, char ** argv) {
                     }
                 }
             }
+            // A refused SNAP leaves the seq at the root too: only the suffix follows either way.
+            root_tail = (flags & LSP1_ROOT_SNAP) || ((flags & LSP1_ROOT_RESTORE) && status == 0);
             const uint32_t reply[2] = { status, (uint32_t) std::max(pos, 0) };
             const uint32_t rshape[3] = { 1, 2, 1 };
             if (!lsp1_produce(out, reply, sizeof(reply), rshape,
@@ -1415,6 +1415,9 @@ int main(int argc, char ** argv) {
             if (nb < 4) die("commit payload < 4 bytes");
             const uint32_t n_trim = *(const uint32_t *) buf.data();
             root_live = false; /* RESET and COMMIT both move the live seq off the image */
+            root_tail = false;
+            // Only a whole-model worker cuts by it. One stage forwards word 0 alone, so the next has no second word.
+            prompt_total = first && last ? announced_prompt_rows(flags, shape, (const uint32_t *) buf.data()) : 0;
             if ((flags & LSP1_RESET) || n_trim == UINT32_MAX) {
                 /* LCP-eligible worker: RESET becomes a soft request boundary.
                    The seq, token history and checkpoint ring stay alive so the
@@ -1446,6 +1449,7 @@ int main(int argc, char ** argv) {
 #ifdef HAVE_LLAMA_STATE_SEQ
                 history.clear();
                 prompt_rows = 0;
+                prompt_ends.clear();
                 snap_pos = -1;
                 /* A full reset erases the causal prefix the image covered. */
                 root_img.release(); root_pos = -1; root_history.clear();
@@ -1771,7 +1775,7 @@ int main(int argc, char ** argv) {
             // A scalar prefix leaves no rejected suffix. Only a rewind needs replay.
             const bool replayable = prefix && !kv_in && history.size() == (size_t) pos &&
                                     prompt_rows && history.size() > prompt_rows;
-            if (!pos && !verify) prompt_rows = S;
+            if ((!pos || root_tail) && !verify) prompt_rows = (size_t) pos + S;
             // Ring mode trims inside the last VERIFY without a snapshot; deeper trims replay history. On a GDN ring a
             // wire VERIFY can take two submits, so it keeps the snapshot: a deeper trim must not re-read the prompt.
             else if (snap_pos < 0 && !replayable && (!q4_ring || (gdn_ring && !managed)) && !chonk_mtp) take_snap();
@@ -1792,9 +1796,12 @@ int main(int argc, char ** argv) {
         if (verify) flags &= ~(stable | LSP1_VERIFY_PREFIX);
         uint32_t eog = 0;
         auto _t0 = std::chrono::steady_clock::now();
-        const bool prefill = (!pos || lcp_tail) && !verify && snap_state && first && last;
+        const bool prefill = (!pos || lcp_tail || root_tail) && !verify && snap_state && first && last;
+        const int prompt_end = (int) std::max(prompt_total, (size_t) pos + S) - pos;
+        prompt_total = 0;
+        root_tail = false;
         for (int base = 0, end; base < S; base = end) {
-            end = prefill ? base + prefill_rows(S - base)
+            end = prefill ? base + prefill_rows(S - base, prompt_end - base)
                 : base + (verify && kv_blocks ? kv_block_rows(pos + base, std::min(S - base, width))
                                               : std::min(S - base, width));
             llama_batch_ext_clear(batch);
@@ -1820,6 +1827,11 @@ int main(int argc, char ** argv) {
                 die("llama_process failed");
 #ifdef HAVE_LLAMA_STATE_SEQ
             if (lcp_snap) lcp_capture(pos + (llama_pos) end);
+            if (is_tok && snap_state && (size_t) pos + end <= prompt_rows) {
+                // A resume from the cache or a root replaces whatever was read past it.
+                while (!prompt_ends.empty() && prompt_ends.back() > (size_t) pos + base) prompt_ends.pop_back();
+                prompt_ends.push_back((size_t) pos + end);
+            }
 #endif
             if (drafter && is_tok) drafter->observe((const int32_t *) ids + base, end - base, pos + base);
             if (prefill && end < S) {

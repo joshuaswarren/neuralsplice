@@ -716,24 +716,17 @@ pub fn profileHttp(alloc: std.mem.Allocator, io: std.Io, port: u16) !ServingProf
     return servingProfile(samples);
 }
 
-/// Compare completed responses against the measured standalone wall cost.
-/// Small responses accumulate to one probe window; a tie favors direct.
-pub const NativeFloor = struct {
-    us_per_token: u64 = 0,
-    elapsed: u128 = 0,
-    tokens: u64 = 0,
+/// Longest prompt compared with the native pace: one prompt batch of the worker. A longer one
+/// slows generation on every engine.
+pub const floor_prompt_max = 512;
 
-    pub fn observe(self: *NativeFloor, elapsed_us: u64, tokens: usize) bool {
-        if (self.us_per_token == 0 or tokens == 0) return false;
-        self.elapsed += elapsed_us;
-        self.tokens += tokens;
-        if (self.tokens < probe_tokens) return false;
-        const direct = self.elapsed >= @as(u128, self.us_per_token) * self.tokens;
-        self.elapsed = 0;
-        self.tokens = 0;
-        return direct;
-    }
-};
+/// Whether a completed response took at least the native pace; a tie favors direct. The pace is
+/// the whole wall time of profileHttp's requests, about 10 prompt tokens for 16 generated ones.
+/// Reading a prompt that outweighs its answer would count as slow generation, so those are skipped.
+pub fn slowerThanNative(native_us_per_token: u64, elapsed_us: u64, n_prompt: usize, tokens: usize) bool {
+    if (native_us_per_token == 0 or tokens < probe_tokens or n_prompt > @min(tokens, floor_prompt_max)) return false;
+    return elapsed_us >= @as(u128, native_us_per_token) * tokens;
+}
 
 test "native floor uses complete HTTP token cost, not peak worker throughput" {
     const p = try servingProfile(.{
@@ -751,14 +744,18 @@ test "native floor uses complete HTTP token cost, not peak worker throughput" {
 }
 
 test "native handoff on tie or live slowdown, with no unmeasured floor" {
-    var floor = NativeFloor{};
-    try std.testing.expect(!floor.observe(1000000, 16));
-    floor = .{ .us_per_token = 2000 };
-    try std.testing.expect(!floor.observe(1000000, 0));
-    try std.testing.expect(!floor.observe(31999, 16));
-    try std.testing.expect(floor.observe(32000, 16));
-    try std.testing.expect(!floor.observe(16000, 8));
-    try std.testing.expect(floor.observe(20000, 8));
+    try std.testing.expect(!slowerThanNative(0, 1000000, 10, 16));
+    try std.testing.expect(!slowerThanNative(2000, 1000000, 0, 0));
+    try std.testing.expect(!slowerThanNative(2000, 31999, 10, 16));
+    try std.testing.expect(slowerThanNative(2000, 32000, 10, 16));
+}
+
+test "a prompt that outweighs its answer is not compared with the native pace" {
+    try std.testing.expect(!slowerThanNative(2000, 1000000, 10, probe_tokens - 1));
+    try std.testing.expect(!slowerThanNative(2000, 1000000, 17, 16));
+    try std.testing.expect(slowerThanNative(2000, 1000000, 16, 16));
+    try std.testing.expect(slowerThanNative(2000, 10000000, floor_prompt_max, 1024));
+    try std.testing.expect(!slowerThanNative(2000, 10000000, floor_prompt_max + 1, 1024));
 }
 
 test "component stats summarize p50 p95 jitter and memory" {
