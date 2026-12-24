@@ -87,9 +87,11 @@ def next_record(chan, workers, last, timeout_s=STEP_TIMEOUT_S, poll_s=1.0):
     """Next record from chan; WorkerFailure once it can no longer arrive."""
     deadline = time.monotonic() + timeout_s
     while True:
-        # Look before the read: a worker may exit right after it produces.
+        # Drain a buffered record even if its producer just exited, but do not
+        # wait for a dead worker or spend a full poll past the step's deadline.
         dead = dead_worker(workers, last)
-        rec = chan.consume(poll_s)
+        remaining = max(0.0, deadline - time.monotonic())
+        rec = chan.consume(0.0 if dead else min(poll_s, remaining))
         if rec is not None:
             return rec
         if dead:

@@ -163,7 +163,10 @@ def test_every_model_is_closed_when_one_fails_to_close(stub_training):
     assert sorted(closed) == [(1, 2, 3), (4, 5, 6)]
 
 
-@pytest.mark.parametrize('options', [{'limit': 0}, {'max_stale': -1}])
+@pytest.mark.parametrize('options', [
+    {'limit': 0}, {'limit': 1.5}, {'limit': float('inf')}, {'limit': float('nan')}, {'limit': True},
+    {'max_stale': -1}, {'max_stale': 1.5}, {'max_stale': float('inf')}, {'max_stale': float('nan')},
+])
 def test_bad_bounds_are_rejected(options):
     with pytest.raises(ValueError, match='expected room'):
         BranchCache(None, 3, **options)

@@ -582,7 +582,9 @@ int main(int argc, char ** argv) {
                 // submit before the pad, not straddle it with a batch production never uses.
                 rows = cuda_verify_failures(c, b, vocab, {48, 255}, CUDA_VERIFY_ROWS, q4_vulkan);
                 if (rows == 0)
-                    rolls = cuda_rollback_failures(c, b, vocab, {48, q4_vulkan ? 256 - CUDA_VERIFY_ROWS : 255});
+                    rolls = ls_check_q4_rollback_widths(CUDA_VERIFY_ROWS, q4_vulkan, [&](int width, int prefix) {
+                        return cuda_rollback_failures(c, b, vocab, {48, prefix}, width);
+                    });
                 llama_batch_ext_free(b);
             }
             llama_free(c);

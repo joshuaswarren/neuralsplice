@@ -262,13 +262,17 @@ def _add_vulkan(gpus: list[Accelerator], run: CommandRunner, notes: list[str]) -
         name = device.get("deviceName", "")
         vendor_id = _hex(device.get("vendorID"))
         pci_id = _pci_id(vendor_id, _hex(device.get("deviceID")))
+        reported_vendor = PCI_VENDORS.get(vendor_id or 0)
+        vendor = reported_vendor or ("apple" if name.startswith("Apple") else "unknown")
         unmerged = [i for i, gpu in enumerate(gpus) if "vulkan" not in gpu.sources]
         index = next((i for i in unmerged if pci_id and gpus[i].pci_id == pci_id), None)
-        if index is None and name.startswith("Apple") and len(apple) == 1 and apple[0] in unmerged:
+        if index is None and vendor == "apple" and len(apple) == 1 and apple[0] in unmerged:
             index = apple[0]
-        if index is None:  # nvidia-smi gives no PCI id, so without sysfs (Windows, a container) the name decides
-            index = next((i for i in unmerged if gpus[i].pci_id is None and gpus[i].name == name), None)
-        vendor = "apple" if name.startswith("Apple") else PCI_VENDORS.get(vendor_id or 0, "unknown")
+        if index is None:  # Without sysfs, match names only when the reported vendors do not disagree.
+            index = next((
+                i for i in unmerged if gpus[i].pci_id is None and gpus[i].name == name
+                and (vendor == "unknown" or gpus[i].vendor in ("unknown", vendor))
+            ), None)
         _upsert(
             gpus,
             index,
@@ -277,6 +281,7 @@ def _add_vulkan(gpus: list[Accelerator], run: CommandRunner, notes: list[str]) -
             ),
             "vulkan",
             name=name,
+            vendor=reported_vendor,
             driver_version=device.get("driverInfo") or None,
             unified_memory=VULKAN_UNIFIED.get(device_type),
         )

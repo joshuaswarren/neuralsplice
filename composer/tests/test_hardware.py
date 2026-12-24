@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from hccomposer.hardware import Accelerator, free_model_memory, probe_host
+from hccomposer.hardware import NVIDIA_SMI_QUERY, Accelerator, free_model_memory, probe_host
 from hccomposer.system import run_command
 
 NOW = "2026-12-07T00:00:00+00:00"
@@ -430,6 +430,25 @@ def test_vulkan_keys_that_lost_their_tabs_are_still_read(tmp_path: Path):
     assert intel.vendor == "intel"
     assert intel.driver_version == "Mesa 25.0"
     assert intel.unified_memory is False
+
+
+def test_vulkan_pci_vendor_wins_over_the_device_name(tmp_path: Path):
+    make_linux_base(tmp_path)
+    name = "Apple Catalog Alias"
+    outputs = {
+        ("nvidia-smi", *NVIDIA_SMI_QUERY): f"0000:01:00.0, {name}, 1024, 580.1",
+        ("vulkaninfo", "--summary"): (
+            "Devices:\nGPU0:\n"
+            f"\tdeviceName = {name}\n"
+            "\tvendorID = 0x1002\n\tdeviceID = 0x7550\n"
+            "\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+        ),
+    }
+    accelerators = probe(tmp_path, outputs).accelerators
+    assert len(accelerators) == 2
+    by_vendor = {gpu.vendor: gpu for gpu in accelerators}
+    assert by_vendor["nvidia"].sources == ("nvidia-smi",)
+    assert (by_vendor["amd"].sources, by_vendor["amd"].pci_id) == (("vulkan",), "1002:7550")
 
 
 def test_a_malformed_meminfo_reads_unknown_rather_than_crashing(tmp_path: Path):
