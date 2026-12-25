@@ -147,7 +147,13 @@ class MatrixError(ValueError):
 
 def _measurement(v) -> bool:
     """A table value is a measured microseconds number: finite, >= 0, never a bool."""
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v) and v >= 0
+    except OverflowError:
+        # a whole number past the float range is not a measurement either
+        return False
 
 
 def _pair_key(key: str, n_stages: int) -> tuple | None:
