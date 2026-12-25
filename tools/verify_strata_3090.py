@@ -391,10 +391,14 @@ def compare_panel(managed, plain_ids):
 def leg_short_panel(a, prompts, plain_ids):
     rows, differing = compare_panel(collect_panel(a.port, a.model_name, prompts), plain_ids)
     _, stats = http_get_json(a.port, "/v1/splice/stats")
-    spec = stats.get("spec", {})
+    spec = stats.get("spec", {}) if isinstance(stats, dict) else {}
+    if not isinstance(spec, dict):
+        spec = {}
     offered, accepted = spec.get("offered", 0), spec.get("accepted", 0)
     error = f"raw-ID divergence on {len(differing)} prompt(s): {differing[:4]}" if differing else ""
-    if not error and not 0 < accepted <= offered:
+    # Whole counts only: accepted=Infinity <= offered=Infinity reads as a pass,
+    # a fractional or string counter is not a draft count at all.
+    if not error and not (type(accepted) is int and type(offered) is int and 0 < accepted <= offered):
         error = f"invalid draft counts: accepted={accepted}, offered={offered}"
 
     fnv_hits = sum(1 for r in rows[:12] if r.get("pr198_match"))
