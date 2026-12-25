@@ -92,16 +92,45 @@ class _RootLease:
     last_revisit: int
     dead: bool = False
 ROLES = frozenset({"prefill", "decode"})
-_ROUTER_KEYS = frozenset({"session", "root_prefix", "root_epoch", "group_id", "decide_only", "parity"})
+_ROUTER_KEYS = frozenset({"session", "root_prefix", "root_epoch", "group_id", "decide_only", "parity",
+                          "model", "loop_depth", "tenant_salt"})
 
 
-def _root_digest(root_ids: Sequence[int], group_id: str | None = None) -> str:
+def _namespace_bytes(model: str | None = None, loop_depth: int = 0,
+                     tenant_salt: str | None = None) -> bytes:
+    """Length-prefixed encoding of the Dory-2.0 cache namespace fields, so a
+    `(model, loop_depth, tenant_salt)` triple can never alias another triple
+    by concatenation (each component carries its own length). Only
+    non-default components are encoded: a caller that never namespaces keeps
+    its digests bit-for-bit, the same contract `group_id` follows."""
+    parts: list[bytes] = []
+    if model:
+        parts.append(b"m" + len(model.encode("utf-8")).to_bytes(4, "little") + model.encode("utf-8"))
+    if loop_depth:
+        if loop_depth < 0:
+            raise ValueError(f"loop_depth must be >= 0, got {loop_depth!r}")
+        parts.append(b"d" + int(loop_depth).to_bytes(4, "little"))
+    if tenant_salt:
+        parts.append(b"t" + len(tenant_salt.encode("utf-8")).to_bytes(4, "little") + tenant_salt.encode("utf-8"))
+    return b"".join(parts)
+
+
+def _root_digest(root_ids: Sequence[int], group_id: str | None = None,
+                 model: str | None = None, loop_depth: int = 0,
+                 tenant_salt: str | None = None) -> str:
     """Lease key for a retained causal prefix. A `group_id` salts the digest:
     ArtRL-style hot adapter/LoRA reloads rotate the group, so a reload orphans
     only that group's leases while every other group's prefix cache stays hot
     (Workbook #217). An absent/empty group hashes identically to an unsalted
-    one, so a caller that never groups keeps its digests."""
-    raw = b"".join(i.to_bytes(4, "little") for i in root_ids)
+    one, so a caller that never groups keeps its digests.
+
+    The Dory-2.0 namespace fields fold in the same way: a KV/prefix entry is
+    only ever reused when `(model, loop_depth, tenant_salt)` all match, so a
+    multi-depth looped trunk or a second tenant can never collide with
+    another namespace's entries. A caller that passes none of them keeps its
+    digests bit-for-bit."""
+    raw = _namespace_bytes(model, loop_depth, tenant_salt) + \
+        b"".join(i.to_bytes(4, "little") for i in root_ids)
     if group_id:
         raw = group_id.encode("utf-8") + b"\x00" + raw
     return hashlib.sha256(raw).hexdigest()[:16]
