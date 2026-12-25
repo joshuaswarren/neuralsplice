@@ -152,6 +152,11 @@ def test_each_arm_is_started_the_way_it_is_served(out):
     ("Q4-B1", lambda r: r["stats"].update(spec={"offered": 0, "accepted": 0}), "no managed decode"),
     ("DFlash2-B1", lambda r: r.pop("stats"), "no managed decode"),
     ("DFlash2-B1", lambda r: r["stats"].update(mode="http-proxy"), "no managed decode"),
+    ("DFlash2-B1", lambda r: r["stats"].update(
+        spec={"offered": float("inf"), "accepted": float("inf")}), "no managed decode"),
+    ("DFlash2-B1", lambda r: r["stats"].update(spec={"offered": 9.0, "accepted": 4.0}), "no managed decode"),
+    ("DFlash2-B1", lambda r: r["stats"].update(spec={"offered": 9, "accepted": "4"}), "no managed decode"),
+    ("DFlash2-B1", lambda r: r["stats"].update(spec="x"), "no managed decode"),
     ("DFlash2-A1", lambda r: r["stats"].update(spec={"offered": 3, "accepted": 0}), "the reference drafted 3"),
     ("Native-B1", lambda r: r["requests"][2]["ids"].__setitem__(3, -1), "first difference at token 3"),
     ("Native-B1", lambda r: r["requests"][2].update(finish="stop"), "first difference at token None"),

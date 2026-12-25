@@ -363,3 +363,30 @@ def test_the_tune_cli_handler_reaches_the_adapter(monkeypatch, tmp_path):
     assert seen["candidates"] == ("selfforge-k4", "selfforge-k8")
     data = json.loads(path.read_text())
     assert data["chosen"] in ("selfforge-k4", "selfforge-k8")
+
+
+def test_a_nan_decode_rate_is_unmeasurable_not_a_zero_cost_win():
+    assert policy_tune._score(bench_point(0.030, float("nan"))) is None
+    assert policy_tune._score(bench_point(float("nan"), 0.010)) is None
+    assert policy_tune._score(bench_point(0.030, float("inf"))) is None
+
+
+def test_a_finite_bench_still_scores():
+    ttft, tok_per_s, total = policy_tune._score(bench_point(0.030, 0.010))
+    assert ttft == 0.030 and tok_per_s == pytest.approx(100.0)
+    assert total == pytest.approx(0.030 + 256 * 0.010)
+
+
+def test_the_first_candidate_being_nan_cannot_win_the_profile():
+    speeds = {"garbled": (float("nan"), float("nan")), "honest": (0.030, 0.015)}
+    result = policy_tune.tune(
+        candidates=("garbled", "honest"),
+        bench=lambda cfg: bench_point(*speeds[cfg]),
+        parity=lambda cfg: receipt(True),
+        objective="total",
+    )
+    # min() keeps a nan when it comes first: without the refuse, "garbled"
+    # would be chosen on a number that was never measured.
+    assert result.chosen == "honest"
+    assert result.unverified["garbled"] == ("unmeasurable: no decode rate",)
+    assert {c["config"] for c in result.profile["candidates"]} == {"honest"}

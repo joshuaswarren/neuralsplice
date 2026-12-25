@@ -12,9 +12,10 @@ continuation, and the exposed time
 
     Pfast + export + wire + import + Dfast + queue - overlap
 
-is strictly less than both endpoints alone. Matching weight labels, a
-requantized checkpoint, or a nonzero KL tolerance is not that comparison.
-No record means the pair is unverified and is not admitted.
+ is strictly less than both endpoints alone. Before releasing tokens, the
+ measured client wall plus queue must also beat both endpoints. Matching
+ weight labels, a requantized checkpoint, or a nonzero KL tolerance is not
+ that comparison. No record means the pair is unverified and is not admitted.
 
 overlap_s is time the caller already counted in more than one term. This
 function does not invent hidden overlap. shortcut: no stage trace here,
@@ -39,13 +40,22 @@ class AdmissionError(ValueError):
     """The pair is not admitted. The caller must not release its tokens."""
 
 
+def nonnegative_seconds(value: object) -> float | None:
+    """A finite JSON duration in seconds, or None when it cannot be used."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        seconds = float(value)
+    except OverflowError:
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
 def _num(obj: Mapping, key: str) -> float | str:
     if key not in obj:
         return f"missing {key}"
-    value = obj[key]
-    if type(value) is bool or type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-        return f"bad {key}"
-    return float(value)
+    seconds = nonnegative_seconds(obj[key])
+    return seconds if seconds is not None else f"bad {key}"
 
 
 def _record(proof: Mapping) -> str | None:
@@ -267,19 +277,25 @@ def refusal(
     reason = _beats(used, bound_from=measured)
     if reason:
         return reason
+    faster_endpoint = min(float(measured["ta_s"]), float(measured["tb_s"]))
     if isinstance(live, dict) and "client_wall_s" in live:
         wall = _num(live, "client_wall_s")
         if isinstance(wall, str):
             return wall
-        if not wall < min(float(measured["ta_s"]), float(measured["tb_s"])):
+        if not wall < faster_endpoint:
             return "live client wall does not beat both endpoints"
-    if complete and isinstance(live, dict):
-        e2e = _num(live, "client_e2e_s")
+    if complete:
+        e2e = _num(used, "client_e2e_s")
         if isinstance(e2e, str):
             return e2e
-        accounted = sum(float(used[key]) for key in TERMS) - float(used["overlap_s"]) - float(used["queue_s"])
+        queue = float(used["queue_s"])
+        accounted = sum(float(used[key]) for key in TERMS) - float(used["overlap_s"]) - queue
         if abs(accounted - e2e) > max(0.05, 0.1 * e2e):
             return "live components do not account for the client clock"
+        # The accounting tolerance reconciles clocks; it is not a speedup
+        # tolerance. client_e2e_s starts after the separately charged queue.
+        if not e2e + queue < faster_endpoint:
+            return "live client wall plus queue does not beat both endpoints"
     return None
 
 

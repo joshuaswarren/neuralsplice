@@ -203,6 +203,12 @@ def test_short_panel_reports_missing_token_on_either_arm(monkeypatch, plain, man
     ({"offered": 2, "accepted": 3}, False),
     ({"offered": 1}, False),
     ({"accepted": 1}, False),
+    # draft counts are whole counters: a poisoned or malformed spec block is
+    # not a pass — Infinity <= Infinity used to read as accepted <= offered
+    ({"offered": float("inf"), "accepted": float("inf")}, False),
+    ({"offered": 9.0, "accepted": 4.0}, False),
+    ({"offered": 9, "accepted": "4"}, False),
+    ("not-a-dict", False),
 ])
 def test_short_panel_needs_real_draft_acceptance(monkeypatch, spec, valid):
     ids = {"watchdog-probe": list(range(gate.GEN))}

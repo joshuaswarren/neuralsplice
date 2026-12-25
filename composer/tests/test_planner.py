@@ -34,6 +34,25 @@ GBE_100 = LinkCost("100GbE", 50e-6, 11.75e9)
 
 def first_win(segments, label):
     return next((s.first_prompt_tokens for s in segments if s.winner == label), None)
+@pytest.mark.parametrize("bad", [-1, 10**400, 1.5, True, "5", None])
+def test_request_refuses_counts_that_overflow_or_underflow_the_math(bad):
+    # 10**400 tokens raised OverflowError: int too large to convert to float
+    # inside decode_run(); a negative prompt priced total_s negative, which
+    # wins every min() - a garbage plan chosen silently. bool counts as an
+    # int subclass silently too.
+    with pytest.raises(ValueError, match="must be an integer"):
+        Request(bad, 8)
+    with pytest.raises(ValueError, match="must be an integer"):
+        Request(8, bad)
+
+
+def test_request_at_the_float_exact_boundary_still_estimates():
+    r = Request(2**53, 2**53)
+    assert r.prompt_tokens == 2**53
+
+
+def first_win(segments, label):
+    return next((s.first_prompt_tokens for s in segments if s.winner == label), None)
 
 
 def test_kv_bytes_per_token_counts_keys_and_values_in_every_layer():
@@ -191,13 +210,34 @@ def test_acceptance_outside_unit_interval_is_rejected():
         SpecFabric(SPARK_1B, MAC_70B, GBE_1, 1.2, "batched")
 
 
-@pytest.mark.parametrize("Bps", [0.0, -1.175e9, float("nan"), float("inf")])
+@pytest.mark.parametrize("max_draft", [0, -4, 2.5, True])
+def test_specfabric_rejects_unusable_max_draft(max_draft):
+    # estimate() iterates range(1, max_draft + 1) into min(): max_draft < 1 is a
+    # bare "empty sequence" ValueError there, a non-int a TypeError in range.
+    with pytest.raises(ValueError, match="max_draft"):
+        SpecFabric(SPARK_1B, MAC_70B, GBE_1, 0.7, "batched", max_draft=max_draft)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("wire_bytes_per_draft_token", -1),
+    ("wire_bytes_per_draft_token", float("nan")),
+    ("round_overhead_s", -0.2),
+    ("round_overhead_s", float("inf")),
+])
+def test_specfabric_rejects_unphysical_round_prices(field, value):
+    # A negative or non-finite per-round price would underprice specfabric
+    # silently instead of being refused.
+    with pytest.raises(ValueError, match=field):
+        SpecFabric(SPARK_1B, MAC_70B, GBE_1, 0.7, "batched", **{field: value})
+
+
+@pytest.mark.parametrize("Bps", [0.0, -1.175e9, float("nan"), float("inf"), 10**400])
 def test_link_rejects_unphysical_bandwidth(Bps):
     with pytest.raises(ValueError):
         LinkCost("bad", 100e-6, Bps)
 
 
-@pytest.mark.parametrize("rtt_s", [-1e-4, float("nan"), float("inf")])
+@pytest.mark.parametrize("rtt_s", [-1e-4, float("nan"), float("inf"), 10**400])
 def test_link_rejects_unphysical_rtt(rtt_s):
     with pytest.raises(ValueError):
         LinkCost("bad", rtt_s, 1.175e9)
@@ -209,7 +249,7 @@ def test_link_from_measurement_rejects_a_dead_direction():
         LinkCost.from_measurement("l", m)
 
 
-@pytest.mark.parametrize("Bps", [0.0, -2e9, float("nan"), float("inf")])
+@pytest.mark.parametrize("Bps", [0.0, -2e9, float("nan"), float("inf"), 10**400])
 def test_engine_cost_rejects_unphysical_kv_bandwidth(Bps):
     with pytest.raises(ValueError):
         replace(MAC_70B, kv_import_Bps=Bps)
@@ -320,3 +360,57 @@ def test_segments_tile_the_range_and_change_winner_exactly_at_each_boundary(seed
         assert before.winner != after.winner
         assert winner(before.last_prompt_tokens) == before.winner
         assert winner(after.first_prompt_tokens) == after.winner
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.01, "fast"])
+def test_engine_cost_rejects_unphysical_prefill_coefficients(bad):
+    """min(key=total_s) treats a NaN cost as 'no change': a corrupt coefficient
+    listed first would win every route; a negative one always wins."""
+    for slot in range(3):
+        prefill = tuple(bad if i == slot else 0.1 for i in range(3))
+        with pytest.raises(ValueError, match="prefill_s"):
+            EngineCost("e", prefill, (0.01, 0.0), "given")
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.01, "fast"])
+def test_engine_cost_rejects_unphysical_decode_coefficients(bad):
+    for slot in range(2):
+        decode = tuple(bad if i == slot else 0.1 for i in range(2))
+        with pytest.raises(ValueError, match="decode_s"):
+            EngineCost("e", (0.1, 0.0, 0.0), decode, "given")
+
+
+@pytest.mark.parametrize("coeffs", [(0.1,), (0.1, 0.2, 0.3, 0.4), "0.1", None])
+def test_engine_cost_rejects_misshapen_cost_tuples(coeffs):
+    with pytest.raises(ValueError, match="prefill_s"):
+        EngineCost("e", coeffs, (0.01, 0.0), "given")
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.5])
+def test_specfabric_rejects_unphysical_round_overhead(bad):
+    with pytest.raises(ValueError, match="round_overhead_s"):
+        SpecFabric(SPARK_1B, MAC_70B, GBE_1, 0.7, "batched", round_overhead_s=bad)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.5])
+def test_xkv_rejects_unphysical_handoff(bad):
+    with pytest.raises(ValueError, match="handoff_s"):
+        XKVBridge(SPARK_70B, MAC_70B, GBE_10, LLAMA_70B, layer_pipelined=True, handoff_s=bad)
+
+
+def test_xkv_rejects_a_non_bool_pipelined_flag():
+    with pytest.raises(ValueError, match="layer_pipelined"):
+        XKVBridge(SPARK_70B, MAC_70B, GBE_10, LLAMA_70B, layer_pipelined="yes", handoff_s=0.5)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("n_layers", 0), ("n_layers", -40), ("n_layers", 40.0), ("n_heads", 0),
+    ("n_kv_heads", -1), ("head_dim", "128"),
+    ("kv_bytes_per_elem", float("nan")), ("kv_bytes_per_elem", -2.0),
+    ("kv_per_token_override", float("inf")), ("kv_per_token_override", -1.0),
+])
+def test_shape_rejects_unphysical_geometry(field, value):
+    """n_layers feeds estimate()'s moved/n_layers division — 0 would crash,
+    and a NaN or negative geometry silently reprices the KV transfer."""
+    with pytest.raises(ValueError):
+        replace(LLAMA_70B, **{field: value})

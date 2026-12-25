@@ -281,6 +281,40 @@ def test_decide_dense_big_no_draft(tmp_path):
 def test_manifest_only_sushi_is_not_a_forward_target(monkeypatch):
     monkeypatch.setenv("LS_SUSHI_BIN", sys.executable)
     assert not ar.probe_engines()["sushi"]["spawnable"]
+def test_specsplit_draft_that_stops_profiling_fails_the_plan(tmp_path, monkeypatch):
+    """A draft that profiled at discovery but cannot be profiled at plan time
+    must refuse the plan loudly - never ship a fabricated 0-layer stage."""
+    tokens = [("tokenizer.ggml.tokens", 9, (b"a", b"b", b"c"))]
+    target = str(tmp_path / "Qwen3-32B-Q4_K_M.gguf")
+    _mk_gguf(target, "qwen3", n_layers=64, hidden=5120, heads=40,
+             kv_heads=8, inter=25600, vocab=3, extra=tokens)
+    draft = str(tmp_path / "Qwen3-0.6B-Q4_K_M.gguf")
+    _mk_gguf(draft, "qwen3", n_layers=4, hidden=1024, vocab=3,
+             extra=tokens)
+    real = ar.profile_model
+    seen = {"draft": 0}
+
+    def flaky(path):
+        if path == draft:
+            seen["draft"] += 1
+            if seen["draft"] > 1:
+                raise ValueError("the draft vanished mid-plan")
+        return real(path)
+
+    monkeypatch.setattr(ar, "profile_model", flaky)
+    monkeypatch.setattr(ar, "probe_engines", lambda: _engines())
+    receipt = tmp_path / "receipt.json"
+    rc = ar.main(["--model", target, "--draft", draft,
+                  "--emit-receipt", str(receipt)])
+    assert rc == 1
+    out = json.loads(receipt.read_text())
+    assert out["route"]["manifest_ok"] is False
+    assert "the draft vanished mid-plan" in out["route"]["manifest_error"]
+    assert any("draft profile:" in r for r in out["route"]["reasons"])
+    assert out["plan"] is None
+    assert "0:0" not in receipt.read_text()
+
+
 def test_prismml_spec_entry_and_spawnable_gate():
     spec = ar.adapters.SPECS["prismml"]
     assert spec["bin"] == "ls-worker-prismml"
@@ -356,6 +390,18 @@ def test_emit_plan_monolith(tmp_path):
     argv = plan["stages"][0]["argv"]
     assert "--first" in argv and "--last" in argv
     assert "0:64" in argv
+
+
+def test_emit_plan_gpu_budget_refuses_unknown_context(tmp_path):
+    d = _hf_dir(str(tmp_path), "big", DENSE_CFG)
+    p = ar.profile_model(d)
+    r = ar.Route(mode="monolith", engine="llamacpp")
+    with pytest.raises(ValueError, match="gpu budgeting needs a context"):
+        ar.emit_plan(p, r, "tg", gpu={"vram_bytes": 8 * 2**30})
+    # gpu["n_ctx"] alone satisfies the requirement
+    plan = ar.emit_plan(p, r, "tg2", gpu={"vram_bytes": 8 * 2**30,
+                                          "n_ctx": 4096})
+    assert any("--n-ctx" in s["argv"] for s in plan["stages"])
 
 
 def test_emit_plan_specsplit(tmp_path, monkeypatch):
