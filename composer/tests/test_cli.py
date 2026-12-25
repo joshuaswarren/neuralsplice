@@ -972,3 +972,16 @@ def test_verify_pr_without_a_checkout_names_what_is_missing(monkeypatch, capsys)
     monkeypatch.setattr("pathlib.Path.is_file", lambda self: False)
     assert main(["verify-pr", "--diff", "d.patch", "--seam", "kv"]) == 2
     assert "requires a NeuralSplice checkout" in capsys.readouterr().err
+
+
+def test_peer_port_must_be_a_real_port():
+    for argv in (
+        ["discover", "--peer-port", "0"],
+        ["discover", "--peer-port", "99999"],
+        ["discover", "--peer-port", "abc"],
+        ["up", "--peer-port", "-1"],
+        ["install", "--peer-port", "65536"],
+    ):
+        with pytest.raises(SystemExit) as exit_info:
+            main(argv)
+        assert exit_info.value.code == 2
