@@ -1479,6 +1479,8 @@ def parity_ids(port, timeout, native):
 def profile_http(core, port, timeout, label, *, native=False):
     result = json.loads(subprocess.check_output(
         [core, "profile-http", "--port", str(port)], timeout=timeout))
+    if not admission.timing_ok(result):
+        raise ValueError("invalid profile-http timing receipt")
     result["ids"] = None
     try:
         holdout = parity_ids(port, timeout, native)
@@ -1543,22 +1545,19 @@ DOOR_MIN_GAIN_PCT = 5
 
 
 def splice_wins(native, candidate, *, min_gain_pct=0):
-    if not isinstance(candidate, dict) or candidate["us_per_token"] >= native["us_per_token"]:
+    if not admission.same_tokens(native, candidate):
+        return False
+    if candidate["us_per_token"] >= native["us_per_token"]:
         return False
     if candidate["us_per_token"] * 100 > native["us_per_token"] * (100 - min_gain_pct):
         return False
-
-    if (not native.get("ids") or native["ids"] != candidate.get("ids")
-            or candidate["holdout_us"] >= native["holdout_us"]):
+    if candidate["holdout_us"] >= native["holdout_us"]:
         return False
-
-    def outputs(profile):
-        return [(s["tokens"], s["text"]) for s in profile["samples"]]
 
     def total(profile):
         return sum(s["elapsed_us"] for s in profile["samples"])
 
-    return outputs(native) == outputs(candidate) and total(candidate) < total(native)
+    return total(candidate) < total(native)
 
 
 def managed_arm(args, r, plan, spec: str, path: str):

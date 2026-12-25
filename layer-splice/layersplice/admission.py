@@ -65,25 +65,34 @@ def run_state(profile_path: str) -> dict:
 
 
 def _number(value) -> bool:
-    # Infinity slips past `>= 0` and poisons replay: a recorded
-    # winner.us_per_token of inf can never look regressed (x > inf is never
-    # true), so a stale decision would replay forever. json.loads accepts
-    # the Infinity/NaN literals, so the record file can carry them.
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value) and value >= 0)
+    # json.loads also accepts NaN, Infinity and integers outside float range.
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
+def timing_ok(profile) -> bool:
+    """Usable profile-http timing, even when the server cannot return token IDs."""
+    if not isinstance(profile, dict):
+        return False
+    cost, samples = profile.get("us_per_token"), profile.get("samples")
+    return (_number(cost) and cost > 0
+            and isinstance(samples, list) and bool(samples)
+            and all(isinstance(s, dict) and type(s.get("tokens")) is int and s["tokens"] > 0
+                    and isinstance(s.get("text"), str)
+                    and _number(s.get("elapsed_us")) and s["elapsed_us"] > 0 for s in samples))
 
 
 def _profile_ok(profile) -> bool:
-    """A measured arm as `profile_http` returns it, every field a replay reads."""
-    if not isinstance(profile, dict):
+    """A usable timing receipt with a holdout for exact admission or replay."""
+    if not timing_ok(profile):
         return False
-    ids, samples = profile.get("ids"), profile.get("samples")
-    return (_number(profile.get("us_per_token")) and profile["us_per_token"] > 0
-            and _number(profile.get("holdout_us"))
-            and isinstance(ids, list) and bool(ids) and all(type(t) is int for t in ids)
-            and isinstance(samples, list)
-            and all(isinstance(s, dict) and type(s.get("tokens")) is int and isinstance(s.get("text"), str)
-                    and _number(s.get("elapsed_us")) for s in samples))
+    ids = profile.get("ids")
+    return (_number(profile.get("holdout_us"))
+            and isinstance(ids, list) and bool(ids) and all(type(t) is int for t in ids))
 
 
 def _record_ok(data: dict) -> bool:
@@ -192,7 +201,7 @@ def measured_elsewhere(root: Path, signature: str) -> int:
 
 def same_tokens(reference: dict, measured) -> bool:
     """Token-identical: the same IDs and the same sampled outputs, never a near match."""
-    return (_profile_ok(measured) and reference["ids"] == measured["ids"]
+    return (_profile_ok(reference) and _profile_ok(measured) and reference["ids"] == measured["ids"]
             and [(s["tokens"], s["text"]) for s in reference["samples"]]
             == [(s["tokens"], s["text"]) for s in measured["samples"]])
 
