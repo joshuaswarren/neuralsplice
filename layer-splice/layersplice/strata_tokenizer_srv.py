@@ -57,6 +57,16 @@ _PRETOK_RE = re.compile(
 )
 
 
+_MAX_TOKEN_ID = 2**31 - 1
+_MAX_VOCAB = 2**24  # real tokenizers stay well under this; a huge id would
+                    # size id_to_bytes into a memory bomb before any refusal
+
+
+def _valid_token_id(value) -> bool:
+    # bool is an int subclass; admission.py's _number discipline excludes it.
+    return type(value) is int and 0 <= value <= _MAX_TOKEN_ID
+
+
 class StrataTokenizer:
     def __init__(self, tok_json: Path):
         self.path = tok_json
@@ -72,7 +82,38 @@ class StrataTokenizer:
         model = data.get("model", {})
         vocab = model.get("vocab", {})
         added = data.get("added_tokens", [])
-        max_id = max((max(vocab.values(), default=-1), max((t["id"] for t in added), default=-1)))
+        # ids come from a repo-controlled file: a string id made max() raise a
+        # bare TypeError, a missing id a KeyError, and a negative id silently
+        # wrote id_to_bytes[-1] - the last real slot - so decode returned the
+        # wrong bytes for a valid id. Every id is a named refusal instead.
+        if not isinstance(vocab, dict):
+            raise ValueError("tokenizer.json: model.vocab must be an object")
+        for tok, tid in vocab.items():
+            if not _valid_token_id(tid):
+                raise ValueError(
+                    f"tokenizer.json: model.vocab[{tok!r}]: id must be an integer"
+                    f" in [0, {_MAX_TOKEN_ID}], got {tid!r}")
+        if not isinstance(added, list):
+            raise ValueError("tokenizer.json: added_tokens must be a list")
+        for i, entry in enumerate(added):
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    f"tokenizer.json: added_tokens[{i}] must be an object,"
+                    f" got {type(entry).__name__}")
+            if not _valid_token_id(entry.get("id")):
+                raise ValueError(
+                    f"tokenizer.json: added_tokens[{i}]: id must be an integer"
+                    f" in [0, {_MAX_TOKEN_ID}], got {entry.get('id')!r}")
+            if not isinstance(entry.get("content"), str):
+                raise ValueError(
+                    f"tokenizer.json: added_tokens[{i}]: content must be a string,"
+                    f" got {entry.get('content')!r}")
+        max_id = max((max(vocab.values(), default=-1),
+                      max((t["id"] for t in added), default=-1)))
+        if max_id >= _MAX_VOCAB:
+            raise ValueError(
+                f"tokenizer.json: largest vocab id {max_id} is unreasonable"
+                f" (>= {_MAX_VOCAB}); refusing to size the tables")
         self.n_vocab = max_id + 1
         self.byte_enc, byte_dec = _build_byte_tables()
         self.id_to_bytes: list[bytes] = [b""] * self.n_vocab
@@ -345,7 +386,11 @@ def main(argv=None) -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, required=True)
     args = ap.parse_args(argv)
-    tok = StrataTokenizer(Path(args.tokenizer))
+    try:
+        tok = StrataTokenizer(Path(args.tokenizer))
+    except ValueError as exc:
+        print(f"strata-tokenizer-srv: {exc}", file=sys.stderr, flush=True)
+        return 2
     srv = _ThreadingServer((args.host, args.port), make_handler(tok))
     print(f"strata-tokenizer-srv: tokenizer={args.tokenizer} n_vocab={tok.n_vocab} listen={args.host}:{args.port}",
           file=sys.stderr, flush=True)
