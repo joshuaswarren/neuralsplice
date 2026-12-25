@@ -187,11 +187,21 @@ def test_a_dead_or_truncated_device_list_routes_nothing_and_names_what_is_instal
 
     cut = devices.discover(inventory=inventory, bench=BENCH, root=tmp_path, run=fake_run(
         {LIST: "Available devices:\n  ROCm0: AMD Radeon RX 7900 XTX (24"}))
-    assert cut.devices == ()
-    assert set(cut.undriven) == {"amd amdgpu GPU", "AMD XDNA NPU"}
-    assert "without a GPU backend" in cut.notes[-1]
+    # A truncated row proves nothing about the omitted cards (#17082): keep
+    # no devices and do not claim the installed accelerators are unsupported.
+    assert cut.devices == () and cut.undriven == ()
+    assert "returned an unreadable device row" in cut.notes[-1]
     with pytest.raises(autosplit.NothingFits):
         planned(cut, {})
+
+    # A complete listing that drives only the GPU still names the NPU it
+    # cannot use; that is where "names what is installed" now lives.
+    cut = devices.discover(inventory=inventory, bench=BENCH, root=tmp_path, run=fake_run(
+        {LIST: "Available devices:\n  ROCm0: AMD Radeon RX 7900 XTX (24576 MiB, 24000 MiB free)"}))
+    assert cut.devices != () and cut.undriven == ("AMD XDNA NPU",)
+    plan, timed = planned(cut, {"ROCm0": Speed(1000, 30)})
+    assert [mode.label for mode in plan.modes] == ["single:ROCm0"]
+    assert timed == {"ROCm0"}
 
 
 def test_twins_under_two_backends_are_named_not_split(tmp_path: Path):
