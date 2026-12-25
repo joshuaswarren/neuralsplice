@@ -1,11 +1,12 @@
 """The Neural Conductor keeps `splice serve`'s measured launch decision per machine
 and model. A restart measures only the recorded native reference and the
 recorded arm, and replays the arm while both are token-identical to the record,
-the arm beats native measured now and is not slower than recorded; anything else
+the arm clears the speed margin over native and is not slower than recorded; anything else
 rolls the decision back and every arm is measured again."""
 import json
 import socket
 import sys
+from types import SimpleNamespace
 
 import pytest
 from test_auto_router import _mk_gguf
@@ -113,6 +114,81 @@ def test_the_first_start_measures_every_arm_and_the_next_replays_only_native_and
     assert record()["measured_at"] == kept["measured_at"]
 
 
+def test_3090_near_tie_keeps_direct_across_starts(conductor):
+    run, world, _, record, _ = conductor
+    world.update(native=_profile(17299), door=_profile(17156))
+
+    rc, first = run()
+    assert rc == 0 and len(first["native"]) == 1 and not first["served"]
+    assert first["full"] == first["door_probes"] == 1
+    assert record()["choice"] == "native"
+
+    rc, replay = run()
+    assert rc == 0 and len(replay["native"]) == 1
+    assert replay["full"] == replay["door_probes"] == 0
+    # Reversing the timing noise on an explicit retune still selects direct.
+    world.update(native=_profile(17156), door=_profile(17299))
+    assert len(run("--retune")[1]["native"]) == 1
+    assert record()["choice"] == "native"
+
+
+@pytest.mark.parametrize(("door_us", "choice"), [(95, "door"), (96, "native")])
+def test_door_requires_at_least_five_percent_lower_decode_latency(conductor, door_us, choice):
+    run, world, _, record, _ = conductor
+    world["door"] = _profile(door_us)
+
+    assert run()[0] == 0
+    assert record()["choice"] == choice
+    rc, again = run()
+    assert rc == 0 and again["full"] == 0 and again["door_probes"] == int(choice == "door")
+
+
+@pytest.mark.parametrize(("native_us", "managed_us", "choice"), [
+    (100, 95, "managed"),
+    (100, 96, "native"),
+    (17299, 17156, "native"),
+])
+def test_in_worker_managed_arm_must_clear_the_same_admission_margin(monkeypatch, native_us, managed_us, choice):
+    native = _profile(native_us)
+    measured = _profile(managed_us)
+    cmd = ["llama-server"]
+    spec, path = "draft-dflash2", "fixture.gguf"
+    calls = []
+
+    def probe_managed(arm):
+        assert arm == (spec, path)
+        calls.append("managed")
+        return measured
+
+    def probe_door():
+        calls.append("door")
+        return _profile(native_us + 1)
+
+    launch = SimpleNamespace(core="unused", args=SimpleNamespace(ready_wait=1),
+                             draft_candidates=[(spec, path)], managed=lambda *pair: pair,
+                             probe_managed=probe_managed, probe_door=probe_door)
+    monkeypatch.setattr(splice_cli, "fastest_native", lambda *_: (native, cmd))
+    decision = splice_cli.admit(launch, [cmd])
+    assert decision["choice"] == choice and decision["complete"]
+    if choice == "managed":
+        assert calls == ["managed"] and decision["winner"] is measured
+        assert decision["managed"] == {"spec": spec, "path": path}
+    else:
+        assert calls == ["managed", "door"] and decision["winner"] is native
+        assert "managed" not in decision
+
+
+def test_a_recorded_door_falls_back_when_its_lead_becomes_noise(conductor):
+    run, world, _, record, _ = conductor
+    world.update(native=_profile(17299), door=_profile(16000))
+    assert run()[0] == 0 and record()["choice"] == "door"
+
+    world["door"] = _profile(17156)
+    rc, fallback = run()
+    assert rc == 0 and fallback["full"] == 1 and len(fallback["native"]) == 1
+    assert not fallback["served"] and record()["choice"] == "native"
+
+
 def test_a_replay_that_changes_one_token_is_rolled_back_and_every_arm_is_measured(conductor):
     run, world, _, record, _ = conductor
     run()
@@ -133,7 +209,7 @@ def test_a_door_that_no_longer_beats_native_measured_now_is_rolled_back(conducto
     world["native"] = _profile(50)  # on mains native is twice as fast; the door is not
     rc, calls = run()
     assert rc == 0 and calls["full"] == 1 and calls["served"] == [] and len(calls["native"]) == 1
-    assert record()["history"][0]["reason"] == "it is no longer faster than native"
+    assert "no longer clears the 5% decode margin" in record()["history"][0]["reason"]
 
 
 def test_a_replay_slower_than_its_record_is_a_regression_and_is_rolled_back(conductor):

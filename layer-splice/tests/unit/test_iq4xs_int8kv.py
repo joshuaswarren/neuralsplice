@@ -104,7 +104,10 @@ def test_resolve_kv_cache_zero_flag_iq4_xs_and_overrides(tmp_path: Path):
 def test_serve_dry_run_iq4_xs_wires_worker_managed_arm_and_native_reference(
     tmp_path: Path, monkeypatch
 ):
-    iq4 = _write_gguf(tmp_path / "Qwen4-35B-IQ4_XS.gguf", file_type=30)
+    iq4 = _write_gguf(tmp_path / "Qwen4-35B-IQ4_XS.gguf", file_type=30, extra_kvs=[
+        _gguf_kv_bool_array("qwen4exp.attention.recurrent_layers", [True, True, True, False] * 10),
+    ])
+    monkeypatch.setattr(splice_cli.gpu_budget, "probe_vram_bytes", lambda: None)
     fake_core = tmp_path / "splice-core"
     fake_core.write_text("#!/bin/sh\nexit 0\n")
     fake_core.chmod(0o755)
@@ -153,6 +156,20 @@ def test_serve_dry_run_iq4_xs_wires_worker_managed_arm_and_native_reference(
     assert native0[native0.index("--cache-type-k") + 1] == "q8_0"
     assert native0[native0.index("--cache-type-v") + 1] == "q8_0"
     assert native0[native0.index("--flash-attn") + 1] == "on"
+    assert native0[native0.index("--ctx-size") + 1] == stage_argv[stage_argv.index("--n-ctx") + 1]
+    assert native0[native0.index("--batch-size") + 1] == "2048"
+    assert native0[native0.index("--ubatch-size") + 1] == "512"
+    assert "--spec-type" not in native0
+
+    # Explicit FP16 uses the same batching and cannot inherit a quantized native KV cache.
+    fp16 = splice_cli.native_commands(
+        argparse.Namespace(model=str(iq4), n_ctx=262144, no_tokenizer=False, tokenizer_url="",
+                           meta_trace="", metacontroller="online"), recurrent=True,
+    )[0]
+    assert fp16[fp16.index("--cache-type-k") + 1] == fp16[fp16.index("--cache-type-v") + 1] == "f16"
+    assert fp16[fp16.index("--flash-attn") + 1] == "auto"
+    assert fp16[fp16.index("--batch-size") + 1] == "2048"
+    assert fp16[fp16.index("--ubatch-size") + 1] == "512"
 
     # Managed DFlash2 arm inherits the q8_0 KV flags from plan.
     route = auto_router.Route(mode="monolith", engine="llamacpp", verify=True)
