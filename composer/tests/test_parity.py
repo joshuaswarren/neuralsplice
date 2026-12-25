@@ -679,3 +679,12 @@ def test_the_ledger_tolerates_a_receipt_pruned_mid_scan_and_gives_up_after_ten(t
     gone_ledger.directory = _Vanishing(empty)
     with pytest.raises(FileNotFoundError):
         gone_ledger._read()
+
+
+def test_compare_prompt_refuses_an_empty_side():
+    """An empty reference or candidate side is a harness bug: a named refusal, not an IndexError."""
+    ref = _generation("hello", [2, 3])
+    with pytest.raises(ValueError, match="at least one reference"):
+        compare_prompt("p", [], [ref])
+    with pytest.raises(ValueError, match="at least one candidate"):
+        compare_prompt("p", [ref], [])
