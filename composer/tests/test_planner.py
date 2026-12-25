@@ -191,6 +191,27 @@ def test_acceptance_outside_unit_interval_is_rejected():
         SpecFabric(SPARK_1B, MAC_70B, GBE_1, 1.2, "batched")
 
 
+@pytest.mark.parametrize("max_draft", [0, -4, 2.5, True])
+def test_specfabric_rejects_unusable_max_draft(max_draft):
+    # estimate() iterates range(1, max_draft + 1) into min(): max_draft < 1 is a
+    # bare "empty sequence" ValueError there, a non-int a TypeError in range.
+    with pytest.raises(ValueError, match="max_draft"):
+        SpecFabric(SPARK_1B, MAC_70B, GBE_1, 0.7, "batched", max_draft=max_draft)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("wire_bytes_per_draft_token", -1),
+    ("wire_bytes_per_draft_token", float("nan")),
+    ("round_overhead_s", -0.2),
+    ("round_overhead_s", float("inf")),
+])
+def test_specfabric_rejects_unphysical_round_prices(field, value):
+    # A negative or non-finite per-round price would underprice specfabric
+    # silently instead of being refused.
+    with pytest.raises(ValueError, match=field):
+        SpecFabric(SPARK_1B, MAC_70B, GBE_1, 0.7, "batched", **{field: value})
+
+
 @pytest.mark.parametrize("Bps", [0.0, -1.175e9, float("nan"), float("inf"), 10**400])
 def test_link_rejects_unphysical_bandwidth(Bps):
     with pytest.raises(ValueError):
