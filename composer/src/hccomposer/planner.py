@@ -237,10 +237,26 @@ class SpecFabric:
     round_overhead_s: float = 0.0
 
     def __post_init__(self) -> None:
-        if not 0.0 <= self.acceptance <= 1.0:
+        if isinstance(self.acceptance, bool) \
+                or not isinstance(self.acceptance, (int, float)) \
+                or not 0.0 <= self.acceptance <= 1.0:
             raise ValueError(f"acceptance must be in [0, 1], got {self.acceptance}")
         if self.scoring not in get_args(Scoring):
             raise ValueError(f"scoring must be one of {get_args(Scoring)}, got {self.scoring!r}")
+        # range(1, max_draft + 1) feeds min() in estimate: an empty one is a bare
+        # ValueError there, and a non-int crashes range with TypeError.
+        if isinstance(self.max_draft, bool) or not isinstance(self.max_draft, int) \
+                or self.max_draft < 1:
+            raise ValueError(f"max_draft must be a positive integer, got {self.max_draft}")
+        # Both price real work per round: a negative or non-finite figure
+        # underprices specfabric silently instead of refusing.
+        if not math.isfinite(self.wire_bytes_per_draft_token) \
+                or self.wire_bytes_per_draft_token < 0:
+            raise ValueError(f"wire_bytes_per_draft_token must be a finite number >= 0, "
+                             f"got {self.wire_bytes_per_draft_token}")
+        if not math.isfinite(self.round_overhead_s) or self.round_overhead_s < 0:
+            raise ValueError(f"round_overhead_s must be a finite number >= 0, "
+                             f"got {self.round_overhead_s}")
 
     @property
     def label(self) -> str:
