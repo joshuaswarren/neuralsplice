@@ -21,6 +21,7 @@ struct LsWorkerRefusal : std::exception {
 #include "ls_strata_worker.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,6 +60,7 @@ struct FakeStrata {
     int resets = 0;
     int32_t eog = -1;
     bool chain = false;   // whole-model decode by next(), for the managed cases
+    std::vector<std::pair<int, float>> poke;   // logits to overwrite in every row
     bool ok = true;
     std::string err;
 
@@ -96,6 +98,7 @@ struct FakeStrata {
     bool commit(int n_keep) { commits.push_back(n_keep); return true; }
     bool copy_logits(int t, float * host) {
         for (int64_t v = 0; v < n_vocab; v++) host[v] = (float) v * 0.5f + (float) t;
+        for (const auto & p : poke) host[p.first] = p.second;
         return true;
     }
     bool disp_failed() { return false; }
@@ -807,6 +810,38 @@ static void t_verify_and_logits() {
         recv(p.r_out, got, rs, &rf);
         s.join();
         CHECK(s.died.empty(), "logits died: %s", s.died.c_str());
+    }
+    // A broken logit must reach the door as one. The door refuses NaN and Inf; sent as the
+    // largest finite number instead, the token would win the sample.
+    {
+        Pipe p("nf", LSP1_DTYPE_FP32, LSP1_DTYPE_U32);
+        FakeStrata eng(false, true, 0.0f);
+        eng.poke = { { 0, NAN }, { 4, INFINITY }, { 5, -INFINITY }, { 6, 1e30f } };
+        LsStrataServeOpts o; o.last = true; o.lo = 2; o.hi = 4;
+        Serve s(&eng, &p, o);
+        std::vector<float> rows(2 * 8, 1.0f);
+        uint32_t shp[3] = { 1, 2, 8 };
+        std::vector<uint8_t> got, got2; uint32_t rs[3], rf;
+        send(p.w_in, rows.data(), rows.size() * 4, shp, LSP1_SEND_LOGITS, false);
+        CHECK(recv(p.r_out, got, rs, &rf), "no argmax reply");
+        CHECK(recv(p.r_out, got2, rs, &rf), "no logits record");
+        const uint16_t * h = (const uint16_t *) got2.data();
+        CHECK((h[0] & 0x7fff) == 0x7e00, "NaN logit sent as %04x", h[0]);
+        CHECK(h[4] == 0x7c00 && h[5] == 0xfc00, "Inf logits sent as %04x %04x", h[4], h[5]);
+        CHECK(h[6] == 0x7bff, "a finite overflow still saturates: %04x", h[6]);
+        CHECK(h[15] == 0x4840, "8.5 sent as %04x", h[15]);
+        // The winner is token 0, so its margin is NaN. The door counts that as an anomaly.
+        send(p.w_in, rows.data(), rows.size() * 4, shp, LSP1_VERIFY | LSP1_SEND_LOGITS, false);
+        CHECK(recv(p.r_out, got, rs, &rf), "no verify rows");
+        CHECK(recv(p.r_out, got2, rs, &rf), "no gap record");
+        const uint16_t * g = (const uint16_t *) got2.data();
+        CHECK((g[0] & 0x7fff) == 0x7e00, "NaN margin sent as %04x", g[0]);
+        std::vector<float> tail(8, 1.0f);
+        uint32_t esh[3] = { 1, 1, 8 };
+        send(p.w_in, tail.data(), tail.size() * 4, esh, 0, true);
+        recv(p.r_out, got, rs, &rf);
+        s.join();
+        CHECK(s.died.empty(), "non-finite logits died: %s", s.died.c_str());
     }
     // VERIFY + SEND_LOGITS: gap record (1,pending_t,1) f16 after rows
     {
