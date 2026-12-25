@@ -188,6 +188,17 @@ def test_a_lone_card_is_not_matched_to_a_different_product_with_the_same_prefix(
     out = found(card, ("Vulkan0", listed, 8176, 1))
     assert out.devices[0].accelerators == ()
     assert out.undriven == (installed,)
+def test_vendor_specific_backends_disambiguate_identical_card_names():
+    inventory = host(gpu("Graphics", "amd"), gpu("Graphics", "nvidia"))
+    out = found(inventory, ("CUDA0", "Graphics", 8192, 4096),
+                ("ROCm0", "Graphics", 8192, 4096))
+    assert [device.accelerators for device in out.devices] == [(1,), (0,)]
+    assert same_hardware(*out.devices) is False
+    assert out.undriven == ()
+
+    generic = found(inventory, ("Vulkan0", "Graphics", 8192, 4096))
+    assert generic.devices[0].accelerators == (0, 1)
+    assert generic.undriven == ("Graphics",)
 
 
 def test_a_card_only_sysfs_knows_is_matched_by_the_backend_of_its_vendor():
