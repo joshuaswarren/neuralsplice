@@ -764,6 +764,11 @@ class ChannelWriter:
 
     @classmethod
     def create(cls, session: str, name: str, shape: tuple[int, ...], dtype: str) -> ChannelWriter:
+        if not (1 <= len(shape) <= 3) or any(d <= 0 for d in shape):
+            # The header stores ndim but only three dims; a longer shape would
+            # lie in the header, and a non-positive dim makes _capacity <= 0
+            # and ftruncate shrinks the file below HEADER_SIZE.
+            raise ValueError(f"channel shape must be 1-3 positive dims (got {tuple(shape)})")
         dt = DTYPE_CODE[dtype]
         cap = _capacity(shape, dt)
         os.makedirs(session_dir(session), mode=0o700, exist_ok=True)
@@ -842,6 +847,10 @@ class ChannelWriter:
         """
         if len(buf) > self.info.capacity:
             raise ValueError(f"payload {len(buf)}B > channel capacity {self.info.capacity}B")
+        if len(shape) > 3 or any(d < 0 for d in shape):
+            # Only three shape words exist on the wire; truncating a longer
+            # shape makes the reader size and reshape a shorter record.
+            raise ValueError(f"record shape must be at most 3 non-negative dims (got {tuple(shape)})")
         self._wait_slot_free(deadline_ns)
         self._v.payload[: len(buf)] = buf
         sh = list(shape) + [0] * (3 - len(shape))

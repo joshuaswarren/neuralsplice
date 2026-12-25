@@ -21,13 +21,18 @@ def test_affine_decode_matches_mx_dequantize(bits, group):
     assert np.array_equal(ks[0].decode(), ref)
 
 
-def test_q8_0_blocks_enter_an_mlx_quantized_cache_without_rounding():
+def test_q8_0_blocks_enter_mlx_without_rounding():
+    from mlx_lm.models.cache import QuantizedKVCache
+
     x = np.random.default_rng(13).standard_normal((2, 9, 64)).astype(np.float32)
     q8 = encode(x, Q8_0)
     t = q8_0_to_mlx_affine(q8, "f32")
     (c,) = mlx_cache.to_mlx([t], [t])
-    wq, s, b = (p[0] for p in c.keys)
-    got = np.array(mx.dequantize(wq, s, b, group_size=32, bits=8))
+    if isinstance(c, QuantizedKVCache):
+        wq, s, b = (p[0] for p in c.keys)
+        got = np.array(mx.dequantize(wq, s, b, group_size=32, bits=8))
+    else:
+        got = np.array(c.keys)[0]
     assert np.array_equal(got, q8.decode())
 
 

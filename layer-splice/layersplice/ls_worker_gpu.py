@@ -224,7 +224,11 @@ def main() -> None:
                 out_now.produce(logits_f16, shape=(1, 1, v))
             if flags & EXPORT_KV and kv_out is not None:
                 for payload, kshape in stage.kv_export_records():
-                    kv_out.produce(payload, shape=(*kshape, 0))
+                    # Pad to the header's three dims: (*kshape, 0) on a
+                    # 3-dim kshape declared 4 dims and tripped the produce
+                    # guard (KV export refused for emmy/sglang/vllm).
+                    kv_out.produce(payload, shape=tuple(kshape)
+                                   + (0,) * (3 - len(kshape)))
                 kv_out.produce(b"\x00", shape=(1,), end=True)
             if pending_end:
                 break

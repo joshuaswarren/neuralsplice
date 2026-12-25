@@ -61,6 +61,42 @@ def test_resident_price_requires_real_actions_and_excludes_first_token():
     assert rs.resident_plain_us([{**r, "accepted": r["proposed"]} for r in rows]) == 3250
 
 
+def test_a_dev_row_refuses_by_name_not_a_keyerror_or_overflow():
+    import reflex_strategy as rs
+
+    row = next(records())
+    # a whole number past the float range parsed math.isfinite to
+    # OverflowError, where the contract is a named ValueError
+    for ms in (10 ** 400, "1.2", None, float("nan"), -1.0, True):
+        with pytest.raises(ValueError):
+            rs.check_row({**row, "wall_ms": ms})
+    for key in ("split", "request_id", "arm", "wall_ms", "input_ids", "token_ids"):
+        with pytest.raises(ValueError):
+            rs.check_row({k: v for k, v in row.items() if k != key})
+    # an unhashable request_id would TypeError inside pairs.setdefault
+    with pytest.raises(ValueError):
+        rs.check_row({**row, "request_id": [1, 2]})
+    # ids must be lists of in-range ints, not just indexable objects
+    for key, value in (("input_ids", {"a": 1}), ("input_ids", "abc"),
+                       ("token_ids", "abc"), ("token_ids", [1.5, 2])):
+        with pytest.raises(ValueError):
+            rs.check_row({**row, key: value})
+    # the same refusal reaches the pairing pass, including a missing finish
+    with pytest.raises(ValueError):
+        rs.paired([{k: v for k, v in row.items() if k != "finish"}])
+
+
+def test_resident_plain_timing_refuses_a_ms_past_the_float_range():
+    import reflex_strategy as rs
+
+    rows = [dict(r, selected=i % 3, proposed=i % 3, accepted=0, predicted_ms=6.5, predicted_n=3)
+            for i, r in enumerate(records())]
+    rows[1]["proposed"] = 0
+    for ms in (10 ** 400, float("inf")):
+        with pytest.raises(ValueError):
+            rs.resident_plain_us([{**rows[0], "predicted_ms": ms}, *rows[1:]])
+
+
 def test_serve_trained_head(reflex, tmp_path):
     import reflex_strategy as rs
 

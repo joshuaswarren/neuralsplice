@@ -391,6 +391,24 @@ class TestGate(unittest.TestCase):
                         "--parity-report", self.parity, "--abba-report", self.abba])
         self.assertEqual(rc, 1)
 
+    def test_refuses_non_positive_tok_s(self):
+        # Finite checks alone leave a hole: steered=0 strictly beats
+        # static=-1 and unsteered=-2, so a report whose numbers are not
+        # throughputs at all could satisfy the ABBA lock and promote.
+        for steered, static, unsteered in ((0.0, -1.0, -2.0), (0.0, 90.0, 80.0),
+                                           (-3.0, -4.0, -5.0)):
+            with self.subTest(steered=steered, static=static, unsteered=unsteered):
+                self._write(steered=steered, static=static, unsteered=unsteered)
+                rc = gate.main(["--checkpoint", self.ckpt, "--lockfile", self.lock,
+                                "--parity-report", self.parity, "--abba-report", self.abba])
+                self.assertEqual(rc, 1)
+        for field in ("static", "unsteered"):
+            with self.subTest(field=field):
+                self._write(**{field: 0.0})
+                rc = gate.main(["--checkpoint", self.ckpt, "--lockfile", self.lock,
+                                "--parity-report", self.parity, "--abba-report", self.abba])
+                self.assertEqual(rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
