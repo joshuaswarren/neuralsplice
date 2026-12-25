@@ -320,3 +320,57 @@ def test_segments_tile_the_range_and_change_winner_exactly_at_each_boundary(seed
         assert before.winner != after.winner
         assert winner(before.last_prompt_tokens) == before.winner
         assert winner(after.first_prompt_tokens) == after.winner
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.01, "fast"])
+def test_engine_cost_rejects_unphysical_prefill_coefficients(bad):
+    """min(key=total_s) treats a NaN cost as 'no change': a corrupt coefficient
+    listed first would win every route; a negative one always wins."""
+    for slot in range(3):
+        prefill = tuple(bad if i == slot else 0.1 for i in range(3))
+        with pytest.raises(ValueError, match="prefill_s"):
+            EngineCost("e", prefill, (0.01, 0.0), "given")
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.01, "fast"])
+def test_engine_cost_rejects_unphysical_decode_coefficients(bad):
+    for slot in range(2):
+        decode = tuple(bad if i == slot else 0.1 for i in range(2))
+        with pytest.raises(ValueError, match="decode_s"):
+            EngineCost("e", (0.1, 0.0, 0.0), decode, "given")
+
+
+@pytest.mark.parametrize("coeffs", [(0.1,), (0.1, 0.2, 0.3, 0.4), "0.1", None])
+def test_engine_cost_rejects_misshapen_cost_tuples(coeffs):
+    with pytest.raises(ValueError, match="prefill_s"):
+        EngineCost("e", coeffs, (0.01, 0.0), "given")
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.5])
+def test_specfabric_rejects_unphysical_round_overhead(bad):
+    with pytest.raises(ValueError, match="round_overhead_s"):
+        SpecFabric(SPARK_1B, MAC_70B, GBE_1, 0.7, "batched", round_overhead_s=bad)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.5])
+def test_xkv_rejects_unphysical_handoff(bad):
+    with pytest.raises(ValueError, match="handoff_s"):
+        XKVBridge(SPARK_70B, MAC_70B, GBE_10, LLAMA_70B, layer_pipelined=True, handoff_s=bad)
+
+
+def test_xkv_rejects_a_non_bool_pipelined_flag():
+    with pytest.raises(ValueError, match="layer_pipelined"):
+        XKVBridge(SPARK_70B, MAC_70B, GBE_10, LLAMA_70B, layer_pipelined="yes", handoff_s=0.5)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("n_layers", 0), ("n_layers", -40), ("n_layers", 40.0), ("n_heads", 0),
+    ("n_kv_heads", -1), ("head_dim", "128"),
+    ("kv_bytes_per_elem", float("nan")), ("kv_bytes_per_elem", -2.0),
+    ("kv_per_token_override", float("inf")), ("kv_per_token_override", -1.0),
+])
+def test_shape_rejects_unphysical_geometry(field, value):
+    """n_layers feeds estimate()'s moved/n_layers division — 0 would crash,
+    and a NaN or negative geometry silently reprices the KV transfer."""
+    with pytest.raises(ValueError):
+        replace(LLAMA_70B, **{field: value})
