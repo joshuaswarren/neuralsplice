@@ -98,6 +98,18 @@ def test_an_unplugged_render_node_does_not_add_a_phantom_gpu(tmp_path):
     assert gpu.bus == "0000:01:00.0"
 
 
+def test_two_render_nodes_for_one_device_do_not_add_a_second_gpu(tmp_path):
+    make_linux_base(tmp_path)
+    make_pci_gpu(tmp_path, "0000:01:00.0", "amdgpu", vendor="0x1002", device="0x7550")
+    alias = tmp_path / "sys/class/drm/renderD129"
+    alias.mkdir()
+    (alias / "device").symlink_to("../renderD128/device")
+    make_pci_gpu(tmp_path, "0000:02:00.0", "amdgpu-alt", vendor="0x1002", device="0x7550", render="renderD130")
+    gpus = probe(tmp_path, {}).accelerators
+    assert [(gpu.bus, gpu.pci_id) for gpu in gpus] == [
+        ("0000:01:00.0", "1002:7550"), ("0000:02:00.0", "1002:7550")]
+
+
 def test_linux_apple_silicon_laptop(tmp_path: Path):
     root = tmp_path
     make_linux_base(root)

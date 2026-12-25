@@ -167,10 +167,14 @@ def _sysfs_device(node: Path) -> tuple[Path, str]:
 
 def _sysfs_gpus(root: Path) -> list[Accelerator]:
     gpus = []
+    seen: set[Path] = set()
     for node in sorted((root / "sys/class/drm").glob("renderD*")):
         device, driver = _sysfs_device(node)
         if not device.is_dir():  # the render node's device may have disappeared during hot-unplug
             continue
+        if device in seen:  # multiple DRM nodes can resolve to the same physical device
+            continue
+        seen.add(device)
         vendor_id, vram = _hex(_read(device / "vendor")), _read(device / "mem_info_vram_total")
         vendor = PCI_VENDORS.get(vendor_id or 0) or SOC_GPU_DRIVERS.get(driver, "unknown")
         gpus.append(
