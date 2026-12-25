@@ -256,13 +256,18 @@ def test_model_shape_rejects_unphysical_dims(field, value):
         replace(LLAMA_70B, **{field: value})
 
 
-@pytest.mark.parametrize("kv_bytes_per_elem", [0.0, -2.0, float("nan"), float("inf")])
+@pytest.mark.parametrize(
+    "kv_bytes_per_elem",
+    [0.0, -2.0, float("nan"), float("inf"), 10 ** 400, True, None, "2"],
+)
 def test_model_shape_rejects_unphysical_kv_elem(kv_bytes_per_elem):
     with pytest.raises(ValueError):
         replace(LLAMA_70B, kv_bytes_per_elem=kv_bytes_per_elem)
 
 
-@pytest.mark.parametrize("override", [-1.0, float("nan"), float("inf")])
+@pytest.mark.parametrize(
+    "override", [-1.0, float("nan"), float("inf"), 10 ** 400, True, "2"]
+)
 def test_model_shape_rejects_unphysical_kv_override(override):
     with pytest.raises(ValueError):
         replace(LLAMA_70B, kv_per_token_override=override)

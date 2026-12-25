@@ -46,10 +46,10 @@ class ModelShape:
             value = getattr(self, field)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ValueError(f"{field} must be a positive integer, got {value}")
-        if not math.isfinite(self.kv_bytes_per_elem) or self.kv_bytes_per_elem <= 0:
+        if not _finite(self.kv_bytes_per_elem) or self.kv_bytes_per_elem <= 0:
             raise ValueError(f"kv_bytes_per_elem must be a positive byte count, got {self.kv_bytes_per_elem}")
         if self.kv_per_token_override is not None and (
-            not math.isfinite(self.kv_per_token_override) or self.kv_per_token_override < 0
+            not _finite(self.kv_per_token_override) or self.kv_per_token_override < 0
         ):
             raise ValueError(
                 f"kv_per_token_override must be None or a non-negative byte count, got {self.kv_per_token_override}"
