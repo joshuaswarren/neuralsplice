@@ -40,11 +40,15 @@ def _finite_positive_ms(value):
     """A positive wall time a float can hold. json.loads reads a whole number
     of any size: math.isfinite on one past the float range raises
     OverflowError, which is not this module's ValueError refusal."""
+    # The type gate must run before math.isfinite: a wrong-typed value
+    # (str, None) raises TypeError there, and a bool is type-checked here
+    # anyway because type(True) is bool, not int.
+    if type(value) not in (float, int):
+        return False
     try:
-        finite = math.isfinite(value)
+        return math.isfinite(value) and value > 0
     except OverflowError:
-        finite = False
-    return type(value) in (float, int) and finite and value > 0
+        return False
 
 
 def check_row(row):
