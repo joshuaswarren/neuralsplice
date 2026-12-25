@@ -516,7 +516,7 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
         if cold_store is not None and d.extra.get("prefix_hit"):
             # proven reusable: the only kind worth a durable copy
             cold_store.remember(key, kept, addr)
-            cold_store.touch(key)
+            cold_store.touch(d.prefix_hash)
         if prefix_spill is not None and not isinstance(kept.layers, ssd_kv.SpilledLayers):
             try:
                 kept = prefix_spill.spill(kept)
