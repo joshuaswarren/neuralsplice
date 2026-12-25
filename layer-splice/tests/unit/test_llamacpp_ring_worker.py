@@ -188,20 +188,33 @@ def test_a_rewind_after_a_round_keeps_the_tokens(start):
         assert limit(worker) == 8 and "replaying history" in worker.text()
 
 
-def test_a_reused_prompt_gives_the_tokens_of_a_plain_worker_with_the_same_requests(start):
-    """The checkpoints that prompt reuse restores also hold the ring's pending rows."""
-    want = []
-    with start() as worker:
-        for prompt in REQUESTS:
-            worker.start(prompt)
-            want.append(worker.plain(prompt, 80))
+def test_recurrent_cache_reuses_only_matching_prefill_cuts(start):
+    """Both a restored ring and a cold fallback must match plain decode."""
+    original, extended, shortened, _ = REQUESTS
+    edited = [*original[:200], original[200] ^ 1, *original[201:]]
+    # The fake's 512-row ubatch gives 184+512+4 for 700 tokens, and
+    # 187+512+4 for 703. Shared tokens alone do not prove a compatible state.
+    cases = [
+        (original, 700),    # cold prompt
+        (original, 4),      # same schedule: restore up to the final four rows
+        (edited, 516),      # same schedule, only the first cut precedes the edit
+        (original, 516),    # same schedule, edit undone
+        (extended, 703),    # common prefix, different first cut: reread everything
+        (extended, 4),      # new schedule is reusable on the next request
+        (shortened, 300),   # first cut changes again
+    ]
+    with start(LS_LCP="0") as worker:
+        want = [worker.plain(prompt, 80) for prompt, _ in cases]
     with start(*DRAFT, FAKE_DRAFT_MISS=3) as worker:
-        worker.start(REQUESTS[0])
-        for prompt, tokens in zip(REQUESTS, want, strict=True):
+        worker.start([0])  # finish calibration without caching a prefix of the first case
+        for (prompt, prefill_rows), tokens in zip(cases, want, strict=True):
             before = len(worker.batches())
-            worker.start(prompt)
-            assert sum(map(sum, worker.batches()[before:])) < len(prompt)  # some of it was not read again
-            assert worker.managed(prompt, 80, 7)[0] == tokens
+            out = worker.start(prompt)
+            assert sum(map(sum, worker.batches()[before:])) == prefill_rows
+            while len(out) < len(tokens):
+                emitted, _ = worker.round(out[-1], min(7, len(tokens) - len(out) - 1))
+                out += emitted
+            assert out == tokens
         assert limit(worker) == 8
 
 

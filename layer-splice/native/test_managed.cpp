@@ -150,6 +150,8 @@ static void test_ring_rounds() {
     once.submit({ 1, 2, 3 });
     assert(!once.trim(3) && once.trim(1) && !once.trim(1));   // too deep, then single use
     std::puts("PASS replay-ring rounds: serial tokens at every acceptance, no trim past the last batch");
+}
+
 static void test_chained_kv_boundary() {
     const uint32_t draft[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     for (int pos = 248; pos <= 257; ++pos) {

@@ -34,8 +34,7 @@ static void test_ring_prefill() {
     // With the cut, every prompt length runs in the ubatches of a context without a ring.
     for (int prompt = 1; prompt <= 20000; ++prompt)
         assert(prompt_ubatches(prompt, 8, true) == prompt_ubatches(prompt, 0, false));
-#include <utility>
-#include <vector>
+}
 
 static void test_split_continuation(int prefix, int max_width) {
     for (bool stale_state : {false, true}) {
