@@ -116,14 +116,25 @@ def _record_ok(data: dict) -> bool:
 def _read(path: Path) -> dict | None:
     try:
         data = json.loads(path.read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) and data.get("version") == VERSION else None
 
 
-def _history(data: dict | None) -> list:
+def _history(data: dict | None) -> list[dict]:
+    """Keep valid diagnostic summaries, without propagating corrupt legacy fields."""
     history = (data or {}).get("history")
-    return [h for h in history if isinstance(h, dict)] if isinstance(history, list) else []
+    if not isinstance(history, list):
+        return []
+    text_keys = ("measured_at", "hardware_signature", "retired_at", "reason")
+    cost_keys = ("native_us_per_token", "winner_us_per_token")
+    return [
+        {k: h[k] for k in ("choice", *text_keys, *cost_keys)}
+        for h in history
+        if isinstance(h, dict) and h.get("choice") in CHOICES
+        and all(isinstance(h.get(k), str) for k in text_keys)
+        and all(_number(h.get(k)) and h[k] > 0 for k in cost_keys)
+    ]
 
 
 def load(path: Path, *, signature: str, files: dict) -> tuple[dict | None, str]:
@@ -158,10 +169,11 @@ def _write(path: Path, data: dict) -> None:
 
 
 def _summary(data: dict, reason: str) -> dict:
-    return {"choice": data.get("choice"), "measured_at": data.get("measured_at"),
-            "native_us_per_token": (data.get("native") or {}).get("us_per_token"),
-            "winner_us_per_token": (data.get("winner") or {}).get("us_per_token"),
-            "hardware_signature": data.get("hardware_signature"),
+    """Summarize a record that passed _record_ok."""
+    return {"choice": data["choice"], "measured_at": data["measured_at"],
+            "native_us_per_token": data["native"]["us_per_token"],
+            "winner_us_per_token": data["winner"]["us_per_token"],
+            "hardware_signature": data["hardware_signature"],
             "retired_at": datetime.now(UTC).isoformat(), "reason": reason}
 
 
@@ -169,7 +181,9 @@ def save(path: Path, decision: dict, *, signature: str, state: dict, files: dict
     """Record a measured decision, keeping the one it replaces in the history."""
     previous = _read(path)
     history = _history(previous)
-    if previous and previous.get("choice") in CHOICES:
+    # A record refused for replay may still declare a recognized choice.
+    # Replacing it must not trust or dereference its unvalidated profiles.
+    if previous and _record_ok(previous):
         history.append(_summary(previous, "re-measured"))
     _write(path, {
         "version": VERSION,
@@ -192,8 +206,10 @@ def retire(path: Path, reason: str) -> None:
     previous = _read(path)
     if previous is None or previous.get("choice") not in CHOICES:
         return
-    history = [*_history(previous), _summary(previous, reason)][-HISTORY:]
-    _write(path, {"version": VERSION, "choice": None, "history": history})
+    history = _history(previous)
+    if _record_ok(previous):
+        history.append(_summary(previous, reason))
+    _write(path, {"version": VERSION, "choice": None, "history": history[-HISTORY:]})
 
 
 def measured_elsewhere(root: Path, signature: str) -> int:
