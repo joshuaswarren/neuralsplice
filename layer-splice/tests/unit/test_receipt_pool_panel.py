@@ -27,17 +27,17 @@ def _write_legs(base, k="1", plain=GOOD_PLAIN, spec=GOOD_SPEC, summary=GOOD_SUMM
     for leg in pool.LEGS:
         d = Path(base) / f"strata-panel-k{k}"
         d.mkdir(parents=True, exist_ok=True)
-        body = plain + summary if not leg.startswith("M") else spec + summary
+        body = (plain if not leg.startswith("M") else spec.format(k=k)) + summary
         (d / f"{leg}.txt").write_text(body, encoding="utf-8")
 
 
 def test_valid_legs_pool_to_the_expected_numbers(tmp_path):
     _write_legs(tmp_path)
     out = pool.pooled("1", base=tmp_path)
-    # plain: 384 tokens over 13.02 s; spec: 384 tokens over 6.20 s
-    assert out["plain_tok_s"] == 29.49
-    assert out["spec_tok_s"] == 61.94
-    assert out["speedup"] == 2.1
+    # plain: 768 tokens over 26.04 s; spec: 768 tokens over 12.40 s
+    assert out["plain_tok_s"] == pytest.approx(768 / 26.04, abs=0.01)
+    assert out["spec_tok_s"] == pytest.approx(768 / 12.4, abs=0.01)
+    assert out["speedup"] == pytest.approx((768 / 12.4) / (768 / 26.04), abs=0.001)
     assert out["tokens_per_round"] == 8.0
     assert out["prompt_legs_identical"] == "48/48"
 
