@@ -26,6 +26,20 @@ class ModelShape:
     # over the dense n_layers formula below.
     kv_per_token_override: float | None = None
 
+    def __post_init__(self) -> None:
+        for field in ("n_layers", "n_heads", "n_kv_heads", "head_dim"):
+            value = getattr(self, field)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"{field} must be a positive integer, got {value}")
+        if not math.isfinite(self.kv_bytes_per_elem) or self.kv_bytes_per_elem <= 0:
+            raise ValueError(f"kv_bytes_per_elem must be a positive byte count, got {self.kv_bytes_per_elem}")
+        if self.kv_per_token_override is not None and (
+            not math.isfinite(self.kv_per_token_override) or self.kv_per_token_override < 0
+        ):
+            raise ValueError(
+                f"kv_per_token_override must be None or a non-negative byte count, got {self.kv_per_token_override}"
+            )
+
     @property
     def kv_bytes_per_token(self) -> float:
         if self.kv_per_token_override is not None:
@@ -241,6 +255,20 @@ class SpecFabric:
             raise ValueError(f"acceptance must be in [0, 1], got {self.acceptance}")
         if self.scoring not in get_args(Scoring):
             raise ValueError(f"scoring must be one of {get_args(Scoring)}, got {self.scoring!r}")
+        if not isinstance(self.max_draft, int) or isinstance(self.max_draft, bool) or self.max_draft < 1:
+            raise ValueError(f"max_draft must be a positive integer, got {self.max_draft}")
+        if (
+            not isinstance(self.wire_bytes_per_draft_token, int)
+            or isinstance(self.wire_bytes_per_draft_token, bool)
+            or self.wire_bytes_per_draft_token < 0
+        ):
+            raise ValueError(
+                f"wire_bytes_per_draft_token must be a non-negative integer, got {self.wire_bytes_per_draft_token}"
+            )
+        if not math.isfinite(self.round_overhead_s) or self.round_overhead_s < 0:
+            raise ValueError(
+                f"round_overhead_s must be a finite non-negative number, got {self.round_overhead_s}"
+            )
 
     @property
     def label(self) -> str:
@@ -255,6 +283,12 @@ class XKVBridge:
     shape: ModelShape
     layer_pipelined: bool
     handoff_s: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.layer_pipelined, bool):
+            raise ValueError(f"layer_pipelined must be a bool, got {self.layer_pipelined!r}")
+        if not math.isfinite(self.handoff_s) or self.handoff_s < 0:
+            raise ValueError(f"handoff_s must be a finite non-negative number, got {self.handoff_s}")
 
     @property
     def label(self) -> str:
