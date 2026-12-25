@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""The Coreglass spec gate (tools/ci_coreglass_specs.py): what it accepts, and every way it must refuse.
+
+Hermetic. A stand-in for `coreglass check-specs` keeps the command contract (a JSON report of schema
+coreglass/spec-check/v1, exit 1 on a violation) over a small bundle of the v1 schema, so these tests
+cover the gate, not Coreglass. The real runner runs on the real bundle in
+.github/workflows/coreglass-specs.yaml; to run it here, point COREGLASS_CHECKOUT at a checkout.
+"""
+
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import ci_coreglass_specs as gate
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github" / "workflows" / "coreglass-specs.yaml"
+SCHEMA = "coreglass/spec-pack/v1"
+
+NUMERICS = {
+    "schema": SCHEMA, "pack": "numerics", "title": "Bit parity, ULP tolerances and rounding contracts",
+    "invariants": [
+        {"id": "NUM-KL-TOP-K", "kind": "limits", "statement": "top-k KL ceiling", "prov": "policy", "source": "stand-in",
+         "metrics": {"kl_nats": {"min": 0, "max": 0.01}, "top_k": {"min": 20, "max": 20}},
+         "code": {"coreglass.gate:DEFAULT_KL_MAX": "@metrics.kl_nats.max",
+                  "coreglass.gate:DEFAULT_KL_TOP_K": "@metrics.top_k.max"}},
+        {"id": "NUM-ULP-ACCURACY", "kind": "ulp", "statement": "1 ULP of the reference", "prov": "policy",
+         "source": "stand-in", "dtypes": ["f32", "f16", "bf16"], "max_ulp": 1},
+        {"id": "RND-F16-NEAREST-EVEN", "kind": "rounding", "statement": "fp16 nearest, ties to even",
+         "prov": "documented", "source": "stand-in", "format": "f16", "mode": "nearest-even",
+         "vectors": [{"input": "0x1.002p+0", "bits": "0x3c00"}, {"input": "0x1.0020000000001p+0", "bits": "0x3c01"}]},
+    ],
+}
+ANE_SAFETY = {
+    "schema": SCHEMA, "pack": "ane-safety", "title": "Neural Engine safety and anti-hang bounds",
+    "invariants": [
+        {"id": "ANE-TM-TIMEOUT-RANGE", "kind": "limits", "statement": "tm_timeout_ms range", "prov": "documented",
+         "source": "stand-in", "metrics": {"tm_timeout_ms": {"min": 100, "max": 10000}}},
+        {"id": "ANE-TM-ABORT-LATENCY", "kind": "limits", "statement": "abort in under 2 s, not wedged",
+         "prov": "documented", "source": "stand-in",
+         "metrics": {"abort_ms": {"min": 0, "below": 2000}, "wedged": {"min": 0, "max": 0}}},
+        {"id": "ANE-TM-RECOVERY", "kind": "sequence", "statement": "the log of a recovery, in order",
+         "prov": "documented", "source": "stand-in",
+         "in_order": ["tm completion failed: -110", "tm recovered: idle"], "forbid": ["recovery deferred"]},
+        {"id": "ANE-WDT-TIMEOUT-RANGE", "kind": "limits", "statement": "watchdog range", "prov": "documented",
+         "source": "stand-in", "metrics": {"wdt_timeout_sec": {"min": 5, "max": 120}}},
+        {"id": "ANE-WDT-PET-INTERVAL", "kind": "relation", "statement": "petted twice per timeout",
+         "prov": "documented", "source": "stand-in",
+         "left": "ping_interval_sec", "right": "wdt_timeout_sec", "max_ratio": 0.5},
+    ],
+}
+GPU_REGISTERS = {
+    "schema": SCHEMA, "pack": "gpu-registers", "title": "GPU register ceilings",
+    "invariants": [
+        {"id": "GPU-SMEM-BUDGET", "kind": "limits", "statement": "48 KiB of shared memory", "prov": "policy",
+         "source": "stand-in", "metrics": {"smem_bytes": {"min": 0, "max": 49152}},
+         "code": {"coreglass.gate:DEFAULT_SMEM_BUDGET": "@metrics.smem_bytes.max"}},
+    ],
+}
+STAND_IN_FILES = {"numerics.json": NUMERICS, "ane-safety.json": ANE_SAFETY, "gpu-registers.json": GPU_REGISTERS}
+INVARIANTS = sum(len(pack["invariants"]) for pack in STAND_IN_FILES.values())
+
+
+# The command contract of `coreglass check-specs`, with five of its kinds. Marker files beside the
+# stand-in bend it the way a broken runner would bend: BLIND passes everything, NO_REPORT prints
+# no report, EVIDENCE_CRASHES refuses an evidence file with a usage error (exit 2).
+STAND_IN = '''
+"""A stand-in for coreglass check-specs: the same command and report, five of its kinds."""
+import argparse
+import importlib
+import json
+import struct
+import sys
+from pathlib import Path
+
+PACKAGE = Path(__file__).resolve().parent
+FORMS = {"f16": (">e", ">H"), "f32": (">f", ">I")}
+
+
+def stored(value, fmt):
+    pack, unpack = FORMS[fmt]
+    return struct.unpack(unpack, struct.pack(pack, value))[0]
+
+
+def against_itself(inv):
+    if inv["kind"] == "rounding":
+        return [f"vectors[{i}]: {v['input']} is stored as {stored(float.fromhex(v['input']), inv['format']):#x}, "
+                f"not {v['bits']}"
+                for i, v in enumerate(inv["vectors"])
+                if stored(float.fromhex(v["input"]), inv["format"]) != int(v["bits"], 16)]
+    if inv["kind"] == "limits":
+        return [f"metrics.{name}: no number is within these bounds"
+                for name, bounds in inv["metrics"].items()
+                if "min" in bounds and "max" in bounds and bounds["min"] > bounds["max"]]
+    return []
+
+
+def against_the_code(inv):
+    out = []
+    for target, field in inv.get("code", {}).items():
+        module, name = target.split(":")
+        want = inv
+        for part in field[1:].split("."):
+            want = want[part]
+        have = getattr(importlib.import_module(module), name)
+        if have != want:
+            out.append(f"{target} is {have!r} in the code and {want!r} in the spec")
+    return out
+
+
+def against_evidence(inv, obs):
+    if inv["kind"] == "limits":
+        out = [f"{name}: not measured" for name in inv["metrics"] if name not in obs["values"]]
+        for name, bounds in inv["metrics"].items():
+            value = obs["values"].get(name)
+            out += [f"{name} is {value}; {side} {bounds[side]}" for side in ("min", "max")
+                    if value is not None and side in bounds
+                    and (value < bounds[side] if side == "min" else value > bounds[side])]
+        return out
+    if inv["kind"] == "relation":
+        values = obs["values"]
+        if values[inv["left"]] > inv["max_ratio"] * values[inv["right"]]:
+            return [f"{inv['left']} is {values[inv['left']]}, more than {inv['max_ratio']} x {inv['right']}"]
+        return []
+    if inv["kind"] == "sequence":
+        at, out = 0, []
+        for wanted in inv["in_order"]:
+            found = next((i for i in range(at, len(obs["lines"])) if wanted in obs["lines"][i]), None)
+            if found is None:
+                out.append(f"no line with {wanted!r} after the lines before it")
+                break
+            at = found + 1
+        return out
+    if inv["kind"] == "ulp":
+        pack, unpack = FORMS[obs["dtype"]]
+        bits = [struct.unpack(unpack, struct.pack(pack, x))[0] for x in (obs["candidate"][0], obs["reference"][0])]
+        return [] if abs(bits[0] - bits[1]) <= inv["max_ulp"] else [
+            f"[0]: {obs['candidate'][0]!r} and {obs['reference'][0]!r} are {abs(bits[0] - bits[1])} ULP apart in "
+            f"{obs['dtype']}; at most {inv['max_ulp']}"]
+    return ["unknown kind"]
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="coreglass")
+    parser.add_argument("command")
+    parser.add_argument("evidence", nargs="?")
+    parser.add_argument("--specs", required=True)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    if args.command != "check-specs":
+        sys.exit("usage: coreglass: unknown command " + args.command)
+    blind = (PACKAGE / "BLIND").exists()
+    if (PACKAGE / "NO_REPORT").exists():
+        print("nothing to report")
+        sys.exit(0)
+    if args.evidence and (PACKAGE / "EVIDENCE_CRASHES").exists():
+        sys.exit("usage: coreglass check-specs: cannot read this evidence file")
+    invariants, violations, packs = {}, [], []
+    for path in sorted(Path(args.specs).glob("*.json")):
+        doc = json.loads(path.read_text())
+        packs.append({"file": path.name, "pack": doc["pack"], "invariants": 0})
+        for i, inv in enumerate(doc["invariants"]):
+            where = f"{path.name}: invariants[{i}]"
+            problems = [] if blind else against_itself(inv)
+            violations += [{"kind": "pack", "invariant": inv["id"], "where": where, "detail": p} for p in problems]
+            violations += [{"kind": "drift", "invariant": inv["id"], "where": where, "detail": d}
+                           for d in against_the_code(inv)] if not problems else []
+            if not problems:
+                invariants[inv["id"]] = inv
+                packs[-1]["invariants"] += 1
+    if args.evidence and not blind:
+        for i, obs in enumerate(json.loads(Path(args.evidence).read_text())["observations"]):
+            inv = invariants.get(obs.get("invariant"))
+            problems = ["it names no invariant of the pack"] if inv is None else against_evidence(inv, obs)
+            violations += [{"kind": "evidence", "invariant": obs.get("invariant"), "where": f"observations[{i}]",
+                            "detail": p} for p in problems]
+    report = {"schema": "coreglass/spec-check/v1", "specs": args.specs, "packs": packs,
+              "invariants": len(invariants), "evidence": args.evidence, "observations": [],
+              "violations": violations, "ok": not violations}
+    print(json.dumps(report))
+    sys.exit(0 if report["ok"] else 1)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def write_spec(checkout, name, doc):
+    (checkout / "specs" / name).write_text(json.dumps(doc, indent=2) + "\n")
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    """A stand-in coreglass checkout: a git commit that holds a small v1 bundle and the stand-in runner."""
+    root = tmp_path / "coreglass"
+    pkg = root / "coreglass"
+    pkg.mkdir(parents=True)
+    (root / "specs").mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "__main__.py").write_text(STAND_IN)
+    (pkg / "spec_check.py").write_text("# the runner module of the pinned commit\n")
+    (pkg / "gate.py").write_text("DEFAULT_KL_MAX = 0.01\nDEFAULT_KL_TOP_K = 20\nDEFAULT_SMEM_BUDGET = 49152\n")
+    for name, doc in STAND_IN_FILES.items():
+        write_spec(root, name, doc)
+    git(root, "init", "-q")
+    git(root, "add", ".")
+    git(root, "-c", "user.name=stand-in", "-c", "user.email=stand-in@example.org", "commit", "-qm", "stand-in")
+    return root
+
+
+def git(checkout, *args):
+    return subprocess.run(["git", "-C", str(checkout), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def attempt(checkout, pin=None, **kwargs):
+    """(exit code or None, the log) of one run of the gate, whether it passes or raises."""
+    out = io.StringIO()
+    try:
+        return gate.gate(checkout, pin, out=out, **kwargs), out.getvalue()
+    except gate.GateError as exc:
+        return None, out.getvalue() + f"\nFAIL: {exc}"
+
+
+def test_a_bundle_that_holds_passes_and_the_log_names_what_ran(checkout):
+    code, log = attempt(checkout)
+    assert code == 0
+    assert "kernel numerics       numerics.json          3 invariants  ok" in log
+    assert "anti-hang             ane-safety.json        5 invariants  ok" in log
+    assert "GPU register ceilings gpu-registers.json     1 invariants  ok" in log
+    assert "NUM-KL-TOP-K NUM-ULP-ACCURACY RND-F16-NEAREST-EVEN" in log
+    assert f"planted violations, each of which must fail the pipeline: {len(gate.PLANTED)}" in log
+    for control in gate.PLANTED:
+        assert f"rejected  {gate.ROLES[control.pack]:<20}{control.kind:<9}{control.invariant}" in log
+    short = git(checkout, "rev-parse", "HEAD")[:12]
+    assert f"PASS ({INVARIANTS} invariants hold at {short}; {len(gate.PLANTED)} planted violations rejected)" in log
+    assert "FAIL" not in log
+
+
+def test_the_checkout_must_be_at_the_pin(checkout):
+    head = git(checkout, "rev-parse", "HEAD")
+    code, log = attempt(checkout, head)
+    assert code == 0 and f"at {head}, the pinned commit" in log
+    code, log = attempt(checkout, "0" * 40)
+    assert code is None and f"is at {head}, not at the pinned {'0' * 40}" in log
+
+
+def test_a_violated_bundle_fails_the_gate_and_the_log_says_which_invariant(checkout):
+    numerics = json.loads(json.dumps(NUMERICS))
+    numerics["invariants"][2]["vectors"][0]["bits"] = "0x3c01"
+    write_spec(checkout, "numerics.json", numerics)
+    code, log = attempt(checkout)
+    assert code is None and "check-specs rejected the bundle (exit 1): 1 violation" in log
+    assert "kernel numerics       numerics.json          2 invariants  1 VIOLATED" in log
+    assert "[pack] RND-F16-NEAREST-EVEN (numerics.json: invariants[2]): vectors[0]" in log
+    assert "planted violations" not in log  # a bundle that fails is not planted on
+
+
+def test_a_runner_that_exits_zero_without_a_report_cannot_pass(checkout):
+    (checkout / "coreglass" / "NO_REPORT").touch()
+    code, log = attempt(checkout)
+    assert code is None and "printed no coreglass/spec-check/v1 report" in log
+
+
+@pytest.mark.parametrize("marker", ["BLIND", "EVIDENCE_CRASHES"])
+def test_a_runner_that_passes_or_dodges_a_planted_violation_is_a_vacuous_gate(checkout, marker):
+    (checkout / "coreglass" / marker).touch()
+    code, log = attempt(checkout)
+    assert code is None and "the gate is vacuous" in log
+
+
+def test_the_bundle_must_carry_the_checks_the_gate_exists_for(checkout):
+    (checkout / "specs" / "ane-safety.json").unlink()
+    code, log = attempt(checkout)
+    assert code is None and "the bundle has no ane-safety pack" in log
+    assert "PASS" not in log
+
+
+def test_a_bundle_of_another_schema_is_not_the_v1_bundle(checkout):
+    numerics = json.loads(json.dumps(NUMERICS))
+    numerics["schema"] = "coreglass/spec-pack/v2"
+    write_spec(checkout, "numerics.json", numerics)
+    code, log = attempt(checkout)
+    assert code is None and "numerics.json is not a coreglass/spec-pack/v1 file" in log
+
+
+def test_a_planted_violation_the_new_bundle_cannot_hold_stops_the_gate(checkout):
+    """A pin bump that renames an invariant: the control is rewritten on purpose, not skipped."""
+    numerics = json.loads(json.dumps(NUMERICS))
+    del numerics["invariants"][2]
+    write_spec(checkout, "numerics.json", numerics)
+    code, log = attempt(checkout)
+    assert code is None and "cannot plant a violation: numerics.json has no RND-F16-NEAREST-EVEN" in log
+    assert "rewrite this control for the new pin" in log
+
+
+def test_the_runner_must_be_the_one_in_the_checkout(tmp_path, checkout):
+    foreign = tmp_path / "elsewhere" / "coreglass"
+    foreign.parent.mkdir()
+    shutil.move(checkout / "coreglass", foreign)
+    (checkout / "coreglass").symlink_to(foreign, target_is_directory=True)
+    code, log = attempt(checkout)
+    assert code is None and "not the one in" in log and str(foreign) in log
+
+
+def test_a_checkout_from_before_the_runner_is_refused(checkout):
+    (checkout / "coreglass" / "spec_check.py").unlink()
+    code, log = attempt(checkout)
+    assert code is None and "predates the spec runner" in log
+
+
+def test_the_report_file_holds_the_runners_report_of_the_bundle(checkout, tmp_path):
+    report = tmp_path / "report.json"
+    assert attempt(checkout, report_file=report)[0] == 0
+    doc = json.loads(report.read_text())
+    assert doc["schema"] == "coreglass/spec-check/v1" and doc["ok"] is True
+    assert doc["invariants"] == INVARIANTS
+    assert [p["pack"] for p in doc["packs"]] == ["ane-safety", "gpu-registers", "numerics"]
+
+
+def test_main_gives_ci_the_exit_code(capsys, checkout):
+    assert gate.main(["--coreglass", str(checkout)]) == 0
+    assert gate.main(["--coreglass", str(checkout), "--pin", "0" * 40]) == 1
+    assert gate.main(["--coreglass", str(checkout.parent / "elsewhere")]) == 1
+    assert capsys.readouterr().out.count("coreglass spec gate: FAIL") == 2
+
+
+def test_the_workflow_runs_the_gate_on_the_commit_it_pins():
+    text = WORKFLOW.read_text()
+    pin = re.search(r"^\s+COREGLASS_PIN_SHA: ([0-9a-f]{40})$", text, re.M)
+    assert pin, "the workflow must pin coreglass by one full commit"
+    assert text.count(pin[1]) == 1, "the pin is named once and used by reference"
+    assert 'coreglass.git "$COREGLASS_PIN_SHA"' in text
+    gate_step = text.split("- name: Coreglass spec runner", 1)[1].split("\n      - uses:", 1)[0]
+    assert "tools/ci_coreglass_specs.py" in gate_step and '--pin "$COREGLASS_PIN_SHA"' in gate_step
+    assert "continue-on-error" not in gate_step, "a spec violation must fail the check"
+    assert re.search(r"^on:\n  push:\n    branches: \[main\]\n  pull_request:\n", text, re.M)
+
+
+def test_the_real_runner_rejects_what_the_gate_plants():
+    """Opt in: the real check-specs on a real checkout, as the workflow runs it (COREGLASS_CHECKOUT)."""
+    real = os.environ.get("COREGLASS_CHECKOUT")
+    if not real:
+        pytest.skip("set COREGLASS_CHECKOUT to a coreglass checkout to run the real spec runner")
+    out = io.StringIO()
+    assert gate.gate(real, out=out) == 0
+    assert "kernel numerics" in out.getvalue() and "anti-hang" in out.getvalue()
