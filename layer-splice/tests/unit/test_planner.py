@@ -2,6 +2,7 @@
 
 import array
 import json
+import math
 import struct
 
 import pytest
@@ -245,6 +246,69 @@ def test_loop_colocate_groups_covers_every_component_of_a_pass():
 
 def _loop_inputs(engines, stages, lat_map, sw=5.0):
     return _inputs(engines, stages, lat_map, sw)
+
+
+def test_dp_unmeasured_latency_is_infeasible_not_a_crash():
+    # solve() indexed lat_us[(i,e)] directly: a parity-passing stage with no
+    # measured latency crashed with KeyError, where the colocated path and
+    # the single-engine totals already treat it as unpriced
+    stages = _stages(2)
+    engines = ["a", "b"]
+    lat, switch, par = _inputs(engines, stages,
+                               {("*", "a"): 5.0, ("*", "b"): 10.0}, sw=1.0)
+    del lat[(3, "a")]  # stage 3 measured on b only
+    r = planner.solve(stages, engines, lat, switch, par)
+    assert r.assignment == ["a", "a", "a", "b"]
+    assert r.total_us == 26.0
+    assert r.best_single_engine == "b"  # a has no honest single-engine total
+
+
+def test_dp_nan_latency_cannot_win_the_argmin():
+    # a NaN latency reached the last stage's min(): nan loses every
+    # comparison, so min() kept it when it was the first dict entry and the
+    # planner emitted total_us=nan as a valid plan
+    stages = _stages(2)
+    engines = ["ghost", "real"]  # dict order puts the nan row first
+    lat, switch, par = _inputs(engines, stages, {("*", "real"): 10.0})
+    lat.update({(i, "ghost"): float("nan") for i in range(len(stages))})
+    r = planner.solve(stages, engines, lat, switch, par)
+    assert r.assignment == ["real"] * len(stages)
+    assert math.isfinite(r.total_us)
+
+
+def test_dp_negative_latency_is_infeasible_not_free():
+    stages = _stages(2)
+    engines = ["neg", "real"]
+    lat, switch, par = _inputs(engines, stages,
+                               {("*", "real"): 10.0, ("*", "neg"): -100.0})
+    r = planner.solve(stages, engines, lat, switch, par)
+    assert r.assignment == ["real"] * len(stages)
+    assert r.total_us == 40.0 and r.best_single_engine == "real"
+
+
+def test_dp_negative_switch_cost_cannot_be_taken():
+    stages = _stages(2)
+    engines = ["a", "b"]
+    lat, switch, par = _inputs(engines, stages,
+                               {("*", "a"): 60.0, ("*", "b"): 50.0})
+    switch[("a", "b")] = -1000.0  # an impossible discount
+    r = planner.solve(stages, engines, lat, switch, par)
+    assert r.assignment == ["b"] * len(stages)
+
+
+def test_colocated_negative_member_latency_prices_the_slot_infeasible():
+    # a negative member latency used to drag a slot's folded latency below
+    # zero - an impossible win the template DP took. An unpriced member
+    # makes the whole slot infeasible, like a failed parity gate.
+    stages = [Stage(ly, "moe") for ly in range(4)]
+    engines = ["A", "B"]
+    lat, sw, par = _loop_inputs(engines, stages,
+                                {("*", "A"): 3.0, ("*", "B"): 5.0}, sw=1.0)
+    lat[(2, "A")] = -100.0  # group {0,2} would fold to 3 + (-100) < 0
+    groups = planner.loop_colocate_groups(stages, 0, 2, 2)
+    r = planner.solve(stages, engines, lat, sw, par, colocate=groups)
+    assert r.assignment == ["B", "A", "B", "A"]
+    assert r.total_us == 19.0
 
 
 def test_colocated_solve_forces_all_passes_onto_one_engine():
