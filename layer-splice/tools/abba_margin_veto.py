@@ -20,6 +20,7 @@ checked across all four arms per prompt; the merged report lands in
 import argparse
 import json
 import os
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,43 @@ import tempfile
 ARMS = ["g13c", "specsplit-ng", "specsplit", "specveto"]
 DRAFT_ARMS = {"specsplit", "specveto"}
 GAP_ARMS = {"g13c", "specsplit-ng", "specsplit", "specveto"}
+
+
+def _parity_detail(t, ref, gaps, ref_gaps):
+    """One run's token-parity verdict against the reference.
+
+    zip() stops at the shorter sequence, so a run whose tokens are a
+    strict prefix of the reference must count its missing tail too —
+    otherwise a truncated run reads "exact" while the row's parity_0diff
+    flag says the sequences differ. A length mismatch is not a tie.
+    """
+    n = min(len(t), len(ref))
+    diffs = [i for i, (a, b) in enumerate(zip(t, ref)) if a != b]
+    diffs += range(n, max(len(t), len(ref)))
+    gaps = gaps or []
+    if not diffs:
+        return {"verdict": "exact", "n_diff": 0, "first_diff": None}
+    i = diffs[0]
+    first = {"pos": i,
+             "got": t[i] if i < len(t) else None,
+             "ref": ref[i] if i < len(ref) else None}
+    if i < n:
+        if 0 <= i - 1 < len(gaps):
+            first["gap"] = gaps[i - 1]
+        if 0 <= i - 1 < len(ref_gaps):
+            first["ref_gap"] = ref_gaps[i - 1]
+        near = min(first.get("gap", 9), first.get("ref_gap", 9)) <= 0.5
+        verdict = "near_tie" if near else "diverged"
+    else:
+        verdict = "diverged"
+    return {"verdict": verdict, "n_diff": len(diffs), "first_diff": first}
+
+
+def _median(values):
+    """Median tok/s for an arm's runs — the real middle: with the default
+    --reps 2 the upper middle element is just the luckier of the two runs,
+    which inflates every arm's rate and skews the speedup ratio below."""
+    return statistics.median(values) if values else None
 
 
 def run_arm(args, bench, prompt_ids, prompt_name, arm, rep, out_dir):
@@ -150,8 +188,7 @@ def main():
             dec = [r["decode_s"] for r in runs if "decode_s" in r]
             tps = [r["decode_tok_s"] for r in runs if "decode_tok_s" in r]
             spec = next((r["spec"] for r in runs if "spec" in r), {})
-            tps_s = sorted(tps)
-            med = (tps_s[len(tps_s) // 2] if tps_s else None)
+            med = _median(tps)
             # parity_detail per run: same taxonomy as ls_bench —
             # exact / near_tie (first-diff margin <= 0.5) / diverged
             details = []
@@ -159,23 +196,8 @@ def main():
                 t = r.get("tokens")
                 if t is None or ref is None:
                     continue
-                diffs = [i for i, (a, b) in enumerate(zip(t, ref))
-                         if a != b]
-                gaps = r.get("logit_top2_gaps") or []
-                verdict = "exact"
-                first = None
-                if diffs:
-                    i = diffs[0]
-                    first = {"pos": i, "got": t[i], "ref": ref[i]}
-                    if 0 <= i - 1 < len(gaps):
-                        first["gap"] = gaps[i - 1]
-                    if 0 <= i - 1 < len(ref_gaps):
-                        first["ref_gap"] = ref_gaps[i - 1]
-                    near = min(first.get("gap", 9),
-                               first.get("ref_gap", 9)) <= 0.5
-                    verdict = "near_tie" if near else "diverged"
-                details.append({"verdict": verdict, "n_diff": len(diffs),
-                                "first_diff": first})
+                details.append(_parity_detail(
+                    t, ref, r.get("logit_top2_gaps"), ref_gaps))
             row["arms"][arm] = {
                 "decode_s": dec, "decode_tok_s": tps,
                 "decode_tok_s_mean": (round(sum(tps) / len(tps), 2)
