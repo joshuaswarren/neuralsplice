@@ -605,6 +605,21 @@ def check_tier2_args(args) -> str:
     return ""
 
 
+def _port(text: str) -> int:
+    """The door's public bind port: refuse anything that cannot bind or that
+    lies about itself (0 binds an ephemeral port, then the door prints
+    127.0.0.1:0 while clients cannot reach it; >65535 reports a bogus
+    'already serving'). Matches hccomposer.cli._port; this package may not
+    import the composer lane (tools/test_boundaries.py)."""
+    try:
+        port = int(text)
+    except ValueError:
+        port = -1
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a port: use 1 to 65535")
+    return port
+
+
 def tokenizer_port(door: int) -> int:
     if port_free(door + 1):
         return door + 1
@@ -2281,7 +2296,7 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sv = sub.add_parser("serve", help="zero-flag model serving")
     sv.add_argument("--model", required=True, help="HF model dir or .gguf")
-    sv.add_argument("--port", type=int, default=8080)
+    sv.add_argument("--port", type=_port, default=8080)
     sv.add_argument("--session", default="")
     sv.add_argument("--draft", default="")
     sv.add_argument("--models-root", default="")

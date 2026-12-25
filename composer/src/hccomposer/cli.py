@@ -1749,7 +1749,7 @@ def _parser() -> argparse.ArgumentParser:
         "detection; default probes every watched port on loopback",
     )
     command.add_argument("--peers", help="comma-separated hosts running `splice probe-serve` to link-probe")
-    command.add_argument("--peer-port", type=int, default=linkprobe.DEFAULT_PORT)
+    command.add_argument("--peer-port", type=_port, default=linkprobe.DEFAULT_PORT)
     command.add_argument("--target-s", type=float, default=0.5, help="goodput measurement seconds per direction")
     command.add_argument("--bench", action="store_true", help="also fit a measured cost curve per healthy engine")
     command.add_argument("--lengths", type=_lengths, default=[512, 2048, 8192])
@@ -1857,7 +1857,7 @@ def _parser() -> argparse.ArgumentParser:
             "default probes every watched port on loopback",
         )
         command.add_argument("--peers", help="comma-separated hosts running `splice probe-serve` to link-probe")
-        command.add_argument("--peer-port", type=int, default=linkprobe.DEFAULT_PORT)
+        command.add_argument("--peer-port", type=_port, default=linkprobe.DEFAULT_PORT)
         command.add_argument("--target-s", type=float, default=0.5)
         command.add_argument("--lengths", type=_lengths, default=[512, 2048, 8192])
         command.add_argument("--decode-tokens", type=int, default=64)
