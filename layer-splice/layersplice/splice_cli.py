@@ -864,6 +864,27 @@ def _splm_ok(path: Path) -> bool:
         return False
 
 
+def _splm_min_b(pol) -> float | None:
+    """A policy row's params floor, or None when the row cannot rank.
+
+    A non-dict row, or a min_b that is not a real number (a string like
+    "20.0", a bool, null), is malformed: sorted() on a str/float mix and
+    `params_b >= "x"` both raise TypeError, so one bad row would kill the
+    whole selection AND the promoted.bin fallback. The bad row drops out;
+    the numeric rows and the fallback still apply. NaN/inf floors can
+    never match params_b, so they refuse the row too.
+    """
+    if not isinstance(pol, dict):
+        return None
+    v = pol.get("min_b", 0.0)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        return float(v)
+    except OverflowError:  # a JSON integer like 10**400 cannot become a double
+        return None
+
+
 def select_bundled_splm(params_b: float) -> tuple[str, str]:
     """Pick the bundled promoted policy nearest the model's scale.
 
@@ -874,13 +895,20 @@ def select_bundled_splm(params_b: float) -> tuple[str, str]:
     """
     try:
         doc = json.loads((SPLM_DIR / "manifest.json").read_text())
-        policies = doc.get("policies", [])
     except (OSError, ValueError):
+        doc = None
+    policies = doc.get("policies", []) if isinstance(doc, dict) else []
+    if not isinstance(policies, list):
         policies = []
-    for pol in sorted(policies, key=lambda p: p.get("min_b", 0.0),
-                      reverse=True):
-        w = SPLM_DIR / pol.get("weights", "")
-        if params_b >= pol.get("min_b", 0.0) and _splm_ok(w):
+    ranked = sorted(
+        ((mb, p) for p in policies if (mb := _splm_min_b(p)) is not None),
+        key=lambda t: t[0], reverse=True)
+    for mb, pol in ranked:
+        wname = pol.get("weights", "")
+        if not isinstance(wname, str):
+            continue
+        w = SPLM_DIR / wname
+        if params_b >= mb and _splm_ok(w):
             return str(w), pol.get("id", w.stem)
     legacy = SPLM_DIR / "promoted.bin"
     if _splm_ok(legacy):

@@ -633,6 +633,55 @@ class SplmSelection(unittest.TestCase):
         (Path(self.td.name) / "big.bin").write_bytes(b"JUNK")
         self.assertEqual(splice_cli.select_bundled_splm(32.0)[1], "small")
 
+    def test_string_min_b_row_dropped_not_fatal(self):
+        # A quoted floor makes sorted() compare str to float -> TypeError;
+        # one malformed row must not kill the valid rows or the fallback.
+        (Path(self.td.name) / "manifest.json").write_text(json.dumps({
+            "policies": [
+                {"id": "big", "weights": "big.bin", "min_b": "20.0"},
+                {"id": "small", "weights": "small.bin", "min_b": 0.0},
+            ]}))
+        self.assertEqual(splice_cli.select_bundled_splm(32.0)[1], "small")
+
+    def test_huge_int_min_b_row_dropped_not_fatal(self):
+        # 10**400 parses from JSON as an int but overflows float(); the
+        # row must drop out, not kill selection with OverflowError.
+        (Path(self.td.name) / "manifest.json").write_text(json.dumps({
+            "policies": [
+                {"id": "big", "weights": "big.bin", "min_b": 10**400},
+                {"id": "small", "weights": "small.bin", "min_b": 0.0},
+            ]}))
+        self.assertEqual(splice_cli.select_bundled_splm(32.0)[1], "small")
+
+    def test_bool_and_null_min_b_refused(self):
+        (Path(self.td.name) / "manifest.json").write_text(json.dumps({
+            "policies": [
+                {"id": "bad1", "weights": "big.bin", "min_b": True},
+                {"id": "bad2", "weights": "big.bin", "min_b": None},
+                {"id": "small", "weights": "small.bin", "min_b": 0.0},
+            ]}))
+        self.assertEqual(splice_cli.select_bundled_splm(32.0)[1], "small")
+
+    def test_policies_not_a_list_falls_back(self):
+        d = Path(self.td.name)
+        (d / "manifest.json").write_text(json.dumps({"policies": 7}))
+        (d / "promoted.bin").write_bytes(b"SPLM" + b"\x00" * 4)
+        self.assertEqual(splice_cli.select_bundled_splm(32.0)[1], "promoted")
+
+    def test_manifest_not_an_object_falls_back(self):
+        d = Path(self.td.name)
+        (d / "manifest.json").write_text(json.dumps([{"min_b": 0.0}]))
+        (d / "promoted.bin").write_bytes(b"SPLM" + b"\x00" * 4)
+        self.assertEqual(splice_cli.select_bundled_splm(32.0)[1], "promoted")
+
+    def test_non_dict_policy_row_dropped(self):
+        (Path(self.td.name) / "manifest.json").write_text(json.dumps({
+            "policies": [
+                "small",
+                {"id": "small", "weights": "small.bin", "min_b": 0.0},
+            ]}))
+        self.assertEqual(splice_cli.select_bundled_splm(32.0)[1], "small")
+
     def test_flag_beats_manifest(self):
         a = _args(meta_weights="/tmp/custom.bin")
         self.assertEqual(splice_cli.resolve_meta_weights(a, 32.0),
