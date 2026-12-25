@@ -1,0 +1,69 @@
+name: Coreglass spec v1
+
+# The Coreglass spec v1 bundle, checked by Coreglass's own runner. specs/ of one pinned commit of
+# joshuaswarren/coreglass holds the kernel numerics contracts (numerics.json), the GPU register
+# ceilings (gpu-registers.json) and the Neural Engine anti-hang bounds (ane-safety.json), and the
+# same commit holds the runner, `coreglass check-specs`. A violation, or a gate that cannot show it
+# ran the pinned bundle and the pinned runner, fails this check. tools/ci_coreglass_specs.py also
+# plants a violation of each kind on every run and requires the runner to reject it, so the log
+# shows the pipeline failing on a spec violation, not only passing on a clean bundle.
+#
+# Offline and small (Python standard library, about ten seconds): it runs on every pull request,
+# where gates.yaml skips the suites a docs-only change cannot affect.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # A full commit of joshuaswarren/coreglass. To move it: pick a commit, run the gate locally
+  # (python3 tools/ci_coreglass_specs.py --coreglass <checkout> --pin <commit>), then change it here.
+  COREGLASS_PIN_SHA: 39ecda635054f77ac95ae20d3bc1b8136989382a
+
+jobs:
+  spec-v1:
+    runs-on: [self-hosted]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Anonymous fetch of a public repository: no token is used or stored. The gate re-reads
+      # HEAD and refuses a checkout that is not the pin.
+      - name: fetch the pinned coreglass (spec bundle and runner)
+        run: |
+          set -euo pipefail
+          coreglass="${RUNNER_TEMP:?}/coreglass"
+          rm -rf "$coreglass"
+          git init -q "$coreglass"
+          git -C "$coreglass" fetch -q --depth 1 https://github.com/joshuaswarren/coreglass.git "$COREGLASS_PIN_SHA"
+          git -C "$coreglass" checkout -q --detach FETCH_HEAD
+
+      - name: Coreglass spec runner (kernel numerics, anti-hang); fails on a spec violation
+        run: |
+          set -euo pipefail
+          python3 tools/ci_coreglass_specs.py \
+            --coreglass "${RUNNER_TEMP:?}/coreglass" \
+            --pin "$COREGLASS_PIN_SHA" \
+            --report "$RUNNER_TEMP/coreglass-spec-report.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: coreglass-spec-report
+          path: ${{ runner.temp }}/coreglass-spec-report.json
+          if-no-files-found: ignore

@@ -118,3 +118,26 @@ PR. Applies to splice-core, layer-splice native backends and LS workers. No
 coreglass xray <receipt>          # cuda-xray / metal-xray / cpu-xray / shaderstats
 coreglass hawkeye show <chip> <strategy>   # one cell's config + guide
 ```
+
+## Coreglass spec v1 bundle in CI
+
+`.github/workflows/coreglass-specs.yaml` runs Coreglass's own spec runner, `coreglass check-specs`,
+on one pinned commit of `joshuaswarren/coreglass` (`COREGLASS_PIN_SHA`) on every push to `main`,
+every pull request, and by hand (`workflow_dispatch`). The bundle is three spec files of schema
+`coreglass/spec-pack/v1`: the kernel numerics contracts (`specs/numerics.json`: bit determinism,
+ULP tolerances, the top-k KL ceiling, fp16/fp32 rounding), the GPU register ceilings
+(`specs/gpu-registers.json`) and the Neural Engine anti-hang bounds (`specs/ane-safety.json`:
+timeouts, watchdog, recovery). A violation fails the `Coreglass spec v1` check. It needs no GPU
+and takes seconds.
+
+`tools/ci_coreglass_specs.py` runs the runner and refuses the ways the check could pass without
+having checked anything: another commit, a `coreglass` package that is not the checkout's own, a
+bundle without the numerics or anti-hang pack, or a runner that passes a planted violation.
+
+```sh
+python3 tools/ci_coreglass_specs.py --coreglass ../coreglass --pin "$COREGLASS_PIN_SHA"
+```
+
+To move the pin, pick the commit, run the command above with it, then change `COREGLASS_PIN_SHA`
+in the workflow. The bounds are Coreglass's (`specs/README.md` there has the file format and the
+evidence schema); this repo pins them and copies none of them.
