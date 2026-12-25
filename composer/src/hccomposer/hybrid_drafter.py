@@ -40,6 +40,28 @@ RNG_NAMESPACE_MASK = 0x3FFF_FFFF
 RNG_NAMESPACE_BASE = {DrafterKind.FULL: 0x4000_0000, DrafterKind.CHEAP: 0xC000_0000}
 
 
+RECURRENT_STATE_DTYPE_BYTES = 4  # FP32: every recurrent (GDP-class) state cell is one float32
+
+
+def guard_recurrent_state_fp32(state: bytes | memoryview | bytearray,
+                               cells: int | None = None) -> memoryview:
+    """Default-guard a recurrent (GDP-class) state buffer to FP32: the buffer
+    must exist, hold a whole number of 4-byte float32 cells, and hold exactly
+    `cells` cells when a count is given. The state comes back as a read-write
+    memoryview over the caller's buffer — no copy — because a ported recurrent
+    model that hands over fp16/bf16 state bytes is a silent precision loss,
+    not a rounding difference. A caller with real FP32 state passes through
+    untouched."""
+    view = memoryview(state)
+    if not len(view) or len(view) % RECURRENT_STATE_DTYPE_BYTES:
+        raise ValueError(
+            f"recurrent state must be non-empty FP32 (4-byte) cells, got {len(view)} bytes")
+    if cells is not None and len(view) // RECURRENT_STATE_DTYPE_BYTES != cells:
+        raise ValueError(
+            f"recurrent state holds {len(view) // RECURRENT_STATE_DTYPE_BYTES} cells, expected {cells!r}")
+    return view
+
+
 @dataclass(frozen=True)
 class HybridDrafterConfig:
     window_edge_pos: int = 2048
@@ -131,6 +153,24 @@ class HybridDrafterRouter:
         }
         self._validate_kv_feature()
 
+    @property
+    def is_looped(self) -> bool:
+        """The trunk re-runs physical layers [loop_start, loop_end) loop_count
+        times; an elastic-depth model reports loop_count <= 1 and maps
+        expanded layers to themselves."""
+        return self.cfg.loop_count > 1 and self.cfg.loop_end > self.cfg.loop_start
+
+    def folded_loop_gates(self) -> tuple[int, int, int]:
+        """The loop-gate metadata with the gate constant-folded: a trunk that
+        is not looped reports `(0, 0, 0)` even if a caller passed stray
+        half-specified geometry — the config validator already refuses
+        complete-but-invalid geometry, and this folds the incomplete kind so
+        downstream consumers never branch on a gate that is provably off. A
+        looped trunk returns its geometry unchanged."""
+        if self.is_looped:
+            return (self.cfg.loop_start, self.cfg.loop_end, self.cfg.loop_count)
+        return (0, 0, 0)
+
     def _validate_kv_feature(self) -> None:
         cfg = self.cfg
         for name in ("deep_kv_floor", "loop_start", "loop_end", "loop_count"):
@@ -148,13 +188,6 @@ class HybridDrafterRouter:
         if cfg.loop_end and cfg.loop_start >= cfg.loop_end:
             raise ValueError("loop geometry needs loop_start < loop_end, "
                              f"got {cfg.loop_start!r} >= {cfg.loop_end!r}")
-
-    @property
-    def is_looped(self) -> bool:
-        """The trunk re-runs physical layers [loop_start, loop_end) loop_count
-        times; an elastic-depth model reports loop_count <= 1 and maps
-        expanded layers to themselves."""
-        return self.cfg.loop_count > 1 and self.cfg.loop_end > self.cfg.loop_start
 
     def physical_layer(self, expanded: int) -> int:
         """Physical weight/expert layer, never a KV-cache address."""
