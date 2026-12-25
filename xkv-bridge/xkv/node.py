@@ -26,7 +26,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import admit, costmodel, ssd_kv, transport, wire
+from . import admit, cold_store, costmodel, ssd_kv, transport, wire
 from .desc import IndexKeys, LoopCache
 from .engines import ggml_state
 
@@ -346,10 +346,12 @@ def _advertise(entries, ids, claim: int, block: int = PREFIX_BLOCK_TOKENS):
 
 def _snapshot_host_bytes(snap) -> int:
     """Host-RAM footprint of a cached snapshot: the token bytes plus the layer
-    arrays an in-memory snapshot holds. A disk-spilled snapshot keeps its layers
-    in the cold store, so only its token bytes count against a host budget."""
+    arrays an in-memory snapshot holds. Disk-spilled and cold-seeded snapshots
+    keep their layers off host RAM, so only their token bytes count against a
+    host budget. A cold snapshot is never walked: reading a layer verifies its
+    whole-file digest, which is a validity check, not a size measurement."""
     total = len(snap.tokens)
-    if isinstance(snap.layers, ssd_kv.SpilledLayers):
+    if isinstance(snap.layers, (ssd_kv.SpilledLayers, cold_store.ColdLayers)):
         return total
     for k, v in snap.layers:
         for arr in (k.data, v.data):
@@ -385,7 +387,9 @@ def _publish(prefix_cache: dict, addr, key, kept, slots: int = PREFIX_CACHE_SLOT
         ssd_kv.release(old)
     entries[key] = kept
     entries.move_to_end(key)
-    total = sum(_snapshot_host_bytes(s) for s in entries.values())
+    # the byte total is only meaningful under a budget, and measuring it walks
+    # every cached snapshot - a cost no un-budgeted cache should pay per publish
+    total = sum(_snapshot_host_bytes(s) for s in entries.values()) if budget_bytes is not None else 0
     while len(entries) > slots or (budget_bytes is not None and total > budget_bytes):
         victim = entries.popitem(last=False)[1]
         if victim is kept:
@@ -393,7 +397,8 @@ def _publish(prefix_cache: dict, addr, key, kept, slots: int = PREFIX_CACHE_SLOT
             # slots == 0 case; the old behavior released it and left the cache empty
             ssd_kv.release(victim)
             break
-        total -= _snapshot_host_bytes(victim)
+        if budget_bytes is not None:
+            total -= _snapshot_host_bytes(victim)
         ssd_kv.release(victim)
 
 
@@ -517,7 +522,10 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
                 kept = prefix_spill.spill(kept)
             except OSError as e:  # the KV is good; keep it in memory and try the disk again next time
                 print(f"xkv: prefix kept in memory, spill failed: {e}", file=sys.stderr, flush=True)
-        _publish(prefix_cache, addr, key, kept, cache_slots, cache_budget)
+        try:
+            _publish(prefix_cache, addr, key, kept, cache_slots, cache_budget)
+        except ssd_kv.KVReadError as e:  # the KV arrived; caching it is best-effort
+            print(f"xkv: prefix kept, cache publish failed: {e}", file=sys.stderr, flush=True)
         if shared < prefix_tokens:
             # A partial hit reassembled the whole claimed prefix anyway: snapshot it at
             # the claim as well so a later request matching deeper starts from there.
@@ -533,7 +541,10 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
                     grown = prefix_spill.spill(grown)
                 except OSError as e:
                     print(f"xkv: prefix kept in memory, spill failed: {e}", file=sys.stderr, flush=True)
-            _publish(prefix_cache, addr, gkey, grown, cache_slots, cache_budget)
+            try:
+                _publish(prefix_cache, addr, gkey, grown, cache_slots, cache_budget)
+            except ssd_kv.KVReadError as e:  # the KV arrived; caching it is best-effort
+                print(f"xkv: prefix kept, cache publish failed: {e}", file=sys.stderr, flush=True)
     return seq, marks[0]
 
 

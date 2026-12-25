@@ -9,8 +9,8 @@ still goes first, and a snapshot that alone exceeds the budget is never cached
 
 import numpy as np
 
-from xkv import node, ssd_kv, wire
-from xkv.tensor import EncodedTensor, F16
+from xkv import cold_store, node, ssd_kv, wire
+from xkv.tensor import F16, EncodedTensor
 
 H, D = 2, 8
 
@@ -78,6 +78,46 @@ def test_an_oversized_snapshot_does_not_displace_its_own_key():
     entries = cache["n1"]
     assert list(entries) == ["k"]  # the oversized publish left the key, and the key ends on the good snapshot
     assert entries["k"] is again
+
+
+class _BoobyTrappedCold(cold_store.ColdLayers):
+    """A ColdLayers stand-in that fails loudly if anything walks its layers."""
+
+    def __getitem__(self, i):  # type: ignore[override]
+        raise AssertionError("publish must never read a cold layer")
+
+    def __len__(self) -> int:
+        return 0
+
+
+def _cold_snap(n_tokens):
+    s = _snap(n_tokens, pairs=2)
+    cold = _BoobyTrappedCold.__new__(_BoobyTrappedCold)  # no __init__: a pure stand-in
+    return wire._Prefix(s.layout, s.tokens, cold, s.desc), s
+
+
+def test_a_cold_seeded_snapshot_counts_tokens_only_and_is_never_read():
+    cold, s = _cold_snap(10)
+    cache = {}
+    node._publish(cache, "n1", "cold", cold, slots=4)  # no budget: not even measured
+    node._publish(cache, "n1", "k", _snap(10), slots=4,
+                  budget_bytes=len(s.tokens) * 4 + _host_bytes(s))
+    entries = cache["n1"]
+    assert _host_bytes(entries["cold"]) == len(s.tokens)  # token bytes only
+    assert list(entries) == ["cold", "k"]
+    assert sum(_host_bytes(s) for s in entries.values()) <= len(s.tokens) * 4 + _host_bytes(_snap(10))
+
+
+def test_publishing_alongside_cold_snapshots_without_a_budget_stays_slots_only():
+    cache = {}
+    cold, _s = _cold_snap(8)
+    for i in range(6):
+        node._publish(cache, "n1", f"k{i}", _snap(8), slots=4)
+    node._publish(cache, "n1", "cold", cold, slots=4)
+    node._publish(cache, "n1", "k6", _snap(8), slots=4)
+    entries = cache["n1"]
+    assert len(entries) == 4  # slots still bound the cache; the cold snapshot was never read
+    assert list(entries) == ["k4", "k5", "cold", "k6"]
 
 
 def test_without_a_budget_the_count_rule_is_unchanged():
