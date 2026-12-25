@@ -29,6 +29,7 @@ exit 1 = refused (reasons on stderr and in the receipt when requested).
 
 import argparse
 import hashlib
+import math
 from pathlib import Path
 import json
 import shutil
@@ -81,7 +82,9 @@ def check(lockfile_path, parity_path, abba_path):
         steered = float(abba["steered_tok_s"])
         static_k = float(abba["static_k_tok_s"])
         unsteered = float(abba["unsteered_tok_s"])
-    except (KeyError, TypeError, ValueError) as e:
+        if not all(math.isfinite(v) for v in (steered, static_k, unsteered)):
+            raise ValueError("tok/s values must be finite")
+    except (KeyError, TypeError, ValueError, OverflowError) as e:
         reasons.append(f"abba report missing/invalid field: {e}")
         steered = static_k = unsteered = 0.0
     else:
