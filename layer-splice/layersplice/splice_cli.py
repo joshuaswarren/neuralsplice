@@ -1328,9 +1328,8 @@ def native_commands(args, draft="", *, embedded_mtp=False, candidates=(), kv_fla
     """Only interchangeable local OpenAI servers. Explicit door contracts stay on LSP1.
 
     A recurrent model gets no llama-server speculation. The server checks a whole draft in one pass,
-    whose logits differ from the one-token passes of plain decode, and it has no check for that. The
-    128-token trial can pass and a long prompt still diverge: Qwen4-35B IQ4_XS on an RTX 3090 matched
-    plain on 6 of 9 requests at 240K tokens. ls-worker-llamacpp verifies such models one row at a time.
+    whose logits can differ from the one-token passes of plain decode. Short completion probes
+    cannot establish long, warm chat parity. ls-worker-llamacpp verifies these models one row at a time.
     """
     if (getattr(args, "splice_only", False) or args.no_tokenizer or args.tokenizer_url
             or args.meta_trace or getattr(args, "tier2_shm", "") or getattr(args, "hot_experts", 0)
@@ -1354,9 +1353,15 @@ def native_commands(args, draft="", *, embedded_mtp=False, candidates=(), kv_fla
             else:
                 seen.add(resolved)
         commands = []
+        # The recurrent worker submits at most 2048 prompt rows with physical
+        # batches of 512 (native/prompt_cuts.h). Pin the direct arm rather than
+        # inheriting ambient LLAMA_ARG_BATCH/UBATCH or a server's new defaults.
+        batches = ["--batch-size", "2048", "--ubatch-size", "512"] if recurrent else []
+        if recurrent and not kv_flags:
+            kv_flags = ("--cache-type-k", "f16", "--cache-type-v", "f16", "--flash-attn", "auto")
         for server in filter(None, servers):
             plain = [server, "--ctx-size", str(args.n_ctx), "--n-gpu-layers", str(n_gpu_layers),
-                     "--parallel", "1", "--temp", "0", *kv_flags, *base]
+                     "--parallel", "1", "--temp", "0", *batches, *kv_flags, *base]
             commands.append(plain)
             if recurrent:
                 continue
@@ -1492,8 +1497,14 @@ def fastest_native(core, commands, timeout, failed=None):
     return best
 
 
-def splice_wins(native, candidate):
+# A measured arm outside the direct server needs more than a timing tie.
+DOOR_MIN_GAIN_PCT = 5
+
+
+def splice_wins(native, candidate, *, min_gain_pct=0):
     if not isinstance(candidate, dict) or candidate["us_per_token"] >= native["us_per_token"]:
+        return False
+    if candidate["us_per_token"] * 100 > native["us_per_token"] * (100 - min_gain_pct):
         return False
 
     if (not native.get("ids") or native["ids"] != candidate.get("ids")
@@ -1601,12 +1612,13 @@ def admit(launch, commands):
         if not isinstance(measured, dict):
             failed.append(f"managed {spec}")
             continue
-        if splice_wins(baseline, measured):
+        if splice_wins(baseline, measured, min_gain_pct=DOOR_MIN_GAIN_PCT):
             if not best_managed or measured["us_per_token"] < best_managed[0]["us_per_token"]:
                 best_managed = (measured, spec, path)
         else:
             print(f"[splice] managed decode ({spec} {os.path.basename(path)}): "
-                  "not token-identical and faster than native; not used", file=sys.stderr)
+                  f"requires token parity and at least {DOOR_MIN_GAIN_PCT}% lower p50 decode latency; not used",
+                  file=sys.stderr)
     if best_managed:
         measured, spec, path = best_managed
         print(f"[splice] managed decode (in-worker {spec} {os.path.basename(path)}): "
@@ -1617,8 +1629,11 @@ def admit(launch, commands):
     measured = launch.probe_door()
     if not isinstance(measured, dict):
         failed.append("the door")
-    if splice_wins(baseline, measured):
+    if splice_wins(baseline, measured, min_gain_pct=DOOR_MIN_GAIN_PCT):
         return {**decided, "choice": "door", "winner": measured, "complete": not failed}
+    if isinstance(measured, dict):
+        print(f"[splice] keeping direct: the door needs token parity, a faster holdout, and at least "
+              f"{DOOR_MIN_GAIN_PCT}% lower p50 decode latency", file=sys.stderr)
     return {**decided, "choice": "native", "winner": baseline, "complete": not failed}
 
 
@@ -1626,9 +1641,9 @@ def replay(launch, record, commands):
     """(decision, '') when the recorded arm still holds, measured now; else (None, why not).
 
     The recorded native reference and the recorded arm are measured, nothing
-    else. Both must reproduce the recorded token IDs exactly, a door or managed
-    arm must beat the native reference measured now, and the arm may not be
-    slower than its record by more than the regression tolerance.
+    else. Both must reproduce the recorded token IDs exactly. A door or managed
+    arm must still clear the same margin over native as a new arm, and may not
+    be slower than its record by more than the regression tolerance.
     """
     cmd, choice, recorded = record["native_cmd"], record["choice"], record["native"]
     if cmd not in commands:
@@ -1652,8 +1667,8 @@ def replay(launch, record, commands):
         return None, "it could not be measured"
     if not admission.same_tokens(recorded, measured):
         return None, "it lost 100% token parity with the recorded native reference"
-    if choice != "native" and not splice_wins(native, measured):
-        return None, "it is no longer faster than native"
+    if choice != "native" and not splice_wins(native, measured, min_gain_pct=DOOR_MIN_GAIN_PCT):
+        return None, f"it no longer clears the {DOOR_MIN_GAIN_PCT}% decode margin and faster holdout over native"
     if admission.regressed(record, measured):
         return None, (f"it regressed: {measured['us_per_token']} us/token against "
                       f"{record['winner']['us_per_token']} recorded")

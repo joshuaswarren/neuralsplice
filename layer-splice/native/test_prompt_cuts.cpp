@@ -24,6 +24,18 @@ int main() {
     assert(cuts(8335, {4096, 8335}) == cuts(8335, {8335}));
     assert(cuts(245760, {241664, 245760}) == cuts(245760, {245760}));
 
+    // A 240K turn and a longer turn 2 can share every old token, but not the
+    // terminal batch shapes. Drop back to the last compatible regular cut.
+    const auto first = cuts(245760, {245760});
+    const std::vector<size_t> old_ends(first.begin(), first.end());
+    assert(last_matching_prompt_cut(old_ends, 245760, 245909, 262144, 512) == 243712);
+    assert(last_matching_prompt_cut(old_ends, 245759, 245760, 262144, 512) == 245756);
+    assert(last_matching_prompt_cut(old_ends, 4095, 245909, 262144, 512) == 2048);
+    assert(last_matching_prompt_cut(old_ends, 2047, 245909, 262144, 512) == 0);
+    // A nonstandard explicit root can force a cut at a different position.
+    const std::vector<size_t> root_ends{2048, 4095, 6143, 8191};
+    assert(last_matching_prompt_cut(root_ends, 8191, 9000, 262144, 512) == 2048);
+
     // Every root on a batch boundary outside the prompt's tail leaves the cuts alone.
     for (int total = 517; total < 9000; total += 37)
         for (int root = 2048; root < total - 516; root += 2048)

@@ -68,16 +68,19 @@ def rewind_past_the_snapshot(worker, token: int) -> list[int]:
     return worker.batches()[:-2]
 
 
-def test_a_rewind_repeats_the_batches_of_a_prompt_that_resumed_from_the_cache(tmp_path):
-    """The cache resumes where the last prompt ended, so this prompt has cuts that its own length does not explain."""
+def test_a_longer_turn_reuses_only_compatible_batches_and_rewinds_like_a_fresh_prompt(tmp_path):
     tiny.need_worker()
+    extended = IDS + tiny.prompt(32, seed=3)
     with tiny.Worker(tmp_path, LS_LCP="1") as w:
         w.ask(IDS)
         w.send([tiny.ALL], tiny.RESET | tiny.COMMIT)
-        token = w.ask(IDS + tiny.prompt(32, seed=3))[0]
-        read = w.batches()
-        assert read == [*ORDINARY, 28, 4]
-        assert rewind_past_the_snapshot(w, token) == read
+        token = w.ask(extended)[0]
+        # Reuse the three full batches, not the prior prompt's short tail.
+        assert w.batches() == [1564, 512, 4]
+        assert rewind_past_the_snapshot(w, token) == [2048, 2048, 2048, 1564, 512, 4]
+    with tiny.Worker(tmp_path, LS_LCP="0") as fresh:
+        assert fresh.ask(extended)[0] == token
+        assert fresh.batches() == [2048, 2048, 2048, 1564, 512, 4]
 
 
 def test_a_rewind_repeats_the_batches_of_the_prompt_read_after_a_restored_root(tmp_path):
