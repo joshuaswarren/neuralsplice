@@ -45,15 +45,15 @@ def test_json_round_trip_carries_infinity_into_the_record(tmp_path):
 
 def test_non_finite_speeds_fail_profile_validation():
     for bad in (math.inf, -math.inf, math.nan):
-        assert not admission._profile_ok(_profile(bad))
-        assert not admission._profile_ok(_profile(80.0) | {"holdout_us": bad})
+        assert not admission.has_holdout(_profile(bad))
+        assert not admission.has_holdout(_profile(80.0) | {"holdout_us": bad})
         bad_samples = [{"tokens": 4, "text": "same", "elapsed_us": bad}]
-        assert not admission._profile_ok(_profile(80.0, samples=bad_samples))
+        assert not admission.has_holdout(_profile(80.0, samples=bad_samples))
 
 
 def test_finite_numbers_still_pass():
-    assert admission._profile_ok(_profile(80.0))
-    assert admission._profile_ok(_profile(0.5) | {"holdout_us": 0.0})
+    assert admission.has_holdout(_profile(80.0))
+    assert admission.has_holdout(_profile(0.5) | {"holdout_us": 0.0})
 
 
 def test_an_inf_recorded_winner_could_never_regress():
@@ -61,4 +61,4 @@ def test_an_inf_recorded_winner_could_never_regress():
     winner = _profile(math.inf)
     measured = _profile(1e12)  # any finite replay, however slow
     assert not measured["us_per_token"] > winner["us_per_token"] * (1 + admission.REGRESSION_TOLERANCE)
-    assert not admission._profile_ok(winner)  # now refused before it can persist
+    assert not admission.has_holdout(winner)  # now refused before it can persist

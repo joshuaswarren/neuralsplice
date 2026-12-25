@@ -5,7 +5,8 @@ before it serves, and starts only the fastest arm that is token-identical to
 the native greedy reference. That measurement costs one model load per arm on
 every start. The record kept here is what the Conductor learned from it: which
 arm won, the native reference token IDs it was verified against, and the
-measured speeds. A decision is recorded only when every arm was measured.
+measured speeds. A decision is recorded only when every required comparison
+had a usable token holdout.
 
 On the next start only the recorded native reference and the recorded arm are
 measured. The arm is replayed when both still produce the recorded token IDs
@@ -29,7 +30,9 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-VERSION = 2
+# v2 could pin a winner from an incomplete comparison; it did not record
+# enough about the rejected arms to tell those decisions apart on replay.
+VERSION = 3
 # Replayed arms are timed once, like the arm they replace; one run on a shared
 # machine moves by a few percent. A replay slower than its record by more than
 # this is a regression, and every arm is measured again.
@@ -86,8 +89,8 @@ def timing_ok(profile) -> bool:
                     and _number(s.get("elapsed_us")) and s["elapsed_us"] > 0 for s in samples))
 
 
-def _profile_ok(profile) -> bool:
-    """A usable timing receipt with a holdout for exact admission or replay."""
+def has_holdout(profile) -> bool:
+    """A usable timing receipt with a holdout; does not imply token parity."""
     if not timing_ok(profile):
         return False
     ids = profile.get("ids")
@@ -103,7 +106,7 @@ def _record_ok(data: dict) -> bool:
         and managed["spec"] in MANAGED_SPECS and isinstance(managed.get("path"), str) and managed["path"]
     ):
         return False
-    return (choice in CHOICES and _profile_ok(data.get("native")) and _profile_ok(data.get("winner"))
+    return (choice in CHOICES and has_holdout(data.get("native")) and has_holdout(data.get("winner"))
             and isinstance(data.get("native_cmd"), list) and bool(data["native_cmd"])
             and all(isinstance(a, str) for a in data["native_cmd"])
             and all(isinstance(data.get(k), str) for k in ("measured_at", "hardware_signature"))
@@ -201,7 +204,7 @@ def measured_elsewhere(root: Path, signature: str) -> int:
 
 def same_tokens(reference: dict, measured) -> bool:
     """Token-identical: the same IDs and the same sampled outputs, never a near match."""
-    return (_profile_ok(reference) and _profile_ok(measured) and reference["ids"] == measured["ids"]
+    return (has_holdout(reference) and has_holdout(measured) and reference["ids"] == measured["ids"]
             and [(s["tokens"], s["text"]) for s in reference["samples"]]
             == [(s["tokens"], s["text"]) for s in measured["samples"]])
 
