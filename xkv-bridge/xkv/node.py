@@ -344,8 +344,28 @@ def _advertise(entries, ids, claim: int, block: int = PREFIX_BLOCK_TOKENS):
     return (key[0], wire.slice_digest(snap, end, ids)), sliced
 
 
-def _publish(prefix_cache: dict, addr, key, kept, slots: int = PREFIX_CACHE_SLOTS) -> None:
-    """Insert `kept` as the most recent snapshot at `addr`; LRU evicts past `slots`."""
+def _snapshot_host_bytes(snap) -> int:
+    """Host-RAM footprint of a cached snapshot: the token bytes plus the layer
+    arrays an in-memory snapshot holds. A disk-spilled snapshot keeps its layers
+    in the cold store, so only its token bytes count against a host budget."""
+    total = len(snap.tokens)
+    if isinstance(snap.layers, ssd_kv.SpilledLayers):
+        return total
+    for k, v in snap.layers:
+        for arr in (k.data, v.data):
+            total += sum(a.nbytes for a in arr.values())
+    return total
+
+
+def _publish(prefix_cache: dict, addr, key, kept, slots: int = PREFIX_CACHE_SLOTS,
+             budget_bytes: int | None = None) -> None:
+    """Insert `kept` as the most recent snapshot at `addr`; LRU evicts past `slots`
+    and, when `budget_bytes` is set, while the host-RAM total exceeds the budget.
+
+    A snapshot that alone exceeds the budget is never cached: it would evict every
+    other snapshot and still sit over the line, leaving the cache useless for the
+    sessions whose prefixes it displaced. The previous snapshot at this key, if
+    any, stays cached instead."""
     entries = prefix_cache.get(addr)
     if not isinstance(entries, OrderedDict):  # a caller-seeded plain dict becomes the LRU map
         entries = OrderedDict(entries or ())
@@ -354,12 +374,27 @@ def _publish(prefix_cache: dict, addr, key, kept, slots: int = PREFIX_CACHE_SLOT
         if not isinstance(s, wire._Prefix):
             del entries[k]  # a stale digest-only entry holds no KV and earns no slot
     old = entries.pop(key, None)
+    if budget_bytes is not None and _snapshot_host_bytes(kept) > budget_bytes:
+        # the previous snapshot is never released here: the oversized publish
+        # leaves the key exactly as it found it
+        if old is not None:
+            entries[key] = old
+            entries.move_to_end(key)
+        return
     if old is not None and old is not kept:
         ssd_kv.release(old)
     entries[key] = kept
     entries.move_to_end(key)
-    while len(entries) > slots:
-        ssd_kv.release(entries.popitem(last=False)[1])
+    total = sum(_snapshot_host_bytes(s) for s in entries.values())
+    while len(entries) > slots or (budget_bytes is not None and total > budget_bytes):
+        victim = entries.popitem(last=False)[1]
+        if victim is kept:
+            # kept alone cannot be over budget (checked above), so this is the
+            # slots == 0 case; the old behavior released it and left the cache empty
+            ssd_kv.release(victim)
+            break
+        total -= _snapshot_host_bytes(victim)
+        ssd_kv.release(victim)
 
 
 def _drop(prefix_cache: dict | None, addr, key) -> None:
@@ -379,6 +414,7 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
           proof: dict | None = None, decode_weight_hash: str | None = None,
           stats: dict | None = None, prefix_spill=None,
           cache_slots: int = PREFIX_CACHE_SLOTS,
+          cache_budget: int | None = None,
           prefix_block: int = PREFIX_BLOCK_TOKENS, cold_store=None) -> tuple[wire.Sequence, float]:
     """Request a prefill; returns the sequence and the perf_counter time its descriptor arrived.
 
@@ -432,7 +468,8 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
             # ask again without offering any of them
             return fetch(addr, tokens, tokens_per_chunk, prefix_tokens=prefix_tokens, prefix_cache=prefix_cache,
                          proof=proof, decode_weight_hash=decode_weight_hash, stats=stats, prefix_spill=prefix_spill,
-                         cache_slots=cache_slots, prefix_block=prefix_block)
+                         cache_slots=cache_slots, cache_budget=cache_budget,
+                         prefix_block=prefix_block)
         raise
     t_done = time.perf_counter()
     if not marks:
@@ -480,7 +517,7 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
                 kept = prefix_spill.spill(kept)
             except OSError as e:  # the KV is good; keep it in memory and try the disk again next time
                 print(f"xkv: prefix kept in memory, spill failed: {e}", file=sys.stderr, flush=True)
-        _publish(prefix_cache, addr, key, kept, cache_slots)
+        _publish(prefix_cache, addr, key, kept, cache_slots, cache_budget)
         if shared < prefix_tokens:
             # A partial hit reassembled the whole claimed prefix anyway: snapshot it at
             # the claim as well so a later request matching deeper starts from there.
@@ -496,7 +533,7 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
                     grown = prefix_spill.spill(grown)
                 except OSError as e:
                     print(f"xkv: prefix kept in memory, spill failed: {e}", file=sys.stderr, flush=True)
-            _publish(prefix_cache, addr, gkey, grown, cache_slots)
+            _publish(prefix_cache, addr, gkey, grown, cache_slots, cache_budget)
     return seq, marks[0]
 
 
@@ -512,7 +549,7 @@ def _weight_hash(engine) -> str | None:
 
 def run_remote(engine, addr, tokens, n_gen: int, *, prefix_tokens: int = 0, prefix_cache=None,
                proof: dict | None = None, queue_s: float = 0.0, overlap_s: float = 0.0, prefix_spill=None,
-               cache_slots: int = PREFIX_CACHE_SLOTS, cold_store=None) -> dict:
+               cache_slots: int = PREFIX_CACHE_SLOTS, cache_budget: int | None = None, cold_store=None) -> dict:
     """Prefill on the node at addr, decode here; times on this host's wall clock from the request.
 
     ttft_s: the descriptor (with the first token) arrives; kv_s: the last KV byte arrives;
@@ -526,7 +563,7 @@ def run_remote(engine, addr, tokens, n_gen: int, *, prefix_tokens: int = 0, pref
         seq, t_desc = fetch(
             addr, tokens, prefix_tokens=prefix_tokens, prefix_cache=prefix_cache,
             proof=proof, decode_weight_hash=_weight_hash(engine), prefix_spill=prefix_spill,
-            cache_slots=cache_slots, cold_store=cold_store,
+            cache_slots=cache_slots, cache_budget=cache_budget, cold_store=cold_store,
         )
     except admit.AdmissionError:
         raise
