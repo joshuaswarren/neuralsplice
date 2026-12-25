@@ -38,7 +38,7 @@ from hccomposer.engine import OpenAICompletions, bench, cost_from_bench, kv_hand
 from hccomposer.mtp_bench import BONSAI_PTQ1, DEFAULT_WIDTHS, run_mtp_bench
 from hccomposer.hardware import probe_host
 from hccomposer.parity import ParityLedger, run_parity_gate
-from hccomposer.planfile import identity_fingerprint, load_modes
+from hccomposer.planfile import has_apple_gpu_routes, identity_fingerprint, load_plan
 from hccomposer.planner import LinkCost, Request, Single, choose, crossover_segments
 from hccomposer.policy_tune import tune_served
 from hccomposer.relay import make_relay
@@ -292,11 +292,19 @@ def _mtp_bench(args: argparse.Namespace) -> int:
 
 
 def _plan(args: argparse.Namespace) -> int:
-    modes = load_modes(args.config)
+    loaded = load_plan(args.config)
+    modes = loaded.modes
     passed = ParityLedger(args.ledger).active_fingerprints() if args.ledger else set()
     allowed = [m for m, fp in modes if isinstance(m, Single) or args.assume_active or fp in passed]
-    report: dict[str, Any] = {
-        "gated": [m.label for m, _ in modes if m not in allowed],
+    gated = [*loaded.blocked_modes, *(m.label for m, _ in modes if m not in allowed)]
+    report: dict[str, Any] = {"gated": gated}
+    if loaded.apple_gpu is not None:
+        report["apple_gpu"] = loaded.apple_gpu.report()
+        report["hardware_gated"] = loaded.blocked_modes
+        if not any(isinstance(m, Single) for m in allowed):
+            _emit({**report, "segments": [], "error": "no eligible single-engine fallback"})
+            return 1
+    report.update({
         "segments": [
             asdict(s)
             for s in crossover_segments(
@@ -307,7 +315,7 @@ def _plan(args: argparse.Namespace) -> int:
                 objective=args.objective,
             )
         ],
-    }
+    })
     if args.prompt is not None:
         plan = choose(
             [m for m, _ in modes],
@@ -911,17 +919,23 @@ def _splice_serve(args: argparse.Namespace) -> int:
         models = [e["model"] for e in route["engines"].values() if e.get("model") and e.get("url")]
         if not models:
             raise ValueError("No served model in the route. Start a model and run `splice up`.")
-        if _splice_needs_router(route):
-            # Stateful/XKV configs run on the Router executor, the same
-            # /v1/completions surface `splice route` serves; engine-only
-            # routes below keep the native door untouched.
-            with make_server(
-                load_router(args.config, conversation_cache_mib=getattr(args, "conversation_cache_mib", None)),
-                args.bind, args.port,
-            ) as server:
+        plan_file = args.config.parent / route["plan"] if route.get("plan") else None
+        uses_router = _splice_needs_router(route)
+        if not uses_router and plan_file is not None:
+            # A declared but unreadable plan must not fall through to a door
+            # that cannot enforce the hardware restrictions it may carry.
+            uses_router = has_apple_gpu_routes(plan_file)
+        if uses_router:
+            # Stateful/XKV and Apple GPU plans need the Router executor.
+            # Engine-only routes below keep the native door untouched.
+            router = load_router(args.config, conversation_cache_mib=getattr(args, "conversation_cache_mib", None))
+            if not router.endpoints:
+                raise ValueError("No served model passed route admission.")
+            model = next(iter(router.endpoints.values())).model
+            with make_server(router, args.bind, args.port) as server:
                 port = server.server_address[1]
                 print(
-                    f"OpenAI base URL: http://{args.bind}:{port}/v1\nModel: {models[0]}",
+                    f"OpenAI base URL: http://{args.bind}:{port}/v1\nModel: {model}",
                     file=sys.stderr,
                 )
                 if "handoff" in route:
