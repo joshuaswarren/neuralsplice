@@ -146,6 +146,20 @@ def _first(d: dict, keys, default=0):
     return default
 
 
+def _finite_float(text: str) -> float:
+    """json.load parse_float hook: a literal that overflows to inf is refused
+    here — int(inf) raises OverflowError, which no caller's except names."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite number {text!r}")
+    return value
+
+
+def _reject_constant(name: str):
+    """json.load parse_constant hook: NaN/Infinity literals are refused."""
+    raise ValueError(f"non-finite number {name!r}")
+
+
 def estimate_params(cfg: dict) -> dict:
     """Dense/MoE param arithmetic from HF-style config fields. Returns the
     populated fields of ModelProfile (not path/fmt)."""
@@ -245,7 +259,7 @@ def profile_hf(path: str) -> ModelProfile:
     if params_only:
         cfg_p = os.path.join(path, "params.json")
     with open(cfg_p) as f:
-        cfg = json.load(f)
+        cfg = json.load(f, parse_float=_finite_float, parse_constant=_reject_constant)
     if not isinstance(cfg, dict):
         raise ValueError("expected a model config object")
     # composite configs (VLM wrappers etc.) carry the LM under text_config
@@ -349,6 +363,8 @@ def read_gguf_meta(path: str, want_arrays: bool = False) -> dict:
                                            ".attention.recurrent_layers", ".attention.indexer.types"))
                     if want_arrays or layout:
                         out[key] = list(struct.unpack(f"<{cnt}{_GGUF_SCALARS[ety]}", data))
+                        if any(isinstance(v, float) and not math.isfinite(v) for v in out[key]):
+                            raise ValueError(f"{key}: non-finite GGUF metadata")
                 else:
                     raise ValueError(f"gguf array elem type {ety}")
             elif ty == 8:
@@ -359,6 +375,8 @@ def read_gguf_meta(path: str, want_arrays: bool = False) -> dict:
                 out[key] = struct.unpack(
                     "<" + _GGUF_SCALARS[ty], f.read(
                         struct.calcsize(_GGUF_SCALARS[ty])))[0]
+                if isinstance(out[key], float) and not math.isfinite(out[key]):
+                    raise ValueError(f"{key}: non-finite GGUF metadata")
     if token_map is not None:
         special = {k: v for k, v in out.items() if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
         token_map.update(json.dumps(special, sort_keys=True).encode())

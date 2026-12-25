@@ -739,3 +739,46 @@ def test_hot_experts_clamps_to_the_looped_working_set(tmp_path, monkeypatch, cap
     assert out["door"][out["door"].index("--expert-heat") + 1] == "48:128:14"
     args[args.index("8")] = "14"
     assert splice_cli.main(args) == 0  # at the working set: no clamp
+
+
+@pytest.mark.parametrize("number", ["Infinity", "-Infinity", "NaN", "1e400"])
+def test_a_non_finite_config_number_is_refused(tmp_path, number):
+    """Python's json reads Infinity/NaN literals and overflows 1e400 to inf;
+    int(inf) then raised OverflowError — outside every caller's except."""
+    import pytest
+    d = _hf_dir(str(tmp_path), "nonfinite", DENSE_CFG)
+    path = os.path.join(d, "config.json")
+    with open(path) as f:
+        text = f.read().replace('"hidden_size": 5120', f'"hidden_size": {number}')
+    assert number in text
+    with open(path, "w") as f:
+        f.write(text)
+    with pytest.raises(ValueError):
+        ar.profile_model(d)
+
+
+def test_a_non_finite_gguf_scalar_is_refused(tmp_path):
+    """A GGUF f64 field carrying inf must refuse as ValueError at the metadata
+    seam — not escape int() as OverflowError past every caller's except."""
+    import pytest
+    path = tmp_path / "nonfinite.gguf"
+    key = "qwen3.block_count"
+    body = struct.pack("<IIQQ", 0x46554747, 3, 0, 1)
+    body += struct.pack("<Q", len(key)) + key.encode()
+    body += struct.pack("<I", 12) + struct.pack("<d", float("inf"))
+    path.write_bytes(body)
+    with pytest.raises(ValueError):
+        ar.profile_model(str(path))
+
+
+def test_a_non_finite_gguf_array_element_is_refused(tmp_path):
+    import pytest
+    path = tmp_path / "nonfinite.gguf"
+    key = "qwen3.attention.head_count"
+    body = struct.pack("<IIQQ", 0x46554747, 3, 0, 1)
+    body += struct.pack("<Q", len(key)) + key.encode()
+    body += struct.pack("<I", 9) + struct.pack("<IQ", 6, 4)
+    body += struct.pack("<4f", 16.0, 16.0, float("inf"), 16.0)
+    path.write_bytes(body)
+    with pytest.raises(ValueError):
+        ar.profile_model(str(path))
