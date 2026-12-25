@@ -23,6 +23,7 @@ discards it.
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from datetime import UTC, datetime
@@ -64,7 +65,12 @@ def run_state(profile_path: str) -> dict:
 
 
 def _number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+    # Infinity slips past `>= 0` and poisons replay: a recorded
+    # winner.us_per_token of inf can never look regressed (x > inf is never
+    # true), so a stale decision would replay forever. json.loads accepts
+    # the Infinity/NaN literals, so the record file can carry them.
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
 
 
 def _profile_ok(profile) -> bool:
