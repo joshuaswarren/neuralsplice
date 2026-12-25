@@ -530,6 +530,10 @@ def plan_split(t_a, t_b, n_chunks, handoff_ms=0.05):
     """
     n = len(t_a)
     assert len(t_b) == n
+    if n < 2 or n_chunks < 1:
+        # fewer than two layers offers no internal cut, and no chunks
+        # means nothing to schedule; both mirror plan_stages' no-plan
+        return {"error": "no plan"}
     best = None
     for k in range(1, n):
         sA = sum(t_a[:k])          # A's per-chunk work
