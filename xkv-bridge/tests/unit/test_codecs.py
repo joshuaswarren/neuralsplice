@@ -1,7 +1,13 @@
+import subprocess
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from xkv import codecs
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_bf16_every_finite_pattern_roundtrips():
@@ -32,6 +38,33 @@ def test_e4m3_every_finite_code_roundtrips():
 def test_e4m3_rounding_and_saturation():
     x = np.array([1.0625, 1.1875, 463.9, 464.0, -1e9, np.inf, np.nan], dtype=np.float32)
     assert codecs.f8e4m3_encode(x).tolist() == [0x38, 0x3A, 0x7E, 0x7E, 0xFE, 0x7E, 0x7F]
+
+
+def test_e4m3_table_encode_matches_nearest_search():
+    # Every high half of a float32 with the low halves that decide a tie:
+    # exact, just above, around the middle, and the largest.
+    high = np.arange(1 << 16, dtype=np.uint32) << 16
+    for low in (0x0000, 0x0001, 0x7FFF, 0x8000, 0xFFFF):
+        x = (high | np.uint32(low)).view(np.float32)
+        assert np.array_equal(codecs.f8e4m3_encode(x), codecs._e4m3_nearest(x)), hex(low)
+
+
+def test_codecs_import_without_warnings():
+    # The e4m3 table is built at import from every high half, signaling NaNs included.
+    subprocess.run([sys.executable, "-W", "error", "-c", "import xkv.codecs"], cwd=ROOT, check=True)
+
+
+def test_e4m3_encode_keeps_shape_order_and_input():
+    x = np.random.default_rng(3).standard_normal((3, 700, 64), dtype=np.float32) * 20  # more than one pass
+    assert x.size > codecs.CHUNK_VALUES
+    before = x.copy()
+    want = codecs._e4m3_nearest(x)
+    assert np.array_equal(codecs.f8e4m3_encode(x), want)
+    assert np.array_equal(codecs.f8e4m3_encode(x.transpose(2, 0, 1)), want.transpose(2, 0, 1))
+    assert np.array_equal(codecs.f8e4m3_encode(x[:, ::-3]), want[:, ::-3])
+    assert np.array_equal(x, before)
+    assert codecs.f8e4m3_encode(np.float32(1.0)).shape == ()
+    assert codecs.f8e4m3_encode(np.empty((2, 0, 4), np.float32)).shape == (2, 0, 4)
 
 
 def test_e4m3_matches_torch_saturating_cast():

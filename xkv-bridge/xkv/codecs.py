@@ -8,6 +8,12 @@ from __future__ import annotations
 
 import numpy as np
 
+# Values per pass of the encode/quantize/dequantize loops. A long context holds
+# hundreds of millions of values per layer; working a pass at a time keeps the
+# float temporaries at a few hundred KiB (cache resident) instead of several
+# copies of the whole tensor.
+CHUNK_VALUES = 1 << 16
+
 # ---------------------------------------------------------------- bfloat16
 
 
@@ -54,23 +60,52 @@ def f8e4m3_decode(codes: np.ndarray) -> np.ndarray:
     return E4M3_TABLE[np.asarray(codes, dtype=np.uint8)]
 
 
+def _e4m3_nearest(x: np.ndarray) -> np.ndarray:
+    """The rounding rule of f8e4m3_encode, by search over the 127 finite magnitudes.
+
+    Slow (a binary search per value); it builds the table f8e4m3_encode reads.
+    """
+    x = np.asarray(x, dtype=np.float32)
+    mag = np.minimum(np.abs(x), np.float32(448.0))  # saturate; keeps NaN
+    hi = np.clip(np.searchsorted(_E4M3_POS, mag, side="left"), 0, 0x7E)
+    lo = np.clip(hi - 1, 0, 0x7E)
+    with np.errstate(invalid="ignore"):  # signaling NaNs; coded below
+        d_hi = np.abs(_E4M3_POS[hi] - mag)
+        d_lo = np.abs(mag - _E4M3_POS[lo])
+    pick_hi = (d_hi < d_lo) | ((d_hi == d_lo) & ((hi & 1) == 0))
+    code = np.where(pick_hi, hi, lo).astype(np.uint8)
+    code[np.isnan(x)] = 0x7F
+    return code | (np.signbit(x).astype(np.uint8) << 7)
+
+
+# Code for each float32 whose low 16 bits are zero, indexed by its high 16 bits.
+_E4M3_FROM_HIGH16 = _e4m3_nearest((np.arange(1 << 16, dtype=np.uint32) << 16).view(np.float32))
+
+
 def f8e4m3_encode(x: np.ndarray) -> np.ndarray:
     """float32 -> e4m3fn codes, nearest with ties to even mantissa.
 
     Finite magnitudes above 448 saturate to +-448 and NaN stays NaN, as in
     vLLM's cache writes (__NV_SATFINITE, csrc/quantization/w8a8/fp8/nvidia/
     quant_utils.cuh:226, 270 at 716091df). A plain torch cast gives NaN instead.
+
+    One table read per value. The high half of a float32 keeps 7 mantissa bits
+    and e4m3 needs 3, so the low half matters only by being zero or not (exact
+    tie or above it). ORing that into bit 16 (round to odd) loses nothing: every
+    e4m3 value and every midpoint between two has bit 16 clear.
     """
     x = np.asarray(x, dtype=np.float32)
-    mag = np.abs(x)
-    hi = np.clip(np.searchsorted(_E4M3_POS, mag, side="left"), 0, 0x7E)
-    lo = np.clip(hi - 1, 0, 0x7E)
-    d_hi = np.abs(_E4M3_POS[hi] - mag)
-    d_lo = np.abs(mag - _E4M3_POS[lo])
-    pick_hi = (d_hi < d_lo) | ((d_hi == d_lo) & ((hi & 1) == 0))
-    code = np.where(pick_hi, hi, lo).astype(np.uint8)
-    code[np.isnan(x)] = 0x7F
-    return code | (np.signbit(x).astype(np.uint8) << 7)
+    bits = np.ascontiguousarray(x).reshape(-1).view(np.uint32)
+    out = np.empty(bits.shape, np.uint8)
+    for i in range(0, len(bits), CHUNK_VALUES):
+        b = bits[i : i + CHUNK_VALUES]
+        idx = b & np.uint32(0xFFFF)
+        idx += np.uint32(0xFFFF)  # carries into bit 16 unless the low half is zero
+        idx |= b
+        idx >>= 16
+        # idx < 65536 always; "clip" only lets take() write to out unbuffered.
+        _E4M3_FROM_HIGH16.take(idx, out=out[i : i + CHUNK_VALUES], mode="clip")
+    return out.reshape(x.shape)
 
 
 # ------------------------------------------------------------- GGML Q8_0
@@ -78,12 +113,6 @@ def f8e4m3_encode(x: np.ndarray) -> np.ndarray:
 QK8_0 = 32
 Q8_0_BLOCK = np.dtype([("d", "<f2"), ("qs", "i1", (QK8_0,))])
 Q8_0_BLOCK_BYTES = Q8_0_BLOCK.itemsize
-
-# Values per pass of the quantize/dequantize loops. A long context holds
-# hundreds of millions of values per layer; working a pass at a time keeps the
-# float temporaries at a few hundred KiB (cache resident) instead of several
-# copies of the whole tensor.
-CHUNK_VALUES = 1 << 16
 
 
 def _roundf(v: np.ndarray) -> np.ndarray:
