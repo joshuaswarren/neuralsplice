@@ -112,3 +112,26 @@ def test_feasible_count_cannot_evict_a_held_root_even_with_token_headroom(tmp_pa
     assert _snapshot(router) == {"held": (held.generation, 1)}
     assert router.metrics()["conversation_parking"]["parks"] == 0
     router._release_root(held)
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan"), -1.0, "abc", 10 ** 400])
+def test_a_conversation_cache_budget_outside_the_representable_range_is_refused(tmp_path, bad):
+    with pytest.raises(ValueError, match="conversation_cache_mib must be a finite non-negative"):
+        Router([(Single(EngineCost("engine", (0.0, 0.001, 0.0), (0.001, 0.0), "given")), None)],
+               {"engine": Endpoint("http://127.0.0.1:1", "m")},
+               ParityLedger(tmp_path / "parity"), conversation_cache_mib=bad)
+
+
+def test_a_budget_past_what_a_byte_cap_holds_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="past what a byte cap can hold"):
+        Router([(Single(EngineCost("engine", (0.0, 0.001, 0.0), (0.001, 0.0), "given")), None)],
+               {"engine": Endpoint("http://127.0.0.1:1", "m")},
+               ParityLedger(tmp_path / "parity"), conversation_cache_mib=1e305)
+
+
+def test_the_budget_becomes_the_cache_byte_cap_exactly(tmp_path):
+    router = Router([(Single(EngineCost("engine", (0.0, 0.001, 0.0), (0.001, 0.0), "given")), None)],
+                    {"engine": Endpoint("http://127.0.0.1:1", "m")},
+                    ParityLedger(tmp_path / "parity"), conversation_cache_mib=0.5)
+    assert router._convcache is not None
+    assert router._convcache._cap == int(0.5 * 2 ** 20)

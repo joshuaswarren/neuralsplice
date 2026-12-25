@@ -30,6 +30,7 @@ import http.client
 import importlib.util
 import ipaddress
 import json
+import math
 import os
 import subprocess
 import sys
@@ -442,9 +443,20 @@ class Router:
         # Host-RAM conversation parking (--conversation-cache-mib): evicted,
         # expired, dropped or migrated roots leave composer-side evidence here
         # so a returning session re-admits its lease instead of going cold.
-        mib = float(conversation_cache_mib or 0)
-        if mib < 0:
-            raise ValueError("conversation_cache_mib must be non-negative")
+        value = conversation_cache_mib or 0
+        try:
+            mib = float(value)
+        except (TypeError, ValueError, OverflowError) as error:
+            # a route file can carry any JSON number: 10**400 overflows float()
+            raise ValueError(
+                f"conversation_cache_mib must be a finite non-negative number of MiB, got {value!r}") from error
+        # nan passes a bare < 0 vacuously, and both inf and a merely huge mib
+        # overflow int(mib * 2**20) into a traceback instead of a refusal
+        if not math.isfinite(mib) or mib < 0:
+            raise ValueError(
+                f"conversation_cache_mib must be a finite non-negative number of MiB, got {value!r}")
+        if not math.isfinite(mib * 2 ** 20):
+            raise ValueError(f"conversation_cache_mib {mib!r} MiB is past what a byte cap can hold")
         self._convcache = ConversationCache(int(mib * 2 ** 20)) if mib > 0 else None
 
     def handoff_node(self, *, engine: str, **options: Any) -> Node:
