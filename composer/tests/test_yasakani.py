@@ -299,6 +299,6 @@ def test_capabilities_from_dict_tolerates_wrong_typed_kv_format_bits():
 
 
 def test_delegation_from_mapping_survives_malformed_capabilities():
-    mapping = {"kv_format_bits": None, "native_speculation": True}
+    mapping = {"kv_format_bits": None, "probed": True}
     policy = yasakani.delegation_from_mapping(mapping)
     assert policy is not None and policy.delegate_speculation is True
