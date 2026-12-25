@@ -306,6 +306,7 @@ def test_a_planted_violation_counts_as_rejected_only_when_the_runner_says_so():
         (1, {**report, "ok": True}, "ok does not follow"),              # a report that contradicts itself
         (1, {"violations": [hit], "ok": False}, "printed no coreglass/spec-check/v1 report"),
         (1, {**report, "invariants": "9"}, "printed no coreglass/spec-check/v1 report"),
+        (1, {**report, "violations": ["2 ULP apart"]}, "not an object"),  # not a traceback either
         (1, None, "printed no coreglass/spec-check/v1 report"),
         (2, None, "it exited 2: usage: coreglass check-specs"),
     ]:
@@ -314,8 +315,21 @@ def test_a_planted_violation_counts_as_rejected_only_when_the_runner_says_so():
         assert why in str(refused.value), (code, why, str(refused.value))
 
 
+def test_a_report_with_something_that_is_not_a_violation_in_its_list_is_refused():
+    """No traceback on a lying runner: the bundle's own report is read with the same care."""
+    report = {"schema": "coreglass/spec-check/v1", "packs": [], "invariants": 0, "evidence": None,
+              "observations": [], "violations": ["x"], "ok": False}
+    with pytest.raises(gate.GateError, match="not an object"):
+        gate.read_report(report)
+    with pytest.raises(gate.GateError, match="not an object"):
+        gate.read_report({**report, "violations": [], "ok": True, "packs": ["numerics"]})
+    clean = {**report, "violations": [], "ok": True}
+    assert gate.read_report(clean) is clean
+
+
 @pytest.mark.parametrize("marker, how", [
-    ("LIES_ABOUT_BUNDLE", "not about the bundle that was read: it names ane-safety"),
+    ("LIES_ABOUT_BUNDLE", "it names ane-safety (ane-safety.json); the bundle is ane-safety (ane-safety.json), "
+                          "gpu-registers (gpu-registers.json), numerics (numerics.json)"),
     ("MISCOUNTS", "says ok with 1 valid invariants; the bundle has 9 rows"),
 ])
 def test_a_report_that_is_not_about_the_bundle_that_was_read_cannot_pass(checkout, marker, how):

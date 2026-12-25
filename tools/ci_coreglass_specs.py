@@ -172,6 +172,8 @@ def read_report(report):
             or not isinstance(report.get("violations"), list) or not isinstance(report.get("ok"), bool)
             or type(counted) is not int or counted < 0 or not isinstance(packs, list)):
         raise GateError(f"the runner printed no {REPORT_SCHEMA} report")
+    if not all(isinstance(row, dict) for row in report["violations"] + packs):
+        raise GateError("the report lists a violation or a pack that is not an object")
     if report["ok"] != (not report["violations"]):
         raise GateError("the report's ok does not follow from its violations")
     return report
@@ -204,10 +206,12 @@ def rejected(control, code, report, err):
 def about(report, table):
     """Whether the report is about the bundle that was read: the same packs by file and, when it
     says ok, as many valid invariants as the pack holds rows."""
-    named = {p.get("pack"): p.get("file") for p in report["packs"] if isinstance(p, dict)}
-    if len(report["packs"]) != len(table) or named != {pack: file for pack, (file, _) in table.items()}:
-        raise GateError(f"the report is not about the bundle that was read: it names "
-                        f"{', '.join(sorted(str(pack) for pack in named)) or 'no pack'}")
+    named = {p.get("pack"): p.get("file") for p in report["packs"]}
+    read = {pack: file for pack, (file, _) in table.items()}
+    if len(report["packs"]) != len(table) or named != read:
+        listed = lambda packs: ", ".join(f"{pack} ({file})" for pack, file in sorted(packs.items(), key=str)) or "no pack"
+        raise GateError(f"the report is not about the bundle that was read: it names {listed(named)}; "
+                        f"the bundle is {listed(read)}")
     rows = sum(len(ids) for _, ids in table.values())
     if report["ok"] and report["invariants"] != rows:
         raise GateError(f"the report says ok with {report['invariants']} valid invariants; the bundle has {rows} rows")
@@ -249,8 +253,7 @@ def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.st
             f"{'ok' if not bad else str(len(bad)) + ' VIOLATED'}")
         say(f"    {' '.join(ids)}")
     for v in held["violations"]:
-        name = f" {v['invariant']}" if v.get("invariant") else ""
-        say(f"    [{v['kind']}]{name} ({v.get('where')}): {v.get('detail')}")
+        say(f"    [{v.get('kind')}] {v.get('invariant')} ({v.get('where')}): {v.get('detail')}")
     if code != 0 or not held["ok"]:
         raise GateError(f"check-specs rejected the bundle (exit {code}): {len(held['violations'])} "
                         f"violation{'s' if len(held['violations']) != 1 else ''}")
@@ -274,7 +277,7 @@ def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.st
             found = rejected(control, code, report, err)
             say(f"    rejected  {ROLES.get(control.pack, control.pack):<20}{control.kind:<9}{control.invariant}")
             say(f"      planted: {control.planted}")
-            say(f"      runner:  [{found['kind']}] ({found['where']}): {found['detail']}")
+            say(f"      runner:  [{found.get('kind')}] ({found.get('where')}): {found.get('detail')}")
     say(f"coreglass spec gate: PASS ({held['invariants']} invariants hold at {(commit or '?')[:12]}; "
         f"{len(PLANTED)} planted violations rejected)")
     return 0
