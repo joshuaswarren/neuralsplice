@@ -336,3 +336,32 @@ def test_the_command_fails_with_the_reason(two_gpus, monkeypatch, capsys):
     monkeypatch.setattr(devices, "find_llama_bench", lambda: None)
     with pytest.raises(SystemExit, match="llama-bench"):
         cli.main(["auto-plan", str(MODEL)])
+
+
+def test_a_context_that_leaves_no_writing_depth_is_refused_before_any_run(tmp_path):
+    calls = []
+
+    def run(*_a, **_k):
+        calls.append(1)
+        raise AssertionError("measure must refuse before shelling out")
+
+    dev = device("gpu0")
+    with pytest.raises(ValueError, match="no writing depth"):
+        autosplit.measure(dev, tmp_path / "model.gguf", bench="llama-bench",
+                          context=autosplit.GENERATED, run=run)
+    with pytest.raises(ValueError, match="no writing depth"):
+        autosplit.measure(dev, tmp_path / "model.gguf", bench="llama-bench",
+                          context=autosplit.GENERATED - 1, run=run)
+    assert not calls
+
+
+def test_a_context_above_the_floor_still_reaches_the_bench(tmp_path):
+    def run(*_a, **_k):
+        return "[]"
+
+    dev = device("gpu0")
+    # the guard passes and the bench itself is allowed to fail its fit: the
+    # point is that the refusal happens at the right layer
+    with pytest.raises(ValueError, match="gave no time"):
+        autosplit.measure(dev, tmp_path / "model.gguf", bench="llama-bench",
+                          context=autosplit.GENERATED + 1, run=run)

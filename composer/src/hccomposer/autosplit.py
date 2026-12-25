@@ -114,6 +114,12 @@ def _seconds(rows: Any, **test: int) -> float:
 def measure(device: Device, model: Path, *, bench: str, context: int, run: CommandRunner = run_bench) -> EngineCost:
     """Time the whole model on one device: three prompt lengths, and writing at two depths."""
     longest = min(MAX_BENCH_TOKENS, context)
+    if longest <= GENERATED:
+        # the writing leg needs at least one token of depth to measure: a
+        # negative or zero -d is a bogus fit point for the split decision,
+        # not a measurement, and some runners would accept it quietly
+        raise ValueError(
+            f"context {context} leaves no writing depth to bench (needs more than {GENERATED} tokens)")
     prompts, depths = (512, 2048, longest), (512, longest - GENERATED)
     base = (bench, "-m", str(model), "-dev", device.id, "-sm", "none", "-ngl", "999", "-r", "3", "-o", "json")
     reading = json.loads(run((*base, "-p", ",".join(map(str, prompts)), "-n", "0")))
