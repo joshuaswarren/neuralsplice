@@ -53,7 +53,8 @@ def _check_cuts(stage: dict, man: dict, idx: int,
                 allow_stub: bool) -> None:
     eng = stage["engine"]
     declared = man.get("cut_points", {}) or {}
-    patches = set(stage.get("patches", []))
+    declared_patches = stage.get("patches") or []
+    patches = set(declared_patches) if isinstance(declared_patches, (list, tuple)) else set()
     for cut in _stage_cuts(stage):
         c = declared.get(cut)
         if c is None:
@@ -70,8 +71,15 @@ def _check_cuts(stage: dict, man: dict, idx: int,
             continue
         if state in PATCH_CUT_STATES:
             note = c.get("note", "") if isinstance(c, dict) else ""
-            need = [p for p in patches if p in note] or list(patches)
-            if need:
+            # The manifest note names the patch the cut needs as
+            # requires-<name>; only that exact entry in the stage's
+            # 'patches' composes it. When the note names none, any
+            # declared patch may.
+            required = ""
+            if "requires-" in note:
+                tail = note.split("requires-", 1)[1].split()
+                required = tail[0] if tail else ""
+            if (required and required in patches) or (not required and patches):
                 continue
             raise PlanError(
                 f"stage {idx}: cut '{cut}' on engine '{eng}' is "
