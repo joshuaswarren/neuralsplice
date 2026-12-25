@@ -117,19 +117,20 @@ def test_kv_export_pads_a_3dim_kshape_to_the_wire_header(_lib):
     4-dim declaration the produce guard now refuses, dropping the whole KV
     export. The caller pads to three dims instead, so a 3-dim kshape crosses
     the wire with shape and payload intact."""
-    prod = _mk("lspy_kv3")
+    prod = _mk("lspy_kv3", cap=1 << 17)
     cons = lsp1py.Channel.open(lsp1py.channel_path("lspy_kv3", "ch"),
                                timeout_s=10)
-    kshape = (8, 16, 64)
-    payload = b"\x00" * (8 * 16 * 64 * 2)
     for kshape in ((8, 16, 64), (1, 4096)):
         wire = tuple(kshape) + (0,) * (3 - len(kshape))
         assert len(wire) == 3
-        prod.produce(payload[:16], shape=wire)
+        # The record span is prod(shape) * dtype bytes; send it whole.
+        n = wire[0] * wire[1] * wire[2] * 4
+        payload = struct.pack("<%dB" % n, *(i % 251 for i in range(n)))
+        prod.produce(payload, shape=wire)
         assert cons.wait(5.0)
         view, shape, _flags = cons.peek()
         assert shape == wire
-        assert bytes(view) == payload[:16]
+        assert bytes(view) == payload
         cons.ack()
 
 
