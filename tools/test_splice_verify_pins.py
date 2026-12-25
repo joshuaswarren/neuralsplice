@@ -52,6 +52,14 @@ class ChangedPaths(unittest.TestCase):
         diff = "--- /dev/null\n+++ b/only.py\ndiff --git a/only.py b/only.py\n"
         self.assertEqual(svp.changed_paths(diff), ["only.py"])
 
+    def test_rename_and_copy_lines_count_without_a_diff_header(self):
+        diff = "rename from old.py\nrename to new.py\ncopy from a.py\ncopy to b.py\n"
+        self.assertEqual(svp.changed_paths(diff), ["a.py", "b.py", "new.py", "old.py"])
+
+    def test_a_mode_only_change_is_read_from_the_diff_header(self):
+        diff = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n"
+        self.assertEqual(svp.changed_paths(diff), ["run.sh"])
+
     def test_empty_diff_is_empty(self):
         self.assertEqual(svp.changed_paths(""), [])
 
@@ -94,28 +102,25 @@ class StageBoundary(unittest.TestCase):
         self.assertNotIn("'stray_5.py'", out["error"])
 
     def test_traversal_is_outside(self):
-        out = svp.stage_boundary(["xkv-bridge/../escape.py"], "kv")
-        self.assertFalse(out["ok"])
+        # Both paths start with the kv prefix, so only the path guards refuse them.
+        for path in ("xkv-bridge/xkv/../../escape.py", "xkv-bridge/xkv//client.py"):
+            out = svp.stage_boundary([path], "kv")
+            self.assertFalse(out["ok"], path)
+            self.assertEqual(out["outside"], [path])
 
 
 class EngineArgRefusal(unittest.TestCase):
     def test_missing_or_malformed_args_refuse_before_anything_else(self):
-        bad = [
-            SimpleNamespace(engine=None, layers=4, model="m", steps=1,
-                            prompt_ids="1,2"),
-            SimpleNamespace(engine="Bad_Name", layers=4, model="m", steps=1,
-                            prompt_ids="1,2"),
-            SimpleNamespace(engine="ok-name", layers=1, model="m", steps=1,
-                            prompt_ids="1,2"),
-            SimpleNamespace(engine="ok-name", layers=4, model="m", steps=0,
-                            prompt_ids="1,2"),
-            SimpleNamespace(engine="ok-name", layers=4, model="m", steps=1,
-                            prompt_ids="1;x"),
-        ]
-        for args in bad:
-            with self.assertRaisesRegex(
+        # The model path exists, so each case is refused for its own field.
+        ok = {"engine": "ok-name", "layers": 4, "model": __file__, "steps": 1,
+              "prompt_ids": "1,2"}
+        with self.assertRaisesRegex(ValueError, "no engine manifest for ok-name"):
+            svp.engine_entry(SimpleNamespace(**ok), [], "repo")  # the full set gets past this gate
+        for field, value in (("engine", None), ("engine", "Bad_Name"), ("layers", 1),
+                             ("steps", 0), ("prompt_ids", "1;x")):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(
                     ValueError, "engine verification needs --engine"):
-                svp.engine_entry(args, [], "repo")
+                svp.engine_entry(SimpleNamespace(**{**ok, field: value}), [], "repo")
 
     def test_nonexistent_model_path_refuses(self):
         args = SimpleNamespace(engine="ok-name", layers=4,

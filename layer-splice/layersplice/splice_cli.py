@@ -47,6 +47,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -64,6 +65,13 @@ XKV = LS_ROOT.parent / "xkv-bridge"
 TIER2 = LS_ROOT / "tier2-ane"
 LLAMA_TARGETS = ("llamacpp", "llamacpp-cpu")
 REPO_SPLICE_CORE = LS_ROOT / "native" / "splice-core" / "zig-out" / "bin" / "splice-core"
+
+DEFAULT_READY_WAIT_S = 120.0
+PLE_READY_FLOOR_S = 300.0
+PLE_READY_CAP_S = 1800.0
+# Allow a slow cold page-in in addition to ordinary worker initialization.
+# This is a deadline allowance, not a measurement of the host or drive.
+PLE_PAGE_IN_BPS = 128 << 20
 
 
 def find_splice_core() -> str | None:
@@ -636,10 +644,43 @@ def _run_log_dir(session: str) -> str:
     return tempfile.mkdtemp(prefix=f"splice-{session}-")
 
 
+def _strata_ple_bytes(stage: dict) -> int:
+    """Size of the sidecar whose RAM page-in blocks this worker's ready file.
+
+    Match ls_worker_strata_q4's explicit path, environment override, and
+    ordered sibling search. Sizing is best effort: the worker still validates
+    and opens the file, and its exit is reported immediately.
+    """
+    if stage.get("engine") != "strata-q4":
+        return 0
+    argv = stage["argv"]
+    options = {flag: value for flag, value in zip(argv, argv[1:])
+               if flag in ("--ple-gguf", "--ple-io")}
+    if options.get("--ple-io") == "direct":
+        return 0  # The native worker does not fault the whole table in this mode.
+    env = stage.get("env") or {}
+    configured = options.get("--ple-gguf") or env.get(
+        "LS_STRATA_PLE_GGUF", os.environ.get("LS_STRATA_PLE_GGUF", ""))
+    try:
+        if configured:
+            path = Path(configured)
+        else:
+            # Keep in sync with auto_find_sibling in ls_worker_strata_q4.cpp.
+            entries = sorted(p for p in Path(stage["model"]).parent.iterdir() if p.is_file())
+            path = next((p for pattern in ("ple-q8_0.gguf", "ple-q8.gguf", "ple-q4.gguf", "ple")
+                         for p in entries if pattern in p.name.lower()), None)
+            if path is None:
+                return 0
+        info = path.stat()
+        return info.st_size if stat.S_ISREG(info.st_mode) else 0
+    except OSError:
+        return 0
+
+
 class Children:
     """Supervised child processes; teardown kills all, no orphans."""
 
-    def __init__(self, ready_wait=120):
+    def __init__(self, ready_wait=DEFAULT_READY_WAIT_S):
         self.ready_wait = ready_wait
         self.procs: dict[str, subprocess.Popen] = {}
         self.argvs: dict[str, tuple[list, dict | None, str]] = {}
@@ -1772,6 +1813,13 @@ def serve(args) -> int:
         print(f"splice-core binary not found (SPLICE_CORE_BIN, PATH, or {REPO_SPLICE_CORE})", file=sys.stderr)
         return 2
 
+    default_ready_wait = args.ready_wait is None
+    if default_ready_wait:
+        # Only synchronous populate waits inside the native loader. Detached
+        # prewarm, willneed and off do not change the general launch budget.
+        populate = os.environ.get("LS_PLE_PREWARM", "").strip().lower() in ("populate", "2")
+        args.ready_wait = PLE_READY_FLOOR_S if populate else DEFAULT_READY_WAIT_S
+
     tune_only = getattr(args, "tune_only", False)
     if not args.dry_run:
         if not tune_only and not port_free(args.port):
@@ -1966,6 +2014,21 @@ def serve(args) -> int:
                 st["argv"] += kv_worker_flags
     if managed:
         plan["stages"][0]["argv"] += managed
+    # Compact faults its PLE sidecar synchronously before publishing ready,
+    # independently of LS_PLE_PREWARM. Extend only worker readiness, not
+    # tokenizer/reference probing or the timeout of an inference request.
+    args.worker_ready_wait = args.ready_wait
+    if default_ready_wait:
+        ple_bytes = max((_strata_ple_bytes(stage) for stage in plan["stages"]), default=0)
+        if ple_bytes:
+            page_in_s = (ple_bytes + PLE_PAGE_IN_BPS - 1) // PLE_PAGE_IN_BPS
+            ple_wait = min(PLE_READY_CAP_S, max(PLE_READY_FLOOR_S, DEFAULT_READY_WAIT_S + page_in_s))
+            args.worker_ready_wait = max(args.ready_wait, ple_wait)
+            if args.worker_ready_wait > args.ready_wait:
+                print(f"[splice] strata-q4: allowing up to {args.worker_ready_wait:g}s for worker readiness "
+                      f"(cold PLE sidecar: {ple_bytes / 2**30:.2f} GiB)", file=sys.stderr)
+    if args.respawn_wait is None:
+        args.respawn_wait = args.worker_ready_wait
     print(f"[splice] {p.arch or args.model}: "
           f"{'MoE' if p.is_moe else 'dense'} {p.params_total:.1f}B/"
           f"{p.params_active:.1f}B -> {r.mode} on {r.engine}"
@@ -2049,6 +2112,7 @@ def serve(args) -> int:
         return 2
     if args.dry_run:
         out = {"session": session, "plan": plan,
+               "worker_ready_wait": args.worker_ready_wait,
                "kv_cache": kv_meta,
                "native_candidates": commands,
                "draft_candidates": [{"method": s, "path": g} for s, g in candidates],
@@ -2089,7 +2153,8 @@ def run_plan(args, p, r, plan, door_cmd, door_env, tok_port, tok_bin, tok_kind, 
         return 2
     base = os.environ.get("LSP1_SHM_DIR", "/tmp") if sys.platform == "darwin" else "/dev/shm"
     shm_dir = os.path.join(base, f"layersplice-{session}")
-    kids = Children(args.ready_wait)
+    worker_ready_wait = getattr(args, "worker_ready_wait", args.ready_wait)
+    kids = Children(worker_ready_wait)
     if tok_port and not port_free(tok_port):
         print(f"[splice] tokenizer port {tok_port} already serving", file=sys.stderr)
         return 1
@@ -2141,7 +2206,7 @@ def run_plan(args, p, r, plan, door_cmd, door_env, tok_port, tok_bin, tok_kind, 
                        weights=model if share else "",
                        log=log_path(f"stage{i}"))
 
-        deadline = time.monotonic() + args.ready_wait
+        deadline = time.monotonic() + worker_ready_wait
         for i in range(len(plan["stages"])):
             kids.wait_ready(f"stage{i}", deadline - time.monotonic())
         if probe:
@@ -2236,11 +2301,11 @@ def main(argv=None) -> int:
     sv.add_argument("--timeout", type=float, default=300,
                     help="seconds a request may take; restarts while the worker reports progress on a long prompt")
     sv.add_argument("--respawn-wait", type=float,
-                    help="max wait for a replacement worker's ready file (s); default --ready-wait")
+                    help="max wait for a replacement worker's ready file (s); defaults to the initial worker's budget")
     sv.add_argument("--ready-wait", type=float, default=None,
-                    help="max wait for worker ready files before "
-                    "declaring serving (default 120 s, or 300 s when the "
-                    "worker's PLE prewarm populate mode is effective)")
+                    help="max wait for worker ready files before declaring serving "
+                    "(default 120 s, 300 s for PLE prewarm populate, or 300–1800 s "
+                    "scaled by the sidecar size for strata-q4 RAM/mmap PLE)")
     sv.add_argument("--tokenizer-url", default="",
                     help="external tokenizer base URL (skip sidecar)")
     sv.add_argument("--no-tokenizer", action="store_true")
@@ -2295,21 +2360,6 @@ def main(argv=None) -> int:
         # serve() picks the adaptive policy for a draft-model route unless a controller was named.
         args.metacontroller_default = args.metacontroller is None
         args.metacontroller = args.metacontroller or ("off" if managed else "on")
-        # LS_PLE_PREWARM: the worker defaults to off (ple_prewarm=0) when the
-        # env is unset, so the default ready budget stays 120 s. Only the
-        # explicit synchronous populate mode (ple_prewarm=2: 98-151 s
-        # measured on a cold page cache, past the 120 s budget) extends the
-        # default to 300 s; willneed, off, and detached (background populate,
-        # readiness does not wait) keep 120 s, and an explicit --ready-wait
-        # always wins. Workers built without ple_prewarm support just get a
-        # longer failure budget.
-        _pw = os.environ.get("LS_PLE_PREWARM")
-        _pw_populate = _pw is not None and _pw.strip().lower() in ("populate", "2")
-        if args.ready_wait is None:
-            args.ready_wait = 300.0 if _pw_populate else 120.0
-        # A replacement worker repeats the first worker's startup, so it gets the same budget.
-        if args.respawn_wait is None:
-            args.respawn_wait = args.ready_wait
         if args.tier2_shm:
             if args.metacontroller not in ("on", "online"):
                 ap.error("--tier2-shm requires --metacontroller on or online")
