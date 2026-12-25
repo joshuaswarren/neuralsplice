@@ -68,13 +68,15 @@ def endpoint(prefill: str) -> tuple[str, int]:
 class Service(HTTPServer):
     def __init__(self, addr, engine, kind: str, *, allow=(), allow_prefill=(), proofs=(),
                  require_admission: bool = True, prefix_spill: ssd_kv.PrefixSpill | None = None,
-                 prefix_cache_slots: int = node.PREFIX_CACHE_SLOTS, cold_store: cold_store.ColdStore | None = None):
+                 prefix_cache_slots: int = node.PREFIX_CACHE_SLOTS,
+                 prefix_cache_budget: int | None = None, cold_store: cold_store.ColdStore | None = None):
         self.peers = node.allowed_peers(addr[0], allow)
         self.allow_prefill = frozenset(allow_prefill)
         super().__init__(addr, _Handler)
         self.engine, self.kind = engine, kind
         self.prefix_cache = {}
         self.prefix_cache_slots = prefix_cache_slots
+        self.prefix_cache_budget = prefix_cache_budget
         self.prefix_spill = prefix_spill
         self.cold_store = cold_store
         self.proofs = tuple(proofs)
@@ -129,7 +131,8 @@ class Service(HTTPServer):
             out = node.run_remote(
                 self.engine, prefill, prompt, n_gen, prefix_tokens=prefix, prefix_cache=self.prefix_cache,
                 proof=proof, queue_s=queue_s, overlap_s=overlap_s, prefix_spill=self.prefix_spill,
-                cache_slots=self.prefix_cache_slots, cold_store=self.cold_store,
+                cache_slots=self.prefix_cache_slots, cache_budget=self.prefix_cache_budget,
+                cold_store=self.cold_store,
             )
         except admit.AdmissionError as e:
             return 409, {"error": str(e), "admission": {"admitted": False, "reason": str(e)}}
