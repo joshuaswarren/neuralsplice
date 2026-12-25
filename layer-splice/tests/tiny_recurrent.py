@@ -122,7 +122,10 @@ class Worker:
             [str(WORKER), "--model", str(model), "--session", self.session, "--layers", "0:99", "--first",
              "--last", "--chan-in", "rin", "--chan-out", "rout", "--n-ctx", str(CTX), "--threads", "1",
              "--n-gpu-layers", "0"],
-            stderr=self.err, env={**os.environ, "LD_PRELOAD": str(shim), "LS_TEST_BATCH_LOG": str(self.log), **env})
+            # Give this tiny fixture a fixed snapshot budget: host memory pressure must not
+            # decide whether the root exists. The refusal tests still override it with one byte.
+            stderr=self.err, env={**os.environ, "LS_ROOT_MAX_BYTES": str(64 << 20),
+                                 "LD_PRELOAD": str(shim), "LS_TEST_BATCH_LOG": str(self.log), **env})
         self.r = mailbox.ChannelReader.open(self.session, "rout", timeout_s=60)
         self.batches()
 

@@ -73,6 +73,7 @@ def test_a_longer_turn_reuses_only_compatible_batches_and_rewinds_like_a_fresh_p
     extended = IDS + tiny.prompt(32, seed=3)
     with tiny.Worker(tmp_path, LS_LCP="1") as w:
         w.ask(IDS)
+        assert w.batches() == ORDINARY
         w.send([tiny.ALL], tiny.RESET | tiny.COMMIT)
         token = w.ask(extended)[0]
         # Reuse the three full batches, not the prior prompt's short tail.
