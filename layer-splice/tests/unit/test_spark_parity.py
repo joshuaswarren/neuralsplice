@@ -10,11 +10,12 @@ import importlib.util
 import json
 import os
 import runpy
-import shutil
 import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -45,20 +46,21 @@ def _load(name):
 def parity(tmp_path, monkeypatch):
     """The shared module, as the scripts import it."""
     monkeypatch.setenv("LOGDIR", str(tmp_path))
+    shm = tmp_path / "mailboxes"
+    shm.mkdir()
+    monkeypatch.setenv("LSP1_SHM_DIR", str(shm))
     monkeypatch.setattr(sys, "path", list(sys.path))
     mod = _load("")
     monkeypatch.setitem(sys.modules, "spark_parity", mod)
-    mod.SID = f"spark-parity-{os.getpid()}"
     soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
     resource.setrlimit(resource.RLIMIT_CORE, (0, hard))
     yield mod
     resource.setrlimit(resource.RLIMIT_CORE, (soft, hard))
-    shutil.rmtree(os.path.dirname(mod.chan_path("x")), ignore_errors=True)
 
 
-def _smoke_tokens(steps):
+def _smoke_tokens(steps, prompt=PROMPT):
     a, b = (smoke.load("smoke", lo, lo + 4, "all") for lo in (0, 4))
-    ids, toks = PROMPT, []
+    ids, toks = prompt, []
     for _ in range(steps):
         wire = a.encode_hidden(a.forward(a.embed_tokens(ids)))
         h = b.forward(b.decode_hidden(wire, (1, len(ids), b.n_embd)))
@@ -90,7 +92,8 @@ def waiting(request, run_script, parity, tmp_path, monkeypatch):
     def run(on_wait):
         def hooked(chan, workers, last):
             deadline = time.monotonic() + 60
-            while not all("n_embd=" in (tmp_path / f"w{name}.log").read_text()
+            logdir, = tmp_path.glob("spark-parity-*")
+            while not all("n_embd=" in (logdir / f"w{name}.log").read_text()
                           for name in workers):
                 assert time.monotonic() < deadline, "workers did not load"
                 time.sleep(0.02)
@@ -326,12 +329,10 @@ def test_split_is_compared_with_the_reference(run_script, parity, capfd, name):
     ((-11, 0), "worker A exited with code -11"),
     ((0, None), "worker B did not exit"),
 ])
-def test_a_final_record_is_not_a_successful_worker_shutdown(parity, monkeypatch, tmp_path, capfd, codes, failure):
+def test_a_final_record_is_not_a_successful_worker_shutdown(parity, monkeypatch, capfd, codes, failure):
     """The last token may be waiting before wait() reveals a crash or hang."""
     monkeypatch.setattr(parity, "NSTEPS", 1)
-    monkeypatch.setattr(parity, "chan_path", lambda name: str(tmp_path / "channels" / name))
-    monkeypatch.setenv("LOGDIR", str(tmp_path))
-    channel = SimpleNamespace(produce=lambda *a, **k: None,
+    channel = SimpleNamespace(produce=lambda *a, **k: None, close=lambda: None,
                               consume=lambda _: (b"\x2a\0\0\0", (1, 1, 0), lsp1py.LSP1_END_OF_SESSION))
     monkeypatch.setattr(parity.lsp1py.Channel, "create", lambda *a, **k: channel)
 
@@ -404,6 +405,87 @@ def test_bad_mailbox_reply_fails_and_reaps_both_workers(
     assert len(pending) == len(waited) == 2
     assert signalled == [signal.SIGABRT, signal.SIGABRT]
     _worker_logs(capfd.readouterr().err)
+
+
+def test_successive_splits_do_not_share_mailboxes_or_logs(parity, monkeypatch):
+    monkeypatch.setattr(parity, "NSTEPS", 1)
+    paths, closes, launches = [], [], []
+
+    def create(path, *args):
+        paths.append(path)
+        return SimpleNamespace(
+            produce=lambda *a, **k: None,
+            consume=lambda _: (b"\x2a\0\0\0", (1, 1, 0), lsp1py.LSP1_END_OF_SESSION),
+            close=lambda: closes.append(path),
+        )
+
+    def spawn(argv, *, stdout, **kwargs):
+        session = argv[argv.index("--session") + 1]
+        launches.append((session, stdout.name))
+        stdout.write(f"worker for {session}\n")
+        return SimpleNamespace(poll=lambda: 0, wait=lambda timeout: 0)
+
+    monkeypatch.setattr(parity.lsp1py.Channel, "create", create)
+    monkeypatch.setattr(parity.subprocess, "Popen", spawn)
+    assert parity.run_split("vllm", "fixture", 2, [1]) == [42]
+    assert parity.run_split("sglang", "fixture", 2, [1]) == [42]
+
+    first, second = launches[0][0], launches[2][0]
+    assert first != second
+    assert [session for session, _ in launches] == [first, first, second, second]
+    assert len({log for _, log in launches}) == 4
+    for session, log in launches:
+        with open(log) as stream:
+            assert stream.read() == f"worker for {session}\n"
+    assert len(set(paths)) == len(closes) == 6
+    assert all(not os.path.isdir(os.path.dirname(path)) for path in paths)
+
+
+def test_parallel_splits_keep_their_worker_pairs_separate(parity, tmp_path, monkeypatch):
+    # Both controller threads reach worker A's spawn before either launches.
+    # This leaves both mailbox sets live together, even on a slow CPU worker.
+    barrier = Barrier(2, timeout=30)
+    popen = subprocess.Popen
+    sessions = []
+
+    def spawn(argv, **kwargs):
+        if "--first" in argv:
+            sessions.append(argv[argv.index("--session") + 1])
+            barrier.wait()
+            assert len(set(sessions)) == 2
+        return popen(argv, **kwargs)
+
+    monkeypatch.setattr(parity.subprocess, "Popen", spawn)
+    monkeypatch.setattr(parity, "NSTEPS", 2)
+    legacy = tmp_path / "mailboxes" / "layersplice-p1"
+    legacy.mkdir()
+    marker = legacy / "other-session"
+    marker.write_text("do not remove")
+    prompts = ([3, 5, 7], [11, 13, 17])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        runs = [pool.submit(parity.run_split, "smoke", "smoke", 8, prompt) for prompt in prompts]
+        for run, prompt in zip(runs, prompts, strict=True):
+            assert run.result(timeout=60) == _smoke_tokens(2, prompt)
+    assert marker.read_text() == "do not remove"
+    assert list(legacy.parent.iterdir()) == [legacy]
+    assert len(list(tmp_path.glob("spark-parity-*/wA.log"))) == 2
+    assert len(list(tmp_path.glob("spark-parity-*/wB.log"))) == 2
+
+
+def test_split_setup_failure_closes_the_first_mailbox(parity, monkeypatch):
+    created, closed = [], []
+
+    def create(path, *args):
+        created.append(path)
+        if len(created) == 2:
+            raise OSError("no output mailbox")
+        return SimpleNamespace(close=lambda: closed.append(path))
+
+    monkeypatch.setattr(parity.lsp1py.Channel, "create", create)
+    with pytest.raises(OSError, match="no output mailbox"):
+        parity.run_split("emmy", "fixture", 2, [1])
+    assert closed == created[:1]
+    assert not os.path.isdir(os.path.dirname(created[0]))
 
 
 @pytest.mark.parametrize("name", HARNESSES)

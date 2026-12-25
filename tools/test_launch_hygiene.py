@@ -127,12 +127,15 @@ def test_external_patch_budget():
     winexact = ROOT / "layer-splice/native/strata-q4-sm86-win-exact.patch"
     kvint8 = ROOT / "layer-splice/native/strata-q4-prefix-int8.patch"
     plainstep = ROOT / "layer-splice/native/strata-q4-greedy-plain-step.patch"
+    qualia_gdn = ROOT / "layer-splice/native/strata-q4-qualia-gdn.patch"
     assert len(visitor.read_bytes().splitlines()) <= 99
     assert len(prefill.read_bytes().splitlines()) <= 257
     assert len(parity.read_bytes().splitlines()) <= 42
     assert len(winexact.read_bytes().splitlines()) <= 260
     assert len(kvint8.read_bytes().splitlines()) <= 35
     assert len(plainstep.read_bytes().splitlines()) <= 12
+    # Opt-in SM80 prefill: budget its single header and dispatch hunk separately, like the other Q4Lite patches.
+    assert len(qualia_gdn.read_bytes().splitlines()) <= 162
     # Upstream the next adapter or retire equivalent patch surface first.
     # Count raised 16 -> 17 and budget 11418 -> 11703: llama-chonk-mtp2.patch
     # (+285) adds the NemoChonk MTP-2 overlay on top of the upstream
@@ -141,7 +144,8 @@ def test_external_patch_budget():
     # excluding the Q4Lite patches is 11703.
     # retired/ holds earlier revisions the Strata installer must still recognize; they are not adapters.
     patches = [ROOT / p for p in tracked_files(ROOT, "*.patch")
-               if ROOT / p not in (visitor, prefill, parity, winexact, kvint8, plainstep) and "/retired/" not in str(p)]
+               if ROOT / p not in (visitor, prefill, parity, winexact, kvint8, plainstep, qualia_gdn)
+               and "/retired/" not in str(p)]
     assert len(patches) <= 17
     # Budget raised 9700 -> 9932: #31's llama-cuda-verify.patch adds +72 plain
     # delta-net op for ubatches with nothing to replay, +54 a graph arena for

@@ -305,6 +305,31 @@ def test_macos_apple_silicon(tmp_path: Path):
     assert inv.os == "darwin"
 
 
+@pytest.mark.parametrize("report", [
+    "not json", "[]", "null", "7", "{}", '{"SPDisplaysDataType": null}',
+    '{"SPDisplaysDataType": {"sppci_model": "x"}}', '{"SPDisplaysDataType": ["x", null]}',
+])
+def test_a_macos_display_report_of_another_shape_is_a_note_and_the_rest_is_kept(tmp_path: Path, report):
+    inv = probe(tmp_path, {
+        ("sysctl", "-n", "machdep.cpu.brand_string"): "Apple M1 Ultra\n",
+        ("sysctl", "-n", "hw.memsize"): "107374182400\n",
+        ("sysctl", "-n", "hw.optional.arm64"): "1\n",
+        ("system_profiler", "SPDisplaysDataType", "-json"): report,
+    }, system="darwin")
+    assert inv.notes == ("system_profiler: unparseable output",)
+    assert [a.name for a in inv.accelerators] == ["Apple Neural Engine"] and inv.ram_bytes == 107374182400
+
+
+def test_one_unreadable_macos_display_does_not_hide_the_others(tmp_path: Path):
+    displays = ["x", {"sppci_model": "Apple M9 Max", "sppci_cores": 40, "spdisplays_vendor": None,
+                      "spdisplays_mtlgpufamilysupport": ["spdisplays_metal4"]}]
+    report = json.dumps({"SPDisplaysDataType": displays})
+    inv = probe(tmp_path, {("system_profiler", "SPDisplaysDataType", "-json"): report}, "darwin")
+    (gpu,) = inv.accelerators
+    assert (gpu.name, gpu.vendor, gpu.cores, gpu.driver_version) == ("Apple M9 Max GPU (40-core)", "apple", 40, None)
+    assert "system_profiler: unparseable output" in inv.notes
+
+
 def test_a_driver_that_cannot_report_compute_capability_keeps_the_rest(tmp_path: Path):
     make_linux_base(tmp_path)
     make_pci_gpu(tmp_path, "0000:01:00.0", "nvidia", vendor="0x10de", device="0x2204")
@@ -531,6 +556,19 @@ def test_free_memory_on_darwin_is_reclaimable_pages(tmp_path: Path):
     assert free_model_memory(system="darwin", root=mac, run=fake_run(out)) == (100 + 200 + 50 + 25) * 16384
     # No vm_stat answer: unknown, never a guess.
     assert free_model_memory(system="darwin", root=mac, run=fake_run({})) is None
+
+
+@pytest.mark.parametrize(("stats", "expected"), [
+    ("", None),
+    ("Pages free: 10.\nPages speculative: 50.\nPages purgeable: 25.\n", None),
+    ("Pages free: 10.\nPages inactive: -1.\nPages speculative: 50.\nPages purgeable: 25.\n", None),
+    ("Pages free: 10.\nPages inactive: ?.\nPages speculative: 50.\nPages purgeable: 25.\n", None),
+    ("Pages free: 10.\nPages free: 10.\nPages inactive: 10.\nPages speculative: 50.\nPages purgeable: 25.\n", None),
+    ("Pages free: 0.\nPages inactive: 0.\nPages speculative: 0.\nPages purgeable: 0.\n", 0),
+], ids=["empty", "partial", "negative", "nonnumeric", "duplicate", "zero"])
+def test_darwin_memory_requires_a_complete_measurement(stats, expected):
+    run = fake_run({("vm_stat",): stats, ("sysctl", "-n", "hw.pagesize"): "16384\n"})
+    assert free_model_memory(system="darwin", run=run) == expected
 
 
 def test_m6_ane_driver_is_an_apple_npu(tmp_path: Path):
