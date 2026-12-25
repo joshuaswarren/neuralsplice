@@ -24,6 +24,7 @@ Rules, each pinned by a test:
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import socket
@@ -93,7 +94,12 @@ def _score(points: Sequence[BenchPoint]) -> tuple[float, float, float] | None:
     # The shortest prompt is the decode request: its prefill is TTFT and its
     # decode rate is the steady state. A single point is the common case.
     point = min(points, key=lambda p: p.prompt_tokens)
-    if point.decode_s_per_token <= 0:
+    # nan slips a bare <= 0 (nan <= 0 is False): a nan decode rate or ttft would
+    # ride into the winner pick as the first measured candidate and win the
+    # profile, because every comparison against a nan is False. inf passes the
+    # gate too and poisons the recorded totals. Both are unmeasurable here.
+    if point.decode_s_per_token <= 0 or not (
+            math.isfinite(point.decode_s_per_token) and math.isfinite(point.prefill_s)):
         return None
     ttft = point.prefill_s
     tok_per_s = 1.0 / point.decode_s_per_token
