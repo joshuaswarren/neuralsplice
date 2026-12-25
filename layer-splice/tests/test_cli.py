@@ -76,6 +76,60 @@ def test_a_non_object_matrix_is_named(tmp_path, capsys):
     assert "JSON object" in capsys.readouterr().err
 
 
+def test_a_table_that_is_not_an_object_is_named(tmp_path, capsys):
+    for key in ("lat_us", "parity", "switch_us"):
+        rejected(tmp_path, capsys, matrix(**{key: ["0:e1"]}), "JSON object")
+
+
+def test_a_non_integer_or_out_of_range_stage_key_is_named(tmp_path, capsys):
+    for key in ("x:e1", "5:e1"):
+        doc = matrix()
+        doc["parity"][key] = True
+        rejected(tmp_path, capsys, doc, "<stage>:<engine>")
+
+
+def test_a_pair_key_for_an_unlisted_engine_is_named(tmp_path, capsys):
+    doc = matrix()
+    doc["parity"]["0:e3"] = True
+    rejected(tmp_path, capsys, doc, "<stage>:<engine>")
+
+
+def test_a_non_numeric_latency_is_named(tmp_path, capsys):
+    doc = matrix()
+    doc["lat_us"]["0:e1"] = "fast"
+    rejected(tmp_path, capsys, doc, "finite number")
+
+
+def test_a_non_boolean_parity_is_named(tmp_path, capsys):
+    doc = matrix()
+    doc["parity"]["0:e1"] = "yes"
+    rejected(tmp_path, capsys, doc, "true or false")
+
+
+def test_a_parity_true_pair_without_a_latency_is_named(tmp_path, capsys):
+    # solve() reads lat_us[(i, e)] unguarded for every parity-true pair
+    doc = matrix()
+    del doc["lat_us"]["1:e2"]
+    rejected(tmp_path, capsys, doc, "no lat_us entry")
+
+
+def test_a_parity_blocked_matrix_refuses_cleanly(tmp_path, capsys):
+    # planner.solve raises RuntimeError here; it must answer exit 2, not a traceback
+    doc = matrix()
+    doc["parity"] = {k: False for k in doc["parity"]}
+    rejected(tmp_path, capsys, doc, "no feasible assignment")
+
+
+def test_a_colocate_entry_that_is_not_a_list_is_named(tmp_path, capsys):
+    doc = looped()
+    doc["colocate"] = [[0, 4], 3]
+    rejected(tmp_path, capsys, doc, "colocate")
+
+
+def test_a_stage_layer_that_is_not_an_int_is_named(tmp_path, capsys):
+    rejected(tmp_path, capsys, matrix(stages=[{"layer": "0", "component": "attention"}]), "stages[0]")
+
+
 def looped():
     """Two passes over a 4-layer trunk: stage 2's pass prefers e1, stage 6's pass prefers e2."""
     doc = matrix()
