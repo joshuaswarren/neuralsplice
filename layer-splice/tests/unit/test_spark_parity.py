@@ -205,6 +205,33 @@ def test_a_timeout_names_the_worker_that_already_exited(parity):
     assert "worker B still running" in message
 
 
+def test_next_record_caps_the_last_poll_at_the_remaining_budget(parity, monkeypatch):
+    now, waits = [0.0], []
+    monkeypatch.setattr(parity.time, "monotonic", lambda: now[0])
+
+    def consume(timeout_s):
+        waits.append(timeout_s)
+        now[0] += timeout_s
+
+    with pytest.raises(parity.WorkerFailure, match="no token within 0.25s"):
+        parity.next_record(SimpleNamespace(consume=consume), {"A": SimpleNamespace(poll=lambda: None)},
+                           last=False, timeout_s=0.25, poll_s=0.1)
+    assert waits == pytest.approx([0.1, 0.1, 0.05])
+    assert now[0] == pytest.approx(0.25)
+
+
+def test_next_record_only_drains_the_mailbox_after_a_worker_dies(parity):
+    waits = []
+
+    def consume(timeout_s):
+        waits.append(timeout_s)
+        return b"buffered"
+
+    workers = {"B": SimpleNamespace(poll=lambda: -11)}
+    assert parity.next_record(SimpleNamespace(consume=consume), workers, last=True) == b"buffered"
+    assert waits == [0.0]
+
+
 def test_dump_logs_names_a_missing_log_and_still_dumps_the_other(
         parity, tmp_path, capfd):
     """A dump that raised would hide the failure that asked for it, and lose the logs after the bad one."""

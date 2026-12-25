@@ -50,9 +50,9 @@ class BranchCache:
     close the drafter an earlier get() returned, so finish that decode first.
     """
 
-    def __init__(self, load, width, *, limit=2, max_stale=MAX_STALE):
-        if limit < 1 or max_stale < 0:
-            raise ValueError('expected room for one drafter and a nonnegative staleness bound')
+    def __init__(self, load, width, *, limit: int = 2, max_stale: int = MAX_STALE):
+        if type(limit) is not int or limit < 1 or type(max_stale) is not int or max_stale < 0:
+            raise ValueError('expected room for one drafter and a nonnegative staleness bound, both whole numbers')
         self.load, self.width, self.limit, self.max_stale = load, width, limit, max_stale
         self.entries: OrderedDict[tuple[int, ...], _Entry] = OrderedDict()
 
