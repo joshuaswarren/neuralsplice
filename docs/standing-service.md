@@ -50,8 +50,12 @@ GPU starts with more: as much of its trained length, up to 262,144, as the free
 VRAM holds beside the weights and 2 GiB of headroom. The startup log prints the
 context it chose. It stays at 8,192 with a draft model or when free VRAM is
 unknown, as on Apple Silicon.
-A faster standalone server can take over the port after the startup trial.
-To require the managed path, use `--meta-weights FILE` for an explicit SPLM
+When a standalone server is available, the startup trial keeps it unless the
+door or managed arm matches the measured tokens, wins the held-out request,
+and has at least 5% lower median decode latency. A saved door or managed
+choice must still meet that margin on restart. The short startup trial is
+not a proof of parity for long, warm chats.
+To require the managed path, use `--splice-only`, `--meta-weights FILE` for an explicit SPLM
 policy or `--tier2-shm PATH` for a fresh advisory page. Start the optional
 [Neural Conductor worker](../layer-splice/tier2-ane/README.md) separately on
 that page. Missing or stale advice never blocks decoding. On the managed

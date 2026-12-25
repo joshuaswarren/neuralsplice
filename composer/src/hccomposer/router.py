@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import importlib.util
+import ipaddress
 import json
 import os
 import subprocess
@@ -57,7 +58,7 @@ from hccomposer.handoff import (
     stream_frames,
 )
 from hccomposer.parity import ParityLedger
-from hccomposer.planfile import load_modes
+from hccomposer.planfile import load_plan
 from hccomposer.planner import Estimate, Mode, Request, Single, SpecFabric, XKVBridge, choose, estimate
 
 from .http_limits import LimitedHandler, LimitedServer
@@ -92,16 +93,45 @@ class _RootLease:
     last_revisit: int
     dead: bool = False
 ROLES = frozenset({"prefill", "decode"})
-_ROUTER_KEYS = frozenset({"session", "root_prefix", "root_epoch", "group_id", "decide_only", "parity"})
+_ROUTER_KEYS = frozenset({"session", "root_prefix", "root_epoch", "group_id", "decide_only", "parity",
+                          "model", "loop_depth", "tenant_salt"})
 
 
-def _root_digest(root_ids: Sequence[int], group_id: str | None = None) -> str:
+def _namespace_bytes(model: str | None = None, loop_depth: int = 0,
+                     tenant_salt: str | None = None) -> bytes:
+    """Length-prefixed encoding of the Dory-2.0 cache namespace fields, so a
+    `(model, loop_depth, tenant_salt)` triple can never alias another triple
+    by concatenation (each component carries its own length). Only
+    non-default components are encoded: a caller that never namespaces keeps
+    its digests bit-for-bit, the same contract `group_id` follows."""
+    parts: list[bytes] = []
+    if model:
+        parts.append(b"m" + len(model.encode("utf-8")).to_bytes(4, "little") + model.encode("utf-8"))
+    if loop_depth:
+        if loop_depth < 0:
+            raise ValueError(f"loop_depth must be >= 0, got {loop_depth!r}")
+        parts.append(b"d" + int(loop_depth).to_bytes(4, "little"))
+    if tenant_salt:
+        parts.append(b"t" + len(tenant_salt.encode("utf-8")).to_bytes(4, "little") + tenant_salt.encode("utf-8"))
+    return b"".join(parts)
+
+
+def _root_digest(root_ids: Sequence[int], group_id: str | None = None,
+                 model: str | None = None, loop_depth: int = 0,
+                 tenant_salt: str | None = None) -> str:
     """Lease key for a retained causal prefix. A `group_id` salts the digest:
     ArtRL-style hot adapter/LoRA reloads rotate the group, so a reload orphans
     only that group's leases while every other group's prefix cache stays hot
     (Workbook #217). An absent/empty group hashes identically to an unsalted
-    one, so a caller that never groups keeps its digests."""
-    raw = b"".join(i.to_bytes(4, "little") for i in root_ids)
+    one, so a caller that never groups keeps its digests.
+
+    The Dory-2.0 namespace fields fold in the same way: a KV/prefix entry is
+    only ever reused when `(model, loop_depth, tenant_salt)` all match, so a
+    multi-depth looped trunk or a second tenant can never collide with
+    another namespace's entries. A caller that passes none of them keeps its
+    digests bit-for-bit."""
+    raw = _namespace_bytes(model, loop_depth, tenant_salt) + \
+        b"".join(i.to_bytes(4, "little") for i in root_ids)
     if group_id:
         raw = group_id.encode("utf-8") + b"\x00" + raw
     return hashlib.sha256(raw).hexdigest()[:16]
@@ -351,8 +381,10 @@ class Router:
         handoff: HandoffRouter | None = None,
         kv_quota_tokens: int = 0,
         conversation_cache_mib: float = 0,
+        hardware_gated: Mapping[str, str] | None = None,
     ):
         self.handoff = handoff
+        self.hardware_gated = dict(hardware_gated or {})
         self.modes = {mode.label: (mode, fingerprint) for mode, fingerprint in modes}
         missing = {name for mode, _ in modes for name in engines_of(mode)} - set(endpoints)
         if missing:
@@ -597,7 +629,9 @@ class Router:
     def decide(self, prompt_tokens: int, max_tokens: int, model: str, healthy: set[str]) -> Decision:
         request = Request(prompt_tokens, max_tokens)
         runnable: list[Mode] = []
-        unavailable: list[str] = []
+        if model in self.hardware_gated:
+            raise RouteError(503, f"{model}: {self.hardware_gated[model]}")
+        unavailable = [f"{label}: {reason}" for label, reason in self.hardware_gated.items()]
         for label, (mode, _) in self.modes.items():
             gap = self._engine_gap(mode, healthy) or self._role_gap(mode) or self._executor_gap(mode)
             if gap:
@@ -1507,6 +1541,14 @@ def _endpoint(spec: Mapping[str, Any], base: Path | None = None) -> Endpoint:
     )
 
 
+def _loopback_endpoint(url: str) -> bool:
+    try:
+        host = urllib.parse.urlsplit(url).hostname
+        return host == "localhost" or bool(host and ipaddress.ip_address(host).is_loopback)
+    except ValueError:
+        return False
+
+
 def load_router(path: Path, conversation_cache_mib: float | None = None) -> Router:
     """A route file names the plan, the parity ledger (both relative to it) and each engine's endpoint.
     Optional `"specfabric_executor": true` declares that a spec-fabric front door runs SpecFabric modes.
@@ -1516,15 +1558,18 @@ def load_router(path: Path, conversation_cache_mib: float | None = None) -> Rout
     endpoints = {name: _endpoint(spec, path.parent) for name, spec in config["engines"].items()}
     mib = conversation_cache_mib if conversation_cache_mib is not None \
         else config.get("conversation_cache_mib", 0)
+    loaded = load_plan(path.parent / config["plan"],
+                       local_engines={name for name, ep in endpoints.items() if _loopback_endpoint(ep.url)})
     router = Router(
-        load_modes(path.parent / config["plan"]),
-        endpoints,
+        loaded.modes,
+        {name: ep for name, ep in endpoints.items() if name not in loaded.blocked_engines},
         ParityLedger(path.parent / config["ledger"]),
         specfabric_executor=bool(config.get("specfabric_executor", False)),
         # Optional "kv_quota_tokens": retained root-prefix tokens across
         # sessions (OECP-1 admission budget); absent or 0 = count budget only.
         kv_quota_tokens=int(config.get("kv_quota_tokens", 0)),
         conversation_cache_mib=mib,
+        hardware_gated=loaded.blocked_modes,
     )
     if "handoff" in config:
         if any(ep.model == HANDOFF_MODEL for ep in endpoints.values()):

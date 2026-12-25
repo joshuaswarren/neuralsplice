@@ -19,7 +19,13 @@ PINS = {
     "layer-splice/layersplice/ls_bench.py": "9253dea0f2e8ac726cda138402f74b3abec49a40432c5efa4b31ac08eed12d1b",
     # lsp1_progress() in the prompt loop bumps a counter the models do not have; no row or commit depends on it.
     # Prompt batch cuts (prompt_cuts.h) decide how a prompt is split, never which rows it has. A replay repeats them.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "3bae29b7af2a33d1347ebaaecb79fe0d7dcfa64761859c56880905d083860067",
+    # Prefill reuse stops at a matching batch cut within the proven token prefix. Replaying from
+    # that cut still ingests the same prompt rows in order; it does not change the VERIFY/COMMIT model.
+    "layer-splice/native/prompt_cuts.h": "a618d8d7474dc669913e5ee6cd5ae20f29f9632dd1f97abecf0a286575df5414",
+    # The startup calibration's submit batching (scalar continuation row) is likewise below the
+    # modeled abstraction — the models bind verdicts and commits, not submit-row shapes.
+    # Compact retry publishes one settled submit to the drafter; the target's verdict and trim are unchanged.
+    "layer-splice/native/ls_worker_llamacpp.cpp": "d7f9a37bda1cc6dd0163e478c0344ce2a8a95d5667af4280cadeee2ec1e676d2",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     # The startup calibration's submit batching (scalar continuation row) is likewise below the

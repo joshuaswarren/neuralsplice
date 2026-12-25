@@ -1723,10 +1723,16 @@ int main(int argc, char ** argv) {
                     lcp_wipe();
                 }
             } else {
-                /* Recurrent/hybrid: deepest ring checkpoint at/below lcp. */
+                /* Identical tokens are not enough for recurrent state: the previous
+                   request's short tail used different batch shapes. Reuse only a
+                   checkpoint on the current history's matching prefill schedule. */
+                const int matching = last_matching_prompt_cut(
+                    prompt_ends, (int) lcp_len, (int) std::max(prompt_total, (size_t) S),
+                    (int) llama_n_batch(ctx), (int) llama_n_ubatch(ctx));
                 const LcpSnap * best = nullptr;
                 for (const auto & s : lcp_ring)
-                    if (s.pos <= (llama_pos) lcp_len && (!best || s.pos > best->pos))
+                    if (s.pos <= matching && (!best || s.pos > best->pos) &&
+                        std::binary_search(prompt_ends.begin(), prompt_ends.end(), (size_t) s.pos))
                         best = &s;
                 if (!best) {
                     lcp_wipe();
@@ -1746,10 +1752,10 @@ int main(int argc, char ** argv) {
                         pos = c;
                         if (drafter) drafter->rewind(pos);
                         snap_pos = -1;
-                        /* Checkpoints past the common prefix described a seq
-                           this prompt just overwrote. */
+                        /* Anything after the restored cut is recomputed, including
+                           old tail checkpoints inside the shared token prefix. */
                         lcp_ring.erase(std::remove_if(lcp_ring.begin(), lcp_ring.end(),
-                            [&](const LcpSnap & s) { return s.pos > (llama_pos) lcp_len; }),
+                            [&](const LcpSnap & s) { return s.pos > c; }),
                             lcp_ring.end());
                         lcp_bytes = 0;
                         for (const auto & s : lcp_ring) lcp_bytes += s.len;

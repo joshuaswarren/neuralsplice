@@ -601,6 +601,22 @@ greedy attention partitions and RMS/RoPE reductions and avoids the
 four-row MMQ kernel switch. The finite checks do not establish identity
 on arbitrary weights, devices or prompts.
 
+### Qualia A100 raw-FP32 Q4 verify GEMM
+
+Build the opt-in native target with CMake 3.18+ and a CUDA toolkit:
+
+```sh
+cmake -S layer-splice/native -B build/qualia -DLS_QUALIA_Q4=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/qualia --target ls_qualia_q4_verify
+```
+
+Link `ls_qualia_q4_verify` and call `ls_qualia_q4::launch` from `qualia_q4_verify.h`
+with packed Q4_K, Compact-Q4, or IQ4_XS weights and K-major FP32 activations.
+The dispatcher accepts SM80 and widths 4, 8, and 16. It is not a replacement
+for llama.cpp's Q8_1-activation MMVQ and does not change managed VERIFY or its
+width calibration. The Qualia Round 2 A100 timings are standalone kernel
+measurements, not NeuralSplice throughput or parity results.
+
 ### ALDRISE-inspired experiments on GB10
 
 Apply [`llama-aldrise.patch`](../layer-splice/native/llama-aldrise.patch) after
