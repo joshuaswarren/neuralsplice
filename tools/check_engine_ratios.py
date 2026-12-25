@@ -6,6 +6,7 @@ the plain (A) legs, from rows.json (sum n_decode / sum decode_s, prefill exclude
 sibling receipt.json states, within TOL. Exit 0 only if every row agrees.
 """
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -15,8 +16,33 @@ ROWS_KEYS = ("ENGNGM1ROWS", "ENGVULKANM1ROWS", "VROWS3090", "ENGNG5060ROWS", "DF
 TOL = 2e-3
 
 
-def decode_rate(legs):
-    return sum(r["n_decode"] for r in legs) / sum(r["decode_s"] for r in legs)
+def _checked_rate(rows, arm):
+    """Sum(n)/sum(s) over one arm's decode legs, refusing leg shapes whose
+    ratio would be meaningless. A verifier that scores sign-flipped or
+    non-finite values would verify the very receipts it exists to check:
+    negative-over-negative ratios come out positive and pass, and an
+    all-zero time sum is a division by zero instead of a named refusal.
+    Whole zero legs (n_decode 0 and no decode time -- the receipts carry
+    20 of the 532 pinned legs) add nothing and stay legal; time without
+    tokens or tokens without time do not."""
+    legs = [r for r in rows if r.get("arm") == arm]
+    if not legs:
+        raise ValueError("rows need both plain (A) and managed (B) legs")
+    total_n = 0
+    total_s = 0.0
+    for r in legs:
+        n, s = r["n_decode"], r["decode_s"]
+        for name, v in (("n_decode", n), ("decode_s", s)):
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v < 0:
+                raise ValueError(f"{arm} leg {name} {v!r} is not a finite non-negative number")
+        if (n == 0) != (s == 0):
+            raise ValueError(f"{arm} leg pairs n_decode {n} with decode_s {s}: "
+                             "a decode leg has both or neither")
+        total_n += n
+        total_s += s
+    if total_s <= 0:
+        raise ValueError(f"{arm} legs sum to {total_s!r} decode seconds")
+    return total_n / total_s
 
 
 def ratio(rows):
@@ -24,7 +50,7 @@ def ratio(rows):
     managed = [r for r in rows if r.get("arm") == "B"]
     if not plain or not managed:
         raise ValueError("rows need both plain (A) and managed (B) legs")
-    return decode_rate(managed) / decode_rate(plain)
+    return _checked_rate(rows, "B") / _checked_rate(rows, "A")
 
 
 def main():
