@@ -53,6 +53,7 @@ def test_resource_limits_include_their_exact_boundaries():
 @pytest.mark.parametrize("latency,vram", [
     (0.0, 1), (float("nan"), 1), (float("inf"), 1), (1.0, -1),
     (1.0, float("nan")), (1.0, float("inf")), (1.0, 1.5),
+    (10 ** 400, 1), (1.0, 10 ** 400),
 ])
 def test_invalid_metrics_cannot_win(latency, vram):
     reference = fp32(1.0)
@@ -64,6 +65,7 @@ def test_invalid_metrics_cannot_win(latency, vram):
     {"latency_limit_s": float("nan")}, {"latency_limit_s": float("inf")},
     {"vram_limit_bytes": float("nan")}, {"vram_limit_bytes": float("inf")}, {"vram_limit_bytes": -1},
     {"latency_limit_s": -1}, {"latency_limit_s": True}, {"vram_limit_bytes": True},
+    {"latency_limit_s": 10 ** 400},
 ])
 def test_nonfinite_or_invalid_limits_are_refused(limits):
     reference = fp32(1.0)

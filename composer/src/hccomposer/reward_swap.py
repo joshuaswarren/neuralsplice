@@ -42,11 +42,33 @@ def exact_fp32(reference: bytes | memoryview, output: bytes | memoryview) -> boo
     return bool(output_bytes) and len(output_bytes) % 4 == 0 and output_bytes == reference_bytes
 
 
+def _finite(value) -> bool:
+    # math.isfinite converts to a C double, so a whole number past the float
+    # range (a JSON like 10**400) raises OverflowError; that is invalid, not
+    # a crash of the gate that exists to reject invalid metrics.
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _bounded_int(value) -> bool:
+    # A VRAM byte count is a physical quantity; an integer past the float
+    # range (a 10**400 from a mangled receipt) cannot come from hardware and
+    # would poison the dominance comparisons, so it is invalid metrics like
+    # any other out-of-range reading.
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _valid_metrics(engine: Measurement) -> bool:
     return (
         isinstance(engine.latency_s, (int, float)) and not isinstance(engine.latency_s, bool)
-        and math.isfinite(engine.latency_s) and engine.latency_s > 0
-        and isinstance(engine.vram_bytes, int) and not isinstance(engine.vram_bytes, bool) and engine.vram_bytes >= 0
+        and _finite(engine.latency_s) and engine.latency_s > 0
+        and isinstance(engine.vram_bytes, int) and not isinstance(engine.vram_bytes, bool)
+        and engine.vram_bytes >= 0 and _bounded_int(engine.vram_bytes)
     )
 
 
@@ -89,7 +111,7 @@ def _validate(reference: bytes | memoryview, reward: str) -> bytes:
 
 def _valid_latency_limit(value: float | None) -> bool:
     return value is None or (
-        not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+        not isinstance(value, bool) and isinstance(value, (int, float)) and _finite(value) and value >= 0
     )
 
 
