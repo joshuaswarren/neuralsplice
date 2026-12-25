@@ -252,6 +252,51 @@ def test_the_budget_evicts_the_oldest_used_entry_and_never_one_a_seeded_prefix_m
         store.close()
 
 
+def _busy_then_idle(addr, store) -> str:
+    """Keep a busy prefix and then an idle one, 20 s and 10 s ago, and let the busy one answer again now.
+    Returns the busy one's hash."""
+    cache: dict = {}
+    kept = []
+    for age, shared in ((20, SHARED), (10, SHARED + 1_000_000)):
+        for tail_at in (10_000, 20_000):
+            seq, _ = node.fetch(addr, _prompt(tail_at, shared), prefix_tokens=len(SHARED), prefix_cache=cache,
+                                cold_store=store)
+        store.settle()
+        written = time.time() - age
+        os.utime(store.manifest_file(seq.desc.prefix_hash), (written, written))
+        kept.append(seq.desc.prefix_hash)
+    node.fetch(addr, _prompt(30_000), prefix_tokens=len(SHARED), prefix_cache=cache, cold_store=store)
+    return kept[0]
+
+
+def test_a_hit_marks_the_entry_used_so_the_budget_evicts_the_idle_one(tmp_path):
+    with residency.positional_server(tmp_path) as (_engine, addr):
+        store = cold_store.ColdStore(str(tmp_path / "cold"))
+        try:
+            busy = _busy_then_idle(addr, store)
+            store.max_bytes = 2 * store.scan()[busy].nbytes
+            _keep(store, "c" * 64)
+            assert set(store.scan()) == {busy, "c" * 64}
+        finally:
+            store.close()
+
+
+def test_a_restart_offers_the_prefix_used_last_not_the_one_written_last(tmp_path):
+    directory = str(tmp_path / "cold")
+    with residency.positional_server(tmp_path) as (_engine, addr):
+        store = cold_store.ColdStore(directory)
+        _busy_then_idle(addr, store)
+        store.close()
+
+        store = cold_store.ColdStore(directory)
+        try:
+            seq, _ = node.fetch(addr, _prompt(40_000), prefix_tokens=len(SHARED), prefix_cache={},
+                                cold_store=store, cache_slots=1)
+            assert seq.desc.extra["prefix_hit"] is True
+        finally:
+            store.close()
+
+
 def test_a_write_that_would_cross_the_free_disk_floor_is_refused(tmp_path, capsys):
     root = tmp_path / "cold"
     store = cold_store.ColdStore(str(root), free_disk_floor=1 << 62)
