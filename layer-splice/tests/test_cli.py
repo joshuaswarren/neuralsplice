@@ -100,6 +100,19 @@ def test_a_non_numeric_latency_is_named(tmp_path, capsys):
     rejected(tmp_path, capsys, doc, "finite number")
 
 
+def test_a_latency_past_the_float_range_is_named(tmp_path, capsys):
+    # json.loads restores an integer of any size; math.isfinite() raises
+    # OverflowError on one past the float range, which main() does not name
+    doc = matrix()
+    doc["lat_us"]["0:e1"] = 10**400
+    rejected(tmp_path, capsys, doc, "finite number")
+
+
+def test_a_switch_cost_past_the_float_range_is_named(tmp_path, capsys):
+    doc = matrix(switch_us={"e1:e2": 10**400})
+    rejected(tmp_path, capsys, doc, "finite number")
+
+
 def test_a_non_boolean_parity_is_named(tmp_path, capsys):
     doc = matrix()
     doc["parity"]["0:e1"] = "yes"
