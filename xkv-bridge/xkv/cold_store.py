@@ -332,13 +332,15 @@ class ColdStore:
         with self._lock:
             if prefix_hash in self._index or prefix_hash in self._queued:
                 return False
-            self._queued.add(prefix_hash)
-            self._jobs.append(done)
-        try:
-            self._queue.put((key[0], prefix_hash, prefix, tuple(addr), done))
-        except queue.Full:
-            with self._lock:
-                self._queued.discard(prefix_hash)
+            try:
+                self._queue.put_nowait((key[0], prefix_hash, prefix, tuple(addr), done))
+            except queue.Full:
+                full = True
+            else:
+                self._queued.add(prefix_hash)
+                self._jobs.append(done)
+                full = False
+        if full:
             print("xkv: cold store busy, prefix not kept across restarts", file=sys.stderr, flush=True)
             return False
         return True
