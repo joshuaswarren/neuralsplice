@@ -146,21 +146,25 @@ struct LsSpecDrafter final : LsDrafter {
         seen.clear();
         for (int i = 0; i < n; ++i) seen.add(ids[i], pos0 + i, 0, false);
         synced = common_speculative_process(spec.get(), seen);
-        history.insert(history.end(), ids, ids + n);
+        if (synced) history.insert(history.end(), ids, ids + n);
     }
 
     void rewind(int32_t pos) override {
         if (pos == 0) {
             synced = true;
             begun = false;
+            offered = 0;
 #ifdef HAVE_LLAMA_CHONK
             if (!initial_mtp.empty()) common_speculative_set_state(spec.get(), 0, initial_mtp);
 #endif
         }
         if ((size_t) pos > history.size()) synced = false;
         if (!synced) return;
+        if (dft && !llama_memory_seq_rm(llama_get_memory(dft), 0, pos, -1)) {
+            synced = false;
+            return;
+        }
         history.resize(pos);
-        if (dft && !llama_memory_seq_rm(llama_get_memory(dft), 0, pos, -1)) synced = false;
     }
 
     int propose(int32_t anchor, int32_t pos, int k, int32_t * out) override {
@@ -190,6 +194,7 @@ struct LsSpecDrafter final : LsDrafter {
     }
 
     void accept(int n) override {
+        if (!synced) offered = 0; // observe() could not replay the target rows.
         if (offered) common_speculative_accept(spec.get(), 0, (uint16_t) n);
         offered = 0;
     }

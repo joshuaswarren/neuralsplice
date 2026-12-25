@@ -325,6 +325,8 @@ def _sysfs_npus(root: Path) -> list[Accelerator]:
     npus = []
     for node in sorted((root / "sys/class/accel").glob("accel*")):
         device, driver = _sysfs_device(node)
+        if not device.is_dir():  # the class entry can outlive the device on hot-unplug
+            continue
         known = NPU_DRIVERS.get(driver)
         if known is None and driver.startswith("ane"):
             # Apple names the ANE driver per generation (`ane_h18` on the M6); this

@@ -19,7 +19,9 @@ import contextlib
 import hashlib
 import http.client
 import json
+import os
 import platform
+import tempfile
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -589,6 +591,20 @@ def bench_engine(engine: DiscoveredEngine, lengths: Sequence[int], *, decode_tok
     return replace(engine, cost=cost_from_bench(engine.url, points, kv))
 
 
+def _fsync_dir(directory: Path) -> None:
+    """The rename is durable only once its directory entry is; best effort, like parity's."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 class TopologyStore:
     """File-backed snapshot store: `load` for readers, `refresh` for the status command."""
 
@@ -596,13 +612,21 @@ class TopologyStore:
         self.path = path
 
     def load(self) -> TopologySnapshot:
+        """The snapshot, or a refusal that names the file: a snapshot a crash or a full disk left
+        truncated (or one an older composer wrote in another shape) is never half-loaded."""
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return self._read()
         except FileNotFoundError:
             # Readers that start cold (status, render) show this line as is.
             raise FileNotFoundError(
                 f"no topology snapshot at {self.path}: run `splice up` or `splice discover` first"
             ) from None
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise ValueError(f"{self.path} is not a readable topology snapshot ({error}); "
+                             "delete it and run `splice discover` again") from error
+
+    def _read(self) -> TopologySnapshot:
+        data = json.loads(self.path.read_text(encoding="utf-8"))
         host = data["host"]
         return TopologySnapshot(
             probed_at=data["probed_at"],
@@ -645,8 +669,23 @@ class TopologyStore:
         )
 
     def save(self, snapshot: TopologySnapshot) -> Path:
+        """Atomic, like parity's receipts: a unique scratch file per save, so concurrent writers
+        (`splice status --refresh` beside `splice discover`) cannot corrupt one another; a power
+        cut or a full disk leaves the last good snapshot in place, whole."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(snapshot.as_dict(), indent=2) + "\n", encoding="utf-8")
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, prefix=f".{self.path.name}.",
+                                             suffix=".tmp", delete=False, encoding="utf-8") as out:
+                temp = Path(out.name)  # the scratch must be known the moment the file exists
+                out.write(json.dumps(snapshot.as_dict(), indent=2) + "\n")
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, self.path)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+        _fsync_dir(self.path.parent)
         return self.path
 
 
