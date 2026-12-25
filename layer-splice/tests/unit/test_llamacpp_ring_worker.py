@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 NATIVE = Path(__file__).resolve().parents[2] / "native"
@@ -227,7 +228,20 @@ def test_draft_chain_stops_at_a_pad_block(start):
         worker.send(RESET, mb.FLAG_COMMIT | mb.FLAG_RESET)
 
 
-@pytest.mark.parametrize("name", ["test_verify_limit", "test_verify_rows", "test_managed"])
+def test_a_broken_logit_reaches_the_door_as_one(start):
+    """The door refuses a row with NaN or Inf in it. As the largest finite number, the token would win the sample."""
+    with start(FAKE_LLAMA_FAULT="nonfinite") as worker:
+        worker.send(RESET, mb.FLAG_COMMIT | mb.FLAG_RESET)
+        worker.send(PROMPT[:5], mb.FLAG_SEND_LOGITS)
+        worker.recv()  # the argmax comes first
+        words, shape, _ = worker.recv()
+    assert shape == (1, 1, 512)
+    row = np.array(words, np.uint32).view(np.float16)[:512]
+    assert np.isnan(row[3]) and row[4] == np.inf and row[5] == -np.inf
+    assert np.isfinite(np.delete(row, [3, 4, 5])).all()
+
+
+@pytest.mark.parametrize("name", ["test_verify_limit", "test_verify_rows", "test_managed", "test_strata_worker"])
 def test_native_verify_rules(build, name):
     """`make test` runs these too, but CI does not run `make test`."""
     subprocess.run([build(name)], check=True, timeout=60)

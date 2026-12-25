@@ -11,6 +11,7 @@
 // ubatch sizes of every decode, one line each.
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -42,7 +43,7 @@ enum llama_process_type { LLAMA_PROCESS_TYPE_DECODE };
 #define GGML_API   // ls_llama_kv.h looks for it
 
 static constexpr int FAKE_VOCAB = 512;
-inline bool fault(const char * name) {   // stock wide deep after replay refuse
+inline bool fault(const char * name) {   // stock wide deep after replay refuse nonfinite
     const char * f = getenv("FAKE_LLAMA_FAULT");
     return f && !strcmp(f, name);
 }
@@ -225,6 +226,7 @@ inline int32_t llama_process(llama_context * c, llama_process_type, llama_batch_
             if (!b->out[base + i]) continue;
             auto & row = c->logits[base + i];
             for (int k = 0; k < FAKE_VOCAB; ++k) row.push_back(fake_logit(digests[i], k));
+            if (fault("nonfinite")) row[3] = NAN, row[4] = INFINITY, row[5] = -INFINITY;
         }
         if (trace) fprintf(trace, "%s%d", base ? "," : "", rows);
         base += rows;
