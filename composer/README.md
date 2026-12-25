@@ -65,6 +65,29 @@ llama.cpp does over HTTP without prompt logprobs. With `sequential` scoring Spec
 alone; spec-fabric's M2 run (08a0549) measured 0.18 times the target's own speed in that setup. Any other
 `scoring` value is refused when the plan loads.
 
+### Apple GPU crossover candidates
+
+Add a top-level `apple_gpu` map to constrain **measured local engine variants** before costs or split parity are
+compared. For example, keep an untagged fallback and declare two separately measured variants:
+
+```json
+"apple_gpu": {
+  "nax-narrow": {"regime": "apple10+-narrow"},
+  "nax-wide-resident": {"regime": "apple10+-wide", "wired_residency": true}
+}
+```
+
+The keys must name engines in the same plan. Regimes are `apple7-8-static` (M1/M2 occupancy step-cliffs),
+`apple9-dynamic` (M3/M4 register pressure competes with L1 and threadgroup SRAM), `apple10+-narrow`
+(10–12-core M5/M6 occupancy tuning), and `apple10+-wide` (40–80-core M5/M6 dispatch and barrier tuning).
+Apple10+ core count comes from the GPU inventory; a missing count or a part outside either band uses the
+untagged fallback. `wired_residency: true` requires at least 36 GiB of reported unified RAM; it is a host
+capacity gate, not a reservation. Each engine still needs its own measured costs and runtime support.
+
+`splice plan` reports the classification and why candidates were excluded. `splice route` and `splice serve`
+admit tagged engines only on loopback; remote endpoints need their own host-specific plans. A split can use
+only admitted engines, and `--assume-active` skips only parity, not hardware admission.
+
 ## Automatic plan
 
 `auto-plan MODEL.gguf --plan-out plan.json` writes a plan file without a hand-kept list of GPUs:

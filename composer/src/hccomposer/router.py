@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import importlib.util
+import ipaddress
 import json
 import os
 import subprocess
@@ -57,7 +58,7 @@ from hccomposer.handoff import (
     stream_frames,
 )
 from hccomposer.parity import ParityLedger
-from hccomposer.planfile import load_modes
+from hccomposer.planfile import load_plan
 from hccomposer.planner import Estimate, Mode, Request, Single, SpecFabric, XKVBridge, choose, estimate
 
 from .http_limits import LimitedHandler, LimitedServer
@@ -380,8 +381,10 @@ class Router:
         handoff: HandoffRouter | None = None,
         kv_quota_tokens: int = 0,
         conversation_cache_mib: float = 0,
+        hardware_gated: Mapping[str, str] | None = None,
     ):
         self.handoff = handoff
+        self.hardware_gated = dict(hardware_gated or {})
         self.modes = {mode.label: (mode, fingerprint) for mode, fingerprint in modes}
         missing = {name for mode, _ in modes for name in engines_of(mode)} - set(endpoints)
         if missing:
@@ -626,7 +629,9 @@ class Router:
     def decide(self, prompt_tokens: int, max_tokens: int, model: str, healthy: set[str]) -> Decision:
         request = Request(prompt_tokens, max_tokens)
         runnable: list[Mode] = []
-        unavailable: list[str] = []
+        if model in self.hardware_gated:
+            raise RouteError(503, f"{model}: {self.hardware_gated[model]}")
+        unavailable = [f"{label}: {reason}" for label, reason in self.hardware_gated.items()]
         for label, (mode, _) in self.modes.items():
             gap = self._engine_gap(mode, healthy) or self._role_gap(mode) or self._executor_gap(mode)
             if gap:
@@ -1536,6 +1541,14 @@ def _endpoint(spec: Mapping[str, Any], base: Path | None = None) -> Endpoint:
     )
 
 
+def _loopback_endpoint(url: str) -> bool:
+    try:
+        host = urllib.parse.urlsplit(url).hostname
+        return host == "localhost" or bool(host and ipaddress.ip_address(host).is_loopback)
+    except ValueError:
+        return False
+
+
 def load_router(path: Path, conversation_cache_mib: float | None = None) -> Router:
     """A route file names the plan, the parity ledger (both relative to it) and each engine's endpoint.
     Optional `"specfabric_executor": true` declares that a spec-fabric front door runs SpecFabric modes.
@@ -1545,15 +1558,18 @@ def load_router(path: Path, conversation_cache_mib: float | None = None) -> Rout
     endpoints = {name: _endpoint(spec, path.parent) for name, spec in config["engines"].items()}
     mib = conversation_cache_mib if conversation_cache_mib is not None \
         else config.get("conversation_cache_mib", 0)
+    loaded = load_plan(path.parent / config["plan"],
+                       local_engines={name for name, ep in endpoints.items() if _loopback_endpoint(ep.url)})
     router = Router(
-        load_modes(path.parent / config["plan"]),
-        endpoints,
+        loaded.modes,
+        {name: ep for name, ep in endpoints.items() if name not in loaded.blocked_engines},
         ParityLedger(path.parent / config["ledger"]),
         specfabric_executor=bool(config.get("specfabric_executor", False)),
         # Optional "kv_quota_tokens": retained root-prefix tokens across
         # sessions (OECP-1 admission budget); absent or 0 = count budget only.
         kv_quota_tokens=int(config.get("kv_quota_tokens", 0)),
         conversation_cache_mib=mib,
+        hardware_gated=loaded.blocked_modes,
     )
     if "handoff" in config:
         if any(ep.model == HANDOFF_MODEL for ep in endpoints.values()):
