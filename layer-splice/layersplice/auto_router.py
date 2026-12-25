@@ -393,6 +393,13 @@ _DEFAULT_FULL_ATTN_INTERVAL = {"qwen4exp": 4, "qwen3next": 4}
 
 def profile_gguf(path: str) -> ModelProfile:
     meta = read_gguf_meta(path)
+    files = [path]
+    if (count := int(meta.get("split.count") or 0)) > 1:
+        # The worker loads every file, so every file counts against a memory budget.
+        files = gpu_budget.split_files(path)
+        if len(files) != count:
+            raise ValueError(f"{path}: one of {count} files of a split GGUF; "
+                             f"open the first, NAME-00001-of-{count:05d}.gguf")
     raw_arch = meta.get("general.architecture", "")
     arch = release_models.canonical(raw_arch, f"{meta.get('general.name', '')} {path}")
     pfx = f"{raw_arch}." if raw_arch else ""
@@ -431,7 +438,7 @@ def profile_gguf(path: str) -> ModelProfile:
         cfg.update(release_models.glm_loop_gguf(fields), model_type=arch, tie_word_embeddings=False)
         looped = release_models.glm_loop(cfg)
     p = ModelProfile(path=path, fmt="gguf", arch=arch, model_type=arch,
-                     size_bytes=os.path.getsize(path), tokenizer_fp=meta["_token_map"], nextn_layers=nextn)
+                     size_bytes=sum(map(os.path.getsize, files)), tokenizer_fp=meta["_token_map"], nextn_layers=nextn)
     if extra.get("dwarfstar"):
         if meta.get("tokenizer.ggml.pre", "tekken") != "tekken":
             raise ValueError("Mistral 5 Nano requires Tekken pre-tokenization")

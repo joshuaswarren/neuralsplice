@@ -1,6 +1,7 @@
 """gpu_budget: VRAM-aware --n-gpu-layers budgeting for llama.cpp workers,
 plus the emit_plan wiring that applies it to stage argv."""
 import os
+import struct
 import sys
 
 import pytest
@@ -73,6 +74,61 @@ def test_file_size_missing_is_zero(tmp_path):
     assert gpu_budget.file_size(tmp_path / "nope.gguf") == 0
     assert gpu_budget.file_size("") == 0
     assert gpu_budget.file_size(None) == 0
+
+
+def _split_pack(folder, count=3, pad=500_000):
+    """What `llama-gguf-split --split --no-tensor-first-split` writes: the metadata in the
+    first file, the weights in the others. Returns every path."""
+    def text(value):
+        return struct.pack("<Q", len(value)) + value.encode()
+
+    keys = {"block_count": 10, "embedding_length": 8, "attention.head_count": 1,
+            "attention.head_count_kv": 1, "feed_forward_length": 16, "vocab_size": 32}
+    body = struct.pack("<IIQQ", 0x46554747, 3, 0, len(keys) + 2)
+    body += text("general.architecture") + struct.pack("<I", 8) + text("llama")
+    body += text("split.count") + struct.pack("<IH", 2, count)  # llama-gguf-split writes a u16
+    for key, value in keys.items():
+        body += text(f"llama.{key}") + struct.pack("<II", 4, value)
+    files = [folder / f"m-{i:05d}-of-{count:05d}.gguf" for i in range(1, count + 1)]
+    files[0].write_bytes(body)
+    for part in files[1:]:
+        part.write_bytes(bytes(pad))
+    return files
+
+
+def test_a_split_model_is_budgeted_at_the_size_of_every_file(tmp_path):
+    files = _split_pack(tmp_path)
+    p = ar.profile_model(str(files[0]))
+    assert p.size_bytes == files[0].stat().st_size + 1_000_000
+    # 500 KB of card holds the first file and its KV with room to spare, but not the 1 MB model.
+    fits = gpu_budget.layers_for(p, n_ctx=1, vram_bytes=500_000, headroom_bytes=0)
+    assert 0 < fits < p.n_layers
+    engines = {"llamacpp": {"spawnable": True, "kind": "bin", "verify": True}}
+    assert ar.decide(p, engines, budget_gb=0.0005).mode == "split"
+
+
+def test_a_split_model_that_cannot_load_is_refused_by_name(tmp_path):
+    files = _split_pack(tmp_path)
+    renamed = tmp_path / "renamed.gguf"
+    renamed.write_bytes(files[0].read_bytes())
+    with pytest.raises(ValueError, match=r"open the first, NAME-00001-of-00003\.gguf"):
+        ar.profile_model(str(renamed))
+    files[2].unlink()
+    with pytest.raises(FileNotFoundError, match=r"m-00003-of-00003\.gguf"):
+        ar.profile_model(str(files[0]))
+
+
+def test_a_merged_model_that_kept_its_split_name_counts_once(tmp_path):
+    merged = _split_pack(tmp_path, count=1)[0]
+    merged = merged.rename(tmp_path / "m-00001-of-00003.gguf")
+    assert ar.profile_model(str(merged)).size_bytes == merged.stat().st_size
+    assert gpu_budget.file_size(merged) == merged.stat().st_size
+
+
+def test_file_size_of_a_split_draft_covers_every_file(tmp_path):
+    files = _split_pack(tmp_path)
+    assert gpu_budget.file_size(files[0]) == files[0].stat().st_size + 1_000_000
+    assert gpu_budget.file_size(files[1]) == 500_000  # not the first file: only itself
 
 
 def test_emit_plan_budgets_monolith_ngl():
