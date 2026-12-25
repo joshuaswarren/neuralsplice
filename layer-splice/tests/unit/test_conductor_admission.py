@@ -6,6 +6,7 @@ rolls the decision back and every arm is measured again."""
 import json
 import socket
 import sys
+from types import SimpleNamespace
 
 import pytest
 from test_auto_router import _mk_gguf
@@ -140,6 +141,41 @@ def test_door_requires_at_least_five_percent_lower_decode_latency(conductor, doo
     assert record()["choice"] == choice
     rc, again = run()
     assert rc == 0 and again["full"] == 0 and again["door_probes"] == int(choice == "door")
+
+
+@pytest.mark.parametrize(("native_us", "managed_us", "choice"), [
+    (100, 95, "managed"),
+    (100, 96, "native"),
+    (17299, 17156, "native"),
+])
+def test_in_worker_managed_arm_must_clear_the_same_admission_margin(monkeypatch, native_us, managed_us, choice):
+    native = _profile(native_us)
+    measured = _profile(managed_us)
+    cmd = ["llama-server"]
+    spec, path = "draft-dflash2", "fixture.gguf"
+    calls = []
+
+    def probe_managed(arm):
+        assert arm == (spec, path)
+        calls.append("managed")
+        return measured
+
+    def probe_door():
+        calls.append("door")
+        return _profile(native_us + 1)
+
+    launch = SimpleNamespace(core="unused", args=SimpleNamespace(ready_wait=1),
+                             draft_candidates=[(spec, path)], managed=lambda *pair: pair,
+                             probe_managed=probe_managed, probe_door=probe_door)
+    monkeypatch.setattr(splice_cli, "fastest_native", lambda *_: (native, cmd))
+    decision = splice_cli.admit(launch, [cmd])
+    assert decision["choice"] == choice and decision["complete"]
+    if choice == "managed":
+        assert calls == ["managed"] and decision["winner"] is measured
+        assert decision["managed"] == {"spec": spec, "path": path}
+    else:
+        assert calls == ["managed", "door"] and decision["winner"] is native
+        assert "managed" not in decision
 
 
 def test_a_recorded_door_falls_back_when_its_lead_becomes_noise(conductor):
