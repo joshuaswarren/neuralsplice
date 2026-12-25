@@ -374,6 +374,23 @@ class TestGate(unittest.TestCase):
                         "--parity-report", self.parity, "--abba-report", self.abba])
         self.assertEqual(rc, 1)
 
+    def test_refuses_abba_fields_past_the_float_range_or_not_finite(self):
+        # JSON integers have no size limit: float(10**400) raises OverflowError,
+        # which is not a ValueError, so it escaped the invalid-field handler and
+        # crashed the gate outright. And float("inf") parses cleanly while
+        # inf > x is True — an impossible measurement used to satisfy the ABBA
+        # lock and promote the checkpoint.
+        for bad in (10 ** 400, float("inf"), float("nan")):
+            with self.subTest(bad=bad):
+                self._write(steered=bad)
+                rc = gate.main(["--checkpoint", self.ckpt, "--lockfile", self.lock,
+                                "--parity-report", self.parity, "--abba-report", self.abba])
+                self.assertEqual(rc, 1)
+        self._write(static=float("inf"))
+        rc = gate.main(["--checkpoint", self.ckpt, "--lockfile", self.lock,
+                        "--parity-report", self.parity, "--abba-report", self.abba])
+        self.assertEqual(rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -332,9 +332,16 @@ def check_arm(name: str, row: dict, folder: Path, allow: list[str]) -> list[str]
             for s in row["streams"] if not s["done"] or s["text"] != text.get(s["case"])]
 
     stats = row.get("stats") or {}
+    if not isinstance(stats, dict):
+        stats = {}
     spec = stats.get("spec") or {}
+    if not isinstance(spec, dict):
+        spec = {}
     offered, accepted = spec.get("offered", 0), spec.get("accepted", 0)
-    if arm.drafts and not (stats.get("mode") == "managed-decode" and 0 < accepted <= offered):
+    # Whole counts only: accepted=Infinity <= offered=Infinity reads as a pass,
+    # a fractional or string counter is not a draft count at all.
+    if arm.drafts and not (stats.get("mode") == "managed-decode"
+                           and type(accepted) is int and type(offered) is int and 0 < accepted <= offered):
         bad.append(f"no managed decode: mode {stats.get('mode')}, {accepted} of {offered} draft tokens accepted")
     if not arm.reference and offered:
         bad.append(f"the reference drafted {offered} tokens")

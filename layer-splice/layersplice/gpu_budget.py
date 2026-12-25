@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -132,12 +133,26 @@ def _sysfs_vram_bytes(root, free: bool = False) -> int | None:
     return best[1 if free else 0] if best[0] else None
 
 
+def split_files(path: str | os.PathLike[str]) -> list[str]:
+    """Every file of the GGUF at `path`: the whole set when it is named as the first of one.
+
+    llama-gguf-split cuts a large model into NAME-00001-of-0000N.gguf and so on. llama.cpp is
+    given the first and loads the rest from beside it, so `path` alone understates the model.
+    """
+    path = os.fspath(path)
+    first = re.search(r"-00001-of-([0-9]{5})\.gguf\Z", path)
+    if not first:
+        return [path]
+    count = max(1, int(first[1]))
+    return [f"{path[:first.start()]}-{i:05d}-of-{first[1]}.gguf" for i in range(1, count + 1)]
+
+
 def file_size(path: str | os.PathLike[str] | None) -> int:
-    """Bytes of a draft/model file, 0 when absent or unknown."""
+    """Bytes of a draft/model, every file of a split one; 0 when absent or unknown."""
     if not path:
         return 0
     try:
-        return os.path.getsize(path)
+        return sum(os.path.getsize(f) for f in split_files(path) if os.path.exists(f))
     except (OSError, TypeError, ValueError):
         return 0
 

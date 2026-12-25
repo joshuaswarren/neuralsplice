@@ -40,13 +40,22 @@ class AdmissionError(ValueError):
     """The pair is not admitted. The caller must not release its tokens."""
 
 
+def nonnegative_seconds(value: object) -> float | None:
+    """A finite JSON duration in seconds, or None when it cannot be used."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        seconds = float(value)
+    except OverflowError:
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
 def _num(obj: Mapping, key: str) -> float | str:
     if key not in obj:
         return f"missing {key}"
-    value = obj[key]
-    if type(value) is bool or type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-        return f"bad {key}"
-    return float(value)
+    seconds = nonnegative_seconds(obj[key])
+    return seconds if seconds is not None else f"bad {key}"
 
 
 def _record(proof: Mapping) -> str | None:

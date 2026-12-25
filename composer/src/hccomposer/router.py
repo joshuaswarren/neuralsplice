@@ -749,16 +749,15 @@ class Router:
         refill). parked is True when the admission recovered a root the
         conversation cache had parked - the lease was cold but the routing
         evidence survived, which is the case a group_id rotation relies on.
-        lease is None when admission is refused: every live lease
-        held in-flight, or the retained copy migrating while still held - the
-        request then runs leaseless rather than evict an in-flight hold.
+        A refused admission runs leaseless rather than evict an in-flight
+        hold, including when the held copy has expired or must migrate.
         A changed prefix digest is a different lease; an expired or dropped
         lease re-fills with a new generation.
         """
         digest = _root_digest(root_ids, group_id)
         key = (session, digest)
-        now = time.monotonic()
         with self._retry_lock:
+            now = time.monotonic()
             self._root_counter += 1
             ids = tuple(root_ids)
             # Dead-suffix marking (rule 1): another root of the same
@@ -781,6 +780,11 @@ class Router:
                 self._park_root(k, self._roots[k])
                 del self._roots[k]
             lease = self._roots.get(key)
+            if lease is not None and lease.expires_at <= now:
+                # Only expired leases still held in-flight survived the sweep.
+                # Keep the hold accounted for without reusing or extending its epoch.
+                self._kv_refusals += 1
+                return None, 1, False
             if lease is not None and lease.engine != engine:
                 # Engine migration: the copy on the old engine is orphaned.
                 # Same digest, new owner - dead evidence, never reuse. A
@@ -941,8 +945,8 @@ class Router:
         `kv_prefix_cache` covers the group_id-salted root-lease cache: a
         request is one `_root_lease` admission (the `_root_counter` index),
         a hit is reuse of a retained lease (`lease_new == 0`), and a refusal
-        is a request that ran leaseless because every live lease was held
-        in-flight. `conversation_parking` mirrors the host-RAM park cache's
+        is a request that ran without a lease because it could not safely
+        acquire one. `conversation_parking` mirrors the host-RAM park cache's
         own stats plus an occupancy ratio; it is None when the cache is
         disabled, the same posture the completion reply takes."""
         with self._retry_lock:

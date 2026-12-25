@@ -393,6 +393,13 @@ _DEFAULT_FULL_ATTN_INTERVAL = {"qwen4exp": 4, "qwen3next": 4}
 
 def profile_gguf(path: str) -> ModelProfile:
     meta = read_gguf_meta(path)
+    files = [path]
+    if (count := int(meta.get("split.count") or 0)) > 1:
+        # The worker loads every file, so every file counts against a memory budget.
+        files = gpu_budget.split_files(path)
+        if len(files) != count:
+            raise ValueError(f"{path}: one of {count} files of a split GGUF; "
+                             f"open the first, NAME-00001-of-{count:05d}.gguf")
     raw_arch = meta.get("general.architecture", "")
     arch = release_models.canonical(raw_arch, f"{meta.get('general.name', '')} {path}")
     pfx = f"{raw_arch}." if raw_arch else ""
@@ -431,7 +438,7 @@ def profile_gguf(path: str) -> ModelProfile:
         cfg.update(release_models.glm_loop_gguf(fields), model_type=arch, tie_word_embeddings=False)
         looped = release_models.glm_loop(cfg)
     p = ModelProfile(path=path, fmt="gguf", arch=arch, model_type=arch,
-                     size_bytes=os.path.getsize(path), tokenizer_fp=meta["_token_map"], nextn_layers=nextn)
+                     size_bytes=sum(map(os.path.getsize, files)), tokenizer_fp=meta["_token_map"], nextn_layers=nextn)
     if extra.get("dwarfstar"):
         if meta.get("tokenizer.ggml.pre", "tekken") != "tekken":
             raise ValueError("Mistral 5 Nano requires Tekken pre-tokenization")
@@ -1023,6 +1030,11 @@ def emit_plan(p: ModelProfile, r: Route, session: str,
     (``{"vram_bytes", "kv_k", "kv_v", "headroom", "draft_bytes", "n_ctx"}``)
     so llama.cpp-family stages get a --n-gpu-layers that fits the card
     instead of a blind full offload; None keeps the legacy value."""
+    if gpu and gpu.get("vram_bytes") is not None and gpu.get("n_ctx") is None and n_ctx is None:
+        raise ValueError(
+            "gpu budgeting needs a context: pass n_ctx (or gpu['n_ctx']) "
+            "or drop the gpu budget — silently budgeting without the KV "
+            "cache would overpromise VRAM headroom")
     if n_ctx is None:
         n_ctx = default_context(p)
     vocab = max(p.vocab, 1)
@@ -1147,7 +1159,7 @@ def main(argv=None) -> int:
                     help="override the router's draft depth")
     ap.add_argument("--session", default="auto")
     ap.add_argument("--emit-plan", default="",
-                    help="write the splice-core plan.json here")
+                    help="write the admitted splice-core plan.json here")
     ap.add_argument("--emit-receipt", default="",
                     help="write the full decision receipt here")
     ap.add_argument("--json", action="store_true")
@@ -1177,19 +1189,17 @@ def main(argv=None) -> int:
     # so a failure now means the file changed under us or the read went bad.
     # Refuse loudly instead of emitting a fabricated zero-layer stage - a plan
     # whose draft half is nonsense must not ship with a clean face.
-    plan_ok, plan_err = True, ""
+    plan_ok, plan_err = bool(r.engine), ""
     draft_profile = None
-    if r.engine and r.mode == "specsplit":
+    if plan_ok and r.mode == "specsplit":
         try:
             draft_profile = profile_model(r.draft_model)
         except (ValueError, OSError, struct.error) as exc:
             plan_ok, plan_err = False, str(exc)
             r.reasons.append(f"draft profile: {exc}")
-    plan = (emit_plan(p, r, args.session, args.n_ctx, draft_profile=draft_profile)
-            if r.engine and plan_ok else None)
 
-    # capability check: the emitted stage plan must pass the manifests
-    if r.engine:
+    # Check capabilities before constructing any runnable stage argv.
+    if plan_ok:
         mans = manifests(REPO_ROOT, list({r.engine, r.draft_engine} - {""}))
         cuts = {"monolith": ["embed", "layer_range", "lm_head"],
                 "specsplit": ["embed", "layer_range", "lm_head",
@@ -1231,6 +1241,8 @@ def main(argv=None) -> int:
             plan_ok, plan_err = False, str(e)
             r.reasons.append(f"manifest check: {e}")
 
+    plan = (emit_plan(p, r, args.session, args.n_ctx, draft_profile=draft_profile)
+            if plan_ok else None)
     out = {
         "model": p.to_json(),
         "engines": engines,
@@ -1238,7 +1250,7 @@ def main(argv=None) -> int:
             "mode": r.mode, "engine": r.engine,
             "draft_model": r.draft_model, "draft_engine": r.draft_engine,
             "spec_k": r.spec_k, "cut": r.cut, "reasons": r.reasons,
-            "serve": r.serve, "manifest_ok": plan_ok,
+            "serve": r.serve if plan_ok else {}, "manifest_ok": plan_ok,
         },
         "plan": plan,
     }
@@ -1261,19 +1273,22 @@ def main(argv=None) -> int:
               f"{p.n_layers} layers")
         for why in r.reasons:
             print(f"  - {why}")
-        print(f"route:  {r.mode} on {r.engine}"
-              + (f" (draft {os.path.basename(r.draft_model)} "
-                 f"k={r.spec_k})" if r.mode == "specsplit" else ""))
         if not plan_ok:
-            print(f"  manifest check FAILED: {plan_err}")
-        if args.emit_plan:
-            print(f"plan:   {args.emit_plan}")
-        sv = r.serve
-        cmd = (f"splice-core serve --session {args.session} "
-               f"--in {sv.get('in','drv2a')} --out {sv.get('out','b2drv')}")
-        if sv.get("spec_k"):
-            cmd += f" --spec-k {sv['spec_k']} --drafter {sv['drafter']}"
-        print(f"serve:  {cmd}")
+            print("route:  refused")
+            if plan_err:
+                print(f"  manifest check FAILED: {plan_err}")
+        else:
+            print(f"route:  {r.mode} on {r.engine}"
+                  + (f" (draft {os.path.basename(r.draft_model)} "
+                     f"k={r.spec_k})" if r.mode == "specsplit" else ""))
+            if args.emit_plan:
+                print(f"plan:   {args.emit_plan}")
+            sv = r.serve
+            cmd = (f"splice-core serve --session {args.session} "
+                   f"--in {sv['in']} --out {sv['out']}")
+            if sv.get("spec_k"):
+                cmd += f" --spec-k {sv['spec_k']} --drafter {sv['drafter']}"
+            print(f"serve:  {cmd}")
     return 0 if plan_ok else 1
 
 
