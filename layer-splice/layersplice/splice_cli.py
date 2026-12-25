@@ -879,7 +879,10 @@ def _splm_min_b(pol) -> float | None:
     v = pol.get("min_b", 0.0)
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return float(v)
+    try:
+        return float(v)
+    except OverflowError:  # a JSON integer like 10**400 cannot become a double
+        return None
 
 
 def select_bundled_splm(params_b: float) -> tuple[str, str]:

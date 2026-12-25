@@ -643,6 +643,16 @@ class SplmSelection(unittest.TestCase):
             ]}))
         self.assertEqual(splice_cli.select_bundled_splm(32.0)[1], "small")
 
+    def test_huge_int_min_b_row_dropped_not_fatal(self):
+        # 10**400 parses from JSON as an int but overflows float(); the
+        # row must drop out, not kill selection with OverflowError.
+        (Path(self.td.name) / "manifest.json").write_text(json.dumps({
+            "policies": [
+                {"id": "big", "weights": "big.bin", "min_b": 10**400},
+                {"id": "small", "weights": "small.bin", "min_b": 0.0},
+            ]}))
+        self.assertEqual(splice_cli.select_bundled_splm(32.0)[1], "small")
+
     def test_bool_and_null_min_b_refused(self):
         (Path(self.td.name) / "manifest.json").write_text(json.dumps({
             "policies": [
