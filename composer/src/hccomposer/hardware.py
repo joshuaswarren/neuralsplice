@@ -523,7 +523,9 @@ def free_model_memory(
         return None
     if system == "windows":
         return _windows_memory()[1]
-    if any(gpu.dedicated_memory_bytes for gpu in _sysfs_gpus(root)):
+    # Missing NVIDIA rows are not an explicit [N/A] report from a unified-memory GPU.
+    if any(gpu.dedicated_memory_bytes or (gpu.vendor == "nvidia" and not rows)
+           for gpu in _sysfs_gpus(root)):
         return None
     for line in (_read(root / "proc/meminfo") or "").splitlines():
         if line.startswith("MemAvailable:"):
