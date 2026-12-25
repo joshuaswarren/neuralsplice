@@ -786,6 +786,16 @@ class Router:
                 # but the composer knows the boundary and owner survived.
                 parked = self._convcache.lookup(session, digest, ids) is not None \
                     if self._convcache is not None else False
+                quota = self._kv_quota_tokens
+                if quota > 0:
+                    # Refuse impossible token admissions before evicting for
+                    # either limit. Freeing an idle slot cannot help if the
+                    # new root plus all in-flight roots already exceed quota.
+                    held_tokens = sum(len(lease.root_ids) for lease in self._roots.values()
+                                      if lease.refcount > 0)
+                    if held_tokens + len(ids) > quota:
+                        self._kv_refusals += 1
+                        return None, 1, parked
                 while len(self._roots) >= self._max_roots and self._evict_one_root():
                     pass
                 if len(self._roots) >= self._max_roots:
@@ -794,21 +804,10 @@ class Router:
                     # evict a lease a request is extending.
                     self._kv_refusals += 1
                     return None, 1, parked
-                if self._kv_quota_tokens > 0:
-                    # In-flight holds pin their tokens regardless of eviction;
-                    # when they plus this root already exceed the budget the
-                    # request must refuse BEFORE the eviction loop - evicting
-                    # idle leases could never free enough and only destroys
-                    # warm caches (also covers len(ids) > quota outright).
-                    held_tokens = sum(len(lease.root_ids) for lease in self._roots.values()
-                                      if lease.refcount > 0)
-                    if held_tokens + len(ids) > self._kv_quota_tokens:
-                        self._kv_refusals += 1
-                        return None, 1, parked
-                    while (self._kv_tokens_used() + len(ids) > self._kv_quota_tokens
-                           and self._evict_one_root()):
+                if quota > 0:
+                    while (self._kv_tokens_used() + len(ids) > quota and self._evict_one_root()):
                         pass
-                    if self._kv_tokens_used() + len(ids) > self._kv_quota_tokens:
+                    if self._kv_tokens_used() + len(ids) > quota:
                         # OECP_ERR_CAPACITY: the token budget cannot free
                         # enough because every live lease is held in-flight -
                         # same leaseless fallback as the count refusal.
