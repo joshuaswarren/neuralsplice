@@ -109,6 +109,42 @@ def test_frame_over_capacity_refused():
         w.send_frame(b"\x00" * 36, (1, 1, 9))
 
 
+def test_create_refuses_shapes_the_header_cannot_carry():
+    """The header stores one ndim word and only three shape words: a 4-dim
+    shape wrote ndim=4 with a truncated 3-word dim list (readers then sized
+    the payload by prod of the wrong shape), and a non-positive dim made
+    _capacity <= 0, shrinking the file below HEADER_SIZE."""
+    for bad in ((1, 1, 2, 4), (1, 0, 4), (1, -2, 4)):
+        with pytest.raises(ValueError, match="shape"):
+            mailbox.ChannelWriter.create(SESS, "bad-%s" % (bad,), bad, "u32")
+
+
+def test_send_frame_refuses_shapes_the_record_cannot_carry():
+    """A 4-dim record shape used to be min()'d to 3 dims on the wire: the
+    reader's prod(shape)*dtype_size then under-read the payload and reshaped
+    it to the wrong tensor with no error."""
+    w, _r = _open_pair()
+    with pytest.raises(ValueError, match="shape"):
+        w.send_frame(struct.pack("<8f", *range(8)), (1, 1, 2, 4))
+    with pytest.raises(ValueError, match="shape"):
+        w.send_frame(struct.pack("<8f", *range(8)), (1, -1, 8))
+
+
+def test_lsp1py_produce_refuses_shapes_the_record_cannot_carry():
+    """The ctypes binding had the same silent truncation (dims[3:] dropped)
+    plus a worse one: c_uint32 wraps a negative dim to ~4 billion, and the C
+    peek then clamps nbytes to capacity, handing the consumer a garbage
+    payload. The guard fires before lib() is touched, so no liblsp1.so is
+    needed here."""
+    from layersplice import lsp1py
+
+    ch = lsp1py.Channel.__new__(lsp1py.Channel)
+    ch._h = 0
+    for bad in ((1, 1, 2, 4), (1, -1, 8)):
+        with pytest.raises(ValueError, match="shape"):
+            ch.produce(b"\x00" * 32, shape=bad)
+
+
 def test_reader_skip_existing():
     """skip_existing seeds the cursor at the live write_seq: a consumer that
     joins mid-stream (the KV-repatriation handoff) ignores the pending record

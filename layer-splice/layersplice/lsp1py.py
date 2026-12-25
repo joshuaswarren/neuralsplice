@@ -180,10 +180,16 @@ class Channel:
         """Publish one record; blocks until the consumer acked the last."""
         buf = (bytes(payload) if not isinstance(payload, (bytes, bytearray))
                else payload)
+        dims = list(shape)
+        if len(dims) > 3 or any(d < 0 for d in dims):
+            # The record header carries three u32 dims: a longer shape is
+            # silently truncated (the consumer's prod(shape) then under-reads
+            # the payload) and a negative one wraps to ~4 billion.
+            raise ValueError("record shape must be at most 3 non-negative dims (got %r)"
+                             % (tuple(shape),))
         shp = (c_uint32 * 3)()
-        dims = list(shape) + [0] * (3 - len(shape))
         for i in range(3):
-            shp[i] = dims[i]
+            shp[i] = dims[i] if i < len(dims) else 0
         seq = lib().lsp1_produce(self._h, buf, len(buf), shp, flags, end)
         if seq == 0:
             raise _err("lsp1_produce")
