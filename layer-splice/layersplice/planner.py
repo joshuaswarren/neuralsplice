@@ -180,18 +180,28 @@ def solve(
             if not parity.get((i, e), False):
                 row[e] = inf
                 continue
+            own = lat_us.get((i, e), inf)
+            if not (math.isfinite(own) and own >= 0):
+                # a parity-passing stage with no honest measured latency is
+                # unpriced, not free - the colocated path and the
+                # single-engine totals already treat it so
+                row[e] = inf
+                continue
             if i == 0:
-                row[e] = lat_us[(0, e)]
+                row[e] = own
                 continue
             best_prev, best_cost = None, inf
             for e2 in engines:
                 prev = dp[i - 1][e2]
                 if prev == inf:
                     continue
-                cost = prev + (0.0 if e2 == e else switch_us.get((e2, e), inf))
+                sw = switch_us.get((e2, e), inf)
+                if not sw >= 0:
+                    continue  # an unpriced or negative switch cannot be taken
+                cost = prev + (0.0 if e2 == e else sw)
                 if cost < best_cost:
                     best_cost, best_prev = cost, e2
-            row[e] = best_cost + lat_us[(i, e)]
+            row[e] = best_cost + own
             backrow[e] = best_prev or ""
         dp.append(row)
         back.append(backrow)
@@ -203,11 +213,12 @@ def solve(
     for i in range(len(stages) - 1, 0, -1):
         assign.append(back[i][assign[-1]])
     assign.reverse()
-    singles = {
-        e: sum(lat_us.get((i, e), inf) for i in range(len(stages)))
-        for e in engines
-        if all(parity.get((i, e), False) for i in range(len(stages)))
-    }
+    singles = {}
+    for e in engines:
+        lats = [lat_us.get((i, e), inf) for i in range(len(stages))]
+        if (all(parity.get((i, e), False) for i in range(len(stages)))
+                and all(math.isfinite(v) and v >= 0 for v in lats)):
+            singles[e] = sum(lats)
     best_engine = min(singles, key=singles.get) if singles else end_engine
     best_single = singles.get(best_engine, inf)
     return PlanResult(
@@ -314,10 +325,11 @@ def _solve_colocated(
             row: dict[str, float] = {}
             brow: dict[str, str] = {}
             for e in engines:
-                if not parity.get((i, e), False):
+                own = lat_us.get((i, e), inf)
+                if not (parity.get((i, e), False)
+                        and math.isfinite(own) and own >= 0):
                     row[e] = inf
                     continue
-                own = lat_us.get((i, e), inf)
                 if pos == 0:
                     row[e] = own + init.get(e, inf)
                     continue
@@ -325,7 +337,10 @@ def _solve_colocated(
                 for e2, prev in rows[-1].items():
                     if prev == inf:
                         continue
-                    cand = prev + (0.0 if e2 == e else switch_us.get((e2, e), inf))
+                    sw = switch_us.get((e2, e), inf)
+                    if not sw >= 0:
+                        continue
+                    cand = prev + (0.0 if e2 == e else sw)
                     if cand < best:
                         best, best_prev = cand, e2
                 if best_prev:
@@ -340,12 +355,15 @@ def _solve_colocated(
     # per-slot effective latency: all of a group's members take its engine,
     # so the slot folds every member on every pass (feasible iff parity on all)
     G = len(slots)
-    lat_t = {
-        (t, e): (sum(lat_us.get((i, e), inf) for i in slots[t])
-                 if all(parity.get((i, e), False) for i in slots[t])
-                 else inf)
-        for t in range(G) for e in engines
-    }
+    lat_t = {}
+    for t in range(G):
+        for e in engines:
+            vals = [lat_us.get((i, e), inf) for i in slots[t]]
+            lat_t[(t, e)] = (
+                sum(vals)
+                if all(parity.get((i, e), False) for i in slots[t])
+                and all(math.isfinite(v) and v >= 0 for v in vals)
+                else inf)
 
     prefix_idx = list(range(first))
     pre_rows, pre_backs = chain(prefix_idx, {e: 0.0 for e in engines})
@@ -359,7 +377,10 @@ def _solve_colocated(
         for ep, prev in pre_rows[-1].items():
             if prev == inf:
                 continue
-            cand = prev + (0.0 if ep == e0 else switch_us.get((ep, e0), inf))
+            sw = switch_us.get((ep, e0), inf)
+            if not sw >= 0:
+                continue
+            cand = prev + (0.0 if ep == e0 else sw)
             if cand < best:
                 best, src = cand, ep
         return best, src
@@ -388,8 +409,10 @@ def _solve_colocated(
                     for e2, prev in trows[-1].items():
                         if prev == inf:
                             continue
-                        cand = prev + (0.0 if e2 == e
-                                       else P * switch_us.get((e2, e), inf))
+                        sw = switch_us.get((e2, e), inf)
+                        if not sw >= 0:
+                            continue
+                        cand = prev + (0.0 if e2 == e else P * sw)
                         if cand < best:
                             best, bp = cand, e2
                     if bp:
@@ -400,13 +423,16 @@ def _solve_colocated(
             inner = trows[-1].get(eL, inf)
             if inner == inf:
                 continue
-            wrap = (P - 1) * (0.0 if eL == e0
-                              else switch_us.get((eL, e0), inf))
+            wrap_sw = 0.0 if eL == e0 else switch_us.get((eL, e0), inf)
+            if not wrap_sw >= 0:
+                continue
+            wrap = (P - 1) * wrap_sw
             if suffix_idx:
+                exit_sw = {e: 0.0 if e == eL else switch_us.get((eL, e), inf)
+                           for e in engines}
                 suf_rows, suf_backs = chain(
                     suffix_idx,
-                    {e: (0.0 if e == eL else switch_us.get((eL, e), inf))
-                     for e in engines})
+                    {e: s if s >= 0 else inf for e, s in exit_sw.items()})
                 tail = min(suf_rows[-1].values(), default=inf)
             else:
                 suf_rows, suf_backs = [], []
@@ -438,11 +464,12 @@ def _solve_colocated(
     for i in range(len(stages) - 1, last, -1):
         assign[i] = e
         e = suf_backs[i - last - 1].get(e)
-    singles = {
-        e: sum(lat_us.get((i, e), inf) for i in range(len(stages)))
-        for e in engines
-        if all(parity.get((i, e), False) for i in range(len(stages)))
-    }
+    singles = {}
+    for e in engines:
+        lats = [lat_us.get((i, e), inf) for i in range(len(stages))]
+        if (all(parity.get((i, e), False) for i in range(len(stages)))
+                and all(math.isfinite(v) and v >= 0 for v in lats)):
+            singles[e] = sum(lats)
     best_engine = min(singles, key=singles.get) if singles else e0
     best_single = singles.get(best_engine, inf)
     return PlanResult(
