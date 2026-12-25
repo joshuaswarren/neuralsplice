@@ -633,7 +633,8 @@ class Router:
             case _:
                 assert_never(mode)
 
-    def decide(self, prompt_tokens: int, max_tokens: int, model: str, healthy: set[str]) -> Decision:
+    def decide(self, prompt_tokens: int, max_tokens: int, model: str, healthy: set[str], *,
+               retained_engine: str | None = None) -> Decision:
         request = Request(prompt_tokens, max_tokens)
         runnable: list[Mode] = []
         if model in self.hardware_gated:
@@ -667,7 +668,14 @@ class Router:
             request,
             active=lambda mode: isinstance(mode, Single) or self.modes[mode.label][1] in passed,
         )
-        return Decision(plan.chosen.label, False, plan.chosen, prompt_tokens, plan.gated, tuple(unavailable))
+        # A warm root biases only a runnable single mode for the requested
+        # model (or alias). A split's decode engine can hold a lease without
+        # being eligible to prefill on its own. This remains a preference,
+        # not a forced mode, so a failed call can still fall back.
+        chosen = plan.chosen
+        if retained_engine is not None:
+            chosen = next((e for e in plan.estimates if e.label == f"single:{retained_engine}"), chosen)
+        return Decision(chosen.label, False, chosen, prompt_tokens, plan.gated, tuple(unavailable))
 
     def drop_root(self, session: str) -> int:
         """Drop every root lease a session holds; the next sibling re-fills
@@ -1052,18 +1060,9 @@ class Router:
             prompt_tokens = len(prompt_ids)
         else:
             prompt_tokens = self._prompt_tokens(prompt, self._tokenizers(model, healthy))
-        decision = self.decide(prompt_tokens, max_tokens, model, healthy)
-        if session and prompt_ids is not None:
-            # Send suffix work to the engine that owns the retained root.
-            owner = self._root_owner(session, prompt_ids[:root_prefix], group_id)
-            if owner and not decision.forced and f"single:{owner}" in self.modes and owner in healthy \
-                    and owner not in self._quarantined:
-                # A live lease is a routing bias toward the engine that holds the
-                # root, not a user pin: keep forced=False so a failed call still
-                # falls back, and let the fallback's new engine take the lease
-                # over (migration re-fills under a new generation).
-                decision = Decision(f"single:{owner}", False, decision.estimate, prompt_tokens, decision.gated,
-                                    decision.unavailable)
+        owner = self._root_owner(session, prompt_ids[:root_prefix], group_id) \
+            if session and prompt_ids is not None else None
+        decision = self.decide(prompt_tokens, max_tokens, model, healthy, retained_engine=owner)
         if body.get("decide_only"):
             # Decision-only query for an external executor (the spec-fabric
             # front door): report the chosen mode and the endpoints the
