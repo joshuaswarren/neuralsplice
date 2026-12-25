@@ -94,6 +94,16 @@ class LoadRefusals(unittest.TestCase):
 
 
 class TableDegenerateTests(unittest.TestCase):
+    def test_header_kernel_count_is_an_int(self):
+        # total_n is a count: accumulated onto a float it printed
+        # "3.0 kernels" where the header used to say "3 kernels"
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "kprof-A-1.json"
+            p.write_text(json.dumps(_capture()))
+            out = kprof.table("A plain decode", [str(p)])
+        self.assertIn("3 kernels", out)
+        self.assertNotIn("3.0 kernels", out)
+
     def test_zero_launch_family_renders_dash_not_zero_division(self):
         # a kernel registered but never launched: n == 0 used to make the
         # us/launch cell raise ZeroDivisionError and kill the whole table

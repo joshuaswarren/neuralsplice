@@ -58,7 +58,8 @@ def load(paths):
     name — a truncated or malformed capture names itself, like the MATRIX.json
     loader's #418 holes, instead of dying as a bare KeyError mid-aggregate."""
     agg = collections.defaultdict(lambda: [0, 0, 0])  # launches, ns, regs
-    total_ns = total_n = window = 0.0
+    total_ns = window = 0.0
+    total_n = 0  # a count, not a measure: starting it at 0.0 prints "3.0 kernels"
     for p in paths:
         with open(p) as fh:
             try:
@@ -101,12 +102,12 @@ def table(label, paths, top=16):
     if not tot:
         return f"### {label}: no data ({len(paths)} files)\n"
     if win:
-        head = (f"### {label} ({len(paths)} worker runs; {n} kernels, {tot / 1e6:.1f} ms GPU kernel time, "
+        head = (f"### {label} ({len(paths)} worker runs; {n:g} kernels, {tot / 1e6:.1f} ms GPU kernel time, "
                 f"{win / 1e6:.1f} ms summed window, {100 * tot / win:.0f}% GPU-busy)")
     else:
         # a capture with no window cannot state GPU-busy: say so instead of
         # dividing by zero
-        head = (f"### {label} ({len(paths)} worker runs; {n} kernels, "
+        head = (f"### {label} ({len(paths)} worker runs; {n:g} kernels, "
                 f"{tot / 1e6:.1f} ms GPU kernel time, window unknown)")
     rows = ["| kernel family | share | time (ms) | launches | us/launch | regs |", "|---|---:|---:|---:|---:|---:|"]
     for fam, (cnt, ns, reg) in sorted(agg.items(), key=lambda kv: -kv[1][1])[:top]:
