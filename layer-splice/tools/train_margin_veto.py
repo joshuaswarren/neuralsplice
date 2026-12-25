@@ -90,8 +90,11 @@ def load_rounds(paths, mono_ms):
     for r in rows:
         if r["_file"] in probe_med:
             r["_mono_ms"] = probe_med[r["_file"]]
-        assert r["_mono_ms"] is not None, \
-            f"{r['_file']}: no mono_ms given and no probe rounds"
+        if (r["_mono_ms"] is None or not np.isfinite(r["_mono_ms"])
+                or r["_mono_ms"] <= 0):
+            sys.exit(f"{r['_file']}: need a positive finite mono_ms "
+                     f"(path:mono_ms, --mono-ms, or probe rounds), "
+                     f"got {r['_mono_ms']!r}")
     out = [r for r in rows if not r.get("mono")]
     print(f"probe mono_ms per file: "
           f"{ {os.path.basename(p): round(v,1) for p,v in probe_med.items()} }",
