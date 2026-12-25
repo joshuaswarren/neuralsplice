@@ -1,5 +1,7 @@
 """Unit tests for the YASAKANI discovery/probe module (hccomposer.yasakani)."""
 
+import pytest
+
 from hccomposer import yasakani
 
 
@@ -285,6 +287,25 @@ def test_router_gate_scoped_to_yasakani_family(tmp_path):
     assert router._executor_gap(mode) is None
 
 
+def test_from_dict_refuses_a_scalar_where_an_array_is_serialized():
+    """spec_mechanisms: "dflash2" would iterate a string into one
+    mechanism per character. Every array field refuses non-list shapes."""
+    for key in ("spec_mechanisms", "api_surface", "backends"):
+        for bad in ("dflash2", {"a": 1}, 7):
+            with pytest.raises(ValueError, match=key):
+                yasakani.YasakaniCapabilities.from_dict({key: bad})
+
+
+def test_from_dict_keeps_defaults_and_roundtrip_intact():
+    caps = yasakani.YasakaniCapabilities(probed=True, draft_accept_rate=0.5)
+    back = yasakani.YasakaniCapabilities.from_dict(caps.as_dict())
+    assert back == caps
+    assert back.kv_format_bits == yasakani.KV_FORMAT_BITS
+    assert back.spec_mechanisms == yasakani.SPEC_MECHANISMS
+    empty = yasakani.YasakaniCapabilities.from_dict({"kv_format_bits": 0})
+    assert empty.kv_format_bits == 0
+
+
 def test_capabilities_from_dict_tolerates_wrong_typed_kv_format_bits():
     """A stored capabilities mapping with a malformed kv_format_bits must not
     crash capability resolution: the router calls delegation_from_mapping on
@@ -302,3 +323,43 @@ def test_delegation_from_mapping_survives_malformed_capabilities():
     mapping = {"kv_format_bits": None, "probed": True}
     policy = yasakani.delegation_from_mapping(mapping)
     assert policy is not None and policy.delegate_speculation is True
+
+
+def test_router_gate_names_corrupt_capabilities(tmp_path):
+    """End-to-end: a route file whose yasakani capabilities carry a malformed
+    array field gates only that mode, with a named reason — the refusal does
+    not escape _executor_gap and take every route down."""
+    router, mode = _specfabric_router(tmp_path, {"spec_mechanisms": "dflash2"})
+    gap = router._executor_gap(mode)
+    assert gap is not None and "spec_mechanisms" in gap
+
+
+def test_corrupt_capabilities_gate_only_their_own_mode(tmp_path):
+    """The outage shape from review: one SpecFabric mode over corrupt
+    capabilities plus a healthy Single mode must still serve the healthy
+    model — decide() collects the corrupt mode's reason in `unavailable`
+    and keeps going."""
+    from hccomposer.parity import ParityLedger
+    from hccomposer.planner import EngineCost, LinkCost, Single, SpecFabric
+    from hccomposer.router import Endpoint, Router
+
+    draft = EngineCost("drafter", (0, 0.001, 0), (0.01, 0), "given")
+    target = EngineCost("target", (0, 0.001, 0), (0.02, 0), "given")
+    spec = SpecFabric(draft=draft, target=target,
+                      link=LinkCost("shm", 0.0, 1e12),
+                      acceptance=0.5, scoring="batched")
+    solo = Single(EngineCost("healthy", (0, 0.001, 0), (0.02, 0), "given"))
+    endpoints = {
+        "drafter": Endpoint(url="http://127.0.0.1:1/v1", model="draft-m"),
+        "target": Endpoint(url="http://127.0.0.1:8765/v1",
+                           model="qwen4-35b-a3b", family="yasakani",
+                           capabilities={"spec_mechanisms": "dflash2"}),
+        "healthy": Endpoint(url="http://127.0.0.1:9/v1", model="healthy-m"),
+    }
+    router = Router(modes=[(spec, None), (solo, None)],
+                    endpoints=endpoints, ledger=ParityLedger(tmp_path),
+                    specfabric_executor=True)
+    healthy = {"drafter", "target", "healthy"}
+    decision = router.decide(1, 1, "healthy-m", healthy)
+    assert "healthy" in decision.mode
+    assert any("spec_mechanisms" in u for u in decision.unavailable)

@@ -373,3 +373,33 @@ def test_probe_reports_dfly_mechanism_for_hy4_flash():
     )
     mechs = set(caps.spec_mechanisms)
     assert {"dfly", "spec_arbiter"} <= mechs
+
+
+def test_from_dict_refuses_a_scalar_spec_mechanisms():
+    """A serialized capabilities block whose spec_mechanisms is a bare string
+    used to iterate into ("d", "f", "l", ...) — a non-empty tuple that read
+    as live native speculation, so the router delegated a SpecFabric route
+    the engine never advertised. The field is refused, not fabricated."""
+    for bad in ("mtp", "dflash2", {"arbiter": True}, 7):
+        with pytest.raises(ValueError, match="spec_mechanisms"):
+            tensorfold.TensorFoldCapabilities.from_dict({"spec_mechanisms": bad})
+
+
+def test_from_dict_keeps_list_and_empty_semantics():
+    caps = tensorfold.TensorFoldCapabilities(
+        version="1.4.7", spec_mechanisms=("mtp", "dflash2"))
+    back = tensorfold.TensorFoldCapabilities.from_dict(caps.as_dict())
+    assert back == caps
+    assert tensorfold.TensorFoldCapabilities.from_dict(
+        {"spec_mechanisms": []}).spec_mechanisms == ()
+    assert tensorfold.TensorFoldCapabilities.from_dict({}).spec_mechanisms == ()
+
+
+def test_delegation_from_mapping_refuses_corrupt_caps_instead_of_delegating():
+    """The router consults this at SpecFabric gate time: a malformed block
+    must surface as a named refusal, not a fabricated delegation."""
+    with pytest.raises(ValueError, match="spec_mechanisms"):
+        tensorfold.delegation_from_mapping({"spec_mechanisms": "mtp"})
+    # A well-formed block still delegates on real advertised mechanisms.
+    deleg = tensorfold.delegation_from_mapping({"spec_mechanisms": ["mtp"]})
+    assert deleg is not None and deleg.delegate_speculation is True
