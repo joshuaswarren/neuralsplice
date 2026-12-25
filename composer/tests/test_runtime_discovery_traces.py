@@ -187,8 +187,8 @@ def test_a_dead_or_truncated_device_list_routes_nothing_and_names_what_is_instal
 
     cut = devices.discover(inventory=inventory, bench=BENCH, root=tmp_path, run=fake_run(
         {LIST: "Available devices:\n  ROCm0: AMD Radeon RX 7900 XTX (24"}))
-    # A truncated row proves nothing about the omitted cards (#17082): keep
-    # no devices and do not claim the installed accelerators are unsupported.
+    # A truncated row proves nothing about the omitted cards: keep no devices
+    # and do not claim the installed accelerators are unsupported.
     assert cut.devices == () and cut.undriven == ()
     assert "returned an unreadable device row" in cut.notes[-1]
     with pytest.raises(autosplit.NothingFits):
