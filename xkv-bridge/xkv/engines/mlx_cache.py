@@ -13,7 +13,8 @@ import numpy as np
 from .. import codecs, rope
 from ..tensor import BF16, F16, F32, MLX_AFFINE, Q8_0, EncodedTensor, walsh_hadamard
 
-_DTYPE_NAME = {"mlx.core.float32": F32, "mlx.core.float16": F16, "mlx.core.bfloat16": BF16}
+_SCALE_DTYPE_NAME = {F32: "float32", F16: "float16", BF16: "bfloat16"}
+_DTYPE_NAME = {f"mlx.core.{name}": fmt for fmt, name in _SCALE_DTYPE_NAME.items()}
 
 
 def _np(a, mx) -> np.ndarray:
@@ -96,27 +97,41 @@ def from_sequence(seq, dtype=None):
 
 
 def to_mlx(ks: list[EncodedTensor], vs: list[EncodedTensor], dtype=None):
-    """Build mlx-lm caches. MLX_AFFINE tensors become a QuantizedKVCache with the
-    blocks as given. Q8_0 blocks in HF order dequantize on the device, and
-    Hadamard-rotated ones (llama.cpp's default for a quantized cache) are
-    un-rotated there too; other encodings decode exactly to float32 on the host.
-    All cast to dtype (default float32)."""
+    """Build mlx-lm caches. Keep MLX_AFFINE blocks in a QuantizedKVCache only
+    when this backend agrees with XKV's two-round dequantization. Otherwise
+    expand them using the wire codec, not the receiving device's dequantizer.
+    Q8_0 blocks in HF order dequantize on the device, with any Hadamard rotation
+    undone there too. Dense caches are cast to dtype (default float32)."""
     import mlx.core as mx
     from mlx_lm.models.cache import KVCache, QuantizedKVCache
 
     dtype = dtype or mx.float32
     caches = []
+    # Scope the probe to this import: a different device may serve the next one.
+    packed = {}
     for k, v in zip(ks, vs, strict=True):
         n = k.shape[1]
         if k.encoding == MLX_AFFINE:
             if v.encoding != MLX_AFFINE or k.params != v.params:
                 raise ValueError("an MLX quantized cache needs K and V in the same affine format")
-            c = QuantizedKVCache(group_size=k.params["group_size"], bits=k.params["bits"])
-            c.keys, c.values = (_affine_parts(t, mx) for t in (k, v))
-            c.offset = n
-        else:
-            c = KVCache()
-            c.state = (_float(k, mx, dtype), _float(v, mx, dtype), n)
+            group, bits = k.params["group_size"], k.params["bits"]
+            scale_dtype = getattr(mx, _SCALE_DTYPE_NAME[k.params["scale_dtype"]])
+            fmt = (scale_dtype, group, bits)
+            if fmt not in packed:
+                try:
+                    packed[fmt] = _wire_rounding(mx, *fmt)
+                except ValueError:
+                    # The wire can describe a group size the backend can't probe.
+                    packed[fmt] = False
+            if packed[fmt]:
+                c = QuantizedKVCache(group_size=group, bits=bits)
+                c.keys, c.values = (_affine_parts(t, mx) for t in (k, v))
+                c.offset = n
+                caches.append(c)
+                continue
+
+        c = KVCache()
+        c.state = (_float(k, mx, dtype), _float(v, mx, dtype), n)
         caches.append(c)
     return caches
 

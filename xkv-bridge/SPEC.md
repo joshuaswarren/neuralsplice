@@ -24,7 +24,7 @@ A tensor keeps its source order and rotation on the wire whenever the encoding i
 | `q8_0` | 34/32 | ggml `block_q8_0` (`f16 d`, `i8 qs[32]`) for `[H, T, D/32]` blocks |
 | `mlx_affine` | `bits/8 + 2·s/group` | `wq u32 [H, T, D·bits/32]`, `scales [H, T, D/group]`, `biases [H, T, D/group]`; `s` = bytes of `scale_dtype` |
 
-An `mlx_affine` value is `round(round(scale·q) + bias)`, each step rounded to `scale_dtype`. This matched MLX 0.32.3 for f32, f16, and bf16 scales. On M1 Max Vulkan MLX 0.32.4 the f32 kernel instead fuses multiply-add. `from_mlx` probes rounding per format and exports native dequantized floats when the kernel differs. That preserves values but costs extra bytes and does not preserve packed cache layout.
+An `mlx_affine` value is `round(round(scale·q) + bias)`, each step rounded to `scale_dtype`. This matched MLX 0.32.3 for f32, f16, and bf16 scales. On M1 Max Vulkan MLX 0.32.4 the f32 kernel instead fuses multiply-add. `from_mlx` probes rounding per format and exports native dequantized floats when the kernel differs. That preserves values but costs extra bytes and does not preserve packed cache layout. `to_mlx` independently probes the receiving backend and falls back to decoding with the wire codec before casting to the model dtype if the packed format cannot preserve the wire arithmetic.
 
 ## Framing
 
