@@ -392,6 +392,18 @@ def test_emit_plan_monolith(tmp_path):
     assert "0:64" in argv
 
 
+def test_emit_plan_gpu_budget_refuses_unknown_context(tmp_path):
+    d = _hf_dir(str(tmp_path), "big", DENSE_CFG)
+    p = ar.profile_model(d)
+    r = ar.Route(mode="monolith", engine="llamacpp")
+    with pytest.raises(ValueError, match="gpu budgeting needs a context"):
+        ar.emit_plan(p, r, "tg", gpu={"vram_bytes": 8 * 2**30})
+    # gpu["n_ctx"] alone satisfies the requirement
+    plan = ar.emit_plan(p, r, "tg2", gpu={"vram_bytes": 8 * 2**30,
+                                          "n_ctx": 4096})
+    assert any("--n-ctx" in s["argv"] for s in plan["stages"])
+
+
 def test_emit_plan_specsplit(tmp_path, monkeypatch):
     monkeypatch.setenv("SPLICE_TEST_PARENT", "not-for-receipts")
     t = str(tmp_path)

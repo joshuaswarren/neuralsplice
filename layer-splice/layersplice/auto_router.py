@@ -1023,6 +1023,11 @@ def emit_plan(p: ModelProfile, r: Route, session: str,
     (``{"vram_bytes", "kv_k", "kv_v", "headroom", "draft_bytes", "n_ctx"}``)
     so llama.cpp-family stages get a --n-gpu-layers that fits the card
     instead of a blind full offload; None keeps the legacy value."""
+    if gpu and gpu.get("vram_bytes") is not None and gpu.get("n_ctx") is None and n_ctx is None:
+        raise ValueError(
+            "gpu budgeting needs a context: pass n_ctx (or gpu['n_ctx']) "
+            "or drop the gpu budget — silently budgeting without the KV "
+            "cache would overpromise VRAM headroom")
     if n_ctx is None:
         n_ctx = default_context(p)
     vocab = max(p.vocab, 1)
