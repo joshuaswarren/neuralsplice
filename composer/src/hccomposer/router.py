@@ -108,9 +108,9 @@ def _namespace_bytes(model: str | None = None, loop_depth: int = 0,
     if model:
         parts.append(b"m" + len(model.encode("utf-8")).to_bytes(4, "little") + model.encode("utf-8"))
     if loop_depth:
-        if loop_depth < 0:
-            raise ValueError(f"loop_depth must be >= 0, got {loop_depth!r}")
-        parts.append(b"d" + int(loop_depth).to_bytes(4, "little"))
+        if type(loop_depth) is not int or loop_depth < 0:
+            raise ValueError(f"loop_depth must be an int >= 0, got {loop_depth!r}")
+        parts.append(b"d" + loop_depth.to_bytes(4, "little"))
     if tenant_salt:
         parts.append(b"t" + len(tenant_salt.encode("utf-8")).to_bytes(4, "little") + tenant_salt.encode("utf-8"))
     return b"".join(parts)
@@ -133,6 +133,13 @@ def _root_digest(root_ids: Sequence[int], group_id: str | None = None,
     raw = _namespace_bytes(model, loop_depth, tenant_salt) + \
         b"".join(i.to_bytes(4, "little") for i in root_ids)
     if group_id:
+        # group_id is not length-prefixed like the namespace fields; the
+        # separator only stays unambiguous while group_id cannot hold a NUL.
+        # 'a\x00b\x00\x00' + ids would otherwise hash identically to 'a' +
+        # ids[98, ...] — a forgeable group boundary, and group_id is
+        # request-controlled.
+        if "\x00" in group_id:
+            raise ValueError("group_id must not contain NUL bytes")
         raw = group_id.encode("utf-8") + b"\x00" + raw
     return hashlib.sha256(raw).hexdigest()[:16]
 
@@ -1026,8 +1033,8 @@ class Router:
             # ArtRL group routing (Workbook #217): the group salts the lease
             # digest so a hot adapter/LoRA reload rotates only its own cache
             # scope instead of flushing every retained root.
-            if not isinstance(group_id, str) or not group_id:
-                raise RouteError(400, "group_id must be a non-empty string")
+            if not isinstance(group_id, str) or not group_id or "\x00" in group_id:
+                raise RouteError(400, "group_id must be a non-empty string without NUL bytes")
             if session is None or root_prefix is None:
                 raise RouteError(400, "group_id scopes a root lease and requires session and root_prefix")
         # Qwen4 token-9 pin: reasoning_effort is rendered into the leading
