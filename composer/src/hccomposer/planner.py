@@ -234,6 +234,19 @@ class Request:
     prompt_tokens: int
     output_tokens: int
 
+    def __post_init__(self) -> None:
+        # The counts multiply float coefficients in prefill()/decode_run(), so
+        # an integer outside the float range raised a bare OverflowError
+        # mid-estimate, and a negative count priced a plan below every honest
+        # one (negative total_s wins every min). admission.py's _number makes
+        # the same refusal for the same reason; 2**53 keeps every count
+        # float-exact.
+        for field in ("prompt_tokens", "output_tokens"):
+            value = getattr(self, field)
+            if type(value) is not int or not 0 <= value <= 2**53:
+                raise ValueError(
+                    f"{field} must be an integer in [0, 2**53], got {value!r}")
+
 
 def mode_label(kind: str, engines: tuple[str, ...], link: str | None = None) -> str:
     """Label a mode from its declared names, even before its costs are loaded."""

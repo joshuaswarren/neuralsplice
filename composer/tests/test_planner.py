@@ -34,6 +34,25 @@ GBE_100 = LinkCost("100GbE", 50e-6, 11.75e9)
 
 def first_win(segments, label):
     return next((s.first_prompt_tokens for s in segments if s.winner == label), None)
+@pytest.mark.parametrize("bad", [-1, 10**400, 1.5, True, "5", None])
+def test_request_refuses_counts_that_overflow_or_underflow_the_math(bad):
+    # 10**400 tokens raised OverflowError: int too large to convert to float
+    # inside decode_run(); a negative prompt priced total_s negative, which
+    # wins every min() - a garbage plan chosen silently. bool counts as an
+    # int subclass silently too.
+    with pytest.raises(ValueError, match="must be an integer"):
+        Request(bad, 8)
+    with pytest.raises(ValueError, match="must be an integer"):
+        Request(8, bad)
+
+
+def test_request_at_the_float_exact_boundary_still_estimates():
+    r = Request(2**53, 2**53)
+    assert r.prompt_tokens == 2**53
+
+
+def first_win(segments, label):
+    return next((s.first_prompt_tokens for s in segments if s.winner == label), None)
 
 
 def test_kv_bytes_per_token_counts_keys_and_values_in_every_layer():
