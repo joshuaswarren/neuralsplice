@@ -45,14 +45,14 @@ class ModelShape:
         for field in ("n_layers", "n_heads", "n_kv_heads", "head_dim"):
             value = getattr(self, field)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-                raise ValueError(f"{field} must be a positive integer, got {value}")
+                raise ValueError(f"{field} must be a positive integer, got {value!r}")
         if not _finite(self.kv_bytes_per_elem) or self.kv_bytes_per_elem <= 0:
-            raise ValueError(f"kv_bytes_per_elem must be a positive byte count, got {self.kv_bytes_per_elem}")
+            raise ValueError(f"kv_bytes_per_elem must be a positive byte count, got {self.kv_bytes_per_elem!r}")
         if self.kv_per_token_override is not None and (
             not _finite(self.kv_per_token_override) or self.kv_per_token_override < 0
         ):
             raise ValueError(
-                f"kv_per_token_override must be None or a non-negative byte count, got {self.kv_per_token_override}"
+                f"kv_per_token_override must be None or a non-negative byte count, got {self.kv_per_token_override!r}"
             )
 
     @property
