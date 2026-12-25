@@ -489,58 +489,78 @@ def plan_stages(cost, n_layers, handoff_ms=0.05, max_stages=None):
     post-layer residual-stream boundaries, odd positions are post-attention
     boundaries. A stage is (engine, start, end) covering whole attn/mlp
     segments; handoff cost applies when consecutive stages run on different
-    engines.
+    engines. A positive max_stages caps the number of contiguous engine runs;
+    None and 0 leave it uncapped.
 
     cost: {engine_id: {"attn": [ms]*n_layers, "mlp": [ms]*n_layers}}
     Returns {"stages": [{engine, start, end, ms, parts, layers}], "pred_ms",
              "single": {engine, ms}, "split_wins"}.
     """
     engines = list(cost)
-    P = 2 * n_layers + 1
-    INF = float("inf")
-
-    def work(e, y, x):
-        """ms for engine e to cover boundary segments [y, x)."""
-        t = 0.0
-        for pos in range(y, x):
-            layer, part = pos // 2, ("attn" if pos % 2 == 0 else "mlp")
-            t += cost[e][part][layer]
-        return t
-
-    # dp[x] = (best_total, best_stages) to reach position x
-    dp = [(INF, None)] * P
-    dp[0] = (0.0, [])
-    for x in range(1, P):
-        for y in range(x):
-            if dp[y][0] == INF:
-                continue
-            n_stages = len(dp[y][1])
-            if max_stages and n_stages >= max_stages:
-                continue
-            for e in engines:
-                w = work(e, y, x)
-                switch = handoff_ms if (dp[y][1] and
-                                        dp[y][1][-1]["engine"] != e) else 0
-                cand = dp[y][0] + w + switch
-                if cand < dp[x][0]:
-                    dp[x] = (cand, dp[y][1] + [
-                        {"engine": e, "start": y, "end": x,
-                         "ms": round(w, 3)}])
-
-    total, stages = dp[P - 1]
-    if stages is None:
+    n_positions = 2 * n_layers
+    if not engines:
         return {"error": "no plan"}
 
-    for s in stages:
-        parts = set()
-        for pos in range(s["start"], s["end"]):
-            parts.add("attn" if pos % 2 == 0 else "mlp")
-        s["parts"] = sorted(parts)
-        s["layers"] = f"{s['start'] // 2}:{(s['end'] + 1) // 2}"
+    inf = float("inf")
+    parts = ("attn", "mlp")
 
-    single = min(engines,
-                 key=lambda e: sum(cost[e]["attn"]) + sum(cost[e]["mlp"]))
-    single_ms = sum(cost[single]["attn"]) + sum(cost[single]["mlp"])
+    def latency(engine, pos):
+        return cost[engine][parts[pos % 2]][pos // 2]
+
+    # The next transition depends on the last engine (handoff) and, under
+    # a cap, stages used. A cheaper prefix may have exhausted its budget.
+    # Extending a stage on the same engine consumes no additional stage.
+    states = {(None, 0): (0.0, 0)}
+    backs = []
+    for pos in range(n_positions):
+        totals, back = {}, {}
+        for engine in engines:
+            work = latency(engine, pos)
+            for prev, (total, used) in states.items():
+                starts_stage = not used or prev[0] != engine
+                if starts_stage and max_stages and used >= max_stages:
+                    continue
+                count = used + int(starts_stage)
+                switch = handoff_ms if used and starts_stage else 0
+                cand = total + work + switch
+                key = (engine, count if max_stages else 0)
+                score = (cand, count)  # prefer fewer stages at equal latency
+                if cand < inf and score < totals.get(key, (inf, 0)):
+                    totals[key], back[key] = score, prev
+        if not totals:
+            return {"error": "no plan"}
+        states = totals
+        backs.append(back)
+
+    end_key = min(states, key=states.get)
+    total, _ = states[end_key]
+    assignment = []
+    for back in reversed(backs):
+        assignment.append(end_key[0])
+        end_key = back[end_key]
+    assignment.reverse()
+
+    stages = []
+    start = 0
+    for end in range(1, n_positions + 1):
+        engine = assignment[start]
+        if end < n_positions and assignment[end] == engine:
+            continue
+        stages.append({
+            "engine": engine,
+            "start": start,
+            "end": end,
+            "ms": round(sum((latency(engine, i) for i in range(start, end)), 0.0), 3),
+            "parts": sorted({parts[i % 2] for i in range(start, end)}),
+            "layers": f"{start // 2}:{(end + 1) // 2}",
+        })
+        start = end
+
+    def single_cost(engine):
+        return sum(cost[engine]["attn"]) + sum(cost[engine]["mlp"])
+
+    single = min(engines, key=single_cost)
+    single_ms = single_cost(single)
     return {"stages": stages, "pred_ms": round(total, 2),
             "single": {"engine": single, "ms": round(single_ms, 2)},
             "split_wins": total < single_ms}

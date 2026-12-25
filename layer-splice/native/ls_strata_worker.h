@@ -239,6 +239,8 @@ static uint16_t f32_to_f16(float x) {
     int e = (int) ((b >> 23) & 0xff) - 112;
     uint32_t m = b & 0x7fffffu;
     if (e <= 0)   return (uint16_t) sign;
+    // NaN and Inf stay so: the door refuses such a row, but a large finite logit wins the sample.
+    if (e == 255 - 112) return (uint16_t) (sign | (m ? 0x7e00u : 0x7c00u));
     if (e >= 31)  return (uint16_t) (sign | 0x7bffu);
     return (uint16_t) (sign | ((e << 10) +
             ((m + 0xfffu + (m >> 13 & 1)) >> 13)));

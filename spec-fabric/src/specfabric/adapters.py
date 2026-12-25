@@ -86,13 +86,13 @@ class MlxLocalDraft:
         self.vocab = VocabFingerprint(vocab_size=vocab_size, fingerprint=fingerprint)
         self.name = f"mlx-local-draft({model_path})"
 
-    def _rewind(self, target: int, keep: int) -> None:
-        """Cache state = _fed[:target].
+    def _rewind(self, target: int) -> None:
+        """Cache state = _fed[:target], or a shorter prefix the caller refills.
 
         Trimmable caches back up in place; an unrewindable cache restores
-        the committed-boundary checkpoint (valid while ckpt_len <= keep —
-        the shared prefix proves its tokens are still current); a stale
-        or absent checkpoint falls back to a full reset."""
+        the committed-boundary checkpoint, but only one that ends at or
+        before target: a longer one still holds tokens the caller is about
+        to feed again. Otherwise it falls back to a full reset."""
         n = len(self._fed) - target
         if n <= 0:
             return
@@ -100,7 +100,7 @@ class MlxLocalDraft:
             for cache in self._cache:
                 cache.trim(n)
             del self._fed[target:]
-        elif self._ckpt is not None and self._ckpt_len <= keep:
+        elif self._ckpt is not None and self._ckpt_len <= target:
             self._cache = copy.deepcopy(self._ckpt)
             del self._fed[self._ckpt_len :]
         else:
@@ -142,9 +142,9 @@ class MlxLocalDraft:
                     break
                 keep += 1
             if keep >= want:
-                self._rewind(want, keep)
+                self._rewind(want)
             else:
-                self._rewind(keep, keep)
+                self._rewind(keep)
                 self._fed = self._fed[:keep]
         if len(self._fed) < want:
             gap = context[len(self._fed) : want]
@@ -577,10 +577,11 @@ class MlxVerifyGreedy:
         self.vocab = VocabFingerprint(vocab_size=vocab_size, fingerprint=fingerprint)
         self.name = f"mlx-verify({model_path})"
 
-    def _rewind(self, target: int, keep: int) -> None:
-        """Cache state = _fed[:target]. Same contract as MlxLocalDraft:
-        trimmable caches back up in place, an unrewindable cache restores
-        the committed-boundary checkpoint (ckpt_len <= keep), else reset."""
+    def _rewind(self, target: int) -> None:
+        """Cache state = _fed[:target], or a shorter prefix the caller
+        refills. Same contract as MlxLocalDraft: trimmable caches back up
+        in place, an unrewindable cache restores the committed-boundary
+        checkpoint (ckpt_len <= target), else reset."""
         n = len(self._fed) - target
         if n <= 0:
             return
@@ -588,7 +589,7 @@ class MlxVerifyGreedy:
             for cache in self._cache:
                 cache.trim(n)
             del self._fed[target:]
-        elif self._ckpt is not None and self._ckpt_len <= keep:
+        elif self._ckpt is not None and self._ckpt_len <= target:
             self._cache = copy.deepcopy(self._ckpt)
             del self._fed[self._ckpt_len :]
         else:
@@ -634,9 +635,9 @@ class MlxVerifyGreedy:
                     break
                 keep += 1
             if keep >= want:
-                self._rewind(want, keep)
+                self._rewind(want)
             else:
-                self._rewind(keep, keep)
+                self._rewind(keep)
                 self._fed = self._fed[:keep]
         if len(self._fed) < want:
             gap = context[len(self._fed) : want]

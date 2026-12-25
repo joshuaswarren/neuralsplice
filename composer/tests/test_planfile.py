@@ -5,6 +5,8 @@ hand) instead of inlining the numbers. Every other fixture inlines dicts, so the
 string form and its plan-relative resolution were previously untested."""
 import json
 
+import pytest
+
 from hccomposer.planfile import load_modes
 from hccomposer.planner import Single, SpecFabric
 
@@ -52,3 +54,18 @@ def test_receipt_path_entries_are_read_relative_to_the_plan(tmp_path, monkeypatc
     assert split.target.kv_import_Bps == 2e9
     assert split.draft.basis == "given"  # inline and receipt-path entries mix
     assert modes[0][1] is None and modes[1][1] is None
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.01])
+def test_a_plan_with_an_unphysical_engine_cost_is_refused(tmp_path, bad):
+    """A NaN coefficient would reach choose()'s min() as 'no change' — the
+    corrupt mode listed first would win every route — and a negative one
+    prices its engine below every honest cost. Refused at load."""
+    plan = {
+        "engines": {"bad": {"name": "bad", "prefill_s": [0.1, bad, 0.0],
+                            "decode_s": [0.01, 0.0], "basis": "given"}},
+        "modes": [{"type": "single", "engine": "bad"}],
+    }
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="prefill_s"):
+        load_modes(tmp_path / "plan.json")

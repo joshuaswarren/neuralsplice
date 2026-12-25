@@ -1015,7 +1015,8 @@ def default_context(p: ModelProfile) -> int:
 
 def emit_plan(p: ModelProfile, r: Route, session: str,
               n_ctx: int | None = None, alt_engine: str = "",
-              gpu: dict | None = None) -> dict:
+              gpu: dict | None = None,
+              draft_profile: ModelProfile | None = None) -> dict:
     """splice-core plan.json: channels + stage argvs.
 
     `gpu` optionally carries VRAM budgeting inputs
@@ -1107,7 +1108,9 @@ def emit_plan(p: ModelProfile, r: Route, session: str,
             for n in ("d2w", "w2d"):
                 chans.append({"name": n, "dtype": "u32",
                               "shape": [1, n_ctx]})
-            dprof = profile_model(r.draft_model)
+            # main() profiles the draft once up front and refuses the plan when
+            # that fails; direct callers keep the inline profile.
+            dprof = draft_profile if draft_profile is not None else profile_model(r.draft_model)
             # The draft stage gets what the target stage left on the card;
             # its KV runs f16 (no kv flags are appended to the draft model).
             ngl_draft = budgeted_ngl(dprof, reserve=main_bytes,
@@ -1170,10 +1173,22 @@ def main(argv=None) -> int:
     except (ValueError, OSError) as exc:
         ap.error(str(exc))
 
-    plan = emit_plan(p, r, args.session, args.n_ctx) if r.engine else None
+    # Profile the draft once, up front: discover_draft accepted it moments ago,
+    # so a failure now means the file changed under us or the read went bad.
+    # Refuse loudly instead of emitting a fabricated zero-layer stage - a plan
+    # whose draft half is nonsense must not ship with a clean face.
+    plan_ok, plan_err = True, ""
+    draft_profile = None
+    if r.engine and r.mode == "specsplit":
+        try:
+            draft_profile = profile_model(r.draft_model)
+        except (ValueError, OSError, struct.error) as exc:
+            plan_ok, plan_err = False, str(exc)
+            r.reasons.append(f"draft profile: {exc}")
+    plan = (emit_plan(p, r, args.session, args.n_ctx, draft_profile=draft_profile)
+            if r.engine and plan_ok else None)
 
     # capability check: the emitted stage plan must pass the manifests
-    plan_ok, plan_err = True, ""
     if r.engine:
         mans = manifests(REPO_ROOT, list({r.engine, r.draft_engine} - {""}))
         cuts = {"monolith": ["embed", "layer_range", "lm_head"],
@@ -1192,13 +1207,9 @@ def main(argv=None) -> int:
         # the draft worker is a spec sidecar, not a pipeline stage — it
         # owns its own model's embed+lm_head and validates as a solo plan
         draft_stage = None
-        if r.mode == "specsplit":
-            try:
-                d_layers = profile_model(r.draft_model).n_layers
-            except Exception:
-                d_layers = 0
+        if r.mode == "specsplit" and draft_profile is not None:
             draft_stage = {"engine": r.draft_engine,
-                           "layers": f"0:{d_layers}",
+                           "layers": f"0:{draft_profile.n_layers}",
                            "cuts": ["embed", "layer_range", "lm_head"]}
 
         # patch-required cuts compose only when the stage names the patch;
