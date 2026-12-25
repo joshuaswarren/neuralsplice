@@ -18,19 +18,23 @@ PINS = {
     "layer-splice/native/ls_q4_sample_window.h": "10df7e7fe1db08985574ae1c05dd4dacaf1e6f8d122d803bf902edb8e14d14c2",
     "layer-splice/layersplice/ls_bench.py": "9253dea0f2e8ac726cda138402f74b3abec49a40432c5efa4b31ac08eed12d1b",
     # lsp1_progress() in the prompt loop bumps a counter the models do not have; no row or commit depends on it.
+    # Prompt batch cuts (prompt_cuts.h) decide how a prompt is split, never which rows it has. A replay repeats them.
     # Prefill reuse stops at a matching batch cut within the proven token prefix. Replaying from
     # that cut still ingests the same prompt rows in order; it does not change the VERIFY/COMMIT model.
     "layer-splice/native/prompt_cuts.h": "a618d8d7474dc669913e5ee6cd5ae20f29f9632dd1f97abecf0a286575df5414",
-    # The startup calibration’s submit batching (scalar continuation row) is likewise below the
+    # The startup calibration's submit batching (scalar continuation row) is likewise below the
     # modeled abstraction — the models bind verdicts and commits, not submit-row shapes.
     # Compact retry publishes one settled submit to the drafter; the target's verdict and trim are unchanged.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "6635ac75b377068c32a247e785d10ae1299e4d649e0553eee5d67d36cf271443",
+    "layer-splice/native/ls_worker_llamacpp.cpp": "d7f9a37bda1cc6dd0163e478c0344ce2a8a95d5667af4280cadeee2ec1e676d2",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
+    # The startup calibration's submit batching (scalar continuation row) is likewise below the
+    # modeled abstraction — the models bind verdicts and commits, not submit-row shapes.
+    # Compact retry publishes one settled submit to the drafter; the target's verdict and trim are unchanged.
     # The models reason about token-level verdicts (Accepts/stepCommit/dedup); row
     # splitting inside the admission probe's submits is below their abstraction.
-    "layer-splice/native/verify_rows.h": "0dfb6bec3840cda75cf8a94a02a35a305c613bd66c745720cf3622deb64081e2",
-    "layer-splice/native/llama-cuda-verify.patch": "ab28e3b06a02ea80cc09b21504fc66d0f28661208631dbccdf41d7429e63e3c1",
+    "layer-splice/native/verify_rows.h": "dffa7fbc8447298643f5d416fcf7def7afb1eec6a25c35ccaafb3378a65467e9",
+    "layer-splice/native/llama-cuda-verify.patch": "7587b28f83b4c1d859b845979dee6988abbc1eca93c8e81d4d27a2d9b4b771ce",
 }
 
 if __name__ == "__main__":

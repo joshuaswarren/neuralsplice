@@ -83,9 +83,9 @@ record in, the verified tokens plus an `offered, accepted, ...` record out.
 - llama.cpp: `ls-worker-llamacpp --draft-spec TYPES [--draft-model GGUF]` puts
   any llama.cpp speculator behind `LsDrafter` (`native/ls_managed.h`); implement
   the same four calls for a new drafter. The round reuses the worker's VERIFY
-  and COMMIT, so a drafter can change acceptance and nothing else. On a Qwen4
-  CUDA target a drafter turns the calibrated 4-row split VERIFY on by default
-  (`LS_Q4_SPLIT_VERIFY=0` opts out).
+  and COMMIT, so a drafter can change acceptance and nothing else. On a Qwen4 or
+  Qwen3.5 / 3.8 hybrid CUDA target a drafter turns the calibrated 8-row split
+  VERIFY on by default (`LS_Q4_SPLIT_VERIFY=0` opts out).
 - Another engine: answer `LSP1_MANAGED` in the record loop with your own
   draft, verify and trim, set `MANAGED_DONE` and send the counts record.
 - Door: `splice-core serve --managed-decode [--spec-k K]`.

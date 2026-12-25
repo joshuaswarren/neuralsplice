@@ -581,6 +581,9 @@ Run the check for each target first. It compares **every float** in each
 VERIFY row with a single-token decode at the same position, without a
 sampler or rollback. Eligible whole-model GPU workers also check widths 2–4
 against serial logits at two prefix lengths before signaling readiness.
+Qwen3.5 / 3.8 hybrids such as Qwen3.8-27B can also try up to 8 rows when a drafter is attached and
+the KV is F16. The worker first checks widths 2–8, the row after each batch, and every rollback of
+1–7 rows. No receipt covers these models yet, so treat neither exactness nor speed as measured.
 A failed check, unsupported shape or stock CUDA keeps width 1. Set
 `LS_CUDA_VERIFY=0` before startup to disable the patch and force width 1.
 Rebuild older patched backends to pick up the new default.

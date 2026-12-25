@@ -6,6 +6,36 @@
 #include <utility>
 #include <vector>
 
+// The ubatch sizes of one prompt: the worker's submits (prefill_rows: all but 516 rows, then 512, then 4), each split
+// as llama_batch_allocr::split_equal() does. keep: a context with a rollback ring never splits the last `keep` rows.
+static std::vector<int> prompt_ubatches(int prompt, int keep, bool ring_cut) {
+    const int ubatch = 512, batch = 2048;
+    std::vector<int> cuts;
+    while (prompt) {
+        int rows = prompt > 516 ? std::min(batch, prompt - 516) : prompt > 4 ? prompt - 4 : prompt;
+        if (ring_cut) rows = ring_prefill_rows(rows, ubatch, keep);
+        assert(rows > 0);
+        prompt -= rows;
+        while (rows) {
+            int n = std::min(rows, ubatch);
+            const int rest = rows - n;
+            if (rest && rest < keep) n = rows - keep;
+            cuts.push_back(n);
+            rows -= n;
+        }
+    }
+    return cuts;
+}
+
+static void test_ring_prefill() {
+    // 1029 rows are submitted as 513, 512, 4. Plain decode runs the 513 as 512 + 1; an 8-row ring makes it 505 + 8.
+    assert((prompt_ubatches(1029, 0, false) == std::vector<int>{512, 1, 512, 4}));
+    assert((prompt_ubatches(1029, 8, false) == std::vector<int>{505, 8, 512, 4}));
+    // With the cut, every prompt length runs in the ubatches of a context without a ring.
+    for (int prompt = 1; prompt <= 20000; ++prompt)
+        assert(prompt_ubatches(prompt, 8, true) == prompt_ubatches(prompt, 0, false));
+}
+
 static void test_split_continuation(int prefix, int max_width) {
     for (bool stale_state : {false, true}) {
         int width = 0;  // the first reset is the one-row reference
@@ -32,6 +62,7 @@ static void test_split_continuation(int prefix, int max_width) {
 }
 
 int main() {
+    test_ring_prefill();
     // Too shallow for a pad boundary deep in the cache.
     assert(verify_deep_prefix(256) == -1);
     assert(verify_deep_prefix(511) == -1);

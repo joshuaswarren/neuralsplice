@@ -77,6 +77,7 @@ Batched verification is the step that turns accepted drafts into saved forward p
 | Backend | llama.cpp CUDA at the pinned revision with `llama-cuda-verify.patch`, in a checkout separate from your reference server |
 | Dense models | Qwen3 in Q4_K_M with 8 KV heads and 128-wide keys and values |
 | MoE models | Qwen4-exp such as Qwen4-35B-A3B, in Q4_K_M, Q3_K_S and IQ2_XS mixes |
+| Hybrid models | Qwen3.5 / 3.8 gated delta-net trunks such as Qwen3.8-27B, with a drafter and F16 KV. The worker checks them at startup; no receipt covers them yet |
 | Context | 259 tokens or larger |
 
 Run the check for each target before relying on it. It must report every row identical:

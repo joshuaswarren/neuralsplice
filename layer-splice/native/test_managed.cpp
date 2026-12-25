@@ -92,6 +92,66 @@ static void test_recurrent_verify() {
     std::puts("PASS recurrent VERIFY: every logit, continuation, nonfinite, decode and missing-row controls");
 }
 
+// Managed rounds on a replay ring, end to end over a toy recurrence: draft, one batched VERIFY, trim. The cache follows
+// llama.cpp's rs_replay: one committed state plus the last batch's inputs; a trim reaches only into that batch, once.
+static void test_ring_rounds() {
+    constexpr int width = 8, tokens = 6000;
+    struct Ring {
+        uint32_t state = 1;
+        std::vector<uint32_t> pending;
+        size_t budget = 0;
+        static uint32_t step(uint32_t s, uint32_t token) { return (s ^ token) * 2654435761u + 12345u; }
+        std::vector<uint32_t> submit(const std::vector<uint32_t> & rows) {
+            for (uint32_t t : pending) state = step(state, t);
+            pending.clear();
+            std::vector<uint32_t> argmax;
+            uint32_t s = state;
+            for (uint32_t t : rows) argmax.push_back((s = step(s, t)) >> 20);
+            const bool keep = rows.size() >= 2 && rows.size() <= (size_t) width;
+            if (keep) pending = rows;
+            else state = s;
+            budget = keep ? rows.size() - 1 : 0;
+            return argmax;
+        }
+        bool trim(size_t n) {
+            if (n > budget) return false;
+            pending.resize(pending.size() - n);
+            budget = 0;
+            return true;
+        }
+    };
+    std::vector<uint32_t> plain = { 7 };
+    for (Ring serial; plain.size() <= (size_t) tokens + width;) plain.push_back(serial.submit({ plain.back() })[0]);
+
+    // Every miss-th proposal is wrong (0: none), so rounds end at every depth and on both sides of a pad block.
+    for (uint32_t miss : { 0u, 1u, 2u, 5u, 11u }) {
+        for (int k : { 1, 4, 7 }) {
+            Ring ring;
+            std::vector<uint32_t> out = { 7 };
+            uint32_t passes = 0, draws = 0;
+            while (out.size() <= (size_t) tokens) {
+                const int pos = (int) out.size() - 1;
+                const int cap = kv_block_rows(pos, std::min(k, width - 1) + 1) - 1;
+                std::vector<uint32_t> rows = { out.back() };
+                for (int i = 0; i < cap; ++i) rows.push_back(plain[pos + 1 + i] ^ (miss && ++draws % miss == 0));
+                assert(rows.size() <= (size_t) width && pos / 256 == (pos + cap) / 256);
+                const auto argmax = ring.submit(rows);
+                ++passes;
+                const auto r = managed_resolve(rows.data() + 1, cap, argmax.data(), rows.size(), 0);
+                assert(r.ok && (!r.trim || ring.trim(r.trim)));   // never deeper than the ring
+                out.insert(out.end(), argmax.begin(), argmax.begin() + r.emit);
+                assert(out.size() <= plain.size() && std::equal(out.begin(), out.end(), plain.begin()));
+            }
+            assert(miss == 1 ? passes == tokens : passes < tokens);   // accepted proposals save target passes
+            if (!miss && k == 7) assert(passes == tokens / width);
+        }
+    }
+    Ring once;
+    once.submit({ 1, 2, 3 });
+    assert(!once.trim(3) && once.trim(1) && !once.trim(1));   // too deep, then single use
+    std::puts("PASS replay-ring rounds: serial tokens at every acceptance, no trim past the last batch");
+}
+
 static void test_chained_kv_boundary() {
     const uint32_t draft[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     for (int pos = 248; pos <= 257; ++pos) {
@@ -121,6 +181,7 @@ static void test_chained_kv_boundary() {
 
 int main() {
     test_recurrent_verify();
+    test_ring_rounds();
     test_chained_kv_boundary();
     const uint32_t draft[] = { 5, 6, 7 };
     {   // Full accept: all three proposals plus the target's next token, nothing to trim.

@@ -516,7 +516,9 @@ int main(int argc, char ** argv) {
     // drafter (q4_split_wanted; receipts/2026-12-15-gb10-dflash2-managed-decode). Opt-in without one
     // (LS_Q4_SPLIT_VERIFY=1): with history lookup, held-out coding and reasoning ran 0.98-0.99x plain
     // (RTX 5060 Ti), and plain decode pays ~2% for the ring. Admission also needs a passing calibration.
+    // Qwen3.5 / 3.8 hybrids (gdn_ring) take the same ring, flag and calibration on CUDA; no receipt covers them yet.
     bool q4_ring = false;
+    bool gdn_ring = false;
     // Vulkan attention reduces over the padded KV length: its VERIFY never crosses a 256-cell pad block (kv_blocks).
     bool q4_vulkan = false;
 #ifdef HAVE_LLAMA_RS_SEQ
@@ -529,9 +531,15 @@ int main(int argc, char ** argv) {
         if (!split && (reg = ggml_backend_reg_by_name("Vulkan")))
             split = q4_vulkan = ggml_backend_reg_get_proc_address(reg, "ggml_vk_splice_q4_v1") != nullptr;
         const int n_layer = llama_model_n_layer(model);
-        q4_ring = want && !strcmp(arch, "qwen4exp") && split &&
+        const LsRing kind = ls_ring_kind(arch, split && !q4_vulkan, q4_vulkan,
+                                         kv_type_k == LsLlamaKvType::F16 && kv_type_v == LsLlamaKvType::F16);
+        q4_ring = want && kind != LsRing::none && !bonsai &&
                   first && last && !hop_mode && !parts && lo <= 0 && (hi < 0 || hi == n_layer) &&
                   n_gpu_layers > n_layer && main_gpu == 0 && chan_kv_in.empty() && n_ctx >= 259;
+        gdn_ring = q4_ring && kind == LsRing::gdn;
+        if (want && !q4_ring && !bonsai && (!strcmp(arch, "qwen35") || !strcmp(arch, "qwen35moe")))
+            fprintf(stderr, "ls-worker-llamacpp: %s batched VERIFY not tried: it needs llama-cuda-verify.patch, one Ampere "
+                    "or newer GPU holding the whole model, F16 KV and n_ctx >= 259\n", arch);
     }
     // Recurrent/hybrid models (qwen35/GDN) COMMIT through the snap_state
     // snapshot+replay path — the seq_rm rollback ring is unreliable at
@@ -573,6 +581,7 @@ int main(int argc, char ** argv) {
         ls_setenv("LS_Q4_SPLIT_VERIFY", "1");   // the patched llama reads it on each decode
         auto cal = cparams;
         cal.n_rs_seq = CUDA_VERIFY_ROWS - 1;
+        const bool blocks = q4_vulkan || gdn_ring;
         int rows = -1, rolls = -1;
         if (llama_context * c = llama_init_from_model(model, cal)) {
             if (llama_n_rs_seq(c) == CUDA_VERIFY_ROWS - 1) {
@@ -580,18 +589,25 @@ int main(int argc, char ** argv) {
                 const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
                 // Submit as VERIFY does. The Vulkan rollback probe must fit one full-width
                 // submit before the pad, not straddle it with a batch production never uses.
-                rows = cuda_verify_failures(c, b, vocab, {48, 255}, CUDA_VERIFY_ROWS, q4_vulkan, true);
+                // A GDN trunk also checks the row after every width, which reads the state that batch left.
+                rows = cuda_verify_failures(c, b, vocab, {48, 255}, CUDA_VERIFY_ROWS, blocks, gdn_ring);
                 if (rows == 0)
-                    rolls = ls_check_q4_rollback_widths(CUDA_VERIFY_ROWS, q4_vulkan, [&](int width, int prefix) {
+                    rolls = ls_check_q4_rollback_widths(CUDA_VERIFY_ROWS, blocks, [&](int width, int prefix) {
                         return cuda_rollback_failures(c, b, vocab, {48, prefix}, width);
                     });
+                // Last, as it is the slow one: a pad boundary deep in the cache. From 4096 cells the KV length takes
+                // part in the CUDA kernel choice; deeper prefixes would only lengthen startup.
+                const int deep = gdn_ring ? std::min(verify_deep_prefix(n_ctx), 4095) : -1;
+                if (rows == 0 && rolls == 0 && deep > 0)
+                    rows = cuda_verify_failures(c, b, vocab, {deep}, CUDA_VERIFY_ROWS, blocks, true);
                 llama_batch_ext_free(b);
             }
             llama_free(c);
         }
         q4_ring = rows == 0 && rolls == 0;
-        fprintf(stderr, "ls-worker-llamacpp: Qwen4 split VERIFY calibration rows=%d rollbacks=%d (0 = exact) -> %s\n",
-                rows, rolls, q4_ring ? "on" : "off, snapshot path");
+        fprintf(stderr, "ls-worker-llamacpp: %s split VERIFY calibration rows=%d rollbacks=%d (0 = exact) -> %s\n",
+                gdn_ring ? "hybrid GDN" : "Qwen4", rows, rolls, q4_ring ? "on" : "off, snapshot path");
+        gdn_ring = gdn_ring && q4_ring;
         if (q4_ring) cparams.n_rs_seq = CUDA_VERIFY_ROWS - 1;
     }
     // The patched llama reads the flag on every decode: a worker that was not admitted must not split batches.
@@ -1043,9 +1059,11 @@ int main(int argc, char ** argv) {
     (void) snap_state;
 #endif
 
+    // Match llama-server's recurrent checkpoint cuts: changing batch shape changes greedy IDs.
     const auto prefill_rows = [&](int frame, int prompt) {
         if (!snap_state || !first || !last) return frame;
-        return prompt_batch_rows(frame, prompt, (int) llama_n_batch(ctx), (int) llama_n_ubatch(ctx));
+        const int rows = prompt_batch_rows(frame, prompt, (int) llama_n_batch(ctx), (int) llama_n_ubatch(ctx));
+        return q4_ring ? ring_prefill_rows(rows, (int) llama_n_ubatch(ctx), CUDA_VERIFY_ROWS) : rows;
     };
 
     // component split: parts != all + multi-layer range -> each inbound
@@ -1153,6 +1171,7 @@ int main(int argc, char ** argv) {
             llama_memory_seq_rm(llama_get_memory(ctx), 0, pos - (llama_pos) n_trim, -1)) {
             pos -= (llama_pos) n_trim;
             history.resize(history.size() - n_trim);
+            snap_pos = -1;
             trimmed = true;
         } else if (compact_trim && n_trim) {
             die("Chonk refused a calibrated recurrent trim");
@@ -1232,10 +1251,12 @@ int main(int argc, char ** argv) {
     std::vector<float> h_out;
     std::vector<uint32_t> vtoks;
     std::vector<uint16_t> vgaps;
-    // These backends calibrate each physical VERIFY submit inside a KV pad block.
-    const bool kv_blocks = bonsai || chonk_mtp || (cuda && !q4_ring) || (q4_ring && q4_vulkan);
-    // A managed round may verify more proposals than one ring block holds, in chained blocks.
-    const bool chain = q4_ring && draft_chain;
+    // Dense CUDA VERIFY was calibrated one KV pad block at a time; the Qwen4 ring needs its whole last batch,
+    // so on Vulkan, and on a GDN ring, a managed round stops its draft at the pad block instead.
+    const bool kv_blocks = bonsai || chonk_mtp || (cuda && !q4_ring) || (q4_ring && (q4_vulkan || gdn_ring));
+    // A managed round may verify more proposals than one ring block holds, in chained blocks. managed_resolve()
+    // counts whole blocks, so a ring that also stops at KV pad blocks verifies one block per round.
+    const bool chain = q4_ring && draft_chain && !kv_blocks;
 #ifdef HAVE_LLAMA_TOP2
     // The top-2 tie fallback rewinds a whole 4-row submit, one row deeper than the ring keeps.
     bool compact = verify_limit == CUDA_VERIFY_DENSE_ROWS && !q4_ring && !snap_state;
@@ -1764,8 +1785,9 @@ int main(int argc, char ** argv) {
             const bool replayable = prefix && !kv_in && history.size() == (size_t) pos &&
                                     prompt_rows && history.size() > prompt_rows;
             if ((!pos || root_tail) && !verify) prompt_rows = (size_t) pos + S;
-            // Ring mode trims inside the last VERIFY without a snapshot; deeper trims replay history.
-            else if (snap_pos < 0 && !replayable && !q4_ring && !chonk_mtp) take_snap();
+            // Ring mode trims inside the last VERIFY without a snapshot; deeper trims replay history. On a GDN ring a
+            // wire VERIFY can take two submits, so it keeps the snapshot: a deeper trim must not re-read the prompt.
+            else if (snap_pos < 0 && !replayable && (!q4_ring || (gdn_ring && !managed)) && !chonk_mtp) take_snap();
         }
 #endif
         if (!is_last) h_out.resize((size_t) S * n_resid);
