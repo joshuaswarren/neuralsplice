@@ -104,3 +104,45 @@ def test_a_package_claimed_by_two_lanes_is_refused(tmp_path):
     three_lanes(tmp_path, {"composer/src/xkv/__init__.py": ""})
     with pytest.raises(ValueError, match="package xkv is defined by both"):
         violations(tmp_path)
+
+
+def test_a_dynamic_import_hidden_behind_getattr_or_a_mapping_is_refused(tmp_path):
+    three_lanes(
+        tmp_path,
+        {
+            "composer/src/hccomposer/load.py": (
+                "import importlib\n"
+                "import sys\n"
+                "getattr(importlib, 'import_module')('specfabric')\n"
+                "getattr(sys.modules['importlib'], 'import_module')('xkv')\n"
+                "getattr(importlib, name='__import__')('specfabric')\n"
+                "globals()['__import__']('specfabric')\n"
+                "importlib.__dict__['import_module']('xkv')\n"
+                "getattr(importlib, 'import_module')\n"
+                "registry = {}\n"
+                "registry['loader']\n"
+                "getattr(importlib, 'import_module_name')\n"
+                "importlib.import_module('json')\n"
+            ),
+        },
+    )
+    found = [(v.line, v.message) for v in violations(tmp_path)]
+    assert found == [(line, UNREADABLE) for line in (3, 4, 5, 6, 7, 8)]
+
+
+def test_a_readable_dynamic_import_is_still_read_and_reported_once(tmp_path):
+    three_lanes(
+        tmp_path,
+        {
+            "composer/src/hccomposer/load.py": (
+                "import importlib\n"
+                "importlib.import_module('specfabric')\n"
+                "importlib.import_module('json')\n"
+                "getattr(importlib.import_module, '__name__')\n"
+            ),
+        },
+    )
+    assert [(v.line, v.message) for v in violations(tmp_path)] == [
+        (2, "imports specfabric, which belongs to lane spec-fabric"),
+        (4, UNREADABLE),
+    ]

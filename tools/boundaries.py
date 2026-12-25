@@ -1,7 +1,8 @@
 """Lane isolation: every top-level directory with a pyproject.toml is a lane, and a lane's Python code
 may import the standard library, third-party packages and its own packages, never another lane's.
 A dynamic import must call importlib.import_module or __import__ by name with a string literal; renaming,
-storing or passing those functions, or naming the module at run time, hides the target and is refused."""
+storing or passing those functions, or naming the module at run time, hides the target and is refused;
+handing one out through getattr or a mapping hides it the same way and is refused too."""
 
 from __future__ import annotations
 
@@ -69,6 +70,21 @@ def imports(tree: ast.AST) -> Iterator[tuple[int, str | None]]:
         elif isinstance(node, ast.Call) and _is_dynamic_import(node.func):
             first = node.args[0] if node.args else None
             yield node.lineno, first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
+            # getattr(obj, "import_module") hands the function out under a name that no
+            # walk over Name and Attribute nodes can see. An object that already spells
+            # the function (getattr(importlib.import_module, "__name__")) is reported by
+            # the branch below, so only the hidden form is added here.
+            target = node.args[0] if node.args else None
+            named = [kw.value for kw in node.keywords if kw.arg == "name"]
+            name = node.args[1] if len(node.args) > 1 else (named[0] if named else None)
+            if (not _is_dynamic_import(target) and isinstance(name, ast.Constant)
+                    and name.value in DYNAMIC_IMPORTS):
+                yield node.lineno, None
+        elif isinstance(node, ast.Subscript):
+            # globals()["__import__"] and importlib.__dict__["import_module"] hide it the same way.
+            if isinstance(node.slice, ast.Constant) and node.slice.value in DYNAMIC_IMPORTS:
+                yield node.lineno, None
         elif isinstance(node, (ast.Name, ast.Attribute)) and _is_dynamic_import(node) and id(node) not in called:
             yield node.lineno, None
 
