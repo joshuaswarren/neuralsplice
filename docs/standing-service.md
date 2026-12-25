@@ -143,11 +143,19 @@ git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-parity.patch"
 git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-sm86-win-exact.patch"
 git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-prefix-int8.patch"
 git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-greedy-plain-step.patch"
+git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-qualia-gdn.patch"
 cmake -S "$STRATA/engine/src/q4lite" -B "$STRATA/build" -DCMAKE_BUILD_TYPE=Release -DQ4LITE_BW_Q4=ON -DQ4LITE_CUDA_ARCH=86
 cmake --build "$STRATA/build" --target q4lite_gpu q4lite_core strata_zstd_dec -j8
 make -B -C layer-splice/native ls-worker-strata-q4 STRATA_SRC="$STRATA/engine" STRATA_Q4_BUILD="$STRATA/build"
 (cd layer-splice/native/splice-core && zig build -Doptimize=ReleaseFast)
 ```
+
+For A100 prefill experiments, build the worker with `splice install strata --cuda-arch 80`
+and start it with `STRATA_Q4_GDN_QUALIA=1`. The port is off by default and only
+selects SM80 FP32 GDN prefill calls of at least 64 tokens. It honors
+`STRATA_Q4_NO_CHUNK` and does not replace decode or verification kernels.
+The split reduction changes FP32 summation order; do not assume bit parity
+with Strata's default prefill.
 
 If you already applied the earlier patches, apply only the missing ones,
 then rebuild the SDK and relink the worker. Without the plain-step patch, a

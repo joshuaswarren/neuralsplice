@@ -215,6 +215,26 @@ def test_every_model_is_closed_when_one_fails_to_close(stub_training):
     assert sorted(closed) == [(1, 2, 3), (4, 5, 6)]
 
 
+def test_decode_failure_is_delivered_to_the_loaded_drafter_context(stub_training):
+    seen = []
+
+    @contextmanager
+    def load(net):
+        try:
+            yield net
+        except RuntimeError as error:
+            seen.append(error)
+            raise
+
+    failure = RuntimeError('decode failed while using a cached drafter')
+    cache = BranchCache(load, 3)
+    with pytest.raises(RuntimeError) as caught, cache:
+        assert cache.get(PROMPT).hit == 'miss'
+        assert cache.get(PROMPT).hit == 'exact'
+        raise failure
+    assert caught.value is failure and seen == [failure] and not cache.entries
+
+
 @pytest.mark.parametrize('options', [
     {'limit': 0}, {'limit': 1.5}, {'limit': float('inf')}, {'limit': float('nan')}, {'limit': True},
     {'max_stale': -1}, {'max_stale': 1.5}, {'max_stale': float('inf')}, {'max_stale': float('nan')},

@@ -19,9 +19,10 @@ PINS = {
     "layer-splice/layersplice/ls_bench.py": "9253dea0f2e8ac726cda138402f74b3abec49a40432c5efa4b31ac08eed12d1b",
     # lsp1_progress() in the prompt loop bumps a counter the models do not have; no row or commit depends on it.
     # Prompt batch cuts (prompt_cuts.h) decide how a prompt is split, never which rows it has. A replay repeats them.
-    # The calibration audits rollback at every physical submit width; the models bind
-    # verdicts and commits, not the submit shapes a hybrid batch splits into.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "3d09857d83cfd97b5ba9783e03c7c14abb2e69805cbe3d51a01a923e7a792224",
+    # The startup calibration’s submit batching (scalar continuation row) is likewise below the
+    # modeled abstraction — the models bind verdicts and commits, not submit-row shapes.
+    # Compact retry publishes one settled submit to the drafter; the target's verdict and trim are unchanged.
+    "layer-splice/native/ls_worker_llamacpp.cpp": "ea92c31196551a2265fce908b5400693ec285027b9ac84d8bfbe5494aef69745",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     # The models reason about token-level verdicts (Accepts/stepCommit/dedup); row

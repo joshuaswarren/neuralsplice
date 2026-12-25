@@ -59,10 +59,12 @@ class BranchCache:
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        with ExitStack() as stack:  # Close every model, even if one of them fails to close.
-            while self.entries:
-                stack.push(self.entries.popitem()[1].device)
+    def __exit__(self, *exc):
+        stack = ExitStack()
+        while self.entries:
+            stack.push(self.entries.popitem()[1].device)
+        # Forward the decode failure to the loaded model contexts without suppressing it.
+        stack.__exit__(*exc)
 
     def _find(self, prompt, window):
         """The matching entry that has missed the fewest tokens, and that count."""

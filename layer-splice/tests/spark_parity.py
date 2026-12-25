@@ -8,9 +8,9 @@ ls_worker_gpu processes, its failure reports, and the command line.
 Environment: DTYPE (default bfloat16), LOGDIR (default /tmp) and REF_TIMEOUT,
 the seconds allowed for the reference or --inproc run (default 1800).
 
-Worker output goes to $LOGDIR/wA.log and $LOGDIR/wB.log. If the split does not
-finish, the end of both logs is printed here. A worker that is still running
-then is stopped with SIGABRT, so its log ends with its stack.
+Worker output goes to wA.log and wB.log in a per-run directory under $LOGDIR.
+If the split does not finish, the end of both logs is printed here. A worker
+that is still running is stopped with SIGABRT, so its log ends with its stack.
 """
 import contextlib
 import faulthandler
@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import time
+import uuid
 from collections import deque
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -39,7 +40,6 @@ NSTEPS = 12
 N_CTX = 2048  # engines refuse a length above the model's; TinyLlama has 2048
 DTYPE = os.environ.get("DTYPE", "bfloat16")
 PROMPT_TEXT = "The capital of France is"
-SID = "p1"
 CAP = 1 << 22
 STEP_TIMEOUT_S = 600.0  # the first step includes both model loads
 REF_TIMEOUT_S = float(os.environ.get("REF_TIMEOUT", "1800"))
@@ -48,10 +48,6 @@ LOG_TAIL_LINES = 200
 
 class WorkerFailure(Exception):
     """A split worker died, or no token arrived in time."""
-
-
-def chan_path(name):
-    return lsp1py.channel_path(SID, name)
 
 
 def worker_states(workers):
@@ -149,20 +145,26 @@ def dump_logs(logs, workers=None):
 
 def run_split(engine, model, n_layers, prompt_ids, engine_args=()):
     """Greedy tokens from layers 0:N/2 and N/2:N in two worker processes."""
-    sdir = os.path.dirname(chan_path("x"))
-    if os.path.isdir(sdir):
-        shutil.rmtree(sdir)
-    os.makedirs(sdir, exist_ok=True)
+    session = f"spark-parity-{uuid.uuid4().hex}"
+    logdir = os.path.join(os.environ.get("LOGDIR", "/tmp"), session)
+    os.mkdir(logdir, 0o700)
+    print(f"split worker logs: {logdir}", flush=True)
+    with contextlib.ExitStack() as resources:
+        resources.callback(shutil.rmtree, lsp1py.session_dir(session), ignore_errors=True)
 
-    a_in = lsp1py.Channel.create(chan_path("a_in"), "a_in", CAP,
-                                 lsp1py.LSP1_DTYPE_U32, 2)
-    a_out = lsp1py.Channel.create(chan_path("a_out"), "a_out", CAP,
-                                  lsp1py.LSP1_DTYPE_FP32, 3)
-    b_out = lsp1py.Channel.create(chan_path("b_out"), "b_out", CAP,
-                                  lsp1py.LSP1_DTYPE_U32, 2)
+        def channel(name, dtype, ndim):
+            handle = lsp1py.Channel.create(lsp1py.channel_path(session, name), name, CAP, dtype, ndim)
+            resources.callback(handle.close)
+            return handle
 
+        a_in = channel("a_in", lsp1py.LSP1_DTYPE_U32, 2)
+        channel("a_out", lsp1py.LSP1_DTYPE_FP32, 3)
+        b_out = channel("b_out", lsp1py.LSP1_DTYPE_U32, 2)
+        return _run_split(engine, model, n_layers, prompt_ids, engine_args, session, logdir, a_in, b_out)
+
+
+def _run_split(engine, model, n_layers, prompt_ids, engine_args, session, logdir, a_in, b_out):
     half = n_layers // 2
-    logdir = os.environ.get("LOGDIR", "/tmp")
     # Unbuffered, so a stopped worker's log holds everything it printed.
     # faulthandler adds the Python stack on SIGABRT and on a native crash.
     env = dict(os.environ, PYTHONPATH=ROOT, PYTHONUNBUFFERED="1",
@@ -171,7 +173,7 @@ def run_split(engine, model, n_layers, prompt_ids, engine_args=()):
             os.path.join(ROOT, "layersplice", "ls_worker_gpu.py"),
             "--engine", engine, "--model", model,
             "--n-ctx", str(N_CTX),
-            "--session", SID]
+            "--session", session]
     for arg in (f"dtype={DTYPE}", *engine_args):
         base += ["--engine-arg", arg]
     stages = {
