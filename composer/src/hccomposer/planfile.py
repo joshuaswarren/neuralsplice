@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 from hccomposer import apple_gpu, hardware
 from hccomposer.parity import fingerprint
-from hccomposer.planner import EngineCost, LinkCost, Mode, ModelShape, Single, SpecFabric, XKVBridge
+from hccomposer.planner import EngineCost, LinkCost, Mode, ModelShape, Single, SpecFabric, XKVBridge, mode_label
+
+_ENGINE_KEYS = {"single": ("engine",), "specfabric": ("draft", "target"), "xkv": ("prefill", "decode")}
 
 
 def identity_fingerprint(path: Path) -> str:
@@ -72,47 +75,50 @@ def load_plan(config_path: Path, *, local_engines: Collection[str] | None = None
                 blocked_engines[name] = "Apple GPU candidates require a loopback endpoint on this host"
             elif (reason := req.blocked(gpu)) is not None:
                 blocked_engines[name] = reason
-    engines = {name: _engine(name, _entry(config_path, e, "engine")) for name, e in config["engines"].items()}
-    links = {
-        name: LinkCost(name, spec["rtt_s"], spec["Bps"])
-        for name, entry in config.get("links", {}).items()
-        for spec in [_entry(config_path, entry, "link")]
-    }
+    engines = config["engines"]
+    links = config.get("links", {})
+
+    @cache
+    def engine_cost(name: str) -> EngineCost:
+        return _engine(name, _entry(config_path, engines[name], "engine"))
+
+    @cache
+    def link_cost(name: str) -> LinkCost:
+        receipt = _entry(config_path, links[name], "link")
+        return LinkCost(name, receipt["rtt_s"], receipt["Bps"])
+
     modes: list[tuple[Mode, str | None]] = []
     blocked_modes: dict[str, str] = {}
     for spec in config["modes"]:
-        mode: Mode
-        names: tuple[str, ...]
-        match spec["type"]:
-            case "single":
-                names = (spec["engine"],)
-                mode = Single(engines[spec["engine"]])
-            case "specfabric":
-                names = (spec["draft"], spec["target"])
-                mode = SpecFabric(
-                    engines[spec["draft"]],
-                    engines[spec["target"]],
-                    links[spec["link"]],
-                    spec["acceptance"],
-                    spec["scoring"],
-                    round_overhead_s=float(spec.get("round_overhead_s", 0.0)),
-                )
-            case "xkv":
-                names = (spec["prefill"], spec["decode"])
-                mode = XKVBridge(
-                    engines[spec["prefill"]],
-                    engines[spec["decode"]],
-                    links[spec["link"]],
-                    ModelShape(**config["model"]),
-                    spec["layer_pipelined"],
-                    spec["handoff_s"],
-                )
-            case other:
-                raise ValueError(f"unknown mode type {other!r}")
+        kind = spec["type"]
+        if kind not in _ENGINE_KEYS:
+            raise ValueError(f"unknown mode type {kind!r}")
+        names = tuple(spec[key] for key in _ENGINE_KEYS[kind])
+        for name in names:
+            if name not in engines:
+                raise KeyError(name)
+        link_name = spec["link"] if kind != "single" else None
+        if kind != "single" and link_name not in links:
+            raise KeyError(link_name)
         reasons = [f"{name}: {blocked_engines[name]}" for name in dict.fromkeys(names) if name in blocked_engines]
         if reasons:
-            blocked_modes[mode.label] = "; ".join(reasons)
+            blocked_modes[mode_label(kind, names, link_name)] = "; ".join(reasons)
             continue
+
+        # A plan can be reused across hosts with different measured variants.
+        # Only a mode that can actually run needs its local cost receipts.
+        mode: Mode
+        if kind == "single":
+            mode = Single(engine_cost(names[0]))
+        else:
+            first, second = (engine_cost(name) for name in names)
+            link = link_cost(spec["link"])
+            if kind == "specfabric":
+                mode = SpecFabric(first, second, link, spec["acceptance"], spec["scoring"],
+                                  round_overhead_s=float(spec.get("round_overhead_s", 0.0)))
+            else:
+                mode = XKVBridge(first, second, link, ModelShape(**config["model"]),
+                                 spec["layer_pipelined"], spec["handoff_s"])
         identity = spec.get("identity")
         modes.append((mode, identity_fingerprint(config_path.parent / identity) if identity else None))
     return LoadedPlan(modes, blocked_engines, blocked_modes, gpu)

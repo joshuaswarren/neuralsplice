@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from hccomposer import cli, hardware
-from hccomposer.apple_gpu import Regime, Requirement, WIRED_RESIDENCY_MIN_BYTES, classify
+from hccomposer.apple_gpu import WIRED_RESIDENCY_MIN_BYTES, Regime, Requirement, classify
 from hccomposer.hardware import Accelerator, HostInventory
 from hccomposer.planfile import load_plan
 from hccomposer.router import AUTO, RouteError, load_router
@@ -237,3 +237,89 @@ def test_serve_refuses_a_missing_declared_plan_instead_of_using_native_door(monk
     monkeypatch.setattr(cli, "_engine_door", lambda: pytest.fail("native door bypassed a missing plan"))
     assert cli.main(["serve", str(route), "--port", "9012"]) == 1
     assert "plan.json" in capsys.readouterr().err
+
+
+@pytest.fixture
+def variant_receipts(tmp_path):
+    # Ship a single plan across hosts, but keep the measured receipts next
+    # to the hardware they describe. No network or hardware probe is needed.
+    plan = config()
+    plan["engines"]["wide"] = "wide-bench.json"
+    plan["links"] = {"local": "wide-link.json"}
+    plan["model"] = {"n_layers": 1, "n_heads": 2, "n_kv_heads": 1, "head_dim": 16, "kv_bytes_per_elem": 2}
+    plan["modes"].extend([
+        {"type": "specfabric", "draft": "portable", "target": "wide", "link": "local",
+         "acceptance": 0.7, "scoring": "batched", "identity": "wide-identity.json"},
+        {"type": "xkv", "prefill": "wide", "decode": "portable", "link": "local",
+         "layer_pipelined": False, "handoff_s": 0, "identity": "wide-identity.json"},
+    ])
+    receipts = {
+        "wide-bench.json": {"engine": config()["engines"]["wide"]},
+        "wide-link.json": {"link": {"rtt_s": 0.0001, "Bps": 1e9}},
+        "wide-identity.json": {"model": "wide-fixture", "backend": "fixture"},
+    }
+    return plan, receipts
+
+
+def test_blocked_variant_without_receipts_keeps_the_portable_plan(
+        monkeypatch, tmp_path, capsys, variant_receipts):
+    plan, _ = variant_receipts
+    host = replace(apple(), accelerators=(Accelerator("gpu", "nvidia", "generic", "cuda"),))
+    monkeypatch.setattr(hardware, "probe_host", lambda: host)
+    rc, report = run_plan(tmp_path, capsys, plan, "--assume-active")
+    assert rc == 0
+    assert report["plan"]["chosen"]["label"] == "single:portable"
+    assert {"single:wide", "specfabric:portable->wide via local", "xkv:wide->portable via local"} <= set(
+        report["hardware_gated"]
+    )
+
+
+@pytest.mark.parametrize("missing", ["wide-bench.json", "wide-link.json", "wide-identity.json"])
+def test_admitted_variant_requires_all_its_receipts(monkeypatch, tmp_path, variant_receipts, missing):
+    plan, receipts = variant_receipts
+    monkeypatch.setattr(hardware, "probe_host", lambda: apple("M5 Max", 40))
+    plan_path = put(tmp_path / "plan.json", plan)
+    for name, payload in receipts.items():
+        if name != missing:
+            put(tmp_path / name, payload)
+    with pytest.raises(FileNotFoundError) as error:
+        load_plan(plan_path)
+    assert error.value.filename == str(tmp_path / missing)
+
+    put(tmp_path / missing, receipts[missing])
+    loaded = load_plan(plan_path)
+    active = {m.label: identity for m, identity in loaded.modes}
+    assert "single:wide" in active
+    assert active["specfabric:portable->wide via local"] == active["xkv:wide->portable via local"]
+    assert active["xkv:wide->portable via local"] is not None
+
+
+def test_remote_variant_without_receipts_leaves_live_fallback(monkeypatch, tmp_path, variant_receipts):
+    plan, _ = variant_receipts
+    monkeypatch.setattr(hardware, "probe_host", lambda: apple("M5 Max", 40, 24 * GIB))
+    route = route_file(tmp_path, "http://another-host.invalid:9011")
+    put(tmp_path / "plan.json", plan)
+    router = load_router(route)
+    assert router.decide(128, 16, AUTO, {"portable"}).mode == "single:portable"
+    with pytest.raises(RouteError, match="loopback endpoint"):
+        router.decide(128, 16, "single:wide", {"wide", "portable"})
+
+
+@pytest.mark.parametrize("field", ["draft", "link"])
+def test_blocked_mode_still_checks_declared_references(monkeypatch, tmp_path, variant_receipts, field):
+    plan, receipts = variant_receipts
+    monkeypatch.setattr(hardware, "probe_host", lambda: apple("M5", 10))
+    plan["modes"][-2][field] = "typo"
+    for name, payload in receipts.items():
+        put(tmp_path / name, payload)
+    with pytest.raises(KeyError, match="typo"):
+        load_plan(put(tmp_path / "plan.json", plan))
+
+
+def test_shared_receipt_is_required_when_another_mode_can_use_it(monkeypatch, tmp_path, variant_receipts):
+    plan, _ = variant_receipts
+    monkeypatch.setattr(hardware, "probe_host", lambda: apple("M5", 10))
+    plan["modes"][-1]["prefill"] = "narrow"
+    with pytest.raises(FileNotFoundError) as error:
+        load_plan(put(tmp_path / "plan.json", plan))
+    assert error.value.filename == str(tmp_path / "wide-link.json")
