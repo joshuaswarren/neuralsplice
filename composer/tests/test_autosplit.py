@@ -365,3 +365,24 @@ def test_a_context_above_the_floor_still_reaches_the_bench(tmp_path):
     with pytest.raises(ValueError, match="gave no time"):
         autosplit.measure(dev, tmp_path / "model.gguf", bench="llama-bench",
                           context=autosplit.GENERATED + 1, run=run)
+
+def test_a_banner_polluted_probe_answer_gets_a_named_error_not_a_traceback(monkeypatch):
+    monkeypatch.setattr(autosplit, "run_bench",
+                        lambda _argv: "warning: legacy gguf shim\n{\"n_layers\": 1}")
+
+    with pytest.raises(ValueError, match="facts probe printed no readable JSON"):
+        footprint(Path("x.gguf"))
+
+
+def test_an_empty_probe_answer_gets_a_named_error_with_the_fact_named(monkeypatch):
+    monkeypatch.setattr(autosplit, "run_bench", lambda _argv: "")
+
+    with pytest.raises(ValueError, match="the probe printed nothing"):
+        footprint(Path("x.gguf"))
+
+
+def test_a_missing_facts_key_gets_a_named_error_not_a_keyerror(monkeypatch):
+    monkeypatch.setattr(autosplit, "run_bench", lambda _argv: '{"weight_bytes": 1}')
+
+    with pytest.raises(ValueError, match="facts probe printed no readable JSON"):
+        footprint(Path("x.gguf"))

@@ -586,27 +586,23 @@ class Router:
                 if not self._specfabric_executor:
                     return "SpecFabric has no executor"
                 target_ep = self.endpoints[mode.target.name]
-                if target_ep.family == "tensorfold":
-                    deleg = tensorfold.delegation_from_mapping(target_ep.capabilities)
-                    if deleg is not None and deleg.delegate_speculation:
-                        return next(
-                            (r for r in deleg.reasons if "speculation" in r),
-                            "tensorfold native speculation active; delegating to prevent double-speculation",
-                        )
-                if target_ep.family == "yasakani":
-                    deleg = yasakani.delegation_from_mapping(target_ep.capabilities)
-                    if deleg is not None and deleg.delegate_speculation:
-                        return next(
-                            (r for r in deleg.reasons if "speculation" in r),
-                            "yasakani native speculation active; delegating to prevent double-speculation",
-                        )
-                if target_ep.family in native_draft.NATIVE_DRAFT_FAMILIES:
-                    deleg = native_draft.delegation_from_mapping(target_ep.capabilities, target_ep.family)
-                    if deleg is not None and deleg.delegate_speculation:
-                        return next(
-                            (r for r in deleg.reasons if "speculation" in r),
-                            f"{target_ep.family} native speculation active; delegating to prevent double-speculation",
-                        )
+                try:
+                    deleg = None
+                    if target_ep.family == "tensorfold":
+                        deleg = tensorfold.delegation_from_mapping(target_ep.capabilities)
+                    elif target_ep.family == "yasakani":
+                        deleg = yasakani.delegation_from_mapping(target_ep.capabilities)
+                    elif target_ep.family in native_draft.NATIVE_DRAFT_FAMILIES:
+                        deleg = native_draft.delegation_from_mapping(target_ep.capabilities, target_ep.family)
+                except ValueError as exc:
+                    # A corrupt field on one engine must gate only this
+                    # mode, not take the router down for every request.
+                    return f"{target_ep.family} capabilities unreadable: {exc}"
+                if deleg is not None and deleg.delegate_speculation:
+                    return next(
+                        (r for r in deleg.reasons if "speculation" in r),
+                        f"{target_ep.family} native speculation active; delegating to prevent double-speculation",
+                    )
                 return None
             case _:
                 assert_never(mode)

@@ -251,11 +251,7 @@ class YasakaniCapabilities:
                 )
             return tuple(str(s) for s in raw)
 
-        kv_format_bits = data.get("kv_format_bits", KV_FORMAT_BITS)
-        if not isinstance(kv_format_bits, int) or isinstance(kv_format_bits, bool):
-            raise ValueError(
-                f"kv_format_bits must be an int in a serialized capabilities block, got {kv_format_bits!r}"
-            )
+        kv_format_bits = data.get("kv_format_bits")
 
         return cls(
             probed=bool(data.get("probed", False)),
@@ -273,7 +269,11 @@ class YasakaniCapabilities:
                 bool(data["vision"]) if isinstance(data.get("vision"), bool) else None
             ),
             kv_format=str(data.get("kv_format", KV_FORMAT)),
-            kv_format_bits=kv_format_bits,
+            kv_format_bits=(
+                kv_format_bits
+                if isinstance(kv_format_bits, int) and not isinstance(kv_format_bits, bool)
+                else KV_FORMAT_BITS
+            ),
             dynamic_vmm_kv=str(data.get("dynamic_vmm_kv", DYNAMIC_VMM_KV)),
             api_surface=_str_list("api_surface", API_SURFACE),
             backends=_str_list("backends", BACKENDS),

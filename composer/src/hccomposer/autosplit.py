@@ -92,9 +92,16 @@ def footprint(model: Path) -> Footprint:
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError("reading the model needs the layer-splice package: "
                          "pip install -e ./layer-splice") from error
-    facts = json.loads(out)
-    return Footprint(int(facts["n_layers"]), int(facts["weight_bytes"]),
-                     float(facts["kv_bytes_per_token"]), int(facts["headroom_bytes"]))
+    try:
+        facts = json.loads(out)
+        return Footprint(int(facts["n_layers"]), int(facts["weight_bytes"]),
+                         float(facts["kv_bytes_per_token"]), int(facts["headroom_bytes"]))
+    except (ValueError, KeyError, TypeError) as error:
+        # The probe exited 0 but printed no readable JSON (a banner, a warning,
+        # or nothing): answer with the named ValueError contract the callers
+        # already handle instead of a bare JSONDecodeError traceback.
+        detail = out.strip().splitlines()[0][:200] if out.strip() else "the probe printed nothing"
+        raise ValueError(f"{model}: the facts probe printed no readable JSON ({detail})") from error
 
 
 def run_bench(argv: Sequence[str]) -> str:
