@@ -284,9 +284,13 @@ def test_manifest_only_sushi_is_not_a_forward_target(monkeypatch):
 def test_specsplit_draft_that_stops_profiling_fails_the_plan(tmp_path, monkeypatch):
     """A draft that profiled at discovery but cannot be profiled at plan time
     must refuse the plan loudly - never ship a fabricated 0-layer stage."""
-    target = _big_gguf(tmp_path)
+    tokens = [("tokenizer.ggml.tokens", 9, (b"a", b"b", b"c"))]
+    target = str(tmp_path / "Qwen3-32B-Q4_K_M.gguf")
+    _mk_gguf(target, "qwen3", n_layers=64, hidden=5120, heads=40,
+             kv_heads=8, inter=25600, vocab=3, extra=tokens)
     draft = str(tmp_path / "Qwen3-0.6B-Q4_K_M.gguf")
-    _mk_gguf(draft, "qwen3", n_layers=4, hidden=1024, vocab=151936)
+    _mk_gguf(draft, "qwen3", n_layers=4, hidden=1024, vocab=3,
+             extra=tokens)
     real = ar.profile_model
     seen = {"draft": 0}
 
