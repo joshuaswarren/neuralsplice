@@ -83,6 +83,12 @@ class EngineCost:
     kv_export_Bps: float | None = None
     kv_import_Bps: float | None = None
 
+    def __post_init__(self) -> None:
+        for field in ("kv_export_Bps", "kv_import_Bps"):
+            value = getattr(self, field)
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                raise ValueError(f"{field} must be None or a positive bandwidth, got {value}")
+
     def prefill(self, tokens: int) -> float:
         p0, p1, p2 = self.prefill_s
         return p0 + p1 * tokens + p2 * tokens * tokens
@@ -178,6 +184,12 @@ class LinkCost:
     name: str
     rtt_s: float
     Bps: float
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.rtt_s) or self.rtt_s < 0:
+            raise ValueError(f"rtt_s must be a finite non-negative number, got {self.rtt_s}")
+        if not math.isfinite(self.Bps) or self.Bps <= 0:
+            raise ValueError(f"Bps must be a positive bandwidth, got {self.Bps}")
 
     @classmethod
     def from_measurement(
