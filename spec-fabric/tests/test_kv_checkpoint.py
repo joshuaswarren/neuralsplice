@@ -11,7 +11,8 @@ import unittest
 from unittest import mock
 
 from specfabric.adapters import MlxLocalDraft, MlxVerifyGreedy
-from specfabric.protocol import VocabFingerprint
+from specfabric.protocol import DraftStep, VocabFingerprint
+from specfabric.route import SpecFabricRoute
 
 
 class _PlainCache:
@@ -33,6 +34,13 @@ class _PlainCache:
     def feed(self, toks):
         self.buf.extend(toks)
         self.offset += len(toks)
+
+
+class _RecurrentCache(_PlainCache):
+    """ArraysCache-shaped (recurrent and hybrid models): never trimmable."""
+
+    def is_trimmable(self):
+        return False
 
 
 class _RotatingCache:
@@ -176,6 +184,80 @@ def _make_draft(caches, state, argmax_token=42):
 
     d._model = model
     return d
+
+
+def _count_tokens(engine, new_cache):
+    """Give a fake engine a model whose next token is the number of tokens its
+    cache has read, so one token fed twice changes the answer."""
+
+    def model(rows, cache=None):
+        start = cache[0].offset
+        for c in cache:
+            c.feed(rows)
+        return _Logits([[0.0] * (start + n) + [1.0] for n in range(1, len(rows) + 1)])
+
+    def reset():  # mlx_lm.make_prompt_cache in the real method
+        engine._cache = [new_cache()]
+        engine._fed = []
+        engine._ckpt = None
+        engine._ckpt_len = 0
+
+    engine._model = model
+    engine._reset_cache = reset
+    return engine
+
+
+UNREWINDABLE = {
+    "recurrent": _RecurrentCache,
+    "wrapped window": lambda: _RotatingCache(max_size=6),
+}
+
+
+class _RejectedOnceDraft:
+    """Drafts a wrong first token right after the prompt, then only right ones."""
+
+    name = "rejected-once"
+    vocab = VocabFingerprint(1000, 7)
+
+    def __init__(self, prompt):
+        self._prompt = prompt
+
+    def propose(self, context, depth, step_id):
+        n = len(context)
+        tokens = tuple(range(n, n + depth))
+        if n == len(self._prompt):
+            tokens = (999, *tokens[1:])
+        return DraftStep(step_id=step_id, vocab=self.vocab, tokens=tokens, engine=self.name)
+
+
+class TestSamePromptAgain(unittest.TestCase):
+    """An answer that ends on its second step, after a first step that emitted
+    one token, leaves a checkpoint as long as the prompt itself. The same prompt
+    needs the cache one token shorter, so that checkpoint must not be restored."""
+
+    PROMPT = (1, 2, 3, 4)
+
+    def test_verify_gives_the_same_answer_twice(self):
+        for kind, new_cache in UNREWINDABLE.items():
+            state = {"fed_rows": []}
+            with self.subTest(kind), mock.patch.dict(sys.modules, _fake_mx(state)):
+                v = _count_tokens(_make_verify([new_cache()], state), new_cache)
+                route = SpecFabricRoute(_RejectedOnceDraft(self.PROMPT), v, depth=4)
+                first = route.generate(self.PROMPT, max_tokens=5).tokens
+                self.assertEqual(first, [4, 5, 6, 7, 8])
+                self.assertEqual(v._ckpt_len, len(self.PROMPT))
+                self.assertEqual(route.generate(self.PROMPT, max_tokens=5).tokens, first)
+
+    def test_draft_gives_the_same_proposal_twice(self):
+        for kind, new_cache in UNREWINDABLE.items():
+            state = {"fed_rows": []}
+            with self.subTest(kind), mock.patch.dict(sys.modules, _fake_mx(state)):
+                d = _count_tokens(_make_draft([new_cache()], state), new_cache)
+                first = d.propose(self.PROMPT, 3, step_id=1).tokens
+                self.assertEqual(first, (4, 5, 6))
+                d.propose([*self.PROMPT, 4], 3, step_id=2)
+                self.assertEqual(d._ckpt_len, len(self.PROMPT))
+                self.assertEqual(d.propose(self.PROMPT, 3, step_id=3).tokens, first)
 
 
 class TestVerifyCheckpoint(unittest.TestCase):
