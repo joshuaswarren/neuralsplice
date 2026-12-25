@@ -46,6 +46,59 @@ def test_health_and_valid_requests(server):
     assert post(server, "/tokenize", body={"content": ["a", 1]}) == 200
 
 
+_VALID_DOC = {
+    "model": {"vocab": {"a": 0, "b": 1}, "merges": []},
+    "added_tokens": [{"id": 2, "content": "<|endoftext|>", "special": True}],
+}
+
+
+def _write_tok(tmp_path, doc):
+    tok_json = tmp_path / "tokenizer.json"
+    tok_json.write_text(json.dumps(doc), encoding="utf-8")
+    return tok_json
+
+
+@pytest.mark.parametrize("doc", [
+    {**_VALID_DOC, "added_tokens": [{"content": "x"}]},                # no id
+    {**_VALID_DOC, "added_tokens": ["<|endoftext|>"]},                 # not an object
+    {**_VALID_DOC, "added_tokens": [{"id": "2", "content": "x"}]},     # string id
+    {**_VALID_DOC, "added_tokens": [{"id": 1.5, "content": "x"}]},     # float id
+    {**_VALID_DOC, "added_tokens": [{"id": True, "content": "x"}]},    # bool id
+    {**_VALID_DOC, "added_tokens": [{"id": 2, "content": 5}]},         # non-string content
+    {**_VALID_DOC, "model": {"vocab": {"a": "0"}, "merges": []}},      # string vocab id
+    {**_VALID_DOC, "added_tokens": [{"id": 2**31, "content": "x"}]},   # beyond the field
+])
+def test_malformed_tokenizer_ids_are_named_refusals(tmp_path, doc):
+    # a string id used to raise a bare TypeError inside max(); a missing id a
+    # KeyError; a non-dict entry a TypeError - all tracebacks at startup.
+    with pytest.raises(ValueError, match="tokenizer.json"):
+        StrataTokenizer(_write_tok(tmp_path, doc))
+
+
+def test_negative_added_id_is_refused_not_written_into_the_last_slot(tmp_path):
+    # id -1 passed max() (2 won), then id_to_bytes[-1] silently overwrote the
+    # last real slot's bytes; decoding -1 handed back another token's text.
+    doc = {**_VALID_DOC,
+           "added_tokens": [{"id": -1, "content": "neg"},
+                            {"id": 2, "content": "<|endoftext|>"}]}
+    with pytest.raises(ValueError, match="-1"):
+        StrataTokenizer(_write_tok(tmp_path, doc))
+
+
+def test_unreasonable_vocab_size_is_refused(tmp_path):
+    # a huge id sized id_to_bytes into a multi-gigabyte list before any check.
+    doc = {**_VALID_DOC,
+           "added_tokens": [{"id": 2**40, "content": "x"}]}
+    with pytest.raises(ValueError, match="unreasonable"):
+        StrataTokenizer(_write_tok(tmp_path, doc))
+
+
+def test_a_valid_tokenizer_still_loads(tmp_path):
+    tok = StrataTokenizer(_write_tok(tmp_path, _VALID_DOC))
+    assert tok.n_vocab == 3
+    assert tok.special_map["<|endoftext|>"] == 2
+
+
 @pytest.mark.parametrize("length", ["-1", "not-a-number"])
 def test_bad_content_length_is_refused_not_dropped(server, length):
     # A non-numeric or negative Content-Length used to raise inside do_POST
