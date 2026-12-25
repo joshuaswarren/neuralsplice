@@ -249,6 +249,63 @@ def test_link_from_measurement_rejects_a_dead_direction():
         LinkCost.from_measurement("l", m)
 
 
+@pytest.mark.parametrize("field", ["n_layers", "n_heads", "n_kv_heads", "head_dim"])
+@pytest.mark.parametrize("value", [0, -1, 1.5, True])
+def test_model_shape_rejects_unphysical_dims(field, value):
+    with pytest.raises(ValueError):
+        replace(LLAMA_70B, **{field: value})
+
+
+@pytest.mark.parametrize(
+    "kv_bytes_per_elem",
+    [0.0, -2.0, float("nan"), float("inf"), 10 ** 400, True, None, "2"],
+)
+def test_model_shape_rejects_unphysical_kv_elem(kv_bytes_per_elem):
+    with pytest.raises(ValueError):
+        replace(LLAMA_70B, kv_bytes_per_elem=kv_bytes_per_elem)
+
+
+@pytest.mark.parametrize(
+    "override", [-1.0, float("nan"), float("inf"), 10 ** 400, True, "2"]
+)
+def test_model_shape_rejects_unphysical_kv_override(override):
+    with pytest.raises(ValueError):
+        replace(LLAMA_70B, kv_per_token_override=override)
+
+
+def test_xkv_rejects_unphysical_handoff():
+    for handoff_s in (-0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            XKVBridge(SPARK_70B, MAC_70B, GBE_1, LLAMA_70B, layer_pipelined=True, handoff_s=handoff_s)
+
+
+def test_xkv_rejects_non_bool_layer_pipelined():
+    with pytest.raises(ValueError):
+        XKVBridge(SPARK_70B, MAC_70B, GBE_1, LLAMA_70B, layer_pipelined="yes", handoff_s=0.5)
+
+
+def test_xkv_zero_layer_shape_is_refused_at_construction():
+    with pytest.raises(ValueError):
+        XKVBridge(SPARK_70B, MAC_70B, GBE_1, ModelShape(0, 64, 8, 128, 2), True, 0.5)
+
+
+@pytest.mark.parametrize("overhead", [-0.1, float("nan"), float("inf")])
+def test_specfabric_rejects_unphysical_round_overhead(overhead):
+    with pytest.raises(ValueError):
+        SpecFabric(SPARK_1B, MAC_70B, GBE_1, 0.7, "batched", round_overhead_s=overhead)
+
+
+@pytest.mark.parametrize("max_draft", [0, -1, 2.5, True])
+def test_specfabric_rejects_unphysical_max_draft(max_draft):
+    with pytest.raises(ValueError):
+        SpecFabric(SPARK_1B, MAC_70B, GBE_1, 0.7, "batched", max_draft=max_draft)
+
+
+def test_specfabric_rejects_negative_wire_bytes():
+    with pytest.raises(ValueError):
+        SpecFabric(SPARK_1B, MAC_70B, GBE_1, 0.7, "batched", wire_bytes_per_draft_token=-1)
+
+
 @pytest.mark.parametrize("Bps", [0.0, -2e9, float("nan"), float("inf"), 10**400])
 def test_engine_cost_rejects_unphysical_kv_bandwidth(Bps):
     with pytest.raises(ValueError):
