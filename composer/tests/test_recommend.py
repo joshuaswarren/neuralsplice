@@ -629,7 +629,7 @@ def _engines(url_fams_models, cost=False):
     for url, fam, models in url_fams_models:
         out.append(discovery.DiscoveredEngine(
             url, fam, models, True, 0.01, NOW,
-            cost=discovery.EngineCost("t", (1.0,), (0.1,), "bench") if cost else None))
+            cost=discovery.EngineCost("t", (1.0, 0.0, 0.0), (0.1, 0.0), "bench") if cost else None))
     return tuple(out)
 
 
