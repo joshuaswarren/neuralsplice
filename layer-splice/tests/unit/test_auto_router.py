@@ -281,6 +281,36 @@ def test_decide_dense_big_no_draft(tmp_path):
 def test_manifest_only_sushi_is_not_a_forward_target(monkeypatch):
     monkeypatch.setenv("LS_SUSHI_BIN", sys.executable)
     assert not ar.probe_engines()["sushi"]["spawnable"]
+def test_specsplit_draft_that_stops_profiling_fails_the_plan(tmp_path, monkeypatch):
+    """A draft that profiled at discovery but cannot be profiled at plan time
+    must refuse the plan loudly - never ship a fabricated 0-layer stage."""
+    target = _big_gguf(tmp_path)
+    draft = str(tmp_path / "Qwen3-0.6B-Q4_K_M.gguf")
+    _mk_gguf(draft, "qwen3", n_layers=4, hidden=1024, vocab=151936)
+    real = ar.profile_model
+    seen = {"draft": 0}
+
+    def flaky(path):
+        if path == draft:
+            seen["draft"] += 1
+            if seen["draft"] > 1:
+                raise ValueError("the draft vanished mid-plan")
+        return real(path)
+
+    monkeypatch.setattr(ar, "profile_model", flaky)
+    monkeypatch.setattr(ar, "probe_engines", lambda: _engines())
+    receipt = tmp_path / "receipt.json"
+    rc = ar.main(["--model", target, "--draft", draft,
+                  "--emit-receipt", str(receipt)])
+    assert rc == 1
+    out = json.loads(receipt.read_text())
+    assert out["route"]["manifest_ok"] is False
+    assert "the draft vanished mid-plan" in out["route"]["manifest_error"]
+    assert any("draft profile:" in r for r in out["route"]["reasons"])
+    assert out["plan"] is None
+    assert "0:0" not in receipt.read_text()
+
+
 def test_prismml_spec_entry_and_spawnable_gate():
     spec = ar.adapters.SPECS["prismml"]
     assert spec["bin"] == "ls-worker-prismml"
