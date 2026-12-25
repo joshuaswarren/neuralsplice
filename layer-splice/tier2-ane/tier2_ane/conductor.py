@@ -330,6 +330,8 @@ class Conductor:
         The ratio row/step is the true price of a proposed token in saved-token units —
         the prior badly undercharges it when verify batches are expensive.
         """
+        if not np.isfinite(elapsed_ms) or elapsed_ms < 0:
+            raise ValueError('a round observation needs a finite non-negative elapsed ms')
         if width <= 0:
             self._step_ms = elapsed_ms if self._step_ms is None else 0.9 * self._step_ms + 0.1 * elapsed_ms
         elif self._step_ms is not None:
