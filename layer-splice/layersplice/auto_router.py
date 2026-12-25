@@ -1152,7 +1152,7 @@ def main(argv=None) -> int:
                     help="override the router's draft depth")
     ap.add_argument("--session", default="auto")
     ap.add_argument("--emit-plan", default="",
-                    help="write the splice-core plan.json here")
+                    help="write the admitted splice-core plan.json here")
     ap.add_argument("--emit-receipt", default="",
                     help="write the full decision receipt here")
     ap.add_argument("--json", action="store_true")
@@ -1182,19 +1182,17 @@ def main(argv=None) -> int:
     # so a failure now means the file changed under us or the read went bad.
     # Refuse loudly instead of emitting a fabricated zero-layer stage - a plan
     # whose draft half is nonsense must not ship with a clean face.
-    plan_ok, plan_err = True, ""
+    plan_ok, plan_err = bool(r.engine), ""
     draft_profile = None
-    if r.engine and r.mode == "specsplit":
+    if plan_ok and r.mode == "specsplit":
         try:
             draft_profile = profile_model(r.draft_model)
         except (ValueError, OSError, struct.error) as exc:
             plan_ok, plan_err = False, str(exc)
             r.reasons.append(f"draft profile: {exc}")
-    plan = (emit_plan(p, r, args.session, args.n_ctx, draft_profile=draft_profile)
-            if r.engine and plan_ok else None)
 
-    # capability check: the emitted stage plan must pass the manifests
-    if r.engine:
+    # Check capabilities before constructing any runnable stage argv.
+    if plan_ok:
         mans = manifests(REPO_ROOT, list({r.engine, r.draft_engine} - {""}))
         cuts = {"monolith": ["embed", "layer_range", "lm_head"],
                 "specsplit": ["embed", "layer_range", "lm_head",
@@ -1236,6 +1234,8 @@ def main(argv=None) -> int:
             plan_ok, plan_err = False, str(e)
             r.reasons.append(f"manifest check: {e}")
 
+    plan = (emit_plan(p, r, args.session, args.n_ctx, draft_profile=draft_profile)
+            if plan_ok else None)
     out = {
         "model": p.to_json(),
         "engines": engines,
@@ -1243,7 +1243,7 @@ def main(argv=None) -> int:
             "mode": r.mode, "engine": r.engine,
             "draft_model": r.draft_model, "draft_engine": r.draft_engine,
             "spec_k": r.spec_k, "cut": r.cut, "reasons": r.reasons,
-            "serve": r.serve, "manifest_ok": plan_ok,
+            "serve": r.serve if plan_ok else {}, "manifest_ok": plan_ok,
         },
         "plan": plan,
     }
@@ -1266,19 +1266,22 @@ def main(argv=None) -> int:
               f"{p.n_layers} layers")
         for why in r.reasons:
             print(f"  - {why}")
-        print(f"route:  {r.mode} on {r.engine}"
-              + (f" (draft {os.path.basename(r.draft_model)} "
-                 f"k={r.spec_k})" if r.mode == "specsplit" else ""))
         if not plan_ok:
-            print(f"  manifest check FAILED: {plan_err}")
-        if args.emit_plan:
-            print(f"plan:   {args.emit_plan}")
-        sv = r.serve
-        cmd = (f"splice-core serve --session {args.session} "
-               f"--in {sv.get('in','drv2a')} --out {sv.get('out','b2drv')}")
-        if sv.get("spec_k"):
-            cmd += f" --spec-k {sv['spec_k']} --drafter {sv['drafter']}"
-        print(f"serve:  {cmd}")
+            print("route:  refused")
+            if plan_err:
+                print(f"  manifest check FAILED: {plan_err}")
+        else:
+            print(f"route:  {r.mode} on {r.engine}"
+                  + (f" (draft {os.path.basename(r.draft_model)} "
+                     f"k={r.spec_k})" if r.mode == "specsplit" else ""))
+            if args.emit_plan:
+                print(f"plan:   {args.emit_plan}")
+            sv = r.serve
+            cmd = (f"splice-core serve --session {args.session} "
+                   f"--in {sv['in']} --out {sv['out']}")
+            if sv.get("spec_k"):
+                cmd += f" --spec-k {sv['spec_k']} --drafter {sv['drafter']}"
+            print(f"serve:  {cmd}")
     return 0 if plan_ok else 1
 
 
