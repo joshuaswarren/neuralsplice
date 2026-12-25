@@ -98,8 +98,13 @@ def _score(points: Sequence[BenchPoint]) -> tuple[float, float, float] | None:
     # ride into the winner pick as the first measured candidate and win the
     # profile, because every comparison against a nan is False. inf passes the
     # gate too and poisons the recorded totals. Both are unmeasurable here.
-    if point.decode_s_per_token <= 0 or not (
-            math.isfinite(point.decode_s_per_token) and math.isfinite(point.prefill_s)):
+    if point.decode_s_per_token <= 0:
+        return None
+    try:
+        measurable = math.isfinite(point.decode_s_per_token) and math.isfinite(point.prefill_s)
+    except OverflowError:
+        return None  # a whole number past the float range is unmeasurable, not a crash
+    if not measurable:
         return None
     ttft = point.prefill_s
     tok_per_s = 1.0 / point.decode_s_per_token

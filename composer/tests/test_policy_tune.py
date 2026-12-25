@@ -62,6 +62,17 @@ def receipt(passed, stable=True):
     )
 
 
+def test_a_whole_number_past_the_float_range_is_unmeasurable():
+    from hccomposer.engine import BenchPoint
+
+    def point(value):
+        return BenchPoint(prompt_tokens=512, prefill_s=value, decode_context=512.0,
+                          decode_s_per_token=1.0 / 32, decode_clock="server")
+
+    assert policy_tune._score([point(10 ** 400)]) is None
+    assert policy_tune._score([point(0.5)]) is not None
+
+
 def test_the_fastest_lossless_config_wins_and_is_saved():
     speeds = {"k4": (0.030, 0.012), "k8": (0.031, 0.010), "monolith": (0.029, 0.020)}
     result = policy_tune.tune(
