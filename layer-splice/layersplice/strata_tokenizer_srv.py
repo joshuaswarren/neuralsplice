@@ -220,6 +220,12 @@ class _ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+# Chat payloads are prompts, not model weights: 64 MiB is far past any
+# legitimate request and caps the memory a single connection can make a
+# handler thread hold.
+_MAX_BODY_BYTES = 64 * 1024 * 1024
+
+
 def make_handler(tok: StrataTokenizer):
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -236,8 +242,37 @@ def make_handler(tok: StrataTokenizer):
             self.send_header("Connection", "close" if close else "keep-alive")
             self.end_headers()
             self.wfile.write(raw)
-            if close:
+
+        def _read_json_body(self) -> dict | None:
+            """The request body as a JSON object, or None after a refusal reply.
+
+            Refusing without consuming the body leaves the peer's bytes in the
+            stream, which the next request on the keep-alive connection would
+            parse as its own header block — the only safe answer is to close.
+            """
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._send_json(400, {"error": "invalid Content-Length"}, close=True)
                 self.close_connection = True
+                return None
+            if n < 0:
+                self._send_json(400, {"error": "invalid Content-Length"}, close=True)
+                self.close_connection = True
+                return None
+            if n > _MAX_BODY_BYTES:
+                self._send_json(413, {"error": "request body too large"}, close=True)
+                self.close_connection = True
+                return None
+            try:
+                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "invalid JSON body"})
+                return None
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "request body must be a JSON object"})
+                return None
+            return body
 
         def do_GET(self):
             if self.path == "/health":
@@ -248,42 +283,35 @@ def make_handler(tok: StrataTokenizer):
                 self._send_json(404, {"error": "not found"})
 
         def do_POST(self):
-            try:
-                n = int(self.headers.get("Content-Length") or 0)
-                if n < 0:
-                    raise ValueError("negative Content-Length")
-                body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-            except ValueError as exc:
-                # The body may be only partly consumed; leftover bytes would
-                # desync HTTP/1.1 keep-alive, so this connection cannot stay open.
-                self._send_json(400, {"error": f"unreadable request body: {exc}"}, close=True)
-                return
-            if not isinstance(body, dict):
-                self._send_json(400, {"error": "request body must be a JSON object"})
+            body = self._read_json_body()
+            if body is None:
                 return
             if self.path == "/tokenize":
-                try:
-                    content = body.get("content", "")
-                    if isinstance(content, list):
-                        ids: list[int] = []
-                        for item in content:
-                            if isinstance(item, str):
-                                ids.extend(tok.tokenize(item))
-                            else:
-                                ids.append(int(item))
-                    else:
-                        ids = tok.tokenize(str(content))
-                except (ValueError, TypeError, AttributeError, KeyError) as exc:
-                    self._send_json(400, {"error": str(exc)})
-                    return
+                content = body.get("content", "")
+                if isinstance(content, list):
+                    ids: list[int] = []
+                    for item in content:
+                        if isinstance(item, str):
+                            ids.extend(tok.tokenize(item))
+                        elif type(item) is int:
+                            ids.append(item)
+                        else:
+                            self._send_json(400, {"error": "content items must be strings or integers"})
+                            return
+                else:
+                    ids = tok.tokenize(str(content))
                 self._send_json(200, {"tokens": ids})
             elif self.path == "/detokenize":
-                try:
-                    tokens = [int(t) for t in body.get("tokens", [])]
-                except (ValueError, TypeError, AttributeError, KeyError) as exc:
-                    self._send_json(400, {"error": str(exc)})
+                raw_tokens = body.get("tokens", [])
+                if not isinstance(raw_tokens, list) or any(type(t) is not int for t in raw_tokens):
+                    self._send_json(400, {"error": "tokens must be a list of integers"})
                     return
-                self._send_json(200, {"content": tok.detokenize(tokens)})
+                try:
+                    content = tok.detokenize(raw_tokens)
+                except (TypeError, ValueError):
+                    self._send_json(400, {"error": "invalid token ids"})
+                    return
+                self._send_json(200, {"content": content})
             elif self.path == "/encode-chat":
                 try:
                     out = tok.encode_chat(body)

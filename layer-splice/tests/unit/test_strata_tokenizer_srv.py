@@ -1,0 +1,82 @@
+import http.client
+import json
+import threading
+
+import pytest
+
+import layersplice.strata_tokenizer_srv as srv_module
+from layersplice.strata_tokenizer_srv import StrataTokenizer, _ThreadingServer, make_handler
+
+
+@pytest.fixture()
+def server(tmp_path):
+    tok_json = tmp_path / "tokenizer.json"
+    tok_json.write_text(
+        json.dumps(
+            {
+                "model": {"vocab": {"a": 0, "b": 1}, "merges": []},
+                "added_tokens": [{"id": 2, "content": "<|endoftext|>", "special": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    httpd = _ThreadingServer(("127.0.0.1", 0), make_handler(StrataTokenizer(tok_json)))
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield httpd.server_address[1]
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def post(port, path, body=None, raw=None, content_length=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    payload = raw if raw is not None else json.dumps(body).encode()
+    headers = {"Content-Length": content_length} if content_length is not None else {}
+    conn.request("POST", path, body=payload, headers=headers)
+    resp = conn.getresponse()
+    resp.read()
+    code = resp.status
+    conn.close()
+    return code
+
+
+def test_health_and_valid_requests(server):
+    assert post(server, "/tokenize", body={"content": "ab"}) == 200
+    assert post(server, "/detokenize", body={"tokens": [0, 1]}) == 200
+    assert post(server, "/tokenize", body={"content": ["a", 1]}) == 200
+
+
+@pytest.mark.parametrize("length", ["-1", "not-a-number"])
+def test_bad_content_length_is_refused_not_dropped(server, length):
+    # A non-numeric or negative Content-Length used to raise inside do_POST
+    # (or make read(n) wait for EOF), closing the socket with no response.
+    assert post(server, "/tokenize", body={"content": "a"}, content_length=length) == 400
+
+
+def test_oversized_body_is_refused(server, monkeypatch):
+    monkeypatch.setattr(srv_module, "_MAX_BODY_BYTES", 8)
+    assert post(server, "/tokenize", body={"content": "far too long a string"}) == 413
+
+
+def test_malformed_json_is_refused(server):
+    assert post(server, "/tokenize", raw=b"{not json") == 400
+
+
+def test_non_object_json_is_refused(server):
+    assert post(server, "/tokenize", raw=b"[1, 2, 3]") == 400
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"content": ["a", 1.5]}, {"content": ["a", None]}, {"content": ["a", True]}, {"content": ["a", {}]}],
+)
+def test_tokenize_list_rejects_non_int_non_str_items(server, body):
+    assert post(server, "/tokenize", body=body) == 400
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"tokens": "abc"}, {"tokens": [1.5]}, {"tokens": [True]}, {"tokens": ["0"]}, {"tokens": 5}],
+)
+def test_detokenize_rejects_non_integer_tokens(server, body):
+    assert post(server, "/detokenize", body=body) == 400
