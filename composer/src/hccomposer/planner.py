@@ -14,8 +14,19 @@ Objective = Literal["total", "ttft"]
 Scoring = Literal["batched", "sequential"]
 
 
+def _finite(value) -> bool:
+    # math.isfinite converts to a C double, so an int past the float range
+    # (a JSON like 1e400) raises OverflowError instead of returning False.
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _finite_nonneg(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    return _finite(value) and value >= 0
 
 
 @dataclass(frozen=True)
@@ -105,7 +116,7 @@ class EngineCost:
                 raise ValueError(f"{field} must be {arity} finite non-negative coefficients, got {coeffs!r}")
         for field in ("kv_export_Bps", "kv_import_Bps"):
             value = getattr(self, field)
-            if value is not None and (not math.isfinite(value) or value <= 0):
+            if value is not None and (not _finite(value) or value <= 0):
                 raise ValueError(f"{field} must be None or a positive bandwidth, got {value}")
 
     def prefill(self, tokens: int) -> float:
@@ -205,9 +216,9 @@ class LinkCost:
     Bps: float
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.rtt_s) or self.rtt_s < 0:
+        if not _finite(self.rtt_s) or self.rtt_s < 0:
             raise ValueError(f"rtt_s must be a finite non-negative number, got {self.rtt_s}")
-        if not math.isfinite(self.Bps) or self.Bps <= 0:
+        if not _finite(self.Bps) or self.Bps <= 0:
             raise ValueError(f"Bps must be a positive bandwidth, got {self.Bps}")
 
     @classmethod

@@ -191,13 +191,13 @@ def test_acceptance_outside_unit_interval_is_rejected():
         SpecFabric(SPARK_1B, MAC_70B, GBE_1, 1.2, "batched")
 
 
-@pytest.mark.parametrize("Bps", [0.0, -1.175e9, float("nan"), float("inf")])
+@pytest.mark.parametrize("Bps", [0.0, -1.175e9, float("nan"), float("inf"), 10**400])
 def test_link_rejects_unphysical_bandwidth(Bps):
     with pytest.raises(ValueError):
         LinkCost("bad", 100e-6, Bps)
 
 
-@pytest.mark.parametrize("rtt_s", [-1e-4, float("nan"), float("inf")])
+@pytest.mark.parametrize("rtt_s", [-1e-4, float("nan"), float("inf"), 10**400])
 def test_link_rejects_unphysical_rtt(rtt_s):
     with pytest.raises(ValueError):
         LinkCost("bad", rtt_s, 1.175e9)
@@ -209,7 +209,7 @@ def test_link_from_measurement_rejects_a_dead_direction():
         LinkCost.from_measurement("l", m)
 
 
-@pytest.mark.parametrize("Bps", [0.0, -2e9, float("nan"), float("inf")])
+@pytest.mark.parametrize("Bps", [0.0, -2e9, float("nan"), float("inf"), 10**400])
 def test_engine_cost_rejects_unphysical_kv_bandwidth(Bps):
     with pytest.raises(ValueError):
         replace(MAC_70B, kv_import_Bps=Bps)
