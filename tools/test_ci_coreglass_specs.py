@@ -67,9 +67,16 @@ STAND_IN_FILES = {"numerics.json": NUMERICS, "ane-safety.json": ANE_SAFETY, "gpu
 INVARIANTS = sum(len(pack["invariants"]) for pack in STAND_IN_FILES.values())
 
 
+
 # The command contract of `coreglass check-specs`, with five of its kinds. Marker files beside the
-# stand-in bend it the way a broken runner would bend: BLIND passes everything, NO_REPORT prints
-# no report, EVIDENCE_CRASHES refuses an evidence file with a usage error (exit 2).
+# stand-in bend it the way a broken or lying runner would bend it:
+#   BLIND                passes everything, planted or not
+#   NO_REPORT            prints no report
+#   EVIDENCE_CRASHES     refuses an evidence file with a usage error (exit 2)
+#   WRONG_KIND           reports an evidence violation under another kind
+#   EXIT0_WITH_VIOLATION lists the violation and still exits 0
+#   LIES_ABOUT_BUNDLE    reports one pack of a three-pack bundle
+#   MISCOUNTS            reports too few valid invariants
 STAND_IN = '''
 """A stand-in for coreglass check-specs: the same command and report, five of its kinds."""
 import argparse
@@ -160,7 +167,9 @@ def main():
         print("nothing to report")
         sys.exit(0)
     if args.evidence and (PACKAGE / "EVIDENCE_CRASHES").exists():
-        sys.exit("usage: coreglass check-specs: cannot read this evidence file")
+        print("usage: coreglass check-specs: cannot read this evidence file", file=sys.stderr)
+        sys.exit(2)
+    evidence_kind = "unjudged" if (PACKAGE / "WRONG_KIND").exists() else "evidence"
     invariants, violations, packs = {}, [], []
     for path in sorted(Path(args.specs).glob("*.json")):
         doc = json.loads(path.read_text())
@@ -178,13 +187,15 @@ def main():
         for i, obs in enumerate(json.loads(Path(args.evidence).read_text())["observations"]):
             inv = invariants.get(obs.get("invariant"))
             problems = ["it names no invariant of the pack"] if inv is None else against_evidence(inv, obs)
-            violations += [{"kind": "evidence", "invariant": obs.get("invariant"), "where": f"observations[{i}]",
+            violations += [{"kind": evidence_kind, "invariant": obs.get("invariant"), "where": f"observations[{i}]",
                             "detail": p} for p in problems]
+    if (PACKAGE / "LIES_ABOUT_BUNDLE").exists():
+        packs = packs[:1]
     report = {"schema": "coreglass/spec-check/v1", "specs": args.specs, "packs": packs,
-              "invariants": len(invariants), "evidence": args.evidence, "observations": [],
-              "violations": violations, "ok": not violations}
+              "invariants": 1 if (PACKAGE / "MISCOUNTS").exists() else len(invariants),
+              "evidence": args.evidence, "observations": [], "violations": violations, "ok": not violations}
     print(json.dumps(report))
-    sys.exit(0 if report["ok"] else 1)
+    sys.exit(0 if report["ok"] or (PACKAGE / "EXIT0_WITH_VIOLATION").exists() else 1)
 
 
 if __name__ == "__main__":
@@ -268,11 +279,55 @@ def test_a_runner_that_exits_zero_without_a_report_cannot_pass(checkout):
     assert code is None and "printed no coreglass/spec-check/v1 report" in log
 
 
-@pytest.mark.parametrize("marker", ["BLIND", "EVIDENCE_CRASHES"])
-def test_a_runner_that_passes_or_dodges_a_planted_violation_is_a_vacuous_gate(checkout, marker):
+@pytest.mark.parametrize("marker, how", [
+    ("BLIND", "it exited 0"),
+    ("EVIDENCE_CRASHES", "it exited 2: usage: coreglass check-specs"),
+    ("WRONG_KIND", "it failed for another reason"),
+    ("EXIT0_WITH_VIOLATION", "it exited 0"),
+])
+def test_a_runner_that_passes_or_dodges_a_planted_violation_is_a_vacuous_gate(checkout, marker, how):
     (checkout / "coreglass" / marker).touch()
     code, log = attempt(checkout)
-    assert code is None and "the gate is vacuous" in log
+    assert code is None and "the gate is vacuous" in log and how in log
+
+
+def test_a_planted_violation_counts_as_rejected_only_when_the_runner_says_so():
+    """The verdict of a planted run is read as strictly as the bundle's: exit 1, a readable report
+    that is not ok, and this violation of this kind. Anything else is not a rejection."""
+    control = next(c for c in gate.PLANTED if c.invariant == "NUM-ULP-ACCURACY")
+    hit = {"kind": "evidence", "invariant": "NUM-ULP-ACCURACY", "where": "observations[0]", "detail": "2 ULP apart"}
+    report = {"schema": "coreglass/spec-check/v1", "packs": [], "invariants": 0, "evidence": "e.json",
+              "observations": [], "violations": [hit], "ok": False}
+    assert gate.rejected(control, 1, report, "") == hit
+    for code, other, why in [
+        (0, report, "it exited 0"),                                    # listed, but the job would pass
+        (1, {**report, "violations": [{**hit, "kind": "unjudged"}]}, "another reason"),
+        (1, {**report, "violations": [{**hit, "invariant": "NUM-KL-TOP-K"}]}, "another reason"),
+        (1, {**report, "ok": True}, "ok does not follow"),              # a report that contradicts itself
+        (1, {"violations": [hit], "ok": False}, "printed no coreglass/spec-check/v1 report"),
+        (1, {**report, "invariants": "9"}, "printed no coreglass/spec-check/v1 report"),
+        (1, None, "printed no coreglass/spec-check/v1 report"),
+        (2, None, "it exited 2: usage: coreglass check-specs"),
+    ]:
+        with pytest.raises(gate.GateError, match="vacuous") as refused:
+            gate.rejected(control, code, other, "usage: coreglass check-specs")
+        assert why in str(refused.value), (code, why, str(refused.value))
+
+
+@pytest.mark.parametrize("marker, how", [
+    ("LIES_ABOUT_BUNDLE", "not about the bundle that was read: it names ane-safety"),
+    ("MISCOUNTS", "says ok with 1 valid invariants; the bundle has 9 rows"),
+])
+def test_a_report_that_is_not_about_the_bundle_that_was_read_cannot_pass(checkout, marker, how):
+    (checkout / "coreglass" / marker).touch()
+    code, log = attempt(checkout)
+    assert code is None and how in log and "PASS" not in log
+
+
+def test_two_spec_files_cannot_claim_one_pack(checkout):
+    write_spec(checkout, "again.json", {**GPU_REGISTERS, "title": "the same pack, twice"})
+    code, log = attempt(checkout)
+    assert code is None and "gpu-registers.json claims the pack gpu-registers that again.json also claims" in log
 
 
 def test_the_bundle_must_carry_the_checks_the_gate_exists_for(checkout):

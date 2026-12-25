@@ -136,6 +136,8 @@ def bundle(specs):
         if (not isinstance(doc, dict) or doc.get("schema") != PACK_SCHEMA or not isinstance(doc.get("pack"), str)
                 or not isinstance(rows, list) or not rows):
             raise GateError(f"{path.name} is not a {PACK_SCHEMA} file: this is not the spec v1 bundle")
+        if doc["pack"] in table:
+            raise GateError(f"{path.name} claims the pack {doc['pack']} that {table[doc['pack']][0]} also claims")
         table[doc["pack"]] = (path.name, [row.get("id", "?") if isinstance(row, dict) else "?" for row in rows])
     return table
 
@@ -165,9 +167,10 @@ def runner_file(python, checkout):
 def read_report(report):
     """The report as this gate reads it, or a GateError when the runner printed something else."""
     packs = report.get("packs") if isinstance(report, dict) else None
+    counted = report.get("invariants") if isinstance(report, dict) else None
     if (not isinstance(report, dict) or report.get("schema") != REPORT_SCHEMA
             or not isinstance(report.get("violations"), list) or not isinstance(report.get("ok"), bool)
-            or not isinstance(packs, list)):
+            or type(counted) is not int or counted < 0 or not isinstance(packs, list)):
         raise GateError(f"the runner printed no {REPORT_SCHEMA} report")
     if report["ok"] != (not report["violations"]):
         raise GateError("the report's ok does not follow from its violations")
@@ -175,19 +178,39 @@ def read_report(report):
 
 
 def rejected(control, code, report, err):
-    """The violation the runner reported for a planted one, or a GateError when it did not."""
-    found = [v for v in (report or {}).get("violations", [])
-             if v.get("kind") == control.kind and v.get("invariant") == control.invariant]
-    if code == 1 and found:
-        return found[0]
-    if code == 1 and report is not None:
-        why = f"it failed for another reason: {json.dumps(report.get('violations', []))[:300]}"
-    elif code == 1:
-        why = f"it exited 1 without a report: {err[:300]}"
-    else:
+    """The violation the runner reported for a planted one, or a GateError when it did not.
+
+    Only exit 1 on a readable report that is not ok, and that names this violation of this kind,
+    counts: an exit 0 with a violation listed, a report about something else, a failure for another
+    reason, and a usage error are not the runner rejecting what was planted."""
+    if code != 1:
         why = f"it exited {code}{': ' + err[:300] if err else ''}"
+    else:
+        try:
+            report = read_report(report)
+        except GateError as exc:
+            why = f"it exited 1 and {exc}"
+        else:
+            found = [v for v in report["violations"]
+                     if v.get("kind") == control.kind and v.get("invariant") == control.invariant]
+            if found:
+                return found[0]
+            why = (f"it failed for another reason: {json.dumps(report['violations'])[:300]}"
+                   if not report["ok"] else "it exited 1 on a report that says ok")
     raise GateError(f"the runner did not reject a planted violation, so the gate is vacuous: "
                     f"{control.pack}: {control.planted} ({control.invariant}); {why}")
+
+
+def about(report, table):
+    """Whether the report is about the bundle that was read: the same packs by file and, when it
+    says ok, as many valid invariants as the pack holds rows."""
+    named = {p.get("pack"): p.get("file") for p in report["packs"] if isinstance(p, dict)}
+    if len(report["packs"]) != len(table) or named != {pack: file for pack, (file, _) in table.items()}:
+        raise GateError(f"the report is not about the bundle that was read: it names "
+                        f"{', '.join(sorted(str(pack) for pack in named)) or 'no pack'}")
+    rows = sum(len(ids) for _, ids in table.values())
+    if report["ok"] and report["invariants"] != rows:
+        raise GateError(f"the report says ok with {report['invariants']} valid invariants; the bundle has {rows} rows")
 
 
 def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.stdout):
@@ -231,6 +254,7 @@ def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.st
     if code != 0 or not held["ok"]:
         raise GateError(f"check-specs rejected the bundle (exit {code}): {len(held['violations'])} "
                         f"violation{'s' if len(held['violations']) != 1 else ''}")
+    about(held, table)
     if report_file:
         Path(report_file).write_text(json.dumps(held, indent=2) + "\n", encoding="utf-8")
 
