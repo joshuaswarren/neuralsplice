@@ -406,3 +406,16 @@ def test_unrecovered_probe_backoff_doubles_and_caps():
                 waits.append(c._probe_wait)
             c.settle((8,), 0.1)
         assert waits == [16, 32, 64]
+
+
+def test_observe_round_refuses_non_finite_or_negative_elapsed():
+    # One NaN poisoned _step_ms/_row_ms forever (the EMAs never recover) and
+    # locked _width_cost at the 4.0 clamp; a negative wall bent the learned
+    # cost the other way. Both are refused now.
+    c = conductor()
+    for bad in (float('nan'), float('inf'), -float('inf'), -1.0):
+        with pytest.raises(ValueError):
+            c.observe_round(bad, 0)
+    c.observe_round(10.0, 0)
+    c.observe_round(40.0, 3)
+    assert c._step_ms == 10.0 and 0 < c.policy._width_cost <= 4.0

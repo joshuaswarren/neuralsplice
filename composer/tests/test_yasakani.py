@@ -283,3 +283,22 @@ def test_router_gate_scoped_to_yasakani_family(tmp_path):
     mapping = {**caps.as_dict(), "delegation": deleg.as_dict()}
     router, mode = _specfabric_router(tmp_path, mapping, family="llamacpp")
     assert router._executor_gap(mode) is None
+
+
+def test_capabilities_from_dict_tolerates_wrong_typed_kv_format_bits():
+    """A stored capabilities mapping with a malformed kv_format_bits must not
+    crash capability resolution: the router calls delegation_from_mapping on
+    every decision for a yasakani endpoint, so a raw TypeError/ValueError
+    here takes requests down instead of falling back to the known default."""
+    for bad in ("7.5", None, [], {}, True, 7.9):
+        caps = yasakani.YasakaniCapabilities.from_dict({"kv_format_bits": bad})
+        assert caps.kv_format_bits == yasakani.KV_FORMAT_BITS
+    caps = yasakani.YasakaniCapabilities.from_dict({"kv_format_bits": 32})
+    assert caps.kv_format_bits == 32
+    assert yasakani.YasakaniCapabilities.from_dict({}).kv_format_bits == yasakani.KV_FORMAT_BITS
+
+
+def test_delegation_from_mapping_survives_malformed_capabilities():
+    mapping = {"kv_format_bits": None, "probed": True}
+    policy = yasakani.delegation_from_mapping(mapping)
+    assert policy is not None and policy.delegate_speculation is True

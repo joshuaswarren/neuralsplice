@@ -162,6 +162,18 @@ class NativeFloor(unittest.TestCase):
                 with socket.socket() as listener:
                     listener.bind(("127.0.0.1", port))
 
+    def test_serve_port_must_be_a_real_bind_port(self):
+        self.assertEqual(splice_cli._port("8080"), 8080)
+        self.assertEqual(splice_cli._port("65535"), 65535)
+        for bad in ("0", "-1", "65536", "99999", "abc", "80.5"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                splice_cli._port(bad)
+        for bad in ("0", "65536", "abc"):
+            with contextlib.redirect_stderr(io.StringIO()), \
+                 self.assertRaises(SystemExit) as exit_info:
+                splice_cli.main(["serve", "--model", "/x.gguf", "--port", bad])
+            self.assertEqual(exit_info.exception.code, 2)
+
     def _closed_server_port(self, reuse):
         """A port whose listener accepted one connection, closed it first
         (server-side TIME_WAIT on the port), then closed itself — with or
