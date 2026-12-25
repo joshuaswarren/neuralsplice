@@ -76,23 +76,35 @@ def from_mlx(caches, batch: int = 0) -> tuple[list[EncodedTensor], list[EncodedT
 
 
 def from_sequence(seq, dtype=None):
-    """mlx-lm caches for every model layer of a received XKV sequence: KV layers from its K and V,
-    and a hybrid's linear-attention layers from its recurrent states (the conv window in dtype, the
-    delta-rule state in float32, as mlx-lm keeps them)."""
-    import mlx.core as mx
-    from mlx_lm.models.cache import ArraysCache
+    """Import a whole XKV sequence as mlx-lm caches in model layer order.
 
-    kv, d = to_mlx(seq.k, seq.v, dtype), seq.desc
-    if not d.state_layers:
+    Wire KV indices can differ from model layer IDs even without recurrent
+    state. A sparse layer slice cannot stand in for a whole mlx-lm cache.
+    Hybrid layers keep the conv window in dtype and the delta state in float32.
+    """
+    d = seq.desc
+    kv_layers = d.kv_layers or range(d.n_layer)
+    count = d.n_layer + len(d.state_layers)
+    if len(kv_layers) != d.n_layer or sorted((*kv_layers, *d.state_layers)) != list(range(count)):
+        raise ValueError(f"MLX cache import requires model layers 0..{count - 1} exactly once")
+    if len(seq.k) != d.n_layer or len(seq.v) != d.n_layer:
+        raise ValueError(f"MLX cache import expected {d.n_layer} KV pairs")
+
+    kv = to_mlx(seq.k, seq.v, dtype)
+    if not d.kv_layers and not d.state_layers:
         return kv
-    caches = [None] * (len(kv) + len(d.state_layers))
-    for layer, c in zip(d.kv_layers, kv, strict=True):
+    caches = [None] * count
+    for layer, c in zip(kv_layers, kv, strict=True):
         caches[layer] = c
-    for layer in d.state_layers:
-        c = ArraysCache(size=2)
-        c[0] = mx.array(seq.states[layer]["conv"])[None].astype(dtype or mx.float32)
-        c[1] = mx.array(seq.states[layer]["delta"])[None]
-        caches[layer] = c
+    if d.state_layers:
+        import mlx.core as mx
+        from mlx_lm.models.cache import ArraysCache
+
+        for layer in d.state_layers:
+            c = ArraysCache(size=2)
+            c[0] = mx.array(seq.states[layer]["conv"])[None].astype(dtype or mx.float32)
+            c[1] = mx.array(seq.states[layer]["delta"])[None]
+            caches[layer] = c
     return caches
 
 
