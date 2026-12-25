@@ -161,10 +161,10 @@ curl -X POST http://DECODE_IP:47630/v1/decode \
   -d '{"prompt": [1, 2, 3], "n_gen": 24, "prefill": "PREFILL_IP:47620", "queue_s": 0, "overlap_s": 0}'
 ```
 
-Remote requests require numeric `queue_s` and `overlap_s` fields for live
-admission; use `0` when the client has no queue or overlap to report. The
-service adds its own wait since arrival to `queue_s` before checking the
-proof.
+Remote requests require finite, non-negative numeric `queue_s` and `overlap_s`
+fields for live admission; use `0` when the client has no queue or overlap
+to report. The service validates both fields before adding its own wait
+since arrival to `queue_s` and checking the proof.
 
 The reply carries `path`, `engine`, `model`, `tokens`, `margins`,
 `kv_bytes`, and `timings`. I compare the tokens against a local run on

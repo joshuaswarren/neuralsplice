@@ -111,19 +111,17 @@ class Service(HTTPServer):
         proof = None
         queue_s, overlap_s = 0.0, 0.0
         if self.require_admission:
-            if "queue_s" not in extras or "overlap_s" not in extras:
-                reason = "missing live queue_s" if "queue_s" not in extras else "missing live overlap_s"
-                return 409, {"error": reason, "admission": {"admitted": False, "reason": reason}}
-            bad_clock = any(
-                type(extras[key]) is bool or type(extras[key]) not in (int, float)
-                for key in ("queue_s", "overlap_s")
-            )
-            if bad_clock:
-                reason = "bad live queue_s"
-                return 409, {"error": reason, "admission": {"admitted": False, "reason": reason}}
+            # A negative client duration must not offset the service's own wait.
+            clocks = {}
+            for key in ("queue_s", "overlap_s"):
+                seconds = admit.nonnegative_seconds(extras.get(key))
+                if seconds is None:
+                    reason = f"{'bad' if key in extras else 'missing'} live {key}"
+                    return 409, {"error": reason, "admission": {"admitted": False, "reason": reason}}
+                clocks[key] = seconds
             own = 0.0 if arrived is None else max(0.0, time.perf_counter() - arrived)
-            queue_s = extras["queue_s"] + own
-            overlap_s = extras["overlap_s"]
+            queue_s = clocks["queue_s"] + own
+            overlap_s = clocks["overlap_s"]
             proof, reason = self._proof_for(len(prompt), {"queue_s": queue_s, "overlap_s": overlap_s})
             if proof is None:
                 return 409, {"error": reason, "admission": {"admitted": False, "reason": reason}}
