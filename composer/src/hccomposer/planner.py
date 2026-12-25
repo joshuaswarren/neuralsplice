@@ -14,6 +14,21 @@ Objective = Literal["total", "ttft"]
 Scoring = Literal["batched", "sequential"]
 
 
+def _finite(value) -> bool:
+    # math.isfinite converts to a C double, so an int past the float range
+    # (a JSON like 1e400) raises OverflowError instead of returning False.
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _finite_nonneg(value) -> bool:
+    return _finite(value) and value >= 0
+
+
 @dataclass(frozen=True)
 class ModelShape:
     n_layers: int
@@ -25,6 +40,16 @@ class ModelShape:
     # not one cache per layer: when set, this exact per-token figure wins
     # over the dense n_layers formula below.
     kv_per_token_override: float | None = None
+
+    def __post_init__(self) -> None:
+        for field in ("n_layers", "n_heads", "n_kv_heads", "head_dim"):
+            value = getattr(self, field)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{field} must be a positive integer, got {value!r}")
+        for field in ("kv_bytes_per_elem", "kv_per_token_override"):
+            value = getattr(self, field)
+            if value is not None and not _finite_nonneg(value):
+                raise ValueError(f"{field} must be a finite non-negative number, got {value!r}")
 
     @property
     def kv_bytes_per_token(self) -> float:
@@ -84,9 +109,14 @@ class EngineCost:
     kv_import_Bps: float | None = None
 
     def __post_init__(self) -> None:
+        for field, arity in (("prefill_s", 3), ("decode_s", 2)):
+            coeffs = getattr(self, field)
+            if (not isinstance(coeffs, (tuple, list)) or len(coeffs) != arity
+                    or any(not _finite_nonneg(c) for c in coeffs)):
+                raise ValueError(f"{field} must be {arity} finite non-negative coefficients, got {coeffs!r}")
         for field in ("kv_export_Bps", "kv_import_Bps"):
             value = getattr(self, field)
-            if value is not None and (not math.isfinite(value) or value <= 0):
+            if value is not None and (not _finite(value) or value <= 0):
                 raise ValueError(f"{field} must be None or a positive bandwidth, got {value}")
 
     def prefill(self, tokens: int) -> float:
@@ -186,9 +216,9 @@ class LinkCost:
     Bps: float
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.rtt_s) or self.rtt_s < 0:
+        if not _finite(self.rtt_s) or self.rtt_s < 0:
             raise ValueError(f"rtt_s must be a finite non-negative number, got {self.rtt_s}")
-        if not math.isfinite(self.Bps) or self.Bps <= 0:
+        if not _finite(self.Bps) or self.Bps <= 0:
             raise ValueError(f"Bps must be a positive bandwidth, got {self.Bps}")
 
     @classmethod
@@ -241,6 +271,8 @@ class SpecFabric:
             raise ValueError(f"acceptance must be in [0, 1], got {self.acceptance}")
         if self.scoring not in get_args(Scoring):
             raise ValueError(f"scoring must be one of {get_args(Scoring)}, got {self.scoring!r}")
+        if not _finite_nonneg(self.round_overhead_s):
+            raise ValueError(f"round_overhead_s must be a finite non-negative number, got {self.round_overhead_s!r}")
 
     @property
     def label(self) -> str:
@@ -255,6 +287,12 @@ class XKVBridge:
     shape: ModelShape
     layer_pipelined: bool
     handoff_s: float
+
+    def __post_init__(self) -> None:
+        if not _finite_nonneg(self.handoff_s):
+            raise ValueError(f"handoff_s must be a finite non-negative number, got {self.handoff_s!r}")
+        if not isinstance(self.layer_pipelined, bool):
+            raise ValueError(f"layer_pipelined must be a bool, got {self.layer_pipelined!r}")
 
     @property
     def label(self) -> str:
