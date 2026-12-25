@@ -215,6 +215,84 @@ def test_route_admits_matching_ipv6_loopback_and_refuses_forced_other_regime(mon
         router.decide(128, 16, "single:narrow", set(router.endpoints))
 
 
+@pytest.fixture
+def lease_route(monkeypatch, tmp_path):
+    """Load an Apple-aware plan and capture worker calls without any network."""
+    monkeypatch.setattr(hardware, "probe_host", lambda: apple("M5 Max", 40, 24 * GIB))
+
+    def start(wide=None, portable=None, *, unhealthy=()):
+        path = route_file(tmp_path)
+        doc = json.loads(path.read_text())
+        doc["conversation_cache_mib"] = 1
+        doc["engines"]["wide"].update(wide or {})
+        doc["engines"]["portable"].update(portable or {})
+        router = load_router(put(path, doc))
+        seen = []
+
+        def run(mode, body, stages, **overrides):
+            seen.append((mode.label, body["model"], overrides.get("root_epoch")))
+            return {"choices": [{"text": mode.label}]}
+
+        monkeypatch.setattr(router, "_healthy_engines", lambda: set(router.endpoints) - set(unhealthy))
+        monkeypatch.setattr(router, "_run", run)
+        return router, seen
+
+    return start
+
+
+LEASE_REQUEST = {
+    "prompt": [41, 42, 43], "max_tokens": 4, "session": "fixture-session", "root_prefix": 2,
+    "group_id": "fixture-adapter",
+}
+
+
+@pytest.mark.parametrize("model", ["portable-model", "portable-alias"])
+@pytest.mark.parametrize("parked", [False, True])
+def test_apple_root_owner_cannot_override_a_portable_model_request(lease_route, model, parked):
+    router, seen = lease_route(portable={"aliases": ["portable-alias"]})
+    first = router.complete({**LEASE_REQUEST, "model": "single:wide"})
+    if parked:
+        assert router.drop_root(LEASE_REQUEST["session"]) == 1
+    different = router.complete({**LEASE_REQUEST, "model": model})
+    assert [label for label, _, _ in seen] == ["single:wide", "single:portable"]
+    assert different["model"] == "single:portable"
+    assert different["timings"]["lease_new"] == 1
+    assert different["timings"]["root_epoch"] != first["timings"]["root_epoch"]
+
+
+@pytest.mark.parametrize("wide,unhealthy,reason", [
+    ({"roles": ["decode"]}, (), "wide has no prefill role"),
+    ({"xkv": True}, (), "no paired tokenizer"),
+    ({}, ("wide",), "wide not healthy"),
+])
+def test_ineligible_owner_cannot_restore_a_removed_single_mode(lease_route, wide, unhealthy, reason):
+    router, seen = lease_route(wide=wide, unhealthy=unhealthy)
+    # A split's decode side can own a root without being runnable as a single.
+    lease, _, _ = router._root_lease(LEASE_REQUEST["session"], [41, 42], "wide", LEASE_REQUEST["group_id"])
+    router._release_root(lease)
+    decision = router.complete({**LEASE_REQUEST, "model": AUTO, "decide_only": True})
+    assert decision["mode"] == "single:portable"
+    assert any("single:wide:" in line and reason in line for line in decision["unavailable"])
+    assert not seen
+
+
+def test_eligible_warm_owner_keeps_its_own_estimate_and_never_overrides_a_pin(lease_route):
+    router, seen = lease_route(wide={"aliases": ["shared"]}, portable={"aliases": ["shared"]})
+    expected = router.complete({**LEASE_REQUEST, "model": "single:portable", "decide_only": True})
+    first = router.complete({**LEASE_REQUEST, "model": "single:portable"})
+    assert router.decide(3, 4, "shared", set(router.endpoints)).mode == "single:wide"
+    warm = router.complete({**LEASE_REQUEST, "model": "shared", "decide_only": True})
+    assert warm["mode"] == "single:portable" and not warm["forced"]
+    assert warm["estimate_s"] == expected["estimate_s"]
+    assert warm["endpoints"] == expected["endpoints"]
+    repeat = router.complete({**LEASE_REQUEST, "model": "shared"})
+    assert repeat["timings"]["root_epoch"] == first["timings"]["root_epoch"]
+    assert repeat["timings"]["lease_new"] == 0
+    pinned = router.complete({**LEASE_REQUEST, "model": "single:wide", "decide_only": True})
+    assert pinned["mode"] == "single:wide" and pinned["forced"]
+    assert [label for label, _, _ in seen] == ["single:portable", "single:portable"]
+
+
 def test_serve_cannot_bypass_apple_plan_through_native_model_id_door(monkeypatch, tmp_path):
     monkeypatch.setattr(hardware, "probe_host", lambda: apple("M6", 12))
     monkeypatch.setattr(cli, "_launch_door", lambda *_: pytest.fail("native door bypassed admission"))
