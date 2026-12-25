@@ -82,8 +82,8 @@ def check(lockfile_path, parity_path, abba_path):
         steered = float(abba["steered_tok_s"])
         static_k = float(abba["static_k_tok_s"])
         unsteered = float(abba["unsteered_tok_s"])
-        if not all(math.isfinite(v) for v in (steered, static_k, unsteered)):
-            raise ValueError("tok/s values must be finite")
+        if not all(math.isfinite(v) and v > 0.0 for v in (steered, static_k, unsteered)):
+            raise ValueError("tok/s values must be finite and positive")
     except (KeyError, TypeError, ValueError, OverflowError) as e:
         reasons.append(f"abba report missing/invalid field: {e}")
         steered = static_k = unsteered = 0.0
