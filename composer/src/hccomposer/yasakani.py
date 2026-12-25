@@ -239,6 +239,24 @@ class YasakaniCapabilities:
             v = data.get(key)
             return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
+        def _str_list(key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+            raw = data.get(key)
+            if not raw:
+                return default
+            if not isinstance(raw, (list, tuple)):
+                # A string would iterate to one mechanism per character and
+                # a Mapping to its keys; refuse the corrupted field instead.
+                raise ValueError(
+                    f"{key} must be a JSON array in a serialized capabilities block, got {raw!r}"
+                )
+            return tuple(str(s) for s in raw)
+
+        kv_format_bits = data.get("kv_format_bits", KV_FORMAT_BITS)
+        if not isinstance(kv_format_bits, int) or isinstance(kv_format_bits, bool):
+            raise ValueError(
+                f"kv_format_bits must be an int in a serialized capabilities block, got {kv_format_bits!r}"
+            )
+
         return cls(
             probed=bool(data.get("probed", False)),
             version=_opt_str("version"),
@@ -255,13 +273,11 @@ class YasakaniCapabilities:
                 bool(data["vision"]) if isinstance(data.get("vision"), bool) else None
             ),
             kv_format=str(data.get("kv_format", KV_FORMAT)),
-            kv_format_bits=int(data.get("kv_format_bits", KV_FORMAT_BITS)),
+            kv_format_bits=kv_format_bits,
             dynamic_vmm_kv=str(data.get("dynamic_vmm_kv", DYNAMIC_VMM_KV)),
-            api_surface=tuple(str(s) for s in (data.get("api_surface") or API_SURFACE)),
-            backends=tuple(str(s) for s in (data.get("backends") or BACKENDS)),
-            spec_mechanisms=tuple(
-                str(s) for s in (data.get("spec_mechanisms") or SPEC_MECHANISMS)
-            ),
+            api_surface=_str_list("api_surface", API_SURFACE),
+            backends=_str_list("backends", BACKENDS),
+            spec_mechanisms=_str_list("spec_mechanisms", SPEC_MECHANISMS),
             source_only=bool(data.get("source_only", True)),
         )
 

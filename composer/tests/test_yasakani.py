@@ -1,5 +1,7 @@
 """Unit tests for the YASAKANI discovery/probe module (hccomposer.yasakani)."""
 
+import pytest
+
 from hccomposer import yasakani
 
 
@@ -283,3 +285,41 @@ def test_router_gate_scoped_to_yasakani_family(tmp_path):
     mapping = {**caps.as_dict(), "delegation": deleg.as_dict()}
     router, mode = _specfabric_router(tmp_path, mapping, family="llamacpp")
     assert router._executor_gap(mode) is None
+
+
+def test_from_dict_refuses_a_non_int_kv_format_bits():
+    """as_dict always writes an int; a route file carrying null/"abc"/2.5
+    for kv_format_bits used to TypeError/ValueError out of int() — or worse,
+    silently truncate a float — at request time inside _executor_gap. The
+    refusal names the field instead."""
+    for bad in (None, "24", 2.5, [4], True):
+        with pytest.raises(ValueError, match="kv_format_bits"):
+            yasakani.YasakaniCapabilities.from_dict({"kv_format_bits": bad})
+
+
+def test_from_dict_refuses_a_scalar_where_an_array_is_serialized():
+    """spec_mechanisms: "dflash2" would iterate a string into one
+    mechanism per character. Every array field refuses non-list shapes."""
+    for key in ("spec_mechanisms", "api_surface", "backends"):
+        for bad in ("dflash2", {"a": 1}, 7):
+            with pytest.raises(ValueError, match=key):
+                yasakani.YasakaniCapabilities.from_dict({key: bad})
+
+
+def test_from_dict_keeps_defaults_and_roundtrip_intact():
+    caps = yasakani.YasakaniCapabilities(probed=True, draft_accept_rate=0.5)
+    back = yasakani.YasakaniCapabilities.from_dict(caps.as_dict())
+    assert back == caps
+    assert back.kv_format_bits == yasakani.KV_FORMAT_BITS
+    assert back.spec_mechanisms == yasakani.SPEC_MECHANISMS
+    empty = yasakani.YasakaniCapabilities.from_dict({"kv_format_bits": 0})
+    assert empty.kv_format_bits == 0
+
+
+def test_router_gate_names_corrupt_capabilities(tmp_path):
+    """End-to-end: a route file whose yasakani capabilities carry a garbage
+    kv_format_bits surfaces the field-named refusal at the SpecFabric gate
+    rather than a bare int() TypeError."""
+    router, mode = _specfabric_router(tmp_path, {"kv_format_bits": None})
+    with pytest.raises(ValueError, match="kv_format_bits"):
+        router._executor_gap(mode)

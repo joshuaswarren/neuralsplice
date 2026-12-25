@@ -157,7 +157,15 @@ class TensorFoldCapabilities:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TensorFoldCapabilities:
-        mechs = data.get("spec_mechanisms") or ()
+        mechs = data.get("spec_mechanisms")
+        if not mechs:
+            mechs = ()
+        elif not isinstance(mechs, (list, tuple)):
+            # A string would iterate to ("m", "t", "p") and read as three
+            # live speculation mechanisms -> false delegation.
+            raise ValueError(
+                f"spec_mechanisms must be a JSON array in a serialized capabilities block, got {mechs!r}"
+            )
         max_bs = data.get("max_batch_size")
         return cls(
             version=str(data["version"]) if data.get("version") is not None else None,
