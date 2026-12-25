@@ -1043,7 +1043,12 @@ def emit_plan(p: ModelProfile, r: Route, session: str,
             gpu.get("headroom", gpu_budget.HEADROOM_BYTES) or 0)
         kv_k = gpu.get("kv_k") or "f16"
         kv_v = gpu.get("kv_v") or "f16"
-        n_ctx_b = int(gpu.get("n_ctx") or n_ctx)
+        n_ctx_b = gpu.get("n_ctx") or n_ctx
+        if n_ctx_b is None:
+            raise ValueError(
+                "gpu budgeting needs a context: pass n_ctx (or gpu['n_ctx']) "
+                "or drop the gpu budget — silently budgeting without the KV "
+                "cache would overpromise VRAM headroom")
         draft_bytes = int(gpu.get("draft_bytes") or 0)
 
     def budgeted_ngl(prof, draft: int = 0, reserve: int = 0,
