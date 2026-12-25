@@ -66,6 +66,27 @@ def test_plain_native_timing_still_works_without_token_ids(monkeypatch):
     assert not splice_cli.splice_wins(measured, timing(80) | {"ids": IDS, "holdout_us": 10240})
 
 
+@pytest.mark.parametrize(("plain_ids", "spec_ids", "spec_wins", "incomplete"), [
+    (IDS, IDS, True, False),
+    (IDS, [*IDS[:-1], 500], False, False),
+    (None, IDS, False, True),
+    (IDS, None, False, True),
+])
+def test_native_spec_requires_two_holdouts_to_finish_its_comparison(
+    monkeypatch, plain_ids, spec_ids, spec_wins, incomplete
+):
+    plain = ["server"]
+    spec = [*plain, "--spec-type", "ngram-simple"]
+    base = timing(100) | {"ids": plain_ids, "holdout_us": 12800}
+    alternative = timing(80) | {"ids": spec_ids, "holdout_us": 10240}
+    monkeypatch.setattr(splice_cli, "probe_native", Mock(side_effect=[base, alternative]))
+
+    failed = []
+    _, chosen = splice_cli.fastest_native("core", [plain, spec], 10, failed)
+    assert chosen == (spec if spec_wins else plain)
+    assert failed == ([spec] if incomplete else [])
+
+
 def test_invalid_fresh_probe_does_not_win_or_pin_a_decision(tmp_path, monkeypatch):
     args = argparse.Namespace(ready_wait=10, mc_state="", host_profile="")
     launch = splice_cli.Launch("core", args, None, SimpleNamespace(mode="door"),

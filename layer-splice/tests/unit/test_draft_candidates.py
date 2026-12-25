@@ -65,8 +65,9 @@ def test_fastest_verified_wins_and_replays_only_while_offered(tmp_path, monkeypa
     assert splice_cli.replay(launch, saved, [NATIVE]) == (None, "its managed arm is no longer offered")
 
 
-def test_failed_probe_does_not_pin_an_incomplete_winner(monkeypatch):
-    launch = _launch(monkeypatch, {("draft-eagle3", "e.gguf"): None, ("draft-dflash2", "d.gguf"): FAST})
+@pytest.mark.parametrize("unmeasured", [None, _profile(70, ids=None)])
+def test_failed_probe_does_not_pin_an_incomplete_winner(monkeypatch, unmeasured):
+    launch = _launch(monkeypatch, {("draft-eagle3", "e.gguf"): unmeasured, ("draft-dflash2", "d.gguf"): FAST})
     decision = splice_cli.admit(launch, [NATIVE])
     assert decision["managed"]["path"] == "d.gguf"
     assert not decision["complete"]

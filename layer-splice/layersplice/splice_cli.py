@@ -1532,6 +1532,11 @@ def fastest_native(core, commands, timeout, failed=None):
             continue
         if not spec:
             controls[cmd[0]] = result
+        elif not (admission.has_holdout(controls[cmd[0]]) and admission.has_holdout(result)):
+            if failed is not None:
+                failed.append(cmd)
+            print(f"[splice] rejecting {_variant(cmd)}: token holdout unavailable", file=sys.stderr)
+            continue
         elif not splice_wins(controls[cmd[0]], result):
             print(f"[splice] rejecting {_variant(cmd)}: no verified gain over plain", file=sys.stderr)
             continue
@@ -1633,8 +1638,8 @@ class Launch:
 def admit(launch, commands):
     """Measure every arm; the decision is the fastest one token-identical to native.
 
-    `complete` is False when any arm could not be measured: a decision made
-    without it is served but never recorded, so a one-off failure cannot pin it.
+    `complete` is False when a probe or required holdout was unavailable.
+    Serving can fall back safely, but that decision must not pin future starts.
     """
     failed = []
     winner = fastest_native(launch.core, commands, launch.args.ready_wait, failed)
@@ -1642,6 +1647,8 @@ def admit(launch, commands):
         # No native reference: the door serves unmeasured, and nothing is recorded.
         return {"choice": "door", "native": None, "complete": False}
     baseline, cmd = winner
+    if not admission.has_holdout(baseline):
+        failed.append(cmd)
     decided = {"native": baseline, "native_cmd": cmd}
     best_managed = None
     for spec, path in launch.draft_candidates:
@@ -1649,7 +1656,7 @@ def admit(launch, commands):
         if arm is None:
             continue
         measured = launch.probe_managed(arm)
-        if not isinstance(measured, dict):
+        if not admission.has_holdout(measured):
             failed.append(f"managed {spec}")
             continue
         if splice_wins(baseline, measured, min_gain_pct=DOOR_MIN_GAIN_PCT):
@@ -1667,11 +1674,11 @@ def admit(launch, commands):
         return {**decided, "choice": "managed", "winner": measured, "complete": not failed,
                 "managed": {"spec": spec, "path": path}}
     measured = launch.probe_door()
-    if not isinstance(measured, dict):
+    if not admission.has_holdout(measured):
         failed.append("the door")
-    if splice_wins(baseline, measured, min_gain_pct=DOOR_MIN_GAIN_PCT):
+    elif splice_wins(baseline, measured, min_gain_pct=DOOR_MIN_GAIN_PCT):
         return {**decided, "choice": "door", "winner": measured, "complete": not failed}
-    if isinstance(measured, dict):
+    else:
         print(f"[splice] keeping direct: the door needs token parity, a faster holdout, and at least "
               f"{DOOR_MIN_GAIN_PCT}% lower p50 decode latency", file=sys.stderr)
     return {**decided, "choice": "native", "winner": baseline, "complete": not failed}
@@ -1773,7 +1780,7 @@ def conduct(launch, commands, record_file, files):
     elif record_file and decision["native"]:
         print("[splice] Neural Conductor: not recorded: "
               + ("this machine's hardware could not be read" if not signature
-                 else "an arm could not be measured, so every arm is measured again next start"),
+                 else "an arm could not be fully measured, so every arm is measured again next start"),
               file=sys.stderr)
     return decision
 

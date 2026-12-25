@@ -266,6 +266,46 @@ def test_a_door_probe_that_fails_once_is_served_around_but_never_recorded(conduc
     assert calls["full"] == 1 and record()["choice"] == "door"
 
 
+@pytest.mark.parametrize("arm", ["native", "door"])
+def test_missing_holdout_does_not_pin_a_timing_only_decision(conductor, tmp_path, arm):
+    run, world, _, record, _ = conductor
+    measured = world[arm]
+    world[arm] = {k: v for k, v in measured.items() if k != "holdout_us"} | {"ids": None}
+
+    rc, first = run()
+    assert rc == 0 and first["full"] == first["door_probes"] == 1
+    assert first["native"] and not first["served"]
+    assert not list((tmp_path / "state").glob("conductor-*.json"))
+
+    world[arm] = measured
+    rc, second = run()
+    assert rc == 0 and second["full"] == second["door_probes"] == 1
+    assert second["served"] and record()["choice"] == "door"
+    assert run()[1]["full"] == 0
+
+
+def test_a_complete_token_mismatch_can_still_record_native(conductor):
+    run, world, _, record, _ = conductor
+    world["door"] = _profile(80, ids=[*IDS[:-1], 7])
+    rc, first = run()
+    assert rc == 0 and first["native"] and record()["choice"] == "native"
+    world["door"] = _profile(80)
+    assert run()[1]["door_probes"] == 0  # a measured mismatch is not a failed probe
+
+
+def test_old_native_decisions_cannot_pin_a_faster_door(conductor, tmp_path):
+    run, world, _, record, _ = conductor
+    world["door"] = _profile(130)
+    assert run()[0] == 0
+    (path,) = (tmp_path / "state").glob("conductor-*.json")
+    path.write_text(json.dumps(record() | {"version": 2}))
+    world["door"] = _profile(80)
+
+    rc, calls = run()
+    assert rc == 0 and calls["full"] == calls["door_probes"] == 1
+    assert calls["served"] and record()["choice"] == "door"
+
+
 def test_an_unwritable_state_dir_costs_the_record_not_the_serve(conductor, monkeypatch):
     run, *_ = conductor
     monkeypatch.setattr(admission, "_write", lambda *_: (_ for _ in ()).throw(OSError(30, "Read-only file system")))
