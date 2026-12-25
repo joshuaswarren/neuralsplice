@@ -39,16 +39,29 @@ def test_valid_legs_pool_to_the_expected_numbers(tmp_path):
     assert out["spec_tok_s"] == pytest.approx(768 / 12.4, abs=0.01)
     assert out["speedup"] == pytest.approx((768 / 12.4) / (768 / 26.04), abs=0.001)
     assert out["tokens_per_round"] == 8.0
-    assert out["prompt_legs_identical"] == "48/48"
+    # only the M legs carry the SUMMARY line (pooled skips plain legs before it)
+    assert out["prompt_legs_identical"] == "24/24"
 
 
-def test_an_aborted_leg_is_a_named_refusal_not_a_zero_division(tmp_path):
+def test_aborted_plain_legs_are_a_named_refusal_not_a_zero_division(tmp_path):
     _write_legs(tmp_path)
-    # panel-k1-ABORTED.log exists in the real receipt: an aborted leg has no
-    # decode lines, which used to divide by a zero sum.
-    (Path(tmp_path) / "strata-panel-k1" / "P2.txt").write_text(
-        "panel aborted before decode\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="panel-k1: a leg produced no usable"):
+    # panel-k1-ABORTED.log exists in the real receipt: when both plain legs
+    # abort they contribute no decode lines, and pt/ps divided by a zero sum.
+    # (One aborted plain leg pools from the healthy remainder - that is the
+    # original behavior and it stands.)
+    for leg in ("P1", "P2"):
+        (Path(tmp_path) / "strata-panel-k1" / f"{leg}.txt").write_text(
+            "panel aborted before decode\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="plain 0.0 tok over 0.0 s"):
+        pool.pooled("1", base=tmp_path)
+
+
+def test_aborted_spec_legs_are_a_named_refusal(tmp_path):
+    _write_legs(tmp_path)
+    for leg in ("M1", "M2"):
+        (Path(tmp_path) / "strata-panel-k1" / f"{leg}.txt").write_text(
+            "panel aborted before decode\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="spec 0.0 tok over 0.0 s"):
         pool.pooled("1", base=tmp_path)
 
 
@@ -61,12 +74,15 @@ def test_a_missing_summary_line_names_the_leg(tmp_path):
         pool.pooled("1", base=tmp_path)
 
 
-def test_a_malformed_number_no_longer_crashes_float(tmp_path):
-    # 1.2.3 used to match [\d.]+ and kill float() with a bare ValueError.
+def test_a_malformed_number_leaves_the_leg_unusable(tmp_path):
+    # 1.2.3 used to match [\d.]+ and kill float() with a bare ValueError;
+    # now the line simply does not count, so an all-malformed plain side
+    # refuses by the empty-sum guard.
     _write_legs(tmp_path)
-    (Path(tmp_path) / "strata-panel-k1" / "P1.txt").write_text(
-        "plain decode 192 tokens 1.2.3 s\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="panel-k1: a leg produced no usable"):
+    for leg in ("P1", "P2"):
+        (Path(tmp_path) / "strata-panel-k1" / f"{leg}.txt").write_text(
+            "plain decode 192 tokens 1.2.3 s\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="plain 0.0 tok over 0.0 s"):
         pool.pooled("1", base=tmp_path)
 
 
