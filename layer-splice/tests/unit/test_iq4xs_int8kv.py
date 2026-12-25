@@ -674,7 +674,8 @@ def test_native_speculation_recorded_before_the_upgrade_is_not_served_again(tmp_
     """The Conductor replays its last decision. An upgraded RTX 3090 can still hold one for ngram-simple."""
     commands = _dry_run(tmp_path, monkeypatch, "--n-ctx", "262144")[1]["native_candidates"]
     old = [*commands[0], "--spec-type", "ngram-simple"]
-    timed = {"us_per_token": 13711, "holdout_us": 1133696, "ids": list(range(128)), "samples": []}
+    timed = {"us_per_token": 13711, "holdout_us": 1133696, "ids": list(range(128)),
+             "samples": [{"tokens": 16, "text": "same", "elapsed_us": 13711 * 16}]}
     record = tmp_path / "record.json"
     state = {"power": None, "thermal": None}
     admission.save(record, {"choice": "native", "native_cmd": old, "native": timed, "winner": timed},

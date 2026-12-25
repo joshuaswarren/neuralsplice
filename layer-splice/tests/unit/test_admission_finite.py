@@ -53,7 +53,7 @@ def test_non_finite_speeds_fail_profile_validation():
 
 def test_finite_numbers_still_pass():
     assert admission._profile_ok(_profile(80.0))
-    assert admission._profile_ok(_profile(0.0) | {"us_per_token": 0.5})
+    assert admission._profile_ok(_profile(0.5) | {"holdout_us": 0.0})
 
 
 def test_an_inf_recorded_winner_could_never_regress():
