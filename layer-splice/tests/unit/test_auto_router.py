@@ -5,6 +5,8 @@ import os
 import struct
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from layersplice import auto_router as ar
 
@@ -745,7 +747,6 @@ def test_hot_experts_clamps_to_the_looped_working_set(tmp_path, monkeypatch, cap
 def test_a_non_finite_config_number_is_refused(tmp_path, number):
     """Python's json reads Infinity/NaN literals and overflows 1e400 to inf;
     int(inf) then raised OverflowError — outside every caller's except."""
-    import pytest
     d = _hf_dir(str(tmp_path), "nonfinite", DENSE_CFG)
     path = os.path.join(d, "config.json")
     with open(path) as f:
@@ -760,7 +761,6 @@ def test_a_non_finite_config_number_is_refused(tmp_path, number):
 def test_a_non_finite_gguf_scalar_is_refused(tmp_path):
     """A GGUF f64 field carrying inf must refuse as ValueError at the metadata
     seam — not escape int() as OverflowError past every caller's except."""
-    import pytest
     path = tmp_path / "nonfinite.gguf"
     key = "qwen3.block_count"
     body = struct.pack("<IIQQ", 0x46554747, 3, 0, 1)
@@ -772,7 +772,6 @@ def test_a_non_finite_gguf_scalar_is_refused(tmp_path):
 
 
 def test_a_non_finite_gguf_array_element_is_refused(tmp_path):
-    import pytest
     path = tmp_path / "nonfinite.gguf"
     key = "qwen3.attention.head_count"
     body = struct.pack("<IIQQ", 0x46554747, 3, 0, 1)
