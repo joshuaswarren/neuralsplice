@@ -93,3 +93,70 @@ def test_weight_precision_survives_descriptor_json():
     )
     rt = wire.Descriptor.from_json(d.to_json())
     assert rt.extra["weight_precision"] == {"scheme": "ggml", "type": "BF16"}
+
+
+def _gguf_kv(key: bytes, vtype: int, payload: bytes) -> bytes:
+    """One metadata entry after the header: key, value type, raw value."""
+    return struct.pack("<Q", len(key)) + key + struct.pack("<I", vtype) + payload
+
+
+def test_from_gguf_unknown_array_element_type_refuses(tmp_path):
+    """An out-of-spec array element type (a nested array, or any code the
+    scalar table does not carry) used to die in a dict lookup — KeyError
+    out of a function whose contract is ValueError on malformed input."""
+    for etype in (9, 13, 255):
+        head = struct.pack("<4sIQQ", b"GGUF", 3, 0, 1)
+        body = _gguf_kv(b"tokenizer.ggml.tokens", 9,
+                        struct.pack("<IQ", etype, 0))  # ARRAY of <etype>, 0 elements
+        p = tmp_path / f"a{etype}.gguf"
+        p.write_bytes(head + body)
+        try:
+            precision.from_gguf(str(p))
+            assert False, f"expected ValueError for etype {etype}"
+        except ValueError:
+            pass
+
+
+def test_from_gguf_unknown_value_type_refuses(tmp_path):
+    """vtype past the GGUF type enum hit fmt lookup the same way."""
+    head = struct.pack("<4sIQQ", b"GGUF", 3, 0, 1)
+    body = _gguf_kv(b"some.key", 42, b"")
+    p = tmp_path / "v.gguf"
+    p.write_bytes(head + body)
+    try:
+        precision.from_gguf(str(p))
+        assert False, "expected ValueError"
+    except ValueError:
+        pass
+
+
+def test_from_gguf_scalar_arrays_still_skip(tmp_path):
+    """In-spec array element types keep walking the stream to file_type."""
+    head = struct.pack("<4sIQQ", b"GGUF", 3, 0, 2)
+    arr = _gguf_kv(b"m.floats", 9, struct.pack("<IQ", 6, 3) + struct.pack("<fff", 1.0, 2.0, 3.0))
+    key = b"general.file_type"
+    p = tmp_path / "ok.gguf"
+    p.write_bytes(head + arr + struct.pack("<Q", len(key)) + key + struct.pack("<II", 4, 15))
+    assert precision.from_gguf(str(p)) == {"scheme": "ggml", "type": "Q4_K_M"}
+
+
+def test_from_hf_dir_malformed_sub_configs(tmp_path):
+    """A non-object config, a text_config that is not a dict, and a
+    non-dict quantization used to die in attribute lookups; they are
+    skipped or refused like every other malformed input."""
+    d = tmp_path / "m"
+    d.mkdir()
+    (d / "config.json").write_text(json.dumps(["not", "an", "object"]))
+    try:
+        precision.from_hf_dir(str(d))
+        assert False, "expected ValueError"
+    except ValueError:
+        pass
+    # text_config as a string is ignored; the top-level dtype still reads.
+    (d / "config.json").write_text(json.dumps(
+        {"text_config": "bogus", "torch_dtype": "float16"}))
+    assert precision.from_hf_dir(str(d)) == {"scheme": "float", "type": "F16"}
+    # quantization as a bare string does not count as a quant record.
+    (d / "config.json").write_text(json.dumps(
+        {"quantization": "q4", "dtype": "float32"}))
+    assert precision.from_hf_dir(str(d)) == {"scheme": "float", "type": "F32"}
