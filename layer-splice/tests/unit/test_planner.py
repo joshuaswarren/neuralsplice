@@ -374,3 +374,22 @@ def test_colocated_solve_accepts_min_unordered_group_input():
     assert r_shuffled.total_us == r_sorted.total_us
     for g in shuffled:
         assert len({r_shuffled.assignment[i] for i in g}) == 1
+
+
+def test_plan_split_single_layer_has_no_cut():
+    assert planner.plan_split([1.0], [0.5], 4) == {"error": "no plan"}
+    assert planner.plan_split([], [], 4) == {"error": "no plan"}
+
+
+def test_plan_split_refuses_nonpositive_chunks():
+    for bad in (0, -3):
+        assert planner.plan_split([1.0, 2.0], [2.0, 1.0], bad) == {"error": "no plan"}
+
+
+def test_plan_split_finds_the_complementary_cut():
+    out = planner.plan_split([0.1, 9.9], [9.9, 0.1], 2)
+    assert out["cut"] == 1 and out["split_wins"]
+    # one engine strictly slower everywhere: the fill pays both engines, so the
+    # split cannot beat running every chunk on the fast one alone
+    out = planner.plan_split([1.0, 1.0, 1.0], [9.0, 9.0, 9.0], 3)
+    assert out["cut"] in (1, 2) and not out["split_wins"]
