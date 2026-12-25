@@ -86,7 +86,9 @@ capacity gate, not a reservation. Each engine still needs its own measured costs
 
 `splice plan` reports the classification and why candidates were excluded. `splice route` and `splice serve`
 admit tagged engines only on loopback; remote endpoints need their own host-specific plans. A split can use
-only admitted engines, and `--assume-active` skips only parity, not hardware admission.
+only admitted engines, and `--assume-active` skips only parity, not hardware admission. Keep engine and link
+names declared for every mode, but only ship the cost and identity receipts used by modes eligible on that
+host. A missing receipt for an eligible mode is still an error.
 
 ## Automatic plan
 

@@ -193,13 +193,20 @@ class Request:
     output_tokens: int
 
 
+def mode_label(kind: str, engines: tuple[str, ...], link: str | None = None) -> str:
+    """Label a mode from its declared names, even before its costs are loaded."""
+    if kind == "single":
+        return f"single:{engines[0]}"
+    return f"{kind}:{engines[0]}->{engines[1]} via {link}"
+
+
 @dataclass(frozen=True)
 class Single:
     engine: EngineCost
 
     @property
     def label(self) -> str:
-        return f"single:{self.engine.name}"
+        return mode_label("single", (self.engine.name,))
 
 
 @dataclass(frozen=True)
@@ -225,7 +232,7 @@ class SpecFabric:
 
     @property
     def label(self) -> str:
-        return f"specfabric:{self.draft.name}->{self.target.name} via {self.link.name}"
+        return mode_label("specfabric", (self.draft.name, self.target.name), self.link.name)
 
 
 @dataclass(frozen=True)
@@ -239,7 +246,7 @@ class XKVBridge:
 
     @property
     def label(self) -> str:
-        return f"xkv:{self.prefill.name}->{self.decode.name} via {self.link.name}"
+        return mode_label("xkv", (self.prefill.name, self.decode.name), self.link.name)
 
 
 Mode = Single | SpecFabric | XKVBridge
