@@ -335,9 +335,10 @@ def test_router_gate_names_corrupt_capabilities(tmp_path):
 
 
 def test_corrupt_capabilities_gate_only_their_own_mode(tmp_path):
-    """wHS's outage repro: one SpecFabric mode over corrupt capabilities plus
-    a healthy Single mode must still serve the healthy model — decide()
-    collects the corrupt mode's reason in `unavailable` and keeps going."""
+    """The outage shape from review: one SpecFabric mode over corrupt
+    capabilities plus a healthy Single mode must still serve the healthy
+    model — decide() collects the corrupt mode's reason in `unavailable`
+    and keeps going."""
     from hccomposer.parity import ParityLedger
     from hccomposer.planner import EngineCost, LinkCost, Single, SpecFabric
     from hccomposer.router import Endpoint, Router
