@@ -100,7 +100,14 @@ class StrataTokenizer:
                 raise ValueError(
                     f"tokenizer.json: added_tokens[{i}] must be an object,"
                     f" got {type(entry).__name__}")
-            if not _valid_token_id(entry.get("id")):
+            tid = entry.get("id")
+            if type(tid) is int and tid >= _MAX_VOCAB:
+                # the unreasonable check must see huge ids before the int32
+                # range check does: the range message would not name the bomb
+                raise ValueError(
+                    f"tokenizer.json: largest vocab id {tid} is unreasonable"
+                    f" (>= {_MAX_VOCAB}); refusing to size the tables")
+            if not _valid_token_id(tid):
                 raise ValueError(
                     f"tokenizer.json: added_tokens[{i}]: id must be an integer"
                     f" in [0, {_MAX_TOKEN_ID}], got {entry.get('id')!r}")
