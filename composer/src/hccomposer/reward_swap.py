@@ -52,11 +52,23 @@ def _finite(value) -> bool:
         return False
 
 
+def _bounded_int(value) -> bool:
+    # A VRAM byte count is a physical quantity; an integer past the float
+    # range (a 10**400 from a mangled receipt) cannot come from hardware and
+    # would poison the dominance comparisons, so it is invalid metrics like
+    # any other out-of-range reading.
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _valid_metrics(engine: Measurement) -> bool:
     return (
         isinstance(engine.latency_s, (int, float)) and not isinstance(engine.latency_s, bool)
         and _finite(engine.latency_s) and engine.latency_s > 0
-        and isinstance(engine.vram_bytes, int) and not isinstance(engine.vram_bytes, bool) and engine.vram_bytes >= 0
+        and isinstance(engine.vram_bytes, int) and not isinstance(engine.vram_bytes, bool)
+        and engine.vram_bytes >= 0 and _bounded_int(engine.vram_bytes)
     )
 
 
