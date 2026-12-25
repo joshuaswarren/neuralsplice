@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tier2-ane'))
-from tier2_ane.branch_cache import BranchCache  # noqa: E402
+from tier2_ane.branch_cache import MAX_EXACT_ENDS, BranchCache  # noqa: E402
 from tier2_ane.branch_mlp import BranchMLP  # noqa: E402
 from tier2_ane.horizon import WIDTH, verified  # noqa: E402
 
@@ -113,6 +113,58 @@ def test_an_exact_hit_at_a_new_length_can_be_extended(device, stub_training):
     assert hits == ['miss', 'exact', 'prefix']
 
 
+def test_shared_window_keeps_both_conversations_ready_to_extend(device, stub_training):
+    longer = [9] * WIDTH + LONG
+    with BranchCache(device.load, 3, max_stale=4) as cache:
+        first = cache.get(LONG)
+        assert cache.get(longer).hit == 'exact'
+        for prompt in (LONG, longer, LONG):
+            extension = cache.get([*prompt, 9])
+            assert (extension.hit, extension.stale, extension.project) == ('prefix', 1, first.project)
+        assert device.loads == 1
+
+
+def test_only_recent_exact_anchors_are_kept_for_each_loaded_model(device, stub_training):
+    prompts = [[9] * (WIDTH * i) + LONG for i in range(MAX_EXACT_ENDS + 1)]
+    with BranchCache(device.load, 3, max_stale=4) as cache:
+        for prompt in prompts:
+            cache.get(prompt)
+        assert device.loads == 1
+        for prompt in prompts[1:]:
+            assert cache.get([*prompt, 9]).hit == 'prefix'
+        assert cache.get([*prompts[0], 9]).hit == 'miss'
+
+
+@pytest.mark.parametrize('extend_first', [True, False])
+def test_exact_hits_at_other_lengths_do_not_forget_an_earlier_anchor(device, stub_training, extend_first):
+    longer = [99] * WIDTH + LONG  # different history, identical training window
+    with BranchCache(device.load, 3, max_stale=4) as cache:
+        original = cache.get(LONG)
+        same = cache.get(longer)
+        assert same.hit == 'exact' and same.project is original.project
+        if not extend_first:
+            assert cache.get(LONG).hit == 'exact'  # revisit the shorter prompt
+        prompt = LONG if extend_first else longer
+        hit = cache.get([*prompt, 99, 98])
+        assert (hit.hit, hit.stale, hit.train_ms, hit.load_ms) == ('prefix', 2, 0, 0)
+        assert hit.project is original.project and device.loads == 1
+
+
+def test_anchor_history_is_bounded_and_exact_hits_refresh_it(device, stub_training):
+    def prompt(i):
+        return [99] * (8 * i) + LONG  # no two anchors within the staleness bound
+
+    with BranchCache(device.load, 3, max_stale=4) as cache:
+        for i in range(MAX_EXACT_ENDS):
+            cache.get(prompt(i))
+        cache.get(prompt(0))  # the recently revisited anchor survives the next exact hit
+        assert cache.get(prompt(MAX_EXACT_ENDS)).hit == 'exact'
+        assert cache.get([*prompt(0), 99]).hit == 'prefix'
+        assert device.loads == 1
+        assert cache.get([*prompt(1), 99]).hit == 'miss'
+        assert device.loads == 2
+
+
 def test_the_freshest_matching_net_wins(device, stub_training):
     with BranchCache(device.load, 3, max_stale=0) as cache:
         cache.get(PROMPT)
@@ -163,7 +215,30 @@ def test_every_model_is_closed_when_one_fails_to_close(stub_training):
     assert sorted(closed) == [(1, 2, 3), (4, 5, 6)]
 
 
-@pytest.mark.parametrize('options', [{'limit': 0}, {'max_stale': -1}])
+def test_decode_failure_is_delivered_to_the_loaded_drafter_context(stub_training):
+    seen = []
+
+    @contextmanager
+    def load(net):
+        try:
+            yield net
+        except RuntimeError as error:
+            seen.append(error)
+            raise
+
+    failure = RuntimeError('decode failed while using a cached drafter')
+    cache = BranchCache(load, 3)
+    with pytest.raises(RuntimeError) as caught, cache:
+        assert cache.get(PROMPT).hit == 'miss'
+        assert cache.get(PROMPT).hit == 'exact'
+        raise failure
+    assert caught.value is failure and seen == [failure] and not cache.entries
+
+
+@pytest.mark.parametrize('options', [
+    {'limit': 0}, {'limit': 1.5}, {'limit': float('inf')}, {'limit': float('nan')}, {'limit': True},
+    {'max_stale': -1}, {'max_stale': 1.5}, {'max_stale': float('inf')}, {'max_stale': float('nan')},
+])
 def test_bad_bounds_are_rejected(options):
     with pytest.raises(ValueError, match='expected room'):
         BranchCache(None, 3, **options)

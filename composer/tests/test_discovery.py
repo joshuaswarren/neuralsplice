@@ -633,3 +633,162 @@ def test_discover_bench_records_a_bad_engine_without_losing_the_snapshot(tmp_pat
     assert engine["error"].startswith("bench: ValueError:")
     assert "cost" not in engine
     assert json.loads((tmp_path / "topo.json").read_text())["engines"][0]["url"] == url
+
+
+def test_get_json_refuses_json_that_is_not_an_object(monkeypatch):
+    """A reply of `[]` or a bare string parses but is no endpoint answer."""
+    import contextlib as cl
+
+    class Reply:
+        def __init__(self, body):
+            self.body = body
+
+        def read(self):
+            return self.body
+
+    for body in (b"[1, 2]", b'"just a string"', b"7"):
+        @cl.contextmanager
+        def fake_open(url, timeout_s, body=body):
+            yield Reply(body)
+
+        monkeypatch.setattr(discovery, "_open", fake_open)
+        with pytest.raises(ValueError, match="not an object"):
+            discovery._get_json("http://127.0.0.1:1/x", 1.0)
+
+
+def test_llamacpp_kv_types_read_top_level_then_params_normalized():
+    """cache_type_k/v come off /props: top level first, params as fallback,
+    read case-insensitively and stripped."""
+    assert discovery.probe_llamacpp_kv_types(None) == ("", "")
+    assert discovery.probe_llamacpp_kv_types({}) == ("", "")
+    assert discovery.probe_llamacpp_kv_types({"cache_type_k": " F16 "}) == ("f16", "")
+    assert discovery.probe_llamacpp_kv_types(
+        {"default_generation_settings": {"params": {"cache_type_k": " Q8_0 ", "cache_type_v": "q4_0"}}}
+    ) == ("q8_0", "q4_0")
+    # an empty top-level value falls through to params
+    assert discovery.probe_llamacpp_kv_types(
+        {"cache_type_k": "", "default_generation_settings": {"params": {"cache_type_k": "q8_0"}}}
+    ) == ("q8_0", "")
+    # a numeric hint is still named, as its text
+    assert discovery.probe_llamacpp_kv_types({"cache_type_k": 8}) == ("8", "")
+
+
+def test_vocab_probe_refuses_token_lists_that_are_not_ids(monkeypatch):
+    """tokens that are absent, not a list, or carry a boolean inside cannot
+    fingerprint an engine — the probe answers None, never a guess."""
+    for reply in ({"no": 1}, {"tokens": "nope"}, {"tokens": {}}, {"tokens": [1, True]},
+                  {"tokens": [1, "2"]}):
+        monkeypatch.setattr(discovery, "post_json", lambda *a, **k: reply)
+        assert discovery._probe_vocab("http://127.0.0.1:1", get=lambda *_: {"n_vocab": 8}) is None
+    monkeypatch.setattr(discovery, "post_json",
+                        unittest.mock.Mock(side_effect=OSError("down")))
+    assert discovery._probe_vocab("http://127.0.0.1:1", get=lambda *_: {"n_vocab": 8}) is None
+
+
+def test_vocab_probe_fingerprints_ids_and_reads_n_vocab_loosely(monkeypatch):
+    import hashlib
+
+    monkeypatch.setattr(discovery, "post_json",
+                        lambda *a, **k: {"tokens": [5, 6, 7]})
+    fingerprint = int.from_bytes(
+        hashlib.sha256(json.dumps([5, 6, 7]).encode()).digest()[:8], "little")
+    assert discovery._probe_vocab(
+        "http://127.0.0.1:1", get=lambda *_: {"n_vocab": 128}) == (128, fingerprint)
+    # a props reply with no usable n_vocab keeps the fingerprint at vocab 0
+    assert discovery._probe_vocab(
+        "http://127.0.0.1:1", get=lambda *_: {"n_vocab": "junk"}) == (0, fingerprint)
+    # no /props at all
+    assert discovery._probe_vocab(
+        "http://127.0.0.1:1", get=lambda *_: (_ for _ in ()).throw(OSError("down"))) == (0, fingerprint)
+
+
+def test_parallelism_hints_that_cannot_be_trusted_are_dropped_per_model():
+    """Every malformed shape skips just its own model, health never moves."""
+
+    def entry(mid, **group):
+        return {"id": mid, "parallelism": group}
+
+    good = {"tp_size": 2, "vendors": ["amd", "apple"], "exactness_scope": "engine"}
+    assert discovery._parallelism_by_model([None, "x", {"parallelism": good}]) == {}
+    assert discovery._parallelism_by_model([entry("m")]) == {}
+    assert discovery._parallelism_by_model([{"id": "m", "parallelism": "flat"}]) == {}
+    assert discovery._parallelism_by_model([{"id": " ", "parallelism": good}]) == {}
+    assert discovery._parallelism_by_model([{"id": 7, "parallelism": good}]) == {}
+    for bad in ({"tp_size": True}, {"tp_size": 0}, {"tp_size": "2"}, {}):
+        assert discovery._parallelism_by_model([entry("m", **bad)]) == {}
+    assert discovery._parallelism_by_model([entry("m", tp_size=2)]) == {}
+    assert discovery._parallelism_by_model([entry("m", tp_size=2, vendors=["a"], exactness_scope="engine")]) == {
+        "m": {"tp_size": 2, "vendors": ["a"], "exactness_scope": "engine"}}
+    # vendors: not a list, empty, longer than tp_size, untrimmed, empty member
+    for vendors in ("amd", [], ["a", "b", "c"], ["a "], ["a", ""], [1]):
+        assert discovery._parallelism_by_model(
+            [entry("m", tp_size=2, vendors=vendors, exactness_scope="engine")]) == {}, vendors
+    # scope outside the two the plan knows
+    assert discovery._parallelism_by_model(
+        [entry("m", tp_size=2, vendors=["a"], exactness_scope="other")]) == {}
+    # case-duplicated vendors
+    assert discovery._parallelism_by_model(
+        [entry("m", tp_size=2, vendors=["AMD", "amd"], exactness_scope="engine")]) == {}
+    # one valid entry among dropped ones keeps exactly itself
+    got = discovery._parallelism_by_model([entry("bad", tp_size=0), entry("ok", **good)])
+    assert got == {"ok": good}
+
+
+def test_bench_refuses_engines_that_cannot_be_measured():
+    from dataclasses import replace
+
+    dead = discovery.DiscoveredEngine("http://127.0.0.1:1", "openai", (), False, 0.1, NOW().isoformat())
+    with pytest.raises(ValueError, match="unhealthy"):
+        discovery.bench_engine(dead, [16], clock=lambda: 0, nonce=lambda: "n")
+    empty = discovery.DiscoveredEngine("http://127.0.0.1:1", "openai", (), True, 0.1, NOW().isoformat())
+    with pytest.raises(ValueError, match="no models"):
+        discovery.bench_engine(empty, [16], clock=lambda: 0, nonce=lambda: "n")
+
+
+def test_discover_keeps_the_snapshot_when_a_peer_cannot_be_probed(monkeypatch):
+    """A dead peer is a finding, not a crash: engines stay, the link is not listed."""
+    engines = (discovery.DiscoveredEngine("http://127.0.0.1:1", "openai", ("m",), True, 0.1,
+                                          NOW().isoformat()),)
+    monkeypatch.setattr(discovery, "probe_all", lambda urls, probe: engines)
+    monkeypatch.setattr(discovery, "resolve_ip", lambda *a, **k: (_ for _ in ()).throw(OSError("down")))
+    snapshot = discovery.discover(["http://127.0.0.1:1"], peers=["peer-host"], host=HOST,
+                                  clock=lambda: 0, nonce=lambda: "n", now=NOW)
+    assert tuple(snapshot.engines) == engines and snapshot.links == ()
+
+
+def test_get_headers_lowercase_the_names(live):
+    headers = discovery._get_headers(live + "/v1/models", 1.0)
+    assert "content-type" in headers and all(name == name.lower() for name in headers)
+def test_get_json_refuses_a_non_object_body_and_names_the_url(monkeypatch):
+    """`_get_json` is the trust boundary for every probe reply: an array or a
+    string body must be refused with the url named, so an operator can tell a
+    misrouted port (HTML login page) from a lying JSON API."""
+    class _Reply:
+        def read(self):
+            return b'["not", "an", "object"]'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(
+        discovery.urllib.request, "urlopen",
+        lambda request, timeout: _Reply(), raising=True)
+    with pytest.raises(ValueError, match=r"http://127\.0\.0\.1:9/v1/models answered JSON that is not an object"):
+        discovery._get_json("http://127.0.0.1:9/v1/models", timeout_s=5.0)
+
+
+def test_a_cut_reply_becomes_an_oserror_that_names_the_url(monkeypatch):
+    """http.client.HTTPException (a cut or non-HTTP reply) is not an OSError
+    family member upstream; `_open` must wrap it into an OSError that keeps
+    the url, or the caller's `except OSError` gets to see nothing."""
+    import http.client as _hc
+
+    def boom(request, timeout):
+        raise _hc.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(discovery.urllib.request, "urlopen", boom, raising=True)
+    with pytest.raises(OSError, match=r"the reply from http://127\.0\.0\.1:9/metrics failed:"):
+        discovery._get_json("http://127.0.0.1:9/metrics", timeout_s=5.0)

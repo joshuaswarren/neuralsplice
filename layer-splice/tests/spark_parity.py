@@ -8,9 +8,9 @@ ls_worker_gpu processes, its failure reports, and the command line.
 Environment: DTYPE (default bfloat16), LOGDIR (default /tmp) and REF_TIMEOUT,
 the seconds allowed for the reference or --inproc run (default 1800).
 
-Worker output goes to $LOGDIR/wA.log and $LOGDIR/wB.log. If the split does not
-finish, the end of both logs is printed here. A worker that is still running
-then is stopped with SIGABRT, so its log ends with its stack.
+Worker output goes to wA.log and wB.log in a per-run directory under $LOGDIR.
+If the split does not finish, the end of both logs is printed here. A worker
+that is still running is stopped with SIGABRT, so its log ends with its stack.
 """
 import contextlib
 import faulthandler
@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import time
+import uuid
 from collections import deque
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -39,7 +40,6 @@ NSTEPS = 12
 N_CTX = 2048  # engines refuse a length above the model's; TinyLlama has 2048
 DTYPE = os.environ.get("DTYPE", "bfloat16")
 PROMPT_TEXT = "The capital of France is"
-SID = "p1"
 CAP = 1 << 22
 STEP_TIMEOUT_S = 600.0  # the first step includes both model loads
 REF_TIMEOUT_S = float(os.environ.get("REF_TIMEOUT", "1800"))
@@ -50,19 +50,14 @@ class WorkerFailure(Exception):
     """A split worker died, or no token arrived in time."""
 
 
-def chan_path(name):
-    return lsp1py.channel_path(SID, name)
-
-
 def worker_states(workers):
     """How each worker stands, for a failure report: still running, or the code it exited with."""
     if not workers:
         return "no workers were started"
+    codes = {name: proc.poll() for name, proc in workers.items()}
     return "; ".join(
-        f"worker {name} "
-        + ("still running" if proc.poll() is None
-           else f"already exited with code {proc.poll()}")
-        for name, proc in workers.items())
+        f"worker {name} " + ("still running" if code is None else f"already exited with code {code}")
+        for name, code in codes.items())
 
 
 def dead_worker(workers, last):
@@ -74,12 +69,14 @@ def dead_worker(workers, last):
     """
     if not workers:
         return "no workers were started"
-    for name, proc in workers.items():
-        code = proc.poll()
+    codes = {name: proc.poll() for name, proc in workers.items()}
+    for name, code in codes.items():
         if code is not None and (code != 0 or not last):
             return f"worker {name} exited with code {code}"
-    if all(proc.poll() is not None for proc in workers.values()):
-        return "both workers exited"
+    if all(code is not None for code in codes.values()):
+        if len(codes) == 1:
+            return f"worker {next(iter(codes))} exited with code 0"
+        return "both workers exited" if len(codes) == 2 else "all workers exited"
     return None
 
 
@@ -87,9 +84,11 @@ def next_record(chan, workers, last, timeout_s=STEP_TIMEOUT_S, poll_s=1.0):
     """Next record from chan; WorkerFailure once it can no longer arrive."""
     deadline = time.monotonic() + timeout_s
     while True:
-        # Look before the read: a worker may exit right after it produces.
+        # Drain a buffered record even if its producer just exited, but do not
+        # wait for a dead worker or spend a full poll past the step's deadline.
         dead = dead_worker(workers, last)
-        rec = chan.consume(poll_s)
+        remaining = max(0.0, deadline - time.monotonic())
+        rec = chan.consume(0.0 if dead else min(poll_s, remaining))
         if rec is not None:
             return rec
         if dead:
@@ -146,20 +145,26 @@ def dump_logs(logs, workers=None):
 
 def run_split(engine, model, n_layers, prompt_ids, engine_args=()):
     """Greedy tokens from layers 0:N/2 and N/2:N in two worker processes."""
-    sdir = os.path.dirname(chan_path("x"))
-    if os.path.isdir(sdir):
-        shutil.rmtree(sdir)
-    os.makedirs(sdir, exist_ok=True)
+    session = f"spark-parity-{uuid.uuid4().hex}"
+    logdir = os.path.join(os.environ.get("LOGDIR", "/tmp"), session)
+    os.mkdir(logdir, 0o700)
+    print(f"split worker logs: {logdir}", flush=True)
+    with contextlib.ExitStack() as resources:
+        resources.callback(shutil.rmtree, lsp1py.session_dir(session), ignore_errors=True)
 
-    a_in = lsp1py.Channel.create(chan_path("a_in"), "a_in", CAP,
-                                 lsp1py.LSP1_DTYPE_U32, 2)
-    a_out = lsp1py.Channel.create(chan_path("a_out"), "a_out", CAP,
-                                  lsp1py.LSP1_DTYPE_FP32, 3)
-    b_out = lsp1py.Channel.create(chan_path("b_out"), "b_out", CAP,
-                                  lsp1py.LSP1_DTYPE_U32, 2)
+        def channel(name, dtype, ndim):
+            handle = lsp1py.Channel.create(lsp1py.channel_path(session, name), name, CAP, dtype, ndim)
+            resources.callback(handle.close)
+            return handle
 
+        a_in = channel("a_in", lsp1py.LSP1_DTYPE_U32, 2)
+        channel("a_out", lsp1py.LSP1_DTYPE_FP32, 3)
+        b_out = channel("b_out", lsp1py.LSP1_DTYPE_U32, 2)
+        return _run_split(engine, model, n_layers, prompt_ids, engine_args, session, logdir, a_in, b_out)
+
+
+def _run_split(engine, model, n_layers, prompt_ids, engine_args, session, logdir, a_in, b_out):
     half = n_layers // 2
-    logdir = os.environ.get("LOGDIR", "/tmp")
     # Unbuffered, so a stopped worker's log holds everything it printed.
     # faulthandler adds the Python stack on SIGABRT and on a native crash.
     env = dict(os.environ, PYTHONPATH=ROOT, PYTHONUNBUFFERED="1",
@@ -168,7 +173,7 @@ def run_split(engine, model, n_layers, prompt_ids, engine_args=()):
             os.path.join(ROOT, "layersplice", "ls_worker_gpu.py"),
             "--engine", engine, "--model", model,
             "--n-ctx", str(N_CTX),
-            "--session", SID]
+            "--session", session]
     for arg in (f"dtype={DTYPE}", *engine_args):
         base += ["--engine-arg", arg]
     stages = {
@@ -192,10 +197,17 @@ def run_split(engine, model, n_layers, prompt_ids, engine_args=()):
             buf = struct.pack("<%dI" % len(ids), *ids)
             a_in.produce(buf, shape=(1, len(ids)), end=last)
             try:
-                rec, _, _ = next_record(b_out, workers, last)
+                payload, shape, flags = next_record(b_out, workers, last)
+                if shape != (1, 1, 0) or len(payload) != 4:
+                    raise WorkerFailure(f"invalid token record: shape={shape}, bytes={len(payload)}")
+                eos = lsp1py.LSP1_END_OF_SESSION
+                if flags & ~eos:
+                    raise WorkerFailure(f"unexpected record flags: {flags:#x}")
+                if bool(flags & eos) != last:
+                    raise WorkerFailure("missing end of session" if last else "unexpected end of session")
             except WorkerFailure as e:
                 sys.exit(f"split failed at step {step}: {e}")
-            tok = struct.unpack("<I", rec[:4])[0]
+            tok = struct.unpack("<I", payload)[0]
             toks.append(tok)
             ids = [tok]
     finally:
@@ -203,6 +215,14 @@ def run_split(engine, model, n_layers, prompt_ids, engine_args=()):
         stop_workers(workers, finished)
         if not finished:
             dump_logs({name: logs[name] for name in workers}, workers)
+    # A record can be published before a worker faults or hangs during teardown.
+    # Keep the record-first receive semantics, but do not certify a failed run.
+    for name, proc in workers.items():
+        code = proc.poll()
+        if code != 0:
+            dump_logs(logs, workers)
+            failure = "did not exit" if code is None else f"exited with code {code}"
+            sys.exit(f"split failed after final record: worker {name} {failure}")
     return toks
 
 
@@ -277,4 +297,7 @@ def main(doc, engine, run_reference, run_inproc, engine_args=(),
     n = min(len(ref), len(toks))
     diff = [i for i in range(n) if ref[i] != toks[i]]
     print(f"PARITY {n}/{NSTEPS} steps compared, mismatches={diff}")
-    sys.exit(0 if len(ref) == len(toks) and not diff else 1)
+    if len(ref) != NSTEPS or len(toks) != NSTEPS:
+        print(f"expected {NSTEPS} tokens from each run; reference={len(ref)}, split={len(toks)}")
+        sys.exit(1)
+    sys.exit(1 if diff else 0)

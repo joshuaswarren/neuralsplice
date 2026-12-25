@@ -42,6 +42,7 @@ PATCHES = (
     # carry that one must still be recognized as patched.
     ("layer-splice/native/strata-q4-prefix-int8.patch", "q4 prefix int8 KV"),
     ("layer-splice/native/strata-q4-greedy-plain-step.patch", "q4 greedy parity after a plain round"),
+    ("layer-splice/native/strata-q4-qualia-gdn.patch", "q4 opt-in SM80 Qualia GDN prefill"),
 )
 
 # Revisions of series patches that shipped before. A checkout holding one was patched by this installer, so it can be

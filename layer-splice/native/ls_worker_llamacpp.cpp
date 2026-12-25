@@ -576,8 +576,8 @@ int main(int argc, char ** argv) {
 #ifdef HAVE_LLAMA_RS_SEQ
     if (q4_ring) {
         // Calibrate a throwaway context with the runtime parameters, before the real one exists, so a
-        // mismatch falls back to the snapshot path instead of failing: every logit of every width 2-8,
-        // then every ring rollback of 1-7 rows, at prefixes on both sides of the attention tile.
+        // mismatch falls back to the snapshot path instead of failing: every logit at widths 2-8
+        // and their next scalar row, then every ring rollback of 1-7 rows.
         ls_setenv("LS_Q4_SPLIT_VERIFY", "1");   // the patched llama reads it on each decode
         auto cal = cparams;
         cal.n_rs_seq = CUDA_VERIFY_ROWS - 1;
@@ -587,11 +587,14 @@ int main(int argc, char ** argv) {
             if (llama_n_rs_seq(c) == CUDA_VERIFY_ROWS - 1) {
                 llama_batch_ext * b = llama_batch_ext_init(c);
                 const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
-                // Submit as VERIFY does. On Vulkan the deepest ring probe is the last whole block before the pad.
+                // Submit as VERIFY does. The Vulkan rollback probe must fit one full-width
+                // submit before the pad, not straddle it with a batch production never uses.
                 // A GDN trunk also checks the row after every width, which reads the state that batch left.
                 rows = cuda_verify_failures(c, b, vocab, {48, 255}, CUDA_VERIFY_ROWS, blocks, gdn_ring);
-                if (rows == 0) rolls = cuda_rollback_failures(c, b, vocab,
-                    {48, gdn_ring ? 256 - CUDA_VERIFY_ROWS : q4_vulkan ? 252 : 255});
+                if (rows == 0)
+                    rolls = ls_check_q4_rollback_widths(CUDA_VERIFY_ROWS, blocks, [&](int width, int prefix) {
+                        return cuda_rollback_failures(c, b, vocab, {48, prefix}, width);
+                    });
                 // Last, as it is the slow one: a pad boundary deep in the cache. From 4096 cells the KV length takes
                 // part in the CUDA kernel choice; deeper prefixes would only lengthen startup.
                 const int deep = gdn_ring ? std::min(verify_deep_prefix(n_ctx), 4095) : -1;
@@ -1248,15 +1251,15 @@ int main(int argc, char ** argv) {
     std::vector<float> h_out;
     std::vector<uint32_t> vtoks;
     std::vector<uint16_t> vgaps;
-#ifdef HAVE_LLAMA_TOP2
-    // The top-2 tie fallback rewinds a whole 4-row submit, one row deeper than the ring keeps.
-    bool compact = verify_limit == CUDA_VERIFY_DENSE_ROWS && !q4_ring && !snap_state;
     // Dense CUDA VERIFY was calibrated one KV pad block at a time; the Qwen4 ring needs its whole last batch,
     // so on Vulkan, and on a GDN ring, a managed round stops its draft at the pad block instead.
     const bool kv_blocks = bonsai || chonk_mtp || (cuda && !q4_ring) || (q4_ring && (q4_vulkan || gdn_ring));
     // A managed round may verify more proposals than one ring block holds, in chained blocks. managed_resolve()
     // counts whole blocks, so a ring that also stops at KV pad blocks verifies one block per round.
     const bool chain = q4_ring && draft_chain && !kv_blocks;
+#ifdef HAVE_LLAMA_TOP2
+    // The top-2 tie fallback rewinds a whole 4-row submit, one row deeper than the ring keeps.
+    bool compact = verify_limit == CUDA_VERIFY_DENSE_ROWS && !q4_ring && !snap_state;
     llama_sampler * sampler = nullptr;
     auto detach = [&] {
         llama_synchronize(ctx);
@@ -1800,7 +1803,9 @@ int main(int argc, char ** argv) {
         const int prompt_end = (int) std::max(prompt_total, (size_t) pos + S) - pos;
         prompt_total = 0;
         root_tail = false;
+        uint32_t last_submit = 0;
         for (int base = 0, end; base < S; base = end) {
+            last_submit = (uint32_t) base;
             end = prefill ? base + prefill_rows(S - base, prompt_end - base)
                 : base + (verify && kv_blocks ? kv_block_rows(pos + base, std::min(S - base, width))
                                               : std::min(S - base, width));
@@ -1825,6 +1830,23 @@ int main(int argc, char ** argv) {
             if (q4_ring && prompt_all_rows) ls_setenv("LS_Q4_SPLIT_VERIFY", verify ? "1" : "0");
             if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0)
                 die("llama_process failed");
+            bool have_pairs = false;
+#ifdef HAVE_LLAMA_TOP2
+            if (sampler && is_last && !(prefill && end < S)) {
+                for (int i = base; i < (verify ? end : 1); ++i) {
+                    if (read_top2(ctx, verify ? i - base : -1, n_vocab, vtoks[i],
+                                  flags & LSP1_SEND_LOGITS ? &vgaps[i] : nullptr)) continue;
+                    // Replay before publishing the hidden rows: the drafter can only consume this submit once.
+                    detach();
+                    if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, pos + base, -1) ||
+                        llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0)
+                        die("top-k replay failed");
+                    fprintf(stderr, "ls-worker-llamacpp: ambiguous top-k, using full logits\n");
+                    break;
+                }
+                have_pairs = sampler != nullptr;
+            }
+#endif
 #ifdef HAVE_LLAMA_STATE_SEQ
             if (lcp_snap) lcp_capture(pos + (llama_pos) end);
             if (is_tok && snap_state && (size_t) pos + end <= prompt_rows) {
@@ -1845,24 +1867,6 @@ int main(int argc, char ** argv) {
                     memcpy(h_out.data() + (size_t) i * n_resid, e, (size_t) n_resid * sizeof(float));
                 }
             } else {
-                bool have_pairs = false;
-#ifdef HAVE_LLAMA_TOP2
-                if (sampler) {
-                    for (int i = base; i < (verify ? end : 1); ++i) {
-                        if (read_top2(ctx, verify ? i - base : -1, n_vocab, vtoks[i],
-                                      flags & LSP1_SEND_LOGITS ? &vgaps[i] : nullptr)) continue;
-                        // Undo exactly this submit, then replay it once with scalar tie-breaking.
-                        detach();
-                        if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, pos + base, -1) ||
-                            llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0)
-                            die("top-k replay failed");
-                        if (drafter && is_tok) drafter->observe((const int32_t *) ids + base, end - base, pos + base);
-                        fprintf(stderr, "ls-worker-llamacpp: ambiguous top-k, using full logits\n");
-                        break;
-                    }
-                }
-                have_pairs = sampler != nullptr;
-#endif
                 if (!verify) {
                     // With every row output (draft-mtp) -1 is not this submit's last row: index it.
                     if (!have_pairs) vtoks[0] = argmax_f32(llama_get_logits_ith(ctx, prompt_all_rows ? end - base - 1 : -1), n_vocab);
@@ -1909,8 +1913,9 @@ int main(int argc, char ** argv) {
             lsp1_channel * out_now = (component && out2) ? out2 : out;
             if (managed) {
                 const auto t1 = std::chrono::steady_clock::now();
+                const bool chained = prefix || chain;
                 const auto r = managed_resolve(proposed.data(), (uint32_t) proposed.size(), vtoks.data(), (uint32_t) S,
-                                               prefix ? 1u : chain ? (uint32_t) width : 0u);
+                                               chained ? last_submit : 0, chained);
                 if (!r.ok) die("managed verify left no correction row");
                 if (drafter) drafter->accept((int) r.accepted);
                 commit_trim(r.trim, true);

@@ -21,13 +21,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from hccomposer.hardware import Accelerator, HostInventory, _pci_address, _read, probe_host
+from hccomposer.hardware import Accelerator, HostInventory, _pci_address, _read, card_name, probe_host
 from hccomposer.onboard import BUILD_DIRS
 from hccomposer.system import CommandRunner, run_command
 
 MIB = 2**20
 # `  CUDA0: NVIDIA GeForce RTX 3090 (24124 MiB, 23806 MiB free)`, from llama.cpp's common_print_available_devices.
 _DEVICE_LINE = re.compile(r"\s+(\S+): (.*) \((\d+) MiB, (\d+) MiB free\)\s*")
+_DEVICE_ROW = re.compile(r"\s+[A-Za-z][\w-]*\d+:")
 _PCI_NAME = re.compile(r"[0-9a-f]{4,}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 _LINK_WIDTHS = frozenset({1, 2, 4, 8, 12, 16, 32})
 # Backends that drive one vendor's GPUs only.
@@ -119,35 +120,50 @@ def bus_link(bus: str | None, root: Path = Path("/")) -> BusLink | None:
 
 
 def _plain(name: str) -> str:
-    return " ".join(re.sub(r"\((?:r|tm|c)\)", " ", name.lower()).split())
+    name = " ".join(re.sub(r"\((?:r|tm|c)\)", " ", name.lower()).split())
+    return re.sub(r"^(apple .+?) gpu(?= \(|$)", r"\1", name)
 
 
 def _matches(device: Device, accelerators: tuple[Accelerator, ...]) -> tuple[int, ...]:
     """The GPUs a backend's device can be. Backends and tools word one card alike up to a suffix:
     `Apple M4 Max` and `Apple M4 Max GPU (40-core)`, `... 7900 XTX` and `... 7900 XTX (RADV NAVI31)`."""
-    wanted = _plain(device.name)
-    names = {i: _plain(a.name) for i, a in enumerate(accelerators) if a.kind == "gpu"}
-    exact = tuple(i for i, name in names.items() if name == wanted)
-    alike = tuple(i for i, name in names.items()
-                  if f"{name} ".startswith(f"{wanted} ") or f"{wanted} ".startswith(f"{name} "))
-    # sysfs alone knows the vendor and the driver, not the product.
+    wanted = _plain(card_name(device.name))
     vendor = _BACKEND_VENDOR.get(device.backend)
+    names = {i: _plain(card_name(a.name)) for i, a in enumerate(accelerators)
+             if a.kind == "gpu" and (vendor is None or a.vendor in (vendor, "unknown"))}
+    exact = tuple(i for i, name in names.items() if name == wanted)
+    # `... RX 7600 (RADV NAVI33)` is the RX 7600. `... RX 7600 XT (RADV NAVI33)` starts the same and is another card.
+    same = tuple(i for i, name in names.items()
+                 if name.startswith(f"{wanted} (") or wanted.startswith(f"{name} ("))
+    # sysfs alone knows the vendor and the driver, not the product.
     unnamed = tuple(i for i in names if vendor and accelerators[i].vendor == vendor
                     and accelerators[i].name == f"{vendor} {accelerators[i].driver} GPU")
-    return exact or alike or unnamed
+    return exact or same or unnamed
+
+
+def _device_rows(listing: str) -> tuple[list[Device], bool]:
+    """Return the usable rows and whether any apparent device could not be read."""
+    devices = []
+    partial = False
+    for line in listing.splitlines():
+        match = _DEVICE_LINE.fullmatch(line)
+        if match is None:
+            partial |= _DEVICE_ROW.match(line) is not None
+            continue
+        selector, name, total_mib, free_mib = match.groups()
+        total, free = int(total_mib), int(free_mib)
+        if free > total:
+            partial = True
+            continue
+        if total:  # CPU libraries such as BLAS report (0, 0), not GPU capacity.
+            backend = re.match(r"[A-Za-z]*", selector)
+            devices.append(Device(selector, backend[0] if backend else "", name, total * MIB, free * MIB))
+    return devices, partial
 
 
 def parse_devices(listing: str) -> list[Device]:
-    """The devices in the output of llama.cpp's `--list-devices`. One without memory of its own (a BLAS
-    library) computes for the CPU and cannot hold a model, so it is left out."""
-    devices = []
-    for line in listing.splitlines():
-        match = _DEVICE_LINE.fullmatch(line)
-        if match and int(match[3]):
-            backend = re.match(r"[A-Za-z]*", match[1])
-            devices.append(Device(match[1], backend[0] if backend else "", match[2],
-                                  int(match[3]) * MIB, int(match[4]) * MIB))
-    return devices
+    """Devices with usable memory reports from llama.cpp's `--list-devices`."""
+    return _device_rows(listing)[0]
 
 
 def find_llama_bench(which: Callable[[str], str | None] = shutil.which) -> str | None:
@@ -173,15 +189,24 @@ def discover(
     notes = list(inventory.notes)
     bench = bench or find_llama_bench()
     found: list[Device] = []
+    listed = False
     if bench is None:
         notes.append("llama-bench not found: only the OS inventory is known. It is built with llama.cpp")
     else:
         try:
-            found = parse_devices(run((bench, "--list-devices")))
+            listing = run((bench, "--list-devices"))
         except (OSError, subprocess.SubprocessError) as error:
             notes.append(f"{bench} --list-devices failed: {type(error).__name__}")
         else:
-            if not found:
+            found, partial = _device_rows(listing)
+            listed = bool(found) or any(line.strip() == "Available devices:" for line in listing.splitlines())
+            if partial:
+                # Keep good rows, but a partial listing does not prove a card is unsupported.
+                listed = False
+                notes.append(f"{bench} --list-devices returned an unreadable device row")
+            elif not listed:
+                notes.append(f"{bench} --list-devices returned no recognizable device list")
+            elif not found:
                 notes.append(f"{bench} was built without a GPU backend, or its driver shows no device")
     accelerators = inventory.accelerators
     links = [bus_link(a.bus, root) if a.kind == "gpu" else None for a in accelerators]
@@ -198,7 +223,7 @@ def discover(
             link = BusLink(slowest, f"one of {len(matches)} identical GPUs on different links; the slowest is given")
         devices.append(Device(device.id, device.backend, device.name, device.total_bytes, device.free_bytes,
                               matches, unified.pop() if len(unified) == 1 else None, link))
-    return Discovery(inventory, tuple(devices), _undriven(accelerators, devices) if found else (), tuple(notes))
+    return Discovery(inventory, tuple(devices), _undriven(accelerators, devices) if listed else (), tuple(notes))
 
 
 def _undriven(accelerators: tuple[Accelerator, ...], devices: list[Device]) -> tuple[str, ...]:
@@ -206,6 +231,9 @@ def _undriven(accelerators: tuple[Accelerator, ...], devices: list[Device]) -> t
     left = []
     for name, installed in Counter(a.name for a in accelerators).items():
         same = {i for i, a in enumerate(accelerators) if a.name == name}
-        per_backend = Counter(d.backend for d in devices if same & set(d.accelerators))
-        left += [name] * (installed - min(installed, max(per_backend.values(), default=0)))
+        matching = [d for d in devices if same & set(d.accelerators)]
+        per_backend = Counter(d.backend for d in matching)
+        identified = {d.accelerators[0] for d in matching if len(d.accelerators) == 1}
+        driven = max(len(identified), max(per_backend.values(), default=0))
+        left += [name] * (installed - min(installed, driven))
     return tuple(left)

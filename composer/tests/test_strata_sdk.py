@@ -243,6 +243,16 @@ diff --git a/engine/src/q4lite/core.cu b/engine/src/q4lite/core.cu
 +line4_p6
  line5
 """,
+        """\
+diff --git a/engine/src/q4lite/core.cu b/engine/src/q4lite/core.cu
+--- a/engine/src/q4lite/core.cu
++++ b/engine/src/q4lite/core.cu
+@@ -4,3 +4,3 @@
+ line3_p2
+-line4_p6
++line4_p7
+ line5
+""",
     ]
     for (rel, _), body in zip(strata_sdk.PATCHES, patches, strict=True):
         (root / rel).write_text(body)

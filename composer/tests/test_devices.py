@@ -91,8 +91,41 @@ def test_a_tool_that_is_missing_or_fails_is_a_note_and_not_a_crash(monkeypatch):
     def failing(argv):
         raise subprocess.CalledProcessError(1, argv)
 
-    assert "--list-devices failed: CalledProcessError" in discover(inventory=card, bench=BENCH, run=failing).notes[-1]
-    assert "without a GPU backend" in found(card).notes[-1]
+    out = discover(inventory=card, bench=BENCH, run=failing)
+    assert "--list-devices failed: CalledProcessError" in out.notes[-1]
+    assert out.undriven == ()  # a failed query establishes nothing
+    out = discover(inventory=card, bench=BENCH, run=fake_run({LIST: "unexpected tool output\n"}))
+    assert out.undriven == () and "no recognizable device list" in out.notes[-1]
+
+
+@pytest.mark.parametrize("rows", [(), (("CUDA0", "A known GPU", 2048, 1900),)])
+def test_an_unreadable_device_row_does_not_imply_a_gpu_is_undriven(rows):
+    inventory = host(gpu("A known GPU"), gpu("A second GPU"))
+    output = listing(*rows) + "  Vulkan1: A second GPU (memory report unavailable)\n"
+    out = discover(inventory=inventory, bench=BENCH, run=fake_run({LIST: output}))
+    assert [device.id for device in out.devices] == [row[0] for row in rows]
+    assert out.undriven == ()
+    assert "unreadable device row" in out.notes[-1]
+
+
+@pytest.mark.parametrize("total,free", [(2048, 8192), (0, 512)])
+def test_an_impossible_memory_row_does_not_admit_or_classify_a_device(total, free):
+    inventory = host(gpu("A known GPU"), gpu("A second GPU"))
+    output = listing(("CUDA0", "A known GPU", 4096, 3800),
+                     ("Vulkan1", "A second GPU", total, free))
+    out = discover(inventory=inventory, bench=BENCH, run=fake_run({LIST: output}))
+    assert [device.id for device in out.devices] == ["CUDA0"]
+    assert out.undriven == ()
+    assert "unreadable device row" in out.notes[-1]
+
+
+def test_a_successful_empty_device_list_reports_installed_accelerators_as_undriven():
+    card = gpu("Future eGPU")
+    ane = Accelerator("npu", "apple", "Apple Neural Engine", "ane")
+    out = found(host(card, ane), ("BLAS", "OpenBLAS", 0, 0))
+    assert out.devices == ()
+    assert out.undriven == (card.name, ane.name)
+    assert "without a GPU backend" in out.notes[-1]
 
 
 def test_llama_bench_is_looked_for_beside_the_server(tmp_path, monkeypatch):
@@ -129,6 +162,43 @@ def test_a_name_that_starts_like_another_card_is_not_that_card():
     assert [d.accelerators for d in out.devices] == [(1,), (0,)]
     xt = host(gpu("AMD Radeon RX 7900 XTX (RADV NAVI31)", "amd"))
     assert found(xt, ("ROCm0", "AMD Radeon RX 7900 XT", 20000, 1)).devices[0].accelerators == ()
+
+
+def test_a_card_is_told_from_its_bigger_sibling_when_the_tools_word_them_differently():
+    pair = host(gpu("AMD Radeon RX 7600 XT (RADV NAVI33)", "amd"), gpu("AMD Radeon RX 7600 (RADV NAVI33)", "amd"))
+    out = found(pair, ("ROCm0", "AMD Radeon RX 7600", 8176, 1))
+    assert [d.accelerators for d in out.devices] == [(1,)]
+    assert out.undriven == ("AMD Radeon RX 7600 XT (RADV NAVI33)",)
+    # The other way round: the engine adds the suffix, and the inventory has none.
+    bare = host(gpu("AMD Radeon RX 7600 XT", "amd"), gpu("AMD Radeon RX 7600", "amd"))
+    assert found(bare, ("Vulkan0", "AMD Radeon RX 7600 (RADV NAVI33)", 8176, 1)).devices[0].accelerators == (1,)
+    # Two products that the engine does not tell apart stay two candidates.
+    intel = host(gpu("Intel(R) Graphics (BMG G21)", "intel"), gpu("Intel(R) Graphics (ADL GT2)", "intel"))
+    assert found(intel, ("SYCL0", "Intel(R) Graphics", 12000, 1)).devices[0].accelerators == (0, 1)
+
+
+@pytest.mark.parametrize("installed,listed", [
+    ("AMD Radeon RX 7600 XT", "AMD Radeon RX 7600"),
+    ("AMD Radeon RX 7600", "AMD Radeon RX 7600 XT"),
+    ("NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 4070 Laptop GPU"),
+    ("Apple M4 Max GPU (40-core)", "Apple M4"),
+])
+def test_a_lone_card_is_not_matched_to_a_different_product_with_the_same_prefix(installed, listed):
+    card = host(gpu(installed))
+    out = found(card, ("Vulkan0", listed, 8176, 1))
+    assert out.devices[0].accelerators == ()
+    assert out.undriven == (installed,)
+def test_vendor_specific_backends_disambiguate_identical_card_names():
+    inventory = host(gpu("Graphics", "amd"), gpu("Graphics", "nvidia"))
+    out = found(inventory, ("CUDA0", "Graphics", 8192, 4096),
+                ("ROCm0", "Graphics", 8192, 4096))
+    assert [device.accelerators for device in out.devices] == [(1,), (0,)]
+    assert same_hardware(*out.devices) is False
+    assert out.undriven == ()
+
+    generic = found(inventory, ("Vulkan0", "Graphics", 8192, 4096))
+    assert generic.devices[0].accelerators == (0, 1)
+    assert generic.undriven == ("Graphics",)
 
 
 def test_a_card_only_sysfs_knows_is_matched_by_the_backend_of_its_vendor():
@@ -252,6 +322,53 @@ def test_twins_on_unlike_links_get_the_slower_rate(tmp_path):
 
 # ---- the OS inventory under it -----------------------------------------------------------------------
 
+def vulkan_summary(*cards: tuple[str, str, str, str]) -> dict:
+    """What `vulkaninfo --summary` prints for (vendor id, device id, name, device UUID) of each card."""
+    return {("vulkaninfo", "--summary"): "Devices:\n========\n" + "".join(
+        f"GPU{i}:\n\tvendorID           = {vendor}\n\tdeviceID           = {device}\n"
+        f"\tdeviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n\tdeviceName         = {name}\n"
+        f"\tdriverName         = radv\n\tdeviceUUID         = {uuid}\n"
+        for i, (vendor, device, name, uuid) in enumerate(cards))}
+
+
+RX7600 = ("0x1002", "0x7480", "AMD Radeon RX 7600 (RADV NAVI33)", "00000000-0300-0000-0000-000000000000")
+
+
+def test_a_card_that_two_vulkan_drivers_list_is_one_card(tmp_path):
+    """One RX 7600 with two Mesa installs, as in https://github.com/KhronosGroup/Vulkan-Tools/issues/1195"""
+    make_linux_base(tmp_path)
+    bus = pci_path(tmp_path, ("0000:00:01.0", "16.0 GT/s PCIe", "8"), ("0000:03:00.0", "16.0 GT/s PCIe", "8"))
+    make_pci_gpu(tmp_path, bus, "amdgpu", RX7600[0], RX7600[1])
+    once, twice = (probe(tmp_path, vulkan_summary(*[RX7600] * n)) for n in (1, 2))
+    assert twice.accelerators == once.accelerators and len(once.accelerators) == 1
+    assert hardware_signature(twice) == hardware_signature(once)
+    # The second listing had no bus, so it hid the card's own rate, and it was called unusable.
+    out = found(twice, ("Vulkan0", RX7600[2], 8176, 8000), root=tmp_path)
+    assert out.undriven == () and out.devices[0].link.Bps == pytest.approx(8 * GEN4_LANE)
+
+
+def test_two_cards_of_one_model_stay_two(tmp_path):
+    make_linux_base(tmp_path)
+    other = (*RX7600[:3], "00000000-0400-0000-0000-000000000000")
+    silent = (*RX7600[:3], "00000000-0000-0000-0000-000000000000")  # a driver that gives no UUID
+    for cards in ((RX7600, other), (silent, silent)):
+        assert len(probe(tmp_path, vulkan_summary(*cards)).accelerators) == 2
+
+
+@pytest.mark.parametrize("second", ["6d657361-0000-0000-0000-000000000001", "6d657361-0000-0000-0000-000000000002"])
+def test_an_apple_gpu_with_two_mesa_installs_is_one_gpu(tmp_path, second):
+    make_linux_base(tmp_path)
+    render = tmp_path / "sys/class/drm/renderD128"
+    device, driver = tmp_path / "sys/devices/platform/406400000.gpu", tmp_path / "sys/bus/platform/drivers/asahi"
+    for folder in (render, device, driver):
+        folder.mkdir(parents=True)
+    (render / "device").symlink_to(device)
+    (device / "driver").symlink_to(driver)
+    card = ("0x10005", "0x0", "Apple M1 Max (G13C C0)", "6d657361-0000-0000-0000-000000000001")
+    (apple,) = probe(tmp_path, vulkan_summary(card, (*card[:3], second))).accelerators
+    assert (apple.name, apple.bus) == (card[2], "406400000.gpu")
+
+
 def kfd_node(root: Path, number: int, **properties: int) -> None:
     node = root / f"sys/class/kfd/kfd/topology/nodes/{number}"
     node.mkdir(parents=True)
@@ -300,6 +417,47 @@ def test_windows_sees_every_vendor_and_no_card_twice(tmp_path):
         ("nvidia", "NVIDIA GeForce RTX 4070 Ti")]
     nvidia = out.accelerators[2]
     assert nvidia.sources == ("nvidia-smi", "vulkan") and nvidia.dedicated_memory_bytes == 12 << 30
+
+
+RTX3090 = ("0x10de", "0x2204", "NVIDIA GeForce RTX 3090", "9d3a2c51-0000-0000-0000-000000000001")
+# Mesa's Dozen runs Vulkan on Direct3D 12. It hashes the card's ids into a UUID of its own.
+DOZEN = (*RTX3090[:2], "Microsoft Direct3D12 (NVIDIA GeForce RTX 3090)", "5e0c7d14-0000-0000-0000-000000000002")
+
+
+def smi_3090() -> dict:
+    from hccomposer.hardware import NVIDIA_SMI_QUERY
+
+    return {("nvidia-smi", *NVIDIA_SMI_QUERY): "00000000:01:00.0, NVIDIA GeForce RTX 3090, 24576, 580.1"}
+
+
+@pytest.mark.parametrize("smi", [True, False])
+@pytest.mark.parametrize("cards", [(RTX3090, DOZEN), (DOZEN, RTX3090)])
+def test_a_card_that_dozen_lists_again_is_one_card(tmp_path, cards, smi):
+    tools = smi_3090() if smi else {}
+    once = probe(tmp_path, {**tools, **vulkan_summary(RTX3090)}, "windows")
+    both = probe(tmp_path, {**tools, **vulkan_summary(*cards)}, "windows")
+    assert both.accelerators == once.accelerators and len(once.accelerators) == 1
+    assert hardware_signature(both) == hardware_signature(once)
+
+
+def test_in_wsl_the_card_that_only_dozen_drives_is_the_one_nvidia_smi_names(tmp_path):
+    make_linux_base(tmp_path)
+    inventory = probe(tmp_path, {**smi_3090(), **vulkan_summary(DOZEN)})
+    (card,) = inventory.accelerators
+    assert (card.name, card.dedicated_memory_bytes) == ("NVIDIA GeForce RTX 3090", 24 << 30)
+    out = found(inventory, ("Vulkan0", DOZEN[2], 24400, 24000), root=tmp_path)
+    assert out.devices[0].accelerators == (0,) and out.undriven == ()
+
+
+@pytest.mark.parametrize("cards, count", [
+    ((DOZEN, DOZEN), 2),  # two equal cards without a driver of their own
+    ((RTX3090, DOZEN, DOZEN), 2),  # one of the two has one
+    ((RTX3090, (*RTX3090[:3], "9d3a2c51-0000-0000-0000-000000000009"), DOZEN, DOZEN), 2),
+    ((DOZEN, ("0x8086", "0x56a0", "Microsoft Direct3D12 (Intel(R) Arc(TM) A770 Graphics)",
+              "5e0c7d14-0000-0000-0000-000000000003")), 2),
+])
+def test_a_card_that_only_dozen_sees_is_kept(tmp_path, cards, count):
+    assert len(probe(tmp_path, vulkan_summary(*cards), "windows").accelerators) == count
 
 
 # ---- the command --------------------------------------------------------------------------------------

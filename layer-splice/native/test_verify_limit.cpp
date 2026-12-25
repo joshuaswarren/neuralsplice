@@ -25,5 +25,19 @@ int main() {
     }
     for (const char * other : {"", "qwen3", "qwen3next", "qwen350", "nemotron_h"})
         assert(ls_ring_kind(other, true, true, true) == LsRing::none);
+
+    int tried = 0;
+    assert(ls_check_q4_rollback_widths(8, true, [&](int width, int prefix) {
+        assert(width == 2 + tried++ && prefix + width == 256);
+        return 0;
+    }) == 0);
+    assert(tried == 7);
+    tried = 0;
+    // The longest submit can pass while a shorter one corrupts recurrent state.
+    assert(ls_check_q4_rollback_widths(8, false, [&](int width, int prefix) {
+        assert(width == 2 + tried++ && prefix == 255);
+        return width == 4 ? 1 : 0;
+    }) == 1);
+    assert(tried == 3);
     puts("PASS verify limit");
 }

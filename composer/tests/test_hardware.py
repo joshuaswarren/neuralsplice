@@ -5,7 +5,17 @@ from pathlib import Path
 
 import pytest
 
-from hccomposer.hardware import Accelerator, free_model_memory, probe_host
+from hccomposer.hardware import (
+    NVIDIA_SMI_QUERY,
+    Accelerator,
+    _cpu_model,
+    _hex,
+    _meminfo_ram,
+    _run_tool,
+    free_model_memory,
+    hardware_signature,
+    probe_host,
+)
 from hccomposer.system import run_command
 
 NOW = "2026-12-07T00:00:00+00:00"
@@ -78,6 +88,59 @@ def probe(root: Path, outputs: dict[tuple[str, ...], str], system: str = "linux"
         run=fake_run(outputs),
         now=lambda: datetime.fromisoformat(NOW),
     )
+
+
+def test_an_unplugged_render_node_does_not_add_a_phantom_gpu(tmp_path):
+    make_linux_base(tmp_path)
+    make_pci_gpu(tmp_path, "0000:01:00.0", "amdgpu", vendor="0x1002")
+    gone = tmp_path / "sys/class/drm/renderD129"
+    gone.mkdir()
+    (gone / "device").symlink_to(tmp_path / "sys/devices/unplugged")
+    (gpu,) = probe(tmp_path, {}).accelerators
+    assert gpu.bus == "0000:01:00.0"
+
+
+def test_removed_accel_node_does_not_pollute_the_next_inventory(tmp_path):
+    make_linux_base(tmp_path)
+    make_pci_gpu(tmp_path, "0000:01:00.0", "amdgpu", vendor="0x1002")
+    make_accel(tmp_path, "ane_t6021")
+
+    def run(argv):
+        if argv[0] == "nvidia-smi":
+            raise subprocess.TimeoutExpired(argv, 2)
+        raise FileNotFoundError(argv[0])
+
+    def inventory():
+        return probe_host(system="linux", root=tmp_path, run=run)
+
+    before = inventory()
+    assert [(dev.kind, dev.vendor) for dev in before.accelerators] == [
+        ("gpu", "amd"), ("npu", "apple"),
+    ]
+    # During hot-unplug the class directory can outlive its device link target.
+    device = tmp_path / "sys/devices/platform/accel-dev"
+    (device / "driver").unlink()
+    device.rmdir()
+    after = inventory()
+    assert after.accelerators == before.accelerators[:1]
+    assert hardware_signature(after) != hardware_signature(before)
+
+    node = tmp_path / "sys/class/accel/accel0"
+    (node / "device").unlink()
+    node.rmdir()
+    assert hardware_signature(after) == hardware_signature(inventory())
+
+
+def test_two_render_nodes_for_one_device_do_not_add_a_second_gpu(tmp_path):
+    make_linux_base(tmp_path)
+    make_pci_gpu(tmp_path, "0000:01:00.0", "amdgpu", vendor="0x1002", device="0x7550")
+    alias = tmp_path / "sys/class/drm/renderD129"
+    alias.mkdir()
+    (alias / "device").symlink_to("../renderD128/device")
+    make_pci_gpu(tmp_path, "0000:02:00.0", "amdgpu-alt", vendor="0x1002", device="0x7550", render="renderD130")
+    gpus = probe(tmp_path, {}).accelerators
+    assert [(gpu.bus, gpu.pci_id) for gpu in gpus] == [
+        ("0000:01:00.0", "1002:7550"), ("0000:02:00.0", "1002:7550")]
 
 
 def test_linux_apple_silicon_laptop(tmp_path: Path):
@@ -255,6 +318,31 @@ def test_macos_apple_silicon(tmp_path: Path):
     assert inv.os == "darwin"
 
 
+@pytest.mark.parametrize("report", [
+    "not json", "[]", "null", "7", "{}", '{"SPDisplaysDataType": null}',
+    '{"SPDisplaysDataType": {"sppci_model": "x"}}', '{"SPDisplaysDataType": ["x", null]}',
+])
+def test_a_macos_display_report_of_another_shape_is_a_note_and_the_rest_is_kept(tmp_path: Path, report):
+    inv = probe(tmp_path, {
+        ("sysctl", "-n", "machdep.cpu.brand_string"): "Apple M1 Ultra\n",
+        ("sysctl", "-n", "hw.memsize"): "107374182400\n",
+        ("sysctl", "-n", "hw.optional.arm64"): "1\n",
+        ("system_profiler", "SPDisplaysDataType", "-json"): report,
+    }, system="darwin")
+    assert inv.notes == ("system_profiler: unparseable output",)
+    assert [a.name for a in inv.accelerators] == ["Apple Neural Engine"] and inv.ram_bytes == 107374182400
+
+
+def test_one_unreadable_macos_display_does_not_hide_the_others(tmp_path: Path):
+    displays = ["x", {"sppci_model": "Apple M9 Max", "sppci_cores": 40, "spdisplays_vendor": None,
+                      "spdisplays_mtlgpufamilysupport": ["spdisplays_metal4"]}]
+    report = json.dumps({"SPDisplaysDataType": displays})
+    inv = probe(tmp_path, {("system_profiler", "SPDisplaysDataType", "-json"): report}, "darwin")
+    (gpu,) = inv.accelerators
+    assert (gpu.name, gpu.vendor, gpu.cores, gpu.driver_version) == ("Apple M9 Max GPU (40-core)", "apple", 40, None)
+    assert "system_profiler: unparseable output" in inv.notes
+
+
 def test_a_driver_that_cannot_report_compute_capability_keeps_the_rest(tmp_path: Path):
     make_linux_base(tmp_path)
     make_pci_gpu(tmp_path, "0000:01:00.0", "nvidia", vendor="0x10de", device="0x2204")
@@ -342,6 +430,26 @@ def test_free_memory_on_nvidia_is_the_emptiest_gpu(tmp_path: Path):
     assert free_memory(tmp_path, {NVIDIA_FREE: "1200\n20000\n"}) == 20000 * 2**20
 
 
+@pytest.mark.parametrize("rows", [None, " \n"], ids=["tool-missing", "empty-report"])
+def test_no_nvidia_report_does_not_count_host_ram_as_gpu_memory(tmp_path, rows):
+    # The NVIDIA driver does not publish mem_info_vram_total in DRM sysfs.
+    make_pci_gpu(tmp_path, "0000:01:00.0", "nvidia", vendor="0x10de", device="0x2b85")
+    assert free_memory(tmp_path, {} if rows is None else {NVIDIA_FREE: rows}) is None
+
+
+@pytest.mark.parametrize("rows", ["[N/A]\n20000\n", "20000\n[N/A]\n"])
+def test_unified_nvidia_does_not_hide_the_discrete_pool(tmp_path, rows):
+    assert free_memory(tmp_path, {NVIDIA_FREE: rows}) == 20000 * 2**20
+
+
+@pytest.mark.parametrize(("nvidia", "expected"), [(1024, 12), (16384, 16)])
+def test_free_memory_compares_pools_across_vendors(tmp_path, nvidia, expected):
+    addr = "0000:03:00.0"
+    make_pci_gpu(tmp_path, addr, "amdgpu", vendor="0x1002", vram=str(16 << 30))
+    (tmp_path / f"sys/devices/pci0000:00/{addr}/mem_info_vram_used").write_text(str(4 << 30))
+    assert free_memory(tmp_path, {NVIDIA_FREE: str(nvidia)}) == expected << 30
+
+
 def test_free_memory_on_unified_nvidia_is_mem_available(tmp_path: Path):
     # GB10 prints [N/A] for GPU memory: the model lands in system RAM.
     make_pci_gpu(tmp_path, "0000:01:00.0", "nvidia", vendor="0x10de", device="0x0000")
@@ -381,6 +489,90 @@ def test_a_tool_that_cannot_start_does_not_stop_the_probe(tmp_path: Path, broken
     assert free_model_memory(system="linux", root=tmp_path, run=run) is None
 
 
+def test_a_malformed_kfd_properties_file_does_not_stop_the_probe(tmp_path: Path):
+    # A value-less key with a trailing space ("domain "), or a half-written
+    # properties file, reads as no answer for that node, not as a crash.
+    make_linux_base(tmp_path)
+    make_pci_gpu(tmp_path, "0000:03:00.0", "amdgpu", vendor="0x1002", device="0x7550")
+    nodes = tmp_path / "sys/class/kfd/kfd/topology/nodes/0"
+    nodes.mkdir(parents=True)
+    (nodes / "properties").write_text(
+        "domain \nlocation_id  \n   \ngarbage \ndomain 0\ngfx_target_version 120001\nlocation_id 768\n"
+    )
+    inv = probe(tmp_path, {})
+    (gpu,) = [a for a in inv.accelerators if a.kind == "gpu"]
+    assert gpu.gfx_target == "gfx1201"
+    assert gpu.bus == "0000:03:00.0"
+
+
+def test_a_truncated_vulkan_block_invents_no_gpu(tmp_path: Path):
+    # "GPU0:" with no facts under it is not a device; GPU1 beside it is kept whole.
+    make_linux_base(tmp_path)
+    summary = (
+        "Devices:\n========\nGPU0:\nGPU1:\n"
+        "\tvendorID = 0x8086\n\tdeviceID = 0xe211\n"
+        "\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+        "\tdeviceName = Intel(R) Graphics (BMG G21)\n\tdriverName = d\n\tdriverInfo = Mesa 25.0\n"
+    )
+    inv = probe(tmp_path, {("vulkaninfo", "--summary"): summary})
+    (intel,) = inv.accelerators
+    assert intel.name == "Intel(R) Graphics (BMG G21)"
+    assert intel.vendor == "intel"
+    assert intel.sources == ("vulkan",)
+
+
+def test_vulkan_keys_that_lost_their_tabs_are_still_read(tmp_path: Path):
+    # vulkaninfo prints tabs; output that came back space-indented (a filter, a
+    # relay) must not turn every GPU into a nameless phantom device.
+    make_linux_base(tmp_path)
+    summary = (
+        "Devices:\n========\nGPU0:\n"
+        "    vendorID = 0x8086\n    deviceID = 0xe211\n"
+        "    deviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+        "    deviceName = Intel(R) Graphics (BMG G21)\n"
+        "    driverName = d\n    driverInfo = Mesa 25.0\n"
+    )
+    inv = probe(tmp_path, {("vulkaninfo", "--summary"): summary})
+    (intel,) = inv.accelerators
+    assert intel.name == "Intel(R) Graphics (BMG G21)"
+    assert intel.vendor == "intel"
+    assert intel.driver_version == "Mesa 25.0"
+    assert intel.unified_memory is False
+
+
+def test_vulkan_pci_vendor_wins_over_the_device_name(tmp_path: Path):
+    make_linux_base(tmp_path)
+    name = "Apple Catalog Alias"
+    outputs = {
+        ("nvidia-smi", *NVIDIA_SMI_QUERY): f"0000:01:00.0, {name}, 1024, 580.1",
+        ("vulkaninfo", "--summary"): (
+            "Devices:\nGPU0:\n"
+            f"\tdeviceName = {name}\n"
+            "\tvendorID = 0x1002\n\tdeviceID = 0x7550\n"
+            "\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+        ),
+    }
+    accelerators = probe(tmp_path, outputs).accelerators
+    assert len(accelerators) == 2
+    by_vendor = {gpu.vendor: gpu for gpu in accelerators}
+    assert by_vendor["nvidia"].sources == ("nvidia-smi",)
+    assert (by_vendor["amd"].sources, by_vendor["amd"].pci_id) == (("vulkan",), "1002:7550")
+
+
+def test_a_malformed_meminfo_reads_unknown_rather_than_crashing(tmp_path: Path):
+    # A truncated or non-numeric MemTotal/MemAvailable (a fake root, a chroot, a
+    # container without procfs mounted) reads as unknown, like every other
+    # unparseable input here; it must not crash the probe or the free-memory check.
+    make_linux_base(tmp_path)
+    (tmp_path / "proc/meminfo").write_text("MemTotal:\nMemAvailable:\n")
+    inv = probe(tmp_path, {})
+    assert inv.ram_bytes is None
+    assert inv.accelerators == ()
+    assert free_memory(tmp_path / "no-value", {}, meminfo="MemTotal: 32614400 kB\nMemAvailable:\n") is None
+    assert free_memory(tmp_path / "not-a-number", {}, meminfo="MemTotal: lots kB\n") is None
+    assert free_memory(tmp_path / "both", {}, meminfo="MemTotal:\nMemAvailable: eight kB\n") is None
+
+
 def test_free_memory_on_amd_is_vram_total_minus_used(tmp_path: Path):
     amd = tmp_path / "amd"
     make_pci_gpu(amd, "0000:03:00.0", "amdgpu", vendor="0x1002", device="0x7550", vram="17163091968")
@@ -405,6 +597,19 @@ def test_free_memory_on_darwin_is_reclaimable_pages(tmp_path: Path):
     assert free_model_memory(system="darwin", root=mac, run=fake_run({})) is None
 
 
+@pytest.mark.parametrize(("stats", "expected"), [
+    ("", None),
+    ("Pages free: 10.\nPages speculative: 50.\nPages purgeable: 25.\n", None),
+    ("Pages free: 10.\nPages inactive: -1.\nPages speculative: 50.\nPages purgeable: 25.\n", None),
+    ("Pages free: 10.\nPages inactive: ?.\nPages speculative: 50.\nPages purgeable: 25.\n", None),
+    ("Pages free: 10.\nPages free: 10.\nPages inactive: 10.\nPages speculative: 50.\nPages purgeable: 25.\n", None),
+    ("Pages free: 0.\nPages inactive: 0.\nPages speculative: 0.\nPages purgeable: 0.\n", 0),
+], ids=["empty", "partial", "negative", "nonnumeric", "duplicate", "zero"])
+def test_darwin_memory_requires_a_complete_measurement(stats, expected):
+    run = fake_run({("vm_stat",): stats, ("sysctl", "-n", "hw.pagesize"): "16384\n"})
+    assert free_model_memory(system="darwin", run=run) == expected
+
+
 def test_m6_ane_driver_is_an_apple_npu(tmp_path: Path):
     # The M6 binds its Neural Engine to `ane_h18` (read from
     # /sys/class/accel/accel{0,1}/device/driver on the M6 mini, kernel
@@ -418,3 +623,102 @@ def test_m6_ane_driver_is_an_apple_npu(tmp_path: Path):
     assert ane.kind == "npu"
     assert ane.vendor == "apple"
 
+
+
+def test_isa_comes_from_compute_capability_or_the_gfx_target():
+    assert Accelerator(kind="gpu", vendor="nvidia", name="x", driver="nvidia", unified_memory=False,
+                       sources=("pci",), compute_capability="8.6").isa == "sm_86"
+    assert Accelerator(kind="gpu", vendor="amd", name="x", driver="amdgpu", unified_memory=False,
+                       sources=("pci",), gfx_target="gfx1201").isa == "gfx1201"
+    assert Accelerator(kind="gpu", vendor="intel", name="x", driver="i915",
+                       unified_memory=False, sources=("pci",)).isa == ""
+
+
+def test_run_tool_notes_a_timeout_and_an_exit_code_and_answers_empty():
+    notes: list[str] = []
+
+    def times_out(argv):
+        raise subprocess.TimeoutExpired(argv[0], 5)
+
+    assert _run_tool(times_out, notes, "nvidia-smi", "-x") == ""
+    assert notes == ["nvidia-smi: timed out"]
+
+    notes.clear()
+
+    def exits(argv):
+        raise subprocess.CalledProcessError(2, argv[0])
+
+    assert _run_tool(exits, notes, "vulkaninfo", "--summary") == ""
+    assert notes == ["vulkaninfo: exit 2"]
+
+
+def test_hex_ids_that_cannot_be_read_name_no_pci_id():
+    assert _hex("0x10DE") == 0x10DE
+    assert _hex("nope") is None and _hex("") is None and _hex(None) is None
+
+
+def test_a_meminfo_total_without_a_number_reads_unknown(tmp_path):
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    (proc / "meminfo").write_text("MemTotal: notanumber kB\n")
+    assert _meminfo_ram(tmp_path) is None
+    (proc / "meminfo").write_text("MemTotal:\n")
+    assert _meminfo_ram(tmp_path) is None
+    (proc / "meminfo").write_text("MemTotal: 2048 kB\n")
+    assert _meminfo_ram(tmp_path) == 2048 * 1024
+
+
+def test_cpu_model_falls_back_to_the_devicetree_and_strips_its_nul(tmp_path):
+    dtree = tmp_path / "sys/firmware/devicetree/base"
+    dtree.mkdir(parents=True)
+    (dtree / "model").write_text("Acme single-board\x00")
+    assert _cpu_model(tmp_path) == "Acme single-board"
+    assert _cpu_model(tmp_path / "nowhere") is None
+
+
+def test_a_ragged_nvidia_smi_row_and_a_vulkan_cpu_device_are_skipped(tmp_path):
+    def run(argv):
+        key = tuple(argv)
+        if key == ("nvidia-smi", "--query-gpu=pci.bus_id,name,memory.total,driver_version",
+                   "--format=csv,noheader,nounits"):
+            return "00000000:01:00.0, Test GPU, 24576, 555.85\nragged row, only two, fields\n"
+        if key == ("vulkaninfo", "--summary"):
+            return json.dumps({"GPU": [
+                {"deviceName": "Test GPU", "deviceType": "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU",
+                 "vendorID": 4318, "deviceID": 102},
+                {"deviceName": "llvmpipe", "deviceType": "PHYSICAL_DEVICE_TYPE_CPU",
+                 "vendorID": 4098, "deviceID": 1},
+            ]})
+        raise FileNotFoundError(argv[0])
+
+    inv = probe_host(system="linux", root=tmp_path, run=run)
+    assert [a.name for a in inv.accelerators] == ["Test GPU"]  # llvmpipe is software: no accelerator
+    assert inv.accelerators[0].bus == "00000000:01:00.0"
+
+
+def test_a_macos_system_profiler_that_cannot_be_parsed_names_it_and_keeps_the_ane(tmp_path):
+    def run(argv):
+        key = tuple(argv)
+        if key == ("system_profiler", "SPDisplaysDataType", "-json"):
+            return "{broken json"
+        if key == ("sysctl", "-n", "hw.optional.arm64"):
+            return "1\n"
+        raise FileNotFoundError(argv[0])
+
+    inv = probe_host(system="darwin", root=tmp_path, run=run)
+    assert "system_profiler: unparseable output" in inv.notes
+    assert [a.name for a in inv.accelerators] == ["Apple Neural Engine"]
+
+
+def test_free_memory_on_an_unknown_system_and_unreadable_darwin_pages_is_none(tmp_path):
+    mac = tmp_path / "mac"
+    mac.mkdir()
+
+    def broken_pagesize(argv):
+        key = tuple(argv)
+        if key == ("sysctl", "-n", "hw.pagesize"):
+            return "0\n"
+        raise FileNotFoundError(argv[0])
+
+    assert free_model_memory(system="sunos", root=mac, run=broken_pagesize) is None
+    assert free_model_memory(system="darwin", root=mac, run=broken_pagesize) is None
