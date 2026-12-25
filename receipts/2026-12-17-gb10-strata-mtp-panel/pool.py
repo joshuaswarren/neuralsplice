@@ -14,26 +14,42 @@ KS = ("1", "2", "3")
 LEGS = ("P1", "M1", "M2", "P2")
 
 
-def pooled(k):
+def pooled(k, base=HERE):
+    """Pool the four raw legs of panel-k{k}.
+
+    Every failure names the leg: the panel directory holds an ABORTED leg
+    log, and an aborted run has no decode or SUMMARY lines - the pooled
+    divisions used to die as bare ZeroDivisionError, a malformed number
+    like 1.2.3 crashed float() with no context, and a missing SUMMARY line
+    raised AttributeError inside group().
+    """
     ps = pt = ss = st = rounds = 0.0
     identical = total = 0
     for leg in LEGS:
-        text = (HERE / f"strata-panel-k{k}" / f"{leg}.txt").read_text()
-        for m in re.finditer(r"plain decode 192 tokens ([\d.]+) s", text):
+        text = (Path(base) / f"strata-panel-k{k}" / f"{leg}.txt").read_text()
+        for m in re.finditer(r"plain decode 192 tokens (\d+(?:\.\d+)?) s", text):
             pt += 192
             ps += float(m.group(1))
         if not leg.startswith("M"):
             continue
         for m in re.finditer(
-            r"spec K=\d+: 192 tokens, (\d+) rounds \([\d.]+ tok/round\), decode ([\d.]+) s",
+            r"spec K=\d+: 192 tokens, (\d+) rounds \((\d+(?:\.\d+)?) tok/round\), decode (\d+(?:\.\d+)?) s",
             text,
         ):
             st += 192
-            ss += float(m.group(2))
+            ss += float(m.group(3))
             rounds += int(m.group(1))
         sm = re.search(r"SUMMARY: (\d+) / (\d+) prompts identical", text)
+        if sm is None:
+            raise ValueError(
+                f"panel-k{k}/{leg}.txt: no 'SUMMARY: N / M prompts identical' line")
         identical += int(sm.group(1))
         total += int(sm.group(2))
+    if pt <= 0 or ps <= 0 or st <= 0 or ss <= 0:
+        raise ValueError(
+            f"panel-k{k}: a leg produced no usable decode timings "
+            f"(plain {pt} tok over {ps} s, spec {st} tok over {ss} s); "
+            "an aborted or empty leg cannot pool")
     plain, spec = pt / ps, st / ss
     return {
         "plain_tok_s": round(plain, 2),
