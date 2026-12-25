@@ -111,6 +111,28 @@ def test_peek_zero_copy_then_ack(_lib):
     prod.produce(payload, shape=(1, 1, 4))
 
 
+def test_kv_export_pads_a_3dim_kshape_to_the_wire_header(_lib):
+    """ls_worker_gpu ships KV records as shape=(*kshape, 0): on a 3-dim
+    engine kshape (emmy/sglang/vllm yield (n_kv, ntok, head_dim)) that was a
+    4-dim declaration the produce guard now refuses, dropping the whole KV
+    export. The caller pads to three dims instead, so a 3-dim kshape crosses
+    the wire with shape and payload intact."""
+    prod = _mk("lspy_kv3")
+    cons = lsp1py.Channel.open(lsp1py.channel_path("lspy_kv3", "ch"),
+                               timeout_s=10)
+    kshape = (8, 16, 64)
+    payload = b"\x00" * (8 * 16 * 64 * 2)
+    for kshape in ((8, 16, 64), (1, 4096)):
+        wire = tuple(kshape) + (0,) * (3 - len(kshape))
+        assert len(wire) == 3
+        prod.produce(payload[:16], shape=wire)
+        assert cons.wait(5.0)
+        view, shape, _flags = cons.peek()
+        assert shape == wire
+        assert bytes(view) == payload[:16]
+        cons.ack()
+
+
 def test_respawn_resumes_after_ack_without_skipping_pending(_lib):
     sid = f"resume{os.getpid()}"
     with _mk(sid) as prod:

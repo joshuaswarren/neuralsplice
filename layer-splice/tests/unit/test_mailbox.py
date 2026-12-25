@@ -114,7 +114,7 @@ def test_create_refuses_shapes_the_header_cannot_carry():
     shape wrote ndim=4 with a truncated 3-word dim list (readers then sized
     the payload by prod of the wrong shape), and a non-positive dim made
     _capacity <= 0, shrinking the file below HEADER_SIZE."""
-    for bad in ((1, 1, 2, 4), (1, 0, 4), (1, -2, 4)):
+    for bad in ((), (1, 1, 2, 4), (1, 0, 4), (1, -2, 4)):
         with pytest.raises(ValueError, match="shape"):
             mailbox.ChannelWriter.create(SESS, "bad-%s" % (bad,), bad, "u32")
 

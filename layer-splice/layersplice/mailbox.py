@@ -764,7 +764,7 @@ class ChannelWriter:
 
     @classmethod
     def create(cls, session: str, name: str, shape: tuple[int, ...], dtype: str) -> ChannelWriter:
-        if len(shape) > 3 or any(d <= 0 for d in shape):
+        if not (1 <= len(shape) <= 3) or any(d <= 0 for d in shape):
             # The header stores ndim but only three dims; a longer shape would
             # lie in the header, and a non-positive dim makes _capacity <= 0
             # and ftruncate shrinks the file below HEADER_SIZE.
