@@ -26,6 +26,7 @@ GGUF_FILE_TYPES = {
 }
 
 _GGUF_SCALAR_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_GGUF_SCALAR_FMTS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 _GGUF_STRING, _GGUF_ARRAY = 8, 9
 
 _HF_FLOAT_TYPES = {"bfloat16": "BF16", "float16": "F16", "float32": "F32", "float64": "F64"}
@@ -70,11 +71,15 @@ def _gguf_file_type(f: io.BufferedReader) -> int | None:
                 for _ in range(count):
                     n = take("<Q")
                     skip(n)
-            else:
+            elif etype in _GGUF_SCALAR_BYTES:
                 skip(_GGUF_SCALAR_BYTES[etype] * count)
+            else:
+                raise ValueError(f"unsupported GGUF array element type {etype}")
         else:
-            fmts = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
-            take(fmts[vtype])
+            fmt = _GGUF_SCALAR_FMTS.get(vtype)
+            if fmt is None:
+                raise ValueError(f"unsupported GGUF metadata value type {vtype}")
+            take(fmt)
     return None
 
 
@@ -91,13 +96,24 @@ def from_hf_dir(model_dir: str) -> dict:
     """The checkpoint precision of an HF/MLX model directory's config.json."""
     with open(f"{model_dir.rstrip('/')}/config.json") as f:
         cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{model_dir}/config.json: the config is not an object")
     # Composite configs (VLMs etc.) carry the language model under a sub-config.
-    for c in (cfg, *(cfg.get(k) or {} for k in ("text_config", "llm_config", "language_config"))):
-        q = c.get("quantization") or {}
-        if q:
+    subs = [s for s in (cfg.get(k) for k in ("text_config", "llm_config", "language_config"))
+            if isinstance(s, dict)]
+    for c in (cfg, *subs):
+        q = c.get("quantization")
+        if isinstance(q, dict) and q:
             return {"scheme": "mlx", "type": f"affine-{q.get('bits')}bit-g{q.get('group_size')}-{q.get('mode', 'affine')}"}
+        if q is not None:
+            # A quantization field in a form we cannot read must not fall
+            # through to the dtype: that reports a full-precision match
+            # against an F32 GGUF and the parity output prints a false
+            # "matched". Refuse loudly; mlx_decode records None.
+            raise ValueError(
+                f"{model_dir}/config.json: quantization must be an object, got {q!r}")
         dtype = c.get("dtype") or c.get("torch_dtype")
-        if dtype:
+        if isinstance(dtype, str) and dtype:
             return {"scheme": "float", "type": _HF_FLOAT_TYPES.get(dtype, dtype)}
     return {"scheme": "float", "type": "unknown"}
 
