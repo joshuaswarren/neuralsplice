@@ -119,10 +119,13 @@ def compare_prompt(
     *,
     tie_margin: float = 0.0,
 ) -> PromptResult:
-    if not references or not candidates:
-        # the comparison reads side[0] all the way down; an empty side is a
-        # harness bug and deserves a named refusal, not an IndexError
-        raise ValueError("parity needs at least one reference and one candidate generation")
+    # the comparison reads side[0] all the way down; an empty side is a
+    # harness bug and deserves a named refusal, not an IndexError — named
+    # per side, so the message says which harness output is missing
+    if not references:
+        raise ValueError("parity needs at least one reference generation")
+    if not candidates:
+        raise ValueError("parity needs at least one candidate generation")
     basis: Basis = "tokens" if all(g.tokens is not None for g in (*references, *candidates)) else "text"
     ref_units = _units(references[0], basis)
     divergences = [d for c in candidates if (d := _first_divergence(ref_units, _units(c, basis))) is not None]
