@@ -22,14 +22,29 @@ RUNS = [
     ("kprof M1 (traced)", K / "M1.log", False),
     ("kprof M2 (traced)", K / "M2.log", False),
 ]
+def parse_log(name, path):
+    """One run's (pct, free, tokens-per-second), with every absence named.
+
+    The sibling receipt holds an aborted leg: a log without decode lines
+    divided zero by zero here, and a missing header line raised TypeError
+    on re.search(...)[1].
+    """
+    text = path.read_text(errors="replace")
+    pct = re.search(r"of \d+ MiB of experts on the card \((\d+(?:\.\d+)?) %", text)
+    free = re.search(r"card free before (\d+(?:\.\d+)?) GiB", text)
+    if pct is None or free is None:
+        raise ValueError(f"{name}: no 'experts on the card' or 'card free before' header")
+    plain = [(int(a), float(b))
+             for a, b in re.findall(r"plain decode (\d+) tokens (\d+(?:\.\d+)?) s", text)]
+    if not plain:
+        raise ValueError(f"{name}: no plain decode lines - an aborted run cannot be tabled")
+    tps = sum(n for n, _ in plain) / sum(s for _, s in plain)
+    return float(pct.group(1)), float(free.group(1)), tps
+
+
 rows = []
 for name, path, fit in RUNS:
-    text = path.read_text(errors="replace")
-    pct = float(re.search(r"of \d+ MiB of experts on the card \(([\d.]+) %", text)[1])
-    free = float(re.search(r"card free before ([\d.]+) GiB", text)[1])
-    plain = [(int(a), float(b)) for a, b in re.findall(r"plain decode (\d+) tokens ([\d.]+) s", text)]
-    tps = sum(n for n, _ in plain) / sum(s for _, s in plain)
-    rows.append((name, pct, free, tps, fit))
+    rows.append((name, *parse_log(name, path), fit))
 print(f"{'process':28s} {'experts on card':>16s} {'card free at start':>19s} {'plain tok/s':>12s}")
 for name, pct, free, tps, fit in sorted(rows, key=lambda r: r[1]):
     print(f"{name:28s} {pct:14.1f} % {free:16.2f} GiB {tps:12.2f}{'' if fit else '   (traced, not fitted)'}")
@@ -41,6 +56,10 @@ def fit_line(xs, ys):
     sxx = sum((x - mx) ** 2 for x in xs)
     sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
     syy = sum((y - my) ** 2 for y in ys)
+    if sxx == 0 or syy == 0:
+        # identical x values (or y values) have no slope and no correlation:
+        # the divisions below are zeros and NaNs that would print as a fit.
+        raise ValueError("degenerate fit: x or y values are all identical")
     b = sxy / sxx
     return b, my - b * mx, sxy / (sxx * syy) ** 0.5
 
