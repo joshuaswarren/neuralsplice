@@ -28,8 +28,13 @@ def check_step(ep, position):
 
 
 def checked_ids(row):
-    prompt, ids = row['input_ids'], row['token_ids']
-    if not prompt or len(ids) < 2 or any(type(x) is not int or not 0 <= x < 2**32 for x in prompt + ids):
+    try:
+        prompt, ids = row['input_ids'], row['token_ids']
+    except (KeyError, TypeError):
+        raise ValueError('invalid token IDs') from None
+    if (not isinstance(prompt, list) or not isinstance(ids, list)
+            or not prompt or len(ids) < 2
+            or any(type(x) is not int or not 0 <= x < 2**32 for x in prompt + ids)):
         raise ValueError('invalid token IDs')
     return prompt, ids
 

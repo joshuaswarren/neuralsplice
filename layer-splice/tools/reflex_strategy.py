@@ -36,11 +36,31 @@ def load(path):
     return lib
 
 
+def _finite_positive_ms(value):
+    """A positive wall time a float can hold. json.loads reads a whole number
+    of any size: math.isfinite on one past the float range raises
+    OverflowError, which is not this module's ValueError refusal."""
+    # The type gate must run before math.isfinite: a wrong-typed value
+    # (str, None) raises TypeError there, and a bool is type-checked here
+    # anyway because type(True) is bool, not int.
+    if type(value) not in (float, int):
+        return False
+    try:
+        return math.isfinite(value) and value > 0
+    except OverflowError:
+        return False
+
+
 def check_row(row):
-    if row["split"] != "dev" or not row["request_id"] or row["arm"] not in ARMS:
+    try:
+        labeled = (row["split"] == "dev" and row["arm"] in ARMS
+                   and isinstance(row["request_id"], (str, int)) and row["request_id"] != "")
+        ms = row["wall_ms"]
+    except (KeyError, TypeError):
+        raise ValueError("expected a labeled development strategy") from None
+    if not labeled:
         raise ValueError("expected a labeled development strategy")
-    ms = row["wall_ms"]
-    if type(ms) not in (float, int) or not math.isfinite(ms) or ms <= 0:
+    if not _finite_positive_ms(ms):
         raise ValueError("invalid wall time")
     return checked_ids(row)
 
@@ -54,7 +74,10 @@ def paired(rows):
         if not row.get("libcuda_sha") or row.get("verify_env") not in (["LS_CUDA_VERIFY=0"], ["LS_CUDA_VERIFY=1"]):
             raise ValueError("expected a pinned CUDA library and verify mode")
         runtimes.add((row["libcuda_sha"], row["verify_env"][0]))
-        identity = ids, tokens, row["finish"]
+        try:
+            identity = ids, tokens, row["finish"]
+        except KeyError:
+            raise ValueError("expected a labeled development strategy") from None
         reference, times = pairs.setdefault(key, (identity, {}))
         if arm in times or identity != reference:
             raise ValueError(f"{key}: duplicate or non-exact arm")
@@ -75,8 +98,7 @@ def resident_action(row):
 
 def plain_timing(row, length):
     ms, n = row.get("predicted_ms"), row.get("predicted_n")
-    if (type(ms) not in (int, float) or not math.isfinite(ms) or ms <= 0
-            or type(n) is not int or n != length):
+    if (not _finite_positive_ms(ms) or type(n) is not int or n != length):
         raise ValueError("invalid resident plain decode timing")
     return ms, n - 1  # llama-server charges the first token to prefill
 
