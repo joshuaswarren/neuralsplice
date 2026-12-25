@@ -12,12 +12,30 @@ marked batched is an error, not a retry.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from hccomposer.engine import OpenAICompletions
 from hccomposer.staircut import StairTable, expected_committed
+
+
+def _measurable(v: Any) -> bool:
+    """A finite non-bool number; a JSON whole number past the float range
+    overflows `math.isfinite` itself, and `NaN`/`Infinity` parse from wire
+    JSON under the default decoder — neither is a measurement."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
+def _count(v: Any) -> bool:
+    """A whole non-bool number small enough to survive a `float()` call."""
+    return type(v) is int and _measurable(v)
 
 BONSAI_PTQ1 = "Ternary-Bonsai-2.5-27B-PTQ1_0"
 DEFAULT_WIDTHS = (1, 4, 8, 16)
@@ -71,16 +89,16 @@ def parse_verify(reply: Mapping[str, Any], expected_rows: int) -> VerifyReply:
         )
     if block.get("version") != 1 or block.get("contract") != CONTRACT:
         raise ValueError("verify reply is not ns-mtp-verify/v1")
-    if block.get("rows") != expected_rows:
+    if not _count(block.get("rows")) or block["rows"] != expected_rows:
         raise ValueError(f"verify reply scored {block.get('rows')} rows, requested {expected_rows}")
     accepted = block.get("accepted")
     if not isinstance(accepted, list) or len(accepted) != expected_rows or any(
-        not isinstance(n, int) or n < 0 for n in accepted
+        not _count(n) or n < 0 for n in accepted
     ):
         raise ValueError("accepted must be one non-negative int per row")
     verify_ms = block.get("verify_ms")
-    if not isinstance(verify_ms, (int, float)) or verify_ms < 0:
-        raise ValueError("verify_ms must be a non-negative number from the server")
+    if not _measurable(verify_ms) or verify_ms < 0:
+        raise ValueError("verify_ms must be a finite non-negative number from the server")
     mtp = block.get("mtp")
     drafted = mtp_accepted = draft_ms = None
     if mtp is not None:
@@ -89,12 +107,12 @@ def parse_verify(reply: Mapping[str, Any], expected_rows: int) -> VerifyReply:
         drafted = mtp.get("drafted")
         mtp_accepted = mtp.get("accepted")
         draft_ms = mtp.get("draft_ms")
-        if not isinstance(drafted, int) or drafted < 1:
+        if not _count(drafted) or drafted < 1:
             raise ValueError("built-in MTP drafted count must be a positive int")
-        if not isinstance(mtp_accepted, int) or not 0 <= mtp_accepted <= drafted:
+        if not _count(mtp_accepted) or not 0 <= mtp_accepted <= drafted:
             raise ValueError("built-in MTP accepted count must lie in [0, drafted]")
-        if not isinstance(draft_ms, (int, float)) or draft_ms < 0:
-            raise ValueError("built-in MTP draft_ms must be non-negative")
+        if not _measurable(draft_ms) or draft_ms < 0:
+            raise ValueError("built-in MTP draft_ms must be finite and non-negative")
     return VerifyReply(expected_rows, tuple(accepted), float(verify_ms), drafted, mtp_accepted, draft_ms)
 
 

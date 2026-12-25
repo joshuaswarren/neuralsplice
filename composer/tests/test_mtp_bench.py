@@ -87,6 +87,39 @@ def test_row_count_mismatch_and_mtp_bounds():
         verify_body([[]], builtin_mtp=False)
 
 
+def test_reply_numbers_must_be_real_measurements():
+    # NaN/-Infinity pass a bare `< 0` bound and +Infinity too; a reply can carry
+    # all three under the default JSON decoder.
+    for bad in (float("nan"), float("inf"), -float("inf"), "12", None):
+        with pytest.raises(ValueError, match="verify_ms"):
+            parse_verify(_reply(1, bad), 1)
+    with pytest.raises(ValueError, match="verify_ms"):
+        parse_verify(_reply(1, 10**400), 1)
+
+
+def test_reply_booleans_are_not_measurements():
+    # `True` is an int in Python: it passed every shape check and measured
+    # 1.0 ms of verify, 1 drafted token, 1 accepted row.
+    with pytest.raises(ValueError, match="verify_ms"):
+        parse_verify(_reply(1, True), 1)
+    bad_rows = _reply(1, 1.0)
+    bad_rows["ns_mtp_verify"]["accepted"] = [True]
+    with pytest.raises(ValueError, match="non-negative int"):
+        parse_verify(bad_rows, 1)
+    for bad in (True, 1.5, None):
+        with pytest.raises(ValueError, match="drafted count"):
+            parse_verify(_reply(1, 1.0, mtp={"drafted": bad, "accepted": 0, "draft_ms": 0.0}), 1)
+    with pytest.raises(ValueError, match="accepted count"):
+        parse_verify(_reply(1, 1.0, mtp={"drafted": 2, "accepted": True, "draft_ms": 0.0}), 1)
+    with pytest.raises(ValueError, match="draft_ms"):
+        parse_verify(_reply(1, 1.0, mtp={"drafted": 2, "accepted": 1, "draft_ms": float("nan")}), 1)
+
+
+def test_row_count_must_be_a_real_count():
+    with pytest.raises(ValueError, match="requested 1"):
+        parse_verify(_reply(1, 1.0) | {"ns_mtp_verify": {**_reply(1, 1.0)["ns_mtp_verify"], "rows": True}}, 1)
+
+
 def test_draft_rows_are_stable_and_widths_must_climb():
     assert draft_rows(2, 3, 242) == draft_rows(2, 3, 242)
     assert len({token for row in draft_rows(4, 4, 242) for token in row}) > 1
