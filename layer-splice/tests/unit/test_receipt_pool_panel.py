@@ -61,7 +61,10 @@ def test_aborted_spec_legs_are_a_named_refusal(tmp_path):
     for leg in ("M1", "M2"):
         (Path(tmp_path) / "strata-panel-k1" / f"{leg}.txt").write_text(
             "panel aborted before decode\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="spec 0.0 tok over 0.0 s"):
+    # an aborted M leg lacks its SUMMARY line, so that guard names it first;
+    # the empty-sum refusal is covered by the aborted-plain and
+    # malformed-number cases.
+    with pytest.raises(ValueError, match="M1.txt: no 'SUMMARY"):
         pool.pooled("1", base=tmp_path)
 
 
