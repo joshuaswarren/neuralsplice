@@ -105,6 +105,10 @@ class TestBestCut(unittest.TestCase):
             best_cut((), TABLE, 5.0, 3.0)
         with self.assertRaises(ValueError):
             best_cut((1.2,), TABLE, 5.0, 3.0)
+        # NaN passes both q < 0 and q > 1, so a NaN score in admission order
+        # used to poison the prefix sums and crash best_cut on its assert.
+        with self.assertRaises(ValueError):
+            best_cut((0.5, float("nan"), 0.4), TABLE, 5.0, 3.0)
 
 
 class TestQCalibration(unittest.TestCase):
@@ -131,6 +135,37 @@ class TestQCalibration(unittest.TestCase):
             cal.update(2.0, -1.0)
         with self.assertRaises(ValueError):
             QCalibration(alpha=0.0)
+
+    def test_nan_q_never_scores_as_perfect(self):
+        # min(1.0, nan) returns 1.0, so an unguarded NaN drafter score used
+        # to come out of scaled() as a perfect admission score.  It is
+        # refused by name now.
+        cal = QCalibration()
+        with self.assertRaises(ValueError):
+            cal.scaled(float("nan"))
+        with self.assertRaises(ValueError):
+            cal.scaled(float("inf"))
+
+    def test_nan_prediction_never_drifts_the_scale(self):
+        # nan <= 0 is False, so the old guard passed a NaN prediction, and
+        # min(1.0, realized/nan) is 1.0 - every NaN round drifted the EMA up
+        # toward a confident calibration.  Refused by name now.
+        cal = QCalibration()
+        with self.assertRaises(ValueError):
+            cal.update(predicted_committed=float("nan"), realized_committed=1.0)
+        with self.assertRaises(ValueError):
+            cal.update(predicted_committed=4.0, realized_committed=float("nan"))
+        with self.assertRaises(ValueError):
+            cal.update(predicted_committed=float("inf"), realized_committed=1.0)
+        self.assertEqual(cal.c, 1.0)  # untouched by the refused rounds
+
+    def test_calibration_rejects_nonfinite_construction(self):
+        with self.assertRaises(ValueError):
+            QCalibration(c=float("nan"))
+        with self.assertRaises(ValueError):
+            QCalibration(floor=float("inf"))
+        with self.assertRaises(ValueError):
+            QCalibration(floor=1.5)
 
 
 if __name__ == "__main__":

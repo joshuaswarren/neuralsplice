@@ -25,6 +25,7 @@ drafter's per-node scores in admission order.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 # Tile-boundary node counts the published engine cuts at (8/16/24/32 rows
@@ -116,7 +117,7 @@ def best_cut(admission_q: tuple[float, ...] | list[float], table: StairTable, dr
     """
     if not admission_q:
         raise ValueError("candidate must hold at least one node")
-    if any(q < 0 or q > 1 for q in admission_q):
+    if any((not math.isfinite(q)) or q < 0 or q > 1 for q in admission_q):
         raise ValueError("node q must lie in [0, 1]")
     prefix = [0.0]
     for q in admission_q:
@@ -145,14 +146,27 @@ class QCalibration:
     c: float = 1.0
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.c) or not math.isfinite(self.floor):
+            raise ValueError("c and floor must be finite")
         if not 0.0 < self.alpha <= 1.0:
             raise ValueError("alpha must lie in (0, 1]")
+        if self.floor < 0.0 or self.floor > 1.0:
+            raise ValueError("floor must lie in [0, 1]")
 
     def scaled(self, q: float) -> float:
+        # min() treats NaN as "no change", so a NaN drafter score would come
+        # out as a perfect 1.0 admission score - reject it by name instead.
+        if not math.isfinite(q):
+            raise ValueError(f"node q must be finite, got {q!r}")
         return min(1.0, q * max(self.c, self.floor))
 
     def update(self, predicted_committed: float, realized_committed: float) -> float:
         """Fold one round's outcome into the scale; returns the new c."""
+        # NaN slips every <= / < comparison, and min(1.0, x/nan) returns 1.0,
+        # so an unguarded NaN prediction would drift the scale UP instead of
+        # being refused.
+        if not math.isfinite(predicted_committed) or not math.isfinite(realized_committed):
+            raise ValueError("predicted and realized must be finite")
         if predicted_committed <= 0 or realized_committed < 0:
             raise ValueError("predicted must be positive, realized non-negative")
         measured = min(1.0, realized_committed / predicted_committed)
