@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import array
 import json
+import math
 import os
 import statistics
 import sys
@@ -144,6 +145,20 @@ class MatrixError(ValueError):
     """A MATRIX.json that does not match the schema in the module docstring."""
 
 
+def _measurement(v) -> bool:
+    """A table value is a measured microseconds number: finite, >= 0, never a bool."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+
+
+def _pair_key(key: str, n_stages: int) -> tuple | None:
+    """'<stage>:<engine>' -> (stage index, engine), or None when malformed."""
+    head, sep, engine = key.partition(":")
+    if not sep or not head.isascii() or not head.isdigit() or len(head) > 9 or not engine:
+        return None
+    i = int(head)
+    return (i, engine) if i < n_stages else None
+
+
 def _load_matrix(path: Path) -> dict:
     """Read MATRIX.json and name the first schema problem, instead of a KeyError two layers down."""
     doc = json.loads(Path(path).read_text())
@@ -152,18 +167,49 @@ def _load_matrix(path: Path) -> dict:
     for key in ("stages", "engines", "lat_us", "parity"):
         if key not in doc:
             raise MatrixError(f"the matrix is missing {key!r}")
-    if not doc["stages"] or not doc["engines"]:
-        raise MatrixError("the matrix needs at least one stage and one engine")
+    if not isinstance(doc["stages"], list) or not doc["stages"]:
+        raise MatrixError("the matrix needs at least one stage")
     for i, stage in enumerate(doc["stages"]):
-        if not isinstance(stage, dict) or "layer" not in stage or "component" not in stage:
+        if (not isinstance(stage, dict) or type(stage.get("layer")) is not int
+                or not isinstance(stage.get("component"), str)):
             raise MatrixError(f"stages[{i}] needs 'layer' and 'component'")
+    engines = doc["engines"]
+    if (not isinstance(engines, list) or not engines
+            or not all(isinstance(e, str) and e for e in engines)):
+        raise MatrixError("the matrix needs at least one engine name")
+    n_stages, engine_names = len(doc["stages"]), set(engines)
     for key in ("lat_us", "parity"):
-        bad = [k for k in doc[key] if ":" not in str(k)]
-        if bad:
-            raise MatrixError(f"{key} keys must be '<stage>:<engine>', got {bad[0]!r}")
-    for k in doc.get("switch_us", {}):
+        if not isinstance(doc[key], dict):
+            raise MatrixError(f"{key} must be a JSON object")
+        for k, v in doc[key].items():
+            pair = _pair_key(k, n_stages)
+            if pair is None or pair[1] not in engine_names:
+                raise MatrixError(
+                    f"{key} keys must be '<stage>:<engine>' for a listed stage and engine, got {k!r}")
+            if key == "lat_us" and not _measurement(v):
+                raise MatrixError(f"lat_us[{k!r}] must be a finite number >= 0, got {v!r}")
+            if key == "parity" and type(v) is not bool:
+                raise MatrixError(f"parity[{k!r}] must be true or false, got {v!r}")
+    switch = doc.get("switch_us", {})
+    if not isinstance(switch, dict):
+        raise MatrixError("switch_us must be a JSON object")
+    for k, v in switch.items():
         if k.count(":") != 1:
             raise MatrixError(f"switch_us keys must be '<from>:<to>', got {k!r}")
+        if any(e not in engine_names for e in k.split(":")):
+            raise MatrixError(f"switch_us[{k!r}] names an engine that is not listed")
+        if not _measurement(v):
+            raise MatrixError(f"switch_us[{k!r}] must be a finite number >= 0, got {v!r}")
+    # A parity-true pair with no measured latency dies on a KeyError inside the
+    # DP (the colocated solver tolerates it as infeasible): refuse it here.
+    lat_pairs = {_pair_key(k, n_stages) for k in doc["lat_us"]}
+    for k, ok in doc["parity"].items():
+        if ok and _pair_key(k, n_stages) not in lat_pairs:
+            raise MatrixError(f"parity[{k!r}] is true but has no lat_us entry")
+    colocate = doc.get("colocate", [])
+    if not isinstance(colocate, list) or any(
+            not isinstance(g, list) or any(type(i) is not int for i in g) for g in colocate):
+        raise MatrixError("colocate groups must be lists of stage indices")
     return doc
 
 
@@ -215,7 +261,10 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     try:
         return args.fn(args)
-    except MatrixError as e:
+    except (ValueError, RuntimeError) as e:
+        # MatrixError is a ValueError; the planner's own refusals (no feasible
+        # assignment, untileable colocate groups) are ValueError/RuntimeError
+        # and deserve the same named answer, not a traceback.
         print(f"layersplice_plan: {e}", file=sys.stderr)
         return 2
 
