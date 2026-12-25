@@ -105,6 +105,13 @@ def from_hf_dir(model_dir: str) -> dict:
         q = c.get("quantization")
         if isinstance(q, dict) and q:
             return {"scheme": "mlx", "type": f"affine-{q.get('bits')}bit-g{q.get('group_size')}-{q.get('mode', 'affine')}"}
+        if q is not None:
+            # A quantization field in a form we cannot read must not fall
+            # through to the dtype: that reports a full-precision match
+            # against an F32 GGUF and the parity output prints a false
+            # "matched". Refuse loudly; mlx_decode records None.
+            raise ValueError(
+                f"{model_dir}/config.json: quantization must be an object, got {q!r}")
         dtype = c.get("dtype") or c.get("torch_dtype")
         if isinstance(dtype, str) and dtype:
             return {"scheme": "float", "type": _HF_FLOAT_TYPES.get(dtype, dtype)}

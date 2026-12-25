@@ -156,7 +156,13 @@ def test_from_hf_dir_malformed_sub_configs(tmp_path):
     (d / "config.json").write_text(json.dumps(
         {"text_config": "bogus", "torch_dtype": "float16"}))
     assert precision.from_hf_dir(str(d)) == {"scheme": "float", "type": "F16"}
-    # quantization as a bare string does not count as a quant record.
+    # quantization in a form we cannot read is refused, not reported as a
+    # full-precision match: falling through to dtype printed a false
+    # "matched" against an F32 GGUF (whs's fail-open finding).
     (d / "config.json").write_text(json.dumps(
         {"quantization": "q4", "dtype": "float32"}))
-    assert precision.from_hf_dir(str(d)) == {"scheme": "float", "type": "F32"}
+    try:
+        precision.from_hf_dir(str(d))
+        assert False, "expected ValueError"
+    except ValueError as e:
+        assert "quantization" in str(e)
