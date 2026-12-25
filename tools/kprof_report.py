@@ -68,10 +68,15 @@ def load(paths):
                 raise ProfError(f"{p}: unreadable kprof JSON: {exc}") from None
         if not isinstance(d, dict):
             raise ProfError(f"{p}: top level must be a JSON object")
-        for key in ("total_kernel_ns", "total_kernels", "window_ns"):
+        for key in ("total_kernel_ns", "window_ns"):
             v = d.get(key)
             if not _finite(v) or v < 0:
                 raise ProfError(f"{p}: {key} must be a finite number >= 0, got {v!r}")
+        # a launch count, not a measure: refusing non-ints keeps the header's
+        # {n} plain (1,234,567, not 1.23457e+06) like the per-kernel n and reg
+        if type(d.get("total_kernels")) is not int or d["total_kernels"] < 0:
+            raise ProfError(f"{p}: total_kernels must be a non-negative int, "
+                            f"got {d.get('total_kernels')!r}")
         kernels = d.get("kernels")
         if not isinstance(kernels, list):
             raise ProfError(f"{p}: kernels must be a list")
@@ -102,12 +107,12 @@ def table(label, paths, top=16):
     if not tot:
         return f"### {label}: no data ({len(paths)} files)\n"
     if win:
-        head = (f"### {label} ({len(paths)} worker runs; {n:g} kernels, {tot / 1e6:.1f} ms GPU kernel time, "
+        head = (f"### {label} ({len(paths)} worker runs; {n} kernels, {tot / 1e6:.1f} ms GPU kernel time, "
                 f"{win / 1e6:.1f} ms summed window, {100 * tot / win:.0f}% GPU-busy)")
     else:
         # a capture with no window cannot state GPU-busy: say so instead of
         # dividing by zero
-        head = (f"### {label} ({len(paths)} worker runs; {n:g} kernels, "
+        head = (f"### {label} ({len(paths)} worker runs; {n} kernels, "
                 f"{tot / 1e6:.1f} ms GPU kernel time, window unknown)")
     rows = ["| kernel family | share | time (ms) | launches | us/launch | regs |", "|---|---:|---:|---:|---:|---:|"]
     for fam, (cnt, ns, reg) in sorted(agg.items(), key=lambda kv: -kv[1][1])[:top]:
