@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from hccomposer.hardware import (
+    NVIDIA_SMI_QUERY,
     Accelerator,
     _cpu_model,
     _hex,
@@ -128,6 +129,18 @@ def test_removed_accel_node_does_not_pollute_the_next_inventory(tmp_path):
     (node / "device").unlink()
     node.rmdir()
     assert hardware_signature(after) == hardware_signature(inventory())
+
+
+def test_two_render_nodes_for_one_device_do_not_add_a_second_gpu(tmp_path):
+    make_linux_base(tmp_path)
+    make_pci_gpu(tmp_path, "0000:01:00.0", "amdgpu", vendor="0x1002", device="0x7550")
+    alias = tmp_path / "sys/class/drm/renderD129"
+    alias.mkdir()
+    (alias / "device").symlink_to("../renderD128/device")
+    make_pci_gpu(tmp_path, "0000:02:00.0", "amdgpu-alt", vendor="0x1002", device="0x7550", render="renderD130")
+    gpus = probe(tmp_path, {}).accelerators
+    assert [(gpu.bus, gpu.pci_id) for gpu in gpus] == [
+        ("0000:01:00.0", "1002:7550"), ("0000:02:00.0", "1002:7550")]
 
 
 def test_linux_apple_silicon_laptop(tmp_path: Path):
@@ -417,6 +430,13 @@ def test_free_memory_on_nvidia_is_the_emptiest_gpu(tmp_path: Path):
     assert free_memory(tmp_path, {NVIDIA_FREE: "1200\n20000\n"}) == 20000 * 2**20
 
 
+@pytest.mark.parametrize("rows", [None, " \n"], ids=["tool-missing", "empty-report"])
+def test_no_nvidia_report_does_not_count_host_ram_as_gpu_memory(tmp_path, rows):
+    # The NVIDIA driver does not publish mem_info_vram_total in DRM sysfs.
+    make_pci_gpu(tmp_path, "0000:01:00.0", "nvidia", vendor="0x10de", device="0x2b85")
+    assert free_memory(tmp_path, {} if rows is None else {NVIDIA_FREE: rows}) is None
+
+
 @pytest.mark.parametrize("rows", ["[N/A]\n20000\n", "20000\n[N/A]\n"])
 def test_unified_nvidia_does_not_hide_the_discrete_pool(tmp_path, rows):
     assert free_memory(tmp_path, {NVIDIA_FREE: rows}) == 20000 * 2**20
@@ -518,6 +538,25 @@ def test_vulkan_keys_that_lost_their_tabs_are_still_read(tmp_path: Path):
     assert intel.vendor == "intel"
     assert intel.driver_version == "Mesa 25.0"
     assert intel.unified_memory is False
+
+
+def test_vulkan_pci_vendor_wins_over_the_device_name(tmp_path: Path):
+    make_linux_base(tmp_path)
+    name = "Apple Catalog Alias"
+    outputs = {
+        ("nvidia-smi", *NVIDIA_SMI_QUERY): f"0000:01:00.0, {name}, 1024, 580.1",
+        ("vulkaninfo", "--summary"): (
+            "Devices:\nGPU0:\n"
+            f"\tdeviceName = {name}\n"
+            "\tvendorID = 0x1002\n\tdeviceID = 0x7550\n"
+            "\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+        ),
+    }
+    accelerators = probe(tmp_path, outputs).accelerators
+    assert len(accelerators) == 2
+    by_vendor = {gpu.vendor: gpu for gpu in accelerators}
+    assert by_vendor["nvidia"].sources == ("nvidia-smi",)
+    assert (by_vendor["amd"].sources, by_vendor["amd"].pci_id) == (("vulkan",), "1002:7550")
 
 
 def test_a_malformed_meminfo_reads_unknown_rather_than_crashing(tmp_path: Path):

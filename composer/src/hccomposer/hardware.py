@@ -167,10 +167,14 @@ def _sysfs_device(node: Path) -> tuple[Path, str]:
 
 def _sysfs_gpus(root: Path) -> list[Accelerator]:
     gpus = []
+    seen: set[Path] = set()
     for node in sorted((root / "sys/class/drm").glob("renderD*")):
         device, driver = _sysfs_device(node)
         if not device.is_dir():  # the render node's device may have disappeared during hot-unplug
             continue
+        if device in seen:  # multiple DRM nodes can resolve to the same physical device
+            continue
+        seen.add(device)
         vendor_id, vram = _hex(_read(device / "vendor")), _read(device / "mem_info_vram_total")
         vendor = PCI_VENDORS.get(vendor_id or 0) or SOC_GPU_DRIVERS.get(driver, "unknown")
         gpus.append(
@@ -290,15 +294,19 @@ def _add_vulkan(gpus: list[Accelerator], run: CommandRunner, notes: list[str]) -
         name = device.get("deviceName", "")
         vendor_id = _hex(device.get("vendorID"))
         pci_id = _pci_id(vendor_id, _hex(device.get("deviceID")))
+        reported_vendor = PCI_VENDORS.get(vendor_id or 0)
+        vendor = reported_vendor or ("apple" if name.startswith("Apple") else "unknown")
         unmerged = [i for i, gpu in enumerate(gpus) if "vulkan" not in gpu.sources]
         index = next((i for i in unmerged if pci_id and gpus[i].pci_id == pci_id), None)
-        if index is None and name.startswith("Apple") and len(apple) == 1:
+        if index is None and vendor == "apple" and len(apple) == 1:
             if apple[0] not in unmerged:
                 continue  # a chip has one GPU, and two versions of Mesa can hash its UUID differently
             index = apple[0]
-        if index is None:  # nvidia-smi gives no PCI id, so without sysfs (Windows, a container) the name decides
-            index = next((i for i in unmerged if gpus[i].pci_id is None and gpus[i].name == name), None)
-        vendor = "apple" if name.startswith("Apple") else PCI_VENDORS.get(vendor_id or 0, "unknown")
+        if index is None:  # Without sysfs, match names only when the reported vendors do not disagree.
+            index = next((
+                i for i in unmerged if gpus[i].pci_id is None and gpus[i].name == name
+                and (vendor == "unknown" or gpus[i].vendor in ("unknown", vendor))
+            ), None)
         _upsert(
             gpus,
             index,
@@ -307,6 +315,7 @@ def _add_vulkan(gpus: list[Accelerator], run: CommandRunner, notes: list[str]) -
             ),
             "vulkan",
             name=name,
+            vendor=reported_vendor,
             driver_version=device.get("driverInfo") or None,
             unified_memory=VULKAN_UNIFIED.get(device_type),
         )
@@ -521,7 +530,9 @@ def free_model_memory(
         return None
     if system == "windows":
         return _windows_memory()[1]
-    if any(gpu.dedicated_memory_bytes for gpu in _sysfs_gpus(root)):
+    # Missing NVIDIA rows are not an explicit [N/A] report from a unified-memory GPU.
+    if any(gpu.dedicated_memory_bytes or (gpu.vendor == "nvidia" and not rows)
+           for gpu in _sysfs_gpus(root)):
         return None
     for line in (_read(root / "proc/meminfo") or "").splitlines():
         if line.startswith("MemAvailable:"):

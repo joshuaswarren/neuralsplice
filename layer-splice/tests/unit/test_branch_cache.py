@@ -235,7 +235,10 @@ def test_decode_failure_is_delivered_to_the_loaded_drafter_context(stub_training
     assert caught.value is failure and seen == [failure] and not cache.entries
 
 
-@pytest.mark.parametrize('options', [{'limit': 0}, {'max_stale': -1}])
+@pytest.mark.parametrize('options', [
+    {'limit': 0}, {'limit': 1.5}, {'limit': float('inf')}, {'limit': float('nan')}, {'limit': True},
+    {'max_stale': -1}, {'max_stale': 1.5}, {'max_stale': float('inf')}, {'max_stale': float('nan')},
+])
 def test_bad_bounds_are_rejected(options):
     with pytest.raises(ValueError, match='expected room'):
         BranchCache(None, 3, **options)

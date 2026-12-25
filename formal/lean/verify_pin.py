@@ -22,7 +22,7 @@ PINS = {
     # The startup calibration’s submit batching (scalar continuation row) is likewise below the
     # modeled abstraction — the models bind verdicts and commits, not submit-row shapes.
     # Compact retry publishes one settled submit to the drafter; the target's verdict and trim are unchanged.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "3dfb2d646a6b129f0344fb5f0ad586a47723849cd016efc276d024e3737098f1",
+    "layer-splice/native/ls_worker_llamacpp.cpp": "ea92c31196551a2265fce908b5400693ec285027b9ac84d8bfbe5494aef69745",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     # The models reason about token-level verdicts (Accepts/stepCommit/dedup); row
