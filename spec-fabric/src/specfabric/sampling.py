@@ -69,31 +69,52 @@ def _sorted_dist(dist: Mapping[int, float]) -> dict[int, float]:
 
 
 def sample_from(dist: Mapping[int, float], u: float) -> int:
-    """Inverse-CDF draw with a fixed token-id iteration order."""
+    """Inverse-CDF draw with a fixed token-id iteration order.
+
+    One ascending pass over the keys: the old code built a sorted dict
+    of the positive entries, walked it, and rebuilt it a second time
+    for the fall-through answer. Same order, same subtraction sequence;
+    `tail` is the last positive-prob token the first pass saw."""
 
     if not dist:
         raise ProtocolError("cannot sample from an empty distribution")
     remaining = u
-    for token, prob in _sorted_dist(dist).items():
+    tail: int | None = None
+    for token in sorted(dist):
+        prob = dist[token]
+        if prob <= 0.0:
+            continue
+        tail = token
         remaining -= prob
         if remaining < 0.0:
             return token
-    return next(reversed(list(_sorted_dist(dist).keys())))
+    if tail is None:
+        # every entry was non-positive: the old reversed() over an empty
+        # view raised StopIteration -- same refusal, named
+        raise ProtocolError("cannot sample from a distribution with no positive probability")
+    return tail
 
 
 def residual_dist(p_target: Mapping[int, float], q: Mapping[int, float]) -> dict[int, float]:
-    """norm(max(p - q, 0)); the exact Leviathan/Chen correction."""
+    """norm(max(p - q, 0)); the exact Leviathan/Chen correction.
 
-    residual = {
-        t: max(p_target.get(t, 0.0) - q.get(t, 0.0), 0.0) for t in set(p_target) | set(q)
-    }
+    One pass over p's keys: a token only in q contributes max(-q, 0) = 0
+    to the union the old code built, so the union itself is dead work
+    (two set allocations + a full-vocab comprehension per rejection).
+    Zero and negative entries were dropped on output either way."""
+
+    residual = {}
+    for token, p in p_target.items():
+        v = p - q.get(token, 0.0)
+        if v > 0.0:
+            residual[token] = v
     total = math.fsum(residual.values())
     if total <= 0.0:
         # q covered p entirely at this position: the acceptance test
         # would have accepted deterministically, so reaching here means
         # floating-point exhaustion; fall back to p itself.
         return _sorted_dist(p_target)
-    return {t: v / total for t, v in residual.items() if v > 0.0}
+    return {t: v / total for t, v in residual.items()}
 
 
 def verify_sampled(
