@@ -14,13 +14,14 @@ fn findLast(haystack: []const u32, needle: []const u32) ?usize {
         const V = @Vector(lanes, u32);
         const low: V = @splat(needle[0]);
         const high: V = @splat(needle[last]);
+        const no_match: @Vector(lanes, bool) = @splat(false);
         while (end >= lanes) {
             end -= lanes;
             const starts: V = haystack[end..][0..lanes].*;
             var matches = starts == low;
             if (last != 0) {
                 const ends: V = haystack[end + last ..][0..lanes].*;
-                matches = @select(bool, matches, ends == high, @splat(false));
+                matches = @select(bool, matches, ends == high, no_match);
             }
             while (std.simd.lastTrue(matches)) |lane| {
                 const at = end + @as(usize, lane);
