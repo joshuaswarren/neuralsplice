@@ -1,0 +1,52 @@
+name: XKV wire framing
+
+on:
+  pull_request:
+    paths:
+      - 'xkv-bridge/xkv/wire.py'
+      - 'xkv-bridge/xkv/codecs.py'
+      - 'xkv-bridge/tests/unit/test_wire_framing.py'
+      - 'xkv-bridge/tools/bench_wire_framing.py'
+      - '.github/workflows/xkv-wire-framing.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wire-framing-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install NumPy and pytest
+        run: python -m pip install 'numpy==2.2.6' 'pytest>=8,<9'
+      - name: Test XKV framing parity
+        working-directory: xkv-bridge
+        run: python -m pytest -q tests/unit/test_wire_framing.py tests/unit/test_wire.py tests/unit/test_wire_align_bounds.py tests/unit/test_wire_lean_diff.py
+      - name: Measure base vs candidate in ABBA order
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$BASE_SHA:xkv-bridge/xkv/wire.py" > "$RUNNER_TEMP/wire_base.py"
+          git show "$BASE_SHA:xkv-bridge/xkv/codecs.py" > "$RUNNER_TEMP/codecs_base.py"
+          python xkv-bridge/tools/bench_wire_framing.py \
+            --baseline "$RUNNER_TEMP/wire_base.py" --baseline-codecs "$RUNNER_TEMP/codecs_base.py" \
+            --base-sha "$BASE_SHA" \
+            --candidate-sha "$(git rev-parse HEAD)" --output "$RUNNER_TEMP/xkv-wire-framing.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xkv-wire-framing-abba
+          path: ${{ runner.temp }}/xkv-wire-framing.json
+          if-no-files-found: error

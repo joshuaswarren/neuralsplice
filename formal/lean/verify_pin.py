@@ -11,7 +11,10 @@ PINS = {
     # The `alloc` parameters on _slot/_copy_prefix change only where the destination arrays come from
     # (a page pool's recycled pages instead of fresh mmaps); shapes, dtypes, tiling and coverage are
     # unchanged, so buffer provenance stays below the modeled abstraction.
-    "xkv-bridge/xkv/wire.py": "06981c641d47274fe85c8de46c33a450012c1d556e6815320495aea4f972ba93",
+    # The writer now emits the same CHUNK header and packed bytes from views. The buffered
+    # reader checks the same complete payload before copying it; the frame/coverage rules
+    # of XkvWire.recognize are unchanged.
+    "xkv-bridge/xkv/wire.py": "1ce7e2bb9e2a33c66598ddfb22136538f229647541f620f9b2a12ee49324ed21",
     "layer-splice/layersplice/spec_verify_batch.py": "77269b06a0eb7c80a4e5ea39a41f5e419de454b740d17b76788976fe0b0db7ff",
     # The models cover commits, rollback and sampling. The request deadline (Lease) is not modelled: it decides
     # how long a wait may last, never which tokens are committed.

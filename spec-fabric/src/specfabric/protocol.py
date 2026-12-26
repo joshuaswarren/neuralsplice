@@ -167,8 +167,13 @@ def encode_frame(step_id: int, flags: int, payload: bytes) -> bytes:
     return HEADER.pack(MAGIC, VERSION, flags, step_id, 0, len(payload), _payload_digest(payload)) + payload
 
 
-def decode_frame(raw: bytes) -> tuple[int, int, int, bytes]:
-    """Return (version, flags, step_id, payload); raise on any violation."""
+def decode_frame(raw: bytes) -> tuple[int, int, int, memoryview]:
+    """Return (version, flags, step_id, payload); raise on any violation.
+
+    The payload is a ``memoryview`` over ``raw`` — the codec never copies
+    frame bytes out of the receive buffer, so every block the decoders
+    walk is a view into the caller's frame.
+    """
 
     if len(raw) < HEADER.size:
         raise ProtocolError(f"frame truncated: {len(raw)} < {HEADER.size} header bytes")
@@ -179,7 +184,7 @@ def decode_frame(raw: bytes) -> tuple[int, int, int, bytes]:
         raise ProtocolError(f"unsupported protocol version {version}")
     if plen > MAX_STEP_BYTES:
         raise ProtocolError(f"payload {plen} B exceeds the {MAX_STEP_BYTES} B/step budget")
-    payload = raw[HEADER.size : HEADER.size + plen]
+    payload = memoryview(raw)[HEADER.size : HEADER.size + plen]
     if len(payload) != plen:
         raise ProtocolError("frame truncated inside payload")
     if _payload_digest(payload) != tag:
@@ -195,40 +200,43 @@ def _pack_blocks(*blocks: tuple[int, bytes]) -> bytes:
     return bytes(out)
 
 
-def _iter_blocks(payload: bytes):
+def _iter_blocks(payload: bytes | memoryview):
+    view = payload if isinstance(payload, memoryview) else memoryview(payload)
     off = 0
     seen: set[int] = set()
-    while off < len(payload):
-        if off + _BLOCK_HEAD.size > len(payload):
+    while off < len(view):
+        if off + _BLOCK_HEAD.size > len(view):
             raise ProtocolError("block header truncated")
-        btype, blen = _BLOCK_HEAD.unpack_from(payload, off)
+        btype, blen = _BLOCK_HEAD.unpack_from(view, off)
         off += _BLOCK_HEAD.size
-        if off + blen > len(payload):
+        if off + blen > len(view):
             raise ProtocolError(f"block {btype} truncated")
         if btype in seen:
             raise ProtocolError(f"duplicate block type {btype}")
         seen.add(btype)
-        yield btype, payload[off : off + blen]
+        yield btype, view[off : off + blen]
         off += blen
 
 
 def _pack_tokens(tokens: tuple[int, ...]) -> bytes:
-    return _U32.pack(len(tokens)) + b"".join(_U32.pack(t) for t in tokens)
+    n = len(tokens)
+    return struct.pack(f"<{n + 1}I", n, *tokens)
 
 
 def _pack_topk(tables: tuple[tuple[tuple[int, float], ...], ...]) -> bytes:
     out = bytearray(_U32.pack(len(tables)))
+    pack = struct.pack
     for table in tables:
-        if not 1 <= len(table) <= 255:
+        k = len(table)
+        if not 1 <= k <= 255:
             raise ProtocolError("topk table size must be in [1, 255]")
-        out += _U8.pack(len(table))
-        for token, logprob in table:
-            out += _U32.pack(token) + _F32.pack(logprob)
+        out += pack("<B" + "If" * k, k, *[v for pair in table for v in pair])
     return bytes(out)
 
 
 def _pack_selected(selected: tuple[float, ...]) -> bytes:
-    return _U32.pack(len(selected)) + b"".join(_F64.pack(p) for p in selected)
+    n = len(selected)
+    return _U32.pack(n) + struct.pack(f"<{n}d", *selected)
 
 
 def encode_draft_step(step: DraftStep) -> bytes:
@@ -247,49 +255,52 @@ def encode_draft_step(step: DraftStep) -> bytes:
     return encode_frame(step.step_id, flags, _pack_blocks(*blocks))
 
 
-def _unpack_tokens(value: bytes) -> tuple[int, ...]:
+def _unpack_tokens(value: bytes | memoryview) -> tuple[int, ...]:
     if len(value) < 4:
         raise ProtocolError("token block truncated")
     (n,) = _U32.unpack_from(value)
     if len(value) != 4 + 4 * n:
         raise ProtocolError("token block length mismatch")
-    return tuple(_U32.unpack_from(value, 4 + 4 * i)[0] for i in range(n))
+    return struct.unpack_from(f"<{n}I", value, 4)
 
 
-def _unpack_topk(value: bytes) -> tuple[tuple[tuple[int, float], ...], ...]:
+def _unpack_topk(value: bytes | memoryview) -> tuple[tuple[tuple[int, float], ...], ...]:
     if len(value) < 4:
         raise ProtocolError("topk block truncated")
     (n,) = _U32.unpack_from(value)
     off = 4
-    tables: list[tuple[tuple[int, float], ...]] = []
+    sizes: list[int] = []
+    fmt_parts = ["<I"]
     for _ in range(n):
         if off >= len(value):
             raise ProtocolError("topk block truncated inside table count")
-        (k,) = _U8.unpack_from(value, off)
+        k = value[off]
         off += 1
         if off + k * 8 > len(value):
             raise ProtocolError("topk block truncated inside table")
-        table = tuple(
-            (
-                _U32.unpack_from(value, off + i * 8)[0],
-                _F32.unpack_from(value, off + i * 8 + 4)[0],
-            )
-            for i in range(k)
-        )
+        sizes.append(k)
+        fmt_parts.append("B" + "If" * k)
         off += k * 8
-        tables.append(table)
     if off != len(value):
         raise ProtocolError("topk block trailing bytes")
+    vals = struct.unpack_from("".join(fmt_parts), value, 0)
+    tables: list[tuple[tuple[int, float], ...]] = []
+    pos = 1
+    for k in sizes:
+        pos += 1
+        tab = vals[pos : pos + 2 * k]
+        pos += 2 * k
+        tables.append(tuple(zip(tab[::2], tab[1::2])))
     return tuple(tables)
 
 
-def _unpack_selected(value: bytes) -> tuple[float, ...]:
+def _unpack_selected(value: bytes | memoryview) -> tuple[float, ...]:
     if len(value) < 4:
         raise ProtocolError("selected block truncated")
     (n,) = _U32.unpack_from(value)
     if len(value) != 4 + 8 * n:
         raise ProtocolError("selected block length mismatch")
-    return tuple(_F64.unpack_from(value, 4 + 8 * i)[0] for i in range(n))
+    return struct.unpack_from(f"<{n}d", value, 4)
 
 
 def decode_draft_step(raw: bytes) -> DraftStep:
@@ -309,7 +320,7 @@ def decode_draft_step(raw: bytes) -> DraftStep:
         elif btype == B_DRAFT_SELECTED:
             selected = _unpack_selected(value)
         elif btype == B_HELLO:
-            engine = value.decode("utf-8")
+            engine = value.tobytes().decode("utf-8")
         else:
             raise ProtocolError(f"unknown draft block type {btype}")
     if tokens is None or vocab is None:
@@ -401,7 +412,7 @@ def decode_verify_verdict(raw: bytes) -> VerifyVerdict:
                 elif btype2 == B_POSITION_TOPK:
                     position_topk = _unpack_topk(sub)
                 elif btype2 == B_HELLO:
-                    engine = sub.decode("utf-8")
+                    engine = sub.tobytes().decode("utf-8")
                 else:
                     raise ProtocolError(f"unknown verdict sub-block {btype2}")
         else:

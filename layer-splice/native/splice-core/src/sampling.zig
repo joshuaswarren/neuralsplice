@@ -80,19 +80,8 @@ pub const Sampler = struct {
             n += 1;
         }
         const heavy = self.order[0..n];
-        std.mem.sort(u32, heavy, self.weights, struct {
-            fn desc(ws: []const f64, a: u32, b: u32) bool {
-                return ws[a] > ws[b] or (ws[a] == ws[b] and a < b);
-            }
-        }.desc);
-        var mass: f64 = 0;
-        var kept: usize = 0;
-        while (kept < heavy.len) {
-            mass += self.weights[heavy[kept]];
-            kept += 1;
-            if (mass >= self.params.top_p * sum) break;
-        }
-        return pick(self.weights, heavy[0..kept], random.float(f64) * mass);
+        const nucleus = rankNucleus(self.weights, heavy, self.params.top_p * sum);
+        return pick(self.weights, heavy[0..nucleus.len], random.float(f64) * nucleus.mass);
     }
 
     /// The token whose cumulative weight first passes `r`, over `ids` or the whole row.
@@ -115,6 +104,72 @@ pub const Sampler = struct {
         return last;
     }
 };
+
+const bucket_count = 64;
+const Bucket = struct { mass: f64 = 0, count: usize = 0 };
+const Nucleus = struct { len: usize, mass: f64 };
+
+fn weightBucket(w: f64) usize {
+    // Nonnegative weights <= 1. Their IEEE exponents are ordered, so every
+    // weight in a bucket outranks every weight in a lower bucket.
+    const exponent: usize = @intCast((@as(u64, @bitCast(w)) >> 52) & 0x7ff);
+    return @min(exponent -| (1023 - (bucket_count - 1)), bucket_count - 1);
+}
+
+fn candidateCutoff(weights: []const f64, ids: []const u32, target: f64) ?usize {
+    // For short or diffuse rows, keep the single-sort path. Only partition
+    // when the histogram predicts that at least a quarter of the sort is saved.
+    if (ids.len < 1024 or !std.math.isFinite(target)) return null;
+    var buckets: [bucket_count]Bucket = @splat(.{});
+    for (ids) |id| {
+        const w = weights[id];
+        const bin = &buckets[weightBucket(w)];
+        bin.mass += w;
+        bin.count += 1;
+    }
+    var mass: f64 = 0;
+    var count: usize = 0;
+    var cutoff: usize = bucket_count - 1;
+    while (cutoff > 0) : (cutoff -= 1) {
+        mass += buckets[cutoff].mass;
+        count += buckets[cutoff].count;
+        if (count > ids.len - ids.len / 4) return null;
+        if (mass >= target) return cutoff;
+    }
+    return null;
+}
+
+fn descending(weights: []const f64, a: u32, b: u32) bool {
+    return weights[a] > weights[b] or (weights[a] == weights[b] and a < b);
+}
+
+fn sortedNucleus(weights: []const f64, ids: []u32, target: f64) Nucleus {
+    std.mem.sort(u32, ids, weights, descending);
+    var mass: f64 = 0;
+    for (ids, 1..) |id, len| {
+        mass += weights[id];
+        if (mass >= target) return .{ .len = len, .mass = mass };
+    }
+    return .{ .len = ids.len, .mass = mass };
+}
+
+fn rankNucleus(weights: []const f64, ids: []u32, target: f64) Nucleus {
+    if (candidateCutoff(weights, ids, target)) |cutoff| {
+        var n: usize = 0;
+        for (ids, 0..) |id, i| {
+            if (weightBucket(weights[id]) < cutoff) continue;
+            if (n != i) std.mem.swap(u32, &ids[n], &ids[i]);
+            n += 1;
+        }
+        // No tie can straddle the partition. Sorting this prefix produces the
+        // same ID order and FP additions as the full sort up to its boundary.
+        // Histogram sums are only a hint: if rounding put the cutoff too high,
+        // sort all IDs and recompute mass in the original order.
+        const ranked = sortedNucleus(weights, ids[0..n], target);
+        if (ranked.mass >= target) return ranked;
+    }
+    return sortedNucleus(weights, ids, target);
+}
 
 fn f16Value(bits: u16) f64 {
     return @floatCast(@as(f16, @bitCast(bits)));
@@ -183,6 +238,63 @@ test "a logits row of the wrong width or with no finite value is refused" {
     try std.testing.expectError(error.ProtocolViolation, s.sample(&.{ 0, nan, 0, 0 }));
     try std.testing.expect(Params.valid(0, 1) and Params.valid(2, 0.01));
     try std.testing.expect(!Params.valid(-0.1, 1) and !Params.valid(2.5, 1) and !Params.valid(1, 0) and !Params.valid(1, 1.5));
+}
+
+fn expectNucleusMatchesFullSort(weights: []const f64, target: f64) !void {
+    const alloc = std.testing.allocator;
+    const baseline = try alloc.alloc(u32, weights.len);
+    defer alloc.free(baseline);
+    const candidate = try alloc.alloc(u32, weights.len);
+    defer alloc.free(candidate);
+    for (baseline, candidate, 0..) |*a, *b, i| {
+        a.* = @intCast(i);
+        b.* = @intCast(i);
+    }
+
+    const expected = sortedNucleus(weights, baseline, target);
+    const actual = rankNucleus(weights, candidate, target);
+    try std.testing.expectEqualSlices(u32, baseline[0..expected.len], candidate[0..actual.len]);
+    try std.testing.expectEqual(@as(u64, @bitCast(expected.mass)), @as(u64, @bitCast(actual.mass)));
+}
+
+test "nucleus prefix preserves tie order and exact mass across exponent buckets" {
+    var weights: [8192]f64 = undefined;
+    var ids: [weights.len]u32 = undefined;
+    var sum: f64 = 0;
+    for (&weights, &ids, 0..) |*w, *id, i| {
+        const j = (i * 277) % weights.len;
+        w.* = if (j < 128)
+            1.0 / @as(f64, @floatFromInt(1 + j % 8))
+        else
+            @as(f64, @floatFromInt(1 + j % 8)) / 32768.0;
+        id.* = @intCast(i);
+        sum += w.*;
+    }
+    try std.testing.expect(candidateCutoff(&weights, &ids, 0.95 * sum) != null);
+    for ([_]f64{ 0.1, 0.9, 0.95, 0.99, 0.9999 }) |p| {
+        try expectNucleusMatchesFullSort(&weights, p * sum);
+    }
+}
+
+test "nucleus retains the full sort on diffuse logits" {
+    const weights: [2048]f64 = @splat(0.5);
+    var ids: [weights.len]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    try std.testing.expect(candidateCutoff(&weights, &ids, 0.95 * 1024) == null);
+    try expectNucleusMatchesFullSort(&weights, 0.95 * 1024);
+}
+
+test "nucleus retries if approximate bucket mass crosses before exact sorted mass" {
+    var weights: [2048]f64 = @splat(0x1p-60);
+    @memset(weights[0..4], 1.0);
+    @memset(weights[4..36], 0x1p-53);
+    var ids: [weights.len]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    // The 32 tiny weights add enough in their own bin, but each rounds away
+    // when added one at a time to the leading four weights.
+    const target = 4.0 + 0x1p-49;
+    try std.testing.expect(candidateCutoff(&weights, &ids, target) != null);
+    try expectNucleusMatchesFullSort(&weights, target);
 }
 
 test "end-of-generation ids are found in the sorted list" {
