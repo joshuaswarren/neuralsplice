@@ -40,7 +40,7 @@ def _prefix(encoding: str):
 def _bytes(t: EncodedTensor) -> bytes:
     """The first END tokens as SPEC.md lays them out, without the wire writer."""
     if t.encoding == Q8_0:
-        return codecs.q8_0_pack(t.data["d"][:, :END], t.data["qs"][:, :END]).tobytes()
+        return codecs.q8_0_pack(t.data["d"][:, :END], t.data["qs"][:, :END])
     order = {MLX_AFFINE: ("wq", "scales", "biases")}.get(t.encoding, ("x",))
     head = t.data["scale"].tobytes() if t.encoding == F8E4M3 else b""
     return head + b"".join(t.data[name][:, :END].tobytes() for name in order)
