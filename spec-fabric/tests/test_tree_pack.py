@@ -33,7 +33,7 @@ def _branching_tree(max_nodes: int = 12):
         (20, 22): ((221, 0.65),),
     }
     cost = TreeCost(
-        fixed_cost=0.05,
+        fixed_cost=1.0,
         row_cost=0.01,
         expand_cost=0.0,
         max_nodes=max_nodes,
@@ -77,8 +77,8 @@ def test_pack_draft_tree_topological_and_bitmask_invariants() -> None:
 
 
 def test_pack_draft_tree_batch_block_diagonal_isolation() -> None:
-    t0 = _branching_tree(max_nodes=6)
-    t1 = _branching_tree(max_nodes=9)
+    t0 = _branching_tree(max_nodes=8)
+    t1 = _branching_tree(max_nodes=12)
     batch = pack_draft_tree_batch([(t0, 1, 64), (t1, 2, 192)])
 
     assert batch.batch_size == 2

@@ -61,7 +61,7 @@ def _synthetic_branching_tree(
         return tuple((int(base_tok + i), float(probs[i])) for i in order)
 
     cost = TreeCost(
-        fixed_cost=0.05,
+        fixed_cost=1.0,
         row_cost=0.005,
         expand_cost=0.0,
         max_nodes=max_nodes,
