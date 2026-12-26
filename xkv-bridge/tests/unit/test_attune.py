@@ -307,9 +307,19 @@ class TestRemovalScoresBatched:
         rec_old, ret_old = oracle_score(layers)
         np.testing.assert_allclose(rec_new, rec_old, rtol=1e-13, atol=1e-15)
         np.testing.assert_allclose(ret_new, ret_old, rtol=1e-13, atol=1e-15)
+        import math
         for share in (0.05, 0.25, 0.5, 1.0):
-            assert attune.plan(rec_new, ret_new, recompute=share, retain=0.8) == attune.plan(
-                rec_old, ret_old, recompute=share, retain=0.8)
+            plan_new = attune.plan(rec_new, ret_new, recompute=share, retain=0.8)
+            plan_old = attune.plan(rec_old, ret_old, recompute=share, retain=0.8)
+            assert plan_new.recompute == plan_old.recompute
+            # retain top-k may swap entries tied with the cut within reduction noise
+            k = math.ceil(0.8 * m)
+            cut_old = np.partition(ret_old, m - k)[m - k]
+            cut_new = np.partition(ret_new, m - k)[m - k]
+            band = 1e-11 * max(abs(cut_old), abs(cut_new), 1e-300)
+            for i in set(plan_old.retain) ^ set(plan_new.retain):
+                assert abs(ret_old[i] - cut_old) <= band
+                assert abs(ret_new[i] - cut_new) <= band
 
     def test_empty_entries_scores_nothing(self):
         rng = np.random.default_rng(17)

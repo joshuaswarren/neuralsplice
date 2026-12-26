@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import math
 import statistics
 import sys
 from pathlib import Path
@@ -64,10 +65,21 @@ def main():
         rec_new, ret_new = candidate.score(layers, message)
         np.testing.assert_allclose(rec_new, rec_old, rtol=1e-12, atol=1e-14)
         np.testing.assert_allclose(ret_new, ret_old, rtol=1e-12, atol=1e-14)
+        # plan() top-k may legitimately swap entries whose scores sit within the
+        # dgemv/dgemm reassociation noise of the cut; anything past the band is a bug.
         for share in (0.05, 0.25, 0.5, 1.0):
-            if candidate.plan(rec_new, ret_new, recompute=share, retain=0.8) != baseline.plan(
-                    rec_old, ret_old, recompute=share, retain=0.8):
-                raise SystemExit(f"{name}: plan decisions changed at recompute={share}")
+            plan_old = baseline.plan(rec_old, ret_old, recompute=share, retain=0.8)
+            plan_new = candidate.plan(rec_new, ret_new, recompute=share, retain=0.8)
+            if plan_old.recompute != plan_new.recompute:
+                raise SystemExit(f"{name}: recompute picks changed at share={share}")
+            m = len(ret_old)
+            k = math.ceil(0.8 * m)
+            cut_old = np.partition(ret_old, m - k)[m - k]
+            cut_new = np.partition(ret_new, m - k)[m - k]
+            band = 1e-10 * max(abs(cut_old), abs(cut_new), 1e-300)
+            for i in set(plan_old.retain) ^ set(plan_new.retain):
+                if abs(ret_old[i] - cut_old) > band or abs(ret_new[i] - cut_new) > band:
+                    raise SystemExit(f"{name}: retain pick {i} moved off the cut band at share={share}")
         blocks = []
         for i in range(5):
             samples = [
