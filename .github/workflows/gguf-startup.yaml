@@ -32,7 +32,7 @@ jobs:
         run: |
           venv=$(mktemp -d "$RUNNER_TEMP/gguf-startup-venv.XXXXXX")
           python -m venv "$venv"
-          "$venv/bin/python" -m pip install 'pytest>=8,<9'
+          "$venv/bin/python" -m pip install 'pytest>=8,<9' 'numpy>=1.26'
           echo "GGUF_BENCH_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
       - name: Check exact tokenizer and routing outputs
         working-directory: layer-splice
