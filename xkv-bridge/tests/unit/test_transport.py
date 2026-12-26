@@ -1,6 +1,8 @@
+import ctypes
 import multiprocessing
 import queue
 import socket
+import sys
 import threading
 from dataclasses import replace
 from types import SimpleNamespace
@@ -92,7 +94,9 @@ def test_socket_roundtrip_is_byte_exact_and_reports_layers_in_order(name):
         assert np.array_equal(k.decode(), rk.decode()) and np.array_equal(v.decode(), rv.decode())
 
 
-def test_a_corrupt_chunk_is_named_and_its_layer_is_never_delivered():
+@pytest.mark.parametrize("crc_min_bytes", [0, 64 << 10])
+def test_a_corrupt_chunk_is_named_and_its_layer_is_never_delivered(monkeypatch, crc_min_bytes):
+    monkeypatch.setattr(transport, "CRC_MIN_BYTES", crc_min_bytes)
     fmt, make = CASES["bf16"]
     frames: list[bytes] = []
     w = wire.Writer(wire.collect(frames), _desc(fmt))
@@ -318,9 +322,9 @@ def _send_with_staging_failure(where):
     # Run in a child so a regression cannot strand pytest in send()'s joins.
     final_flush = where == "final-flush"
     ring_size = 8 if final_flush else 1
-    ready = threading.Event()
+    ready, ended = threading.Event(), threading.Event()
     failure = MemoryError(f"injected {where} failure")
-    frame = wire.frame
+    frame, flush = wire.frame, transport._StagedPacker.flush
 
     class ObservedQueue(queue.Queue):
         def put(self, item, *args, **kwargs):
@@ -329,6 +333,12 @@ def _send_with_staging_failure(where):
                 self.count = getattr(self, "count", 0) + 1
                 if (final_flush and item is transport._END) or (not final_flush and self.count == 2):
                     ready.set()
+
+        def get(self, *args, **kwargs):
+            item = super().get(*args, **kwargs)
+            if item is transport._END and self.maxsize == ring_size:
+                ended.set()
+            return item
 
     def frame_after_queueing(ftype, seq, parts):
         if ftype == wire.DESCRIPTOR:
@@ -341,12 +351,15 @@ def _send_with_staging_failure(where):
         return frame(ftype, seq, parts)
 
     def fail_flush(self):
-        raise failure
+        if ended.is_set():
+            raise failure
+        return flush(self)
 
     fmt, make = CASES["bf16"]
     sock = _CountingSocket()
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(transport, "FRAMED_RING", ring_size)
+        mp.setattr(transport, "CRC_MIN_BYTES", 0)
         mp.setattr(transport, "queue", SimpleNamespace(Queue=ObservedQueue, Empty=queue.Empty))
         mp.setattr(wire, "frame", frame_after_queueing)
         if final_flush:
@@ -354,7 +367,7 @@ def _send_with_staging_failure(where):
         with pytest.raises(MemoryError) as caught:
             transport.send(sock, replace(_desc(fmt), n_layer=1), [], make()[:1], tokens_per_chunk=S)
         assert caught.value is failure
-    assert not sock.wire  # the failed batch, including any END frame, was never sent
+    assert not sock.wire.endswith(b"".join(wire.frame(wire.END, 4, ())))
     assert not [t for t in threading.enumerate() if t.name.startswith("xkv-")]
 
 
@@ -371,6 +384,142 @@ def test_staging_failure_does_not_deadlock_sender(where):
             proc.kill()
             proc.join(WAIT_S)
         proc.close()
+
+
+def test_ready_frame_cuts_through_a_pending_crc(monkeypatch):
+    fmt, make = CASES["bf16"]
+    second_queued = threading.Event()
+    first_sent = threading.Event()
+    frame = wire.frame
+
+    class ObservedQueue(queue.Queue):
+        def put(self, item, *args, **kwargs):
+            super().put(item, *args, **kwargs)
+            if self.maxsize == transport.FRAMED_RING:
+                self.count = getattr(self, "count", 0) + 1
+                if self.count == 2:
+                    second_queued.set()
+
+    class Socket(_CountingSocket):
+        def sendmsg(self, buffers):
+            size = super().sendmsg(buffers)
+            first_sent.set()
+            return size
+
+    def gated_frame(ftype, seq, parts):
+        if ftype == wire.DESCRIPTOR:
+            assert second_queued.wait(WAIT_S), "no successor was queued"
+        if ftype == wire.TOKENS:
+            assert first_sent.wait(WAIT_S), "ready descriptor held behind the next CRC"
+        return frame(ftype, seq, parts)
+
+    sock = Socket()
+    layers = make()
+    expected = b"".join(b"".join(parts) for parts in _frame_parts(fmt, layers))
+    monkeypatch.setattr(transport, "CRC_MIN_BYTES", 0)
+    monkeypatch.setattr(transport, "queue", SimpleNamespace(Queue=ObservedQueue, Empty=queue.Empty))
+    monkeypatch.setattr(wire, "frame", gated_frame)
+    transport.send(sock, _desc(fmt), np.arange(S), layers, tokens_per_chunk=16)
+    assert sock.wire == expected
+
+
+def test_only_large_frame_crcs_start_affined_workers(monkeypatch):
+    fmt, make = CASES["bf16"]
+    framed, verified, affined = [], [], []
+    frame, check = wire.frame, wire.chunk_crc_ok
+
+    def track_frame(ftype, seq, parts):
+        framed.append((ftype, seq, threading.current_thread().name))
+        return frame(ftype, seq, parts)
+
+    def track_check(header, chunk_head, targets):
+        verified.append(threading.current_thread().name)
+        return check(header, chunk_head, targets)
+
+    def set_affinity(pid, cpus):
+        assert pid == 0
+        affined.append((threading.current_thread().name, cpus))
+
+    monkeypatch.setattr(transport, "CRC_MIN_BYTES", 4096)
+    monkeypatch.setattr(transport.os, "sched_getaffinity", lambda pid: {2, 3}, raising=False)
+    monkeypatch.setattr(transport.os, "sched_setaffinity", set_affinity, raising=False)
+    monkeypatch.setenv("XKV_CRC_CPUS", "3")
+    monkeypatch.setattr(wire, "frame", track_frame)
+    monkeypatch.setattr(wire, "chunk_crc_ok", track_check)
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    def transfer(chunk):
+        a, b = socket.socketpair()
+        with a, b:
+            t, box = _receive_in_thread(b)
+            transport.send(a, _desc(fmt), np.arange(S), make(), tokens_per_chunk=chunk)
+            t.join(WAIT_S)
+        assert "seq" in box
+
+    transfer(8)  # 2 KiB payloads: no checksum worker starts on either side.
+    assert not affined
+    assert all(not name.startswith("xkv-crc") for _, _, name in framed)
+    assert all(not name.startswith("xkv-verify") for name in verified)
+
+    framed.clear()
+    verified.clear()
+    transfer(16)  # 4 KiB payloads plus the chunk header; the 8-token tail stays inline.
+    assert {name.rsplit("_", 1)[0] for name, _ in affined} == {"xkv-crc", "xkv-verify"}
+    assert all(cpus == {3} for _, cpus in affined)
+    assert {name.startswith("xkv-crc") for ftype, _, name in framed if ftype == wire.CHUNK_FRAME} == {True, False}
+    assert {name.startswith("xkv-verify") for name in verified} == {True, False}
+
+
+def test_macos_qos_is_requested_by_the_crc_worker_not_the_caller(monkeypatch):
+    calls = []
+
+    def request_qos(qos, priority):
+        calls.append((threading.current_thread().name, qos, priority))
+        return 0
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: SimpleNamespace(pthread_set_qos_class_self_np=request_qos))
+    with transport._crc_pool("xkv-crc") as pool:
+        assert not calls
+        assert pool.submit(lambda: 42).result() == 42
+    assert calls == [("xkv-crc_0", 0x21, 0)]
+
+
+@pytest.mark.parametrize("iov_max", [1, 2])
+def test_scatter_receive_retries_short_reads_and_stops_at_the_chunk_boundary(monkeypatch, iov_max):
+    monkeypatch.setattr(transport, "_iov_limit", lambda: iov_max)
+    fmt, make = CASES["bf16"]
+    layers = make()
+    data = b"".join(b"".join(parts) for parts in _frame_parts(fmt, layers)) + b"next stream"
+
+    class Socket:
+        def __init__(self):
+            self.unread = memoryview(data)
+            self.scattered = 0
+
+        def recv_into(self, target):
+            return self._read([target], len(target))
+
+        def recvmsg_into(self, targets):
+            assert 0 < len(targets) <= iov_max
+            self.scattered += 1
+            return self._read(targets, 2301), [], 0, None  # splits a head buffer
+
+        def _read(self, targets, budget):
+            copied = 0
+            for target in targets:
+                n = min(len(target), len(self.unread), budget - copied)
+                target[:n], self.unread = self.unread[:n], self.unread[n:]
+                copied += n
+                if copied == budget:
+                    break
+            return copied
+
+    sock = Socket()
+    result = transport.receive(sock)
+    assert sock.scattered
+    assert sock.unread == b"next stream"
+    np.testing.assert_array_equal(result.k[-1].data["x"], layers[-1][0].data["x"])
 
 
 def test_staged_sending_costs_one_call_per_batch_with_identical_bytes(monkeypatch):
