@@ -6,7 +6,7 @@ from types import ModuleType
 import numpy as np
 import pytest
 
-from xkv import codecs, wire
+from xkv import codecs, rope, wire
 from xkv.engines import mlx_cache
 from xkv.tensor import F32, MLX_AFFINE, EncodedTensor
 
@@ -52,29 +52,38 @@ def backend(monkeypatch):
     return mx
 
 
-def affine_sequence(*formats):
+def affine_sequence(*formats, k_layout=(rope.HF, 0), v_layout=(rope.HF, 0)):
     d, n = 64, 3
     shape = (1, n, d)
     eps = np.finfo(np.float32).eps
 
     def tensor(fmt, factor):
         s_shape = (1, n, d // fmt.group_size)
+        # Use a varying code vector when testing layout so a permutation
+        # cannot pass on a constant row.
+        codes = np.full(shape, 3, np.uint8)
+        if fmt.dim_order != rope.HF or fmt.hadamard:
+            codes[:] = np.arange(d) % (1 << fmt.bits)
         return EncodedTensor(
-            MLX_AFFINE, shape,
-            data={"wq": codecs.mlx_affine_pack(np.full(shape, 3, np.uint8), fmt.bits),
+            MLX_AFFINE, shape, fmt.dim_order, fmt.hadamard,
+            data={"wq": codecs.mlx_affine_pack(codes, fmt.bits),
                   "scales": np.full(s_shape, factor * (1 + eps), np.float32),
                   "biases": np.full(s_shape, -3 * factor, np.float32)},
             params={"group_size": fmt.group_size, "bits": fmt.bits, "scale_dtype": F32},
         )
 
-    fmts = [wire.TensorFormat(MLX_AFFINE, group_size=g, bits=b, scale_dtype=F32) for g, b in formats]
-    desc = wire.Descriptor("test", len(fmts), 1, d, d, "split_half", 1e4, n, 0, fmts[0], fmts[0],
-                           layer_formats=[wire.LayerFormats(k=fmt, v=fmt) for fmt in fmts])
+    fmts = [
+        tuple(wire.TensorFormat(MLX_AFFINE, order, rotation, group_size=g, bits=b, scale_dtype=F32)
+              for order, rotation in (k_layout, v_layout))
+        for g, b in formats
+    ]
+    desc = wire.Descriptor("test", len(fmts), 1, d, d, "split_half", 1e4, n, 0, *fmts[0],
+                           layer_formats=[wire.LayerFormats(k=k, v=v) for k, v in fmts])
     frames = []
     writer = wire.Writer(wire.collect(frames), desc)
     writer.tokens(np.arange(n))
-    for layer, fmt in enumerate(fmts):
-        writer.layer(layer, tensor(fmt, 1), tensor(fmt, 2), 2)
+    for layer, (k, v) in enumerate(fmts):
+        writer.layer(layer, tensor(k, 1), tensor(v, 2), 2)
     writer.end()
     return wire.read(b"".join(frames))
 
@@ -110,6 +119,28 @@ def test_a_new_import_reprobes_the_backend(backend):
     backend.fused.add((32, 8))
     assert isinstance(mlx_cache.from_sequence(seq)[0], KVCache)
     assert backend.calls == [(32, 8), (32, 8)]
+
+
+@pytest.mark.parametrize("side", ["k", "v"])
+@pytest.mark.parametrize("layout", [(rope.GGML_LLAMA_PERMUTED, 0), (rope.HF, 8),
+                                    (rope.GGML_LLAMA_PERMUTED, 8)],
+                         ids=["permuted", "rotated", "permuted-and-rotated"])
+def test_affine_layout_transforms_use_canonical_dense_cache(backend, side, layout):
+    # Even a receiver that matches the wire arithmetic cannot use these
+    # codes directly: mlx-lm expects unrotated HF order for both cache planes.
+    seq = affine_sequence((32, 8), **{f"{side}_layout": layout})
+    affected = getattr(seq, side)[0]
+    raw = codecs.mlx_affine_dequantize(affected.data["wq"], affected.data["scales"],
+                                       affected.data["biases"], 32, 8, F32)
+    assert not np.array_equal(raw, affected.decode())
+
+    (cache,) = mlx_cache.from_sequence(seq)
+    assert isinstance(cache, KVCache)
+    assert backend.calls == []  # A rounding match cannot make a layout eligible.
+    keys, values, offset = cache.state
+    assert offset == seq.desc.n_tokens
+    np.testing.assert_array_equal(keys, seq.k[0].decode()[None])
+    np.testing.assert_array_equal(values, seq.v[0].decode()[None])
 
 
 def test_rejected_native_group_uses_wire_decode(backend):
