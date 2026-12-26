@@ -299,14 +299,37 @@ def recurrent_ok(seq: wire.Sequence) -> bool:
 
 
 def _lcp_tokens(a: bytes, ids: np.ndarray, cap: int) -> int:
-    """Tokens shared by stored ids `a` and the request `ids`, capped at `cap`."""
+    """Exact LCP of stored bytes and fetch's contiguous little-endian u32 IDs."""
     n = min(len(a) // 4, len(ids), cap)
     if n <= 0:
         return 0
-    # Only the first mismatch matters. Avoid materializing every differing index.
-    mismatch = np.frombuffer(a, "<u4", n) != ids[:n]
+
+    leaf = 256  # last step compares at most 1 KiB of token IDs
+    lo, hi = 0, n
+    if n > leaf:
+        # Compare nonoverlapping windows in C without copying bytes or
+        # allocating a bool mask. Start small for unrelated sessions, then
+        # grow to 64 KiB windows for long matching prefixes.
+        req = memoryview(ids).cast("B")
+        hi = leaf
+        while a.startswith(req[lo * 4 : hi * 4], lo * 4):
+            if hi == n:
+                return n
+            step = min((hi - lo) * 4, 16_384)
+            lo, hi = hi, min(n, hi + step)
+
+        # [lo, hi) contains the first differing token. Skip runs proven
+        # equal instead of re-comparing the prefix on every probe.
+        while hi - lo > leaf:
+            mid = (lo + hi) // 2
+            if a.startswith(req[lo * 4 : mid * 4], lo * 4):
+                lo = mid
+            else:
+                hi = mid
+
+    mismatch = np.frombuffer(a, "<u4", hi - lo, offset=lo * 4) != ids[lo:hi]
     first = int(mismatch.argmax())
-    return first if mismatch[first] else n  # argmax also returns 0 for an all-False mask
+    return lo + first if mismatch[first] else hi  # the short path can be all equal
 
 
 def _advertise(entries, ids, claim: int, block: int = PREFIX_BLOCK_TOKENS):
@@ -318,11 +341,14 @@ def _advertise(entries, ids, claim: int, block: int = PREFIX_BLOCK_TOKENS):
     reuses its full length: slicing it would read back what spilling was meant to avoid.
     """
     end, snap, key = 0, None, None
+    limit = min(claim, len(ids))
     for k, s in (entries or {}).items():
         if not isinstance(s, wire._Prefix):
             continue  # a stale digest-only entry can never advertise bytes
         snap_len = len(s.tokens) // 4
-        lcp = _lcp_tokens(s.tokens, ids, claim)
+        if min(snap_len, limit) <= end:
+            continue  # cannot beat the winner; equal lengths keep insertion order
+        lcp = _lcp_tokens(s.tokens, ids, limit)
         usable = lcp if lcp == snap_len else (lcp // block) * block
         if usable > end and (usable == snap_len
                              or (s.desc is not None and not isinstance(s.layers, ssd_kv.SpilledLayers))):

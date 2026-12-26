@@ -14,7 +14,7 @@ from contextlib import contextmanager
 import numpy as np
 import pytest
 
-from xkv import costmodel, node
+from xkv import costmodel, node, wire
 from xkv.engines import ggml_state
 from xkv.tensor import encode
 
@@ -46,6 +46,45 @@ REQUIRES_SENDMSG = pytest.mark.skipif(
 def test_lcp_first_mismatch(stored, request_ids, cap, expected):
     snapshot = np.asarray(stored, dtype="<u4").tobytes()
     assert node._lcp_tokens(snapshot, np.asarray(request_ids, dtype="<u4"), cap) == expected
+
+
+@pytest.mark.parametrize("at", [
+    0, 254, 255, 256, 257, 1279, 1280, 5375, 5376, 16383, 21759, 21760, 65535, 131071, None,
+])
+def test_lcp_long_prefix_is_exact_across_probe_boundaries(at):
+    size = 131_072
+    ids = (np.arange(size, dtype="<u4") | np.uint32(0xFEDC0000)).astype("<u4", copy=False)
+    stored = ids.copy()
+    if at is not None:
+        # Only the last byte differs, so a byte-vs-token offset mixup fails.
+        stored[at] ^= np.uint32(0x80000000)
+    snapshot = stored.tobytes()
+    common = size if at is None else at
+    for cap in (255, 256, 257, 1024, 8192, 21760, 65536, size, size + 1):
+        assert node._lcp_tokens(snapshot, ids, cap) == min(common, cap)
+    assert node._lcp_tokens(snapshot, ids[:-1], size) == min(common, size - 1)
+    assert node._lcp_tokens(snapshot[:-4], ids, size) == min(common, size - 1)
+
+
+def test_advertise_maintains_first_long_tie_and_longest_choice():
+    ids = np.arange(8192, dtype="<u4")
+    wrong = ids.copy()
+    wrong[257] ^= np.uint32(1)
+    first = wire._Prefix((), ids[:4096].tobytes(), ())
+    same = wire._Prefix((), ids[:4096].tobytes(), ())
+    longer = wire._Prefix((), ids.tobytes(), ())
+    entries = {
+        ("model", "other"): wire._Prefix((), wrong.tobytes(), ()),
+        ("model", "first"): first,
+        ("model", "same"): same,
+    }
+    key, found = node._advertise(entries, ids, len(ids))
+    assert key == ("model", "first")
+    assert found is first
+    entries[("model", "longer")] = longer
+    key, found = node._advertise(entries, ids, len(ids))
+    assert key == ("model", "longer")
+    assert found is longer
 
 
 class PositionalPrefill:
