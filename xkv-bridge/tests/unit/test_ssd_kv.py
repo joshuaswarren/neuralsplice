@@ -1,4 +1,5 @@
 import errno
+import itertools
 import os
 import zlib
 
@@ -256,7 +257,7 @@ def test_crc32_combine_matches_zlib_across_arbitrary_splits():
     # Multi-way sequential combine across uneven window sizes.
     cuts = (0, 13, 77, 1024, 1025, 2500, len(data))
     acc = 0
-    for a, b in zip(cuts, cuts[1:], strict=True):
+    for a, b in itertools.pairwise(cuts):
         seg = data[a:b]
         w = zlib.crc32(seg)
         acc = w if a == 0 else ssd_kv._crc32_combine(acc, w, len(seg))
