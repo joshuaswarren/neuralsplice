@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from specfabric.bench_tree_pack import bench_shared_prefix_batch, bench_single_tree
-from specfabric.spec_tree import TreeCost, build_spec_tree
+from specfabric.spec_tree import PrunedTree, TreeCost, TreeNode, build_spec_tree
 from specfabric.tree_pack import (
     bit_exact_tree_attention,
     build_batch_attention_mask,
@@ -74,6 +74,34 @@ def test_pack_draft_tree_topological_and_bitmask_invariants() -> None:
             expected = j in ancestors
             assert packed.is_ancestor(j, slot) is expected
             assert bool(mask[slot, j]) is expected
+
+
+@pytest.mark.parametrize("n", [64, 65, 72, 73, 129])
+def test_wide_tree_mask_matches_parent_paths(n: int) -> None:
+    # Two interleaved chains: later rows have ancestors on both sides of
+    # the uint64 boundary but never attend to the other branch.
+    nodes = [TreeNode(0, -1, 0, 1.0)]
+    for slot in range(1, n):
+        parent = max(0, slot - 2)
+        nodes.append(TreeNode(slot, parent, nodes[parent].depth + 1, 0.5))
+    wide = PrunedTree(nodes, 0, 0, False)
+    batch = pack_draft_tree_batch([(wide, 0, 128), (_branching_tree(8), 1, 128)])
+    expected = np.zeros((batch.total_rows, batch.total_rows), dtype=np.bool_)
+
+    for start, tree in zip(batch.slot_offsets, batch.local_trees):
+        for slot in range(tree.packed_rows):
+            expected[start + slot, start + np.asarray(tree.path_to(slot))] = True
+
+    mask = build_tree_attention_mask(batch.local_trees[0])
+    assert mask.dtype == np.bool_
+    np.testing.assert_array_equal(mask, expected[:n, :n])
+    np.testing.assert_array_equal(build_batch_attention_mask(batch), expected)
+    additive = build_batch_attention_mask(batch, additive=True)
+    assert additive.dtype == np.float32
+    np.testing.assert_array_equal(additive, np.where(expected, np.float32(0), np.float32(-np.inf)))
+    np.testing.assert_array_equal(
+        build_tree_attention_mask(batch.local_trees[0], additive=True), additive[:n, :n]
+    )
 
 
 def test_pack_draft_tree_batch_block_diagonal_isolation() -> None:
