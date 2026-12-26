@@ -1,0 +1,37 @@
+name: KV slab allocation
+
+on:
+  pull_request:
+    paths:
+      - 'layer-splice/layersplice/kv_slab.py'
+      - 'layer-splice/scripts/bench_kv_slab.py'
+      - 'tests/test_kv_slab.py'
+      - '.github/workflows/kv-slab.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  slab-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test FIFO policy, coalescing, and size index
+        run: |
+          python -m pip install 'pytest>=8,<9'
+          python -m pytest -q tests/test_kv_slab.py
+      - name: Run the serving-scale allocator benchmark
+        shell: bash
+        run: |
+          python layer-splice/scripts/bench_kv_slab.py --rounds 5 --blocks 4096 --ops 20000 | tee -a "$GITHUB_STEP_SUMMARY"
+          python layer-splice/scripts/bench_kv_slab.py --rounds 5 --blocks 16384 --ops 50000 | tee -a "$GITHUB_STEP_SUMMARY"
