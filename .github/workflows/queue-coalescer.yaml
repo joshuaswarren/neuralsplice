@@ -1,0 +1,37 @@
+name: Queue coalescer
+
+on:
+  pull_request:
+    paths:
+      - 'layer-splice/layersplice/queue_coalesce.py'
+      - 'layer-splice/scripts/bench_queue_coalesce.py'
+      - 'tests/test_queue_coalesce.py'
+      - '.github/workflows/queue-coalescer.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  parity-and-abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pytest
+        run: python -m pip install 'pytest>=8,<9'
+      - name: Coalescer regression tests
+        run: python -m pytest -q tests/test_queue_coalesce.py
+      - name: Matched ABBA (flat queue vs indexed queue)
+        shell: bash
+        run: |
+          python layer-splice/scripts/bench_queue_coalesce.py --rounds 5 --ticks 3000 --cap 32 |
+            tee -a "$GITHUB_STEP_SUMMARY"

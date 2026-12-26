@@ -1,4 +1,4 @@
-"""Tests for layersplice/queue_coalesce.py: FIFO fairness, the shared
+"""Tests for layersplice/queue_coalesce.py: per-key FIFO, the shared
 bucket-selection rule, no loss or duplication, and exact drain-sequence
 parity with the flat-list baseline under a shared seeded workload."""
 import random
@@ -89,3 +89,21 @@ def test_empty_drain_is_empty():
     assert queue.drain(4) == []
     flat = qc.FlatQueue()
     assert flat.drain(4) == []
+
+
+def test_nonpositive_drain_preserves_pending_counts_and_fifo():
+    for kind in (qc.Coalescer, qc.FlatQueue):
+        queue = kind()
+        assert queue.drain(-5) == []
+        queue.submit(b"a", 1)
+        queue.submit(b"a", 2)
+        queue.submit(b"b", 3)
+        for limit in (-1, -200, 0):
+            assert queue.drain(limit) == []
+            assert queue.pending() == 3
+            assert queue.pending_keys() == 2
+        assert queue.drain(1) == [1]
+        assert queue.drain(8) == [2]
+        assert queue.drain(8) == [3]
+        assert queue.pending() == 0
+        assert queue.pending_keys() == 0

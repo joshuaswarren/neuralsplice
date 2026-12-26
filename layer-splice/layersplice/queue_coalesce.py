@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Request-queue batch coalescer: O(1) submit, O(popped) drain.
+"""Request-queue batch coalescer: O(1) submit, indexed bucket selection.
 
 Every decode step, the serving loop must pick the requests that go into the
 next micro-batch. The naive shape keeps one flat arrival list and re-scans it
@@ -9,17 +9,17 @@ per-key bucket (arrival key = the compatibility class the scheduler batches
 by) plus a monotonically increasing sequence, so:
 
 - ``submit`` is one append and one index write;
-- ``drain`` picks the bucket to serve (largest group, ties broken by lowest
-  key - a deterministic, fair rule that keeps no class starved), then pops up
-  to ``max_batch`` entries in arrival order: O(popped), never O(queue);
+- ``drain`` sorts active bucket keys, chooses the largest group (ties go to
+  the lowest key), then pops up to ``max_batch`` entries in arrival order.
+  For B active buckets, this is O(B log B + popped), without scanning queued
+  requests individually;
 - per-key FIFO is exact (buckets are FIFOs and keys never reorder inside a
   bucket), and ``pending()`` is O(1).
 
 scripts/bench_queue_coalesce.py races this against the flat-list baseline
 under a seeded arrival/drain workload. Both arms implement the same
-bucket-selection rule, so their drain sequences are identical - the bench
-asserts exact parity of every drained batch before timing, on top of the
-usual no-loss/no-duplication invariants.
+bucket-selection rule; the benchmark checks exact parity of every batch,
+with no loss or duplication, before reporting the results.
 """
 from __future__ import annotations
 
@@ -44,8 +44,8 @@ class Coalescer:
         self._pending += 1
 
     def drain(self, max_batch: int):
-        """Pop up to ``max_batch`` entries of the chosen bucket, arrival order."""
-        if self._pending == 0:
+        """Pop the chosen bucket in arrival order; nonpositive limits are no-ops."""
+        if max_batch <= 0 or self._pending == 0:
             return []
         best_key = None
         best_len = -1
@@ -87,9 +87,8 @@ class FlatQueue:
         self._arrived += 1
 
     def drain(self, max_batch: int):
-        """Scan the whole list, pick the bucket the same rule selects,
-        extract up to max_batch entries in arrival order, rebuild the rest."""
-        if not self._items:
+        """Select and drain the same bucket via a flat scan. Nonpositive limits are no-ops."""
+        if max_batch <= 0 or not self._items:
             return []
         counts: dict[bytes, int] = {}
         for key, _, _ in self._items:

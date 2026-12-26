@@ -5,10 +5,9 @@ indexed coalescer under a seeded arrival/drain workload.
 Both arms run the SAME submit/drain script (same keys, same arrival order,
 same drain caps) and both implement the same bucket rule (largest group,
 lowest key on ties), so the drained batch sequences are identical - the bench
-asserts exact parity of every drained batch before timing, plus the usual
-no-loss/no-duplication invariants. The baseline pays a full queue scan and a
-rebuild on every tick; the coalescer pays O(popped) plus a sort of the
-pending-key set.
+checks exact parity and no loss or duplication before reporting any timings.
+The baseline pays a full queue scan and a rebuild on every tick; the coalescer
+pays O(popped) plus a sort of the pending-key set.
 """
 from __future__ import annotations
 
@@ -20,22 +19,36 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import layersplice.queue_coalesce as qc  # noqa: E402
+import layersplice.queue_coalesce as qc
 
 
-def run_workload(queue, rng, ticks, drain_cap):
-    counter = 0
-    batches = []
+def make_workload(seed, ticks, drain_cap):
+    rng = random.Random(seed)
     keys = [f"req-class-{i}".encode() for i in range(48)]
+    workload = []
+    count = 0
     for _ in range(ticks):
-        for _ in range(rng.randint(0, 24)):
-            queue.submit(rng.choice(keys), counter)
-            counter += 1
-        batch = queue.drain(rng.randint(1, drain_cap))
-        batches.append(tuple(batch))
-    while queue.pending():
+        arrivals = tuple(
+            (rng.choice(keys), count + offset) for offset in range(rng.randint(0, 24))
+        )
+        count += len(arrivals)
+        workload.append((arrivals, rng.randint(1, drain_cap)))
+    return workload, count
+
+
+def run_workload(queue, workload, drain_cap):
+    batches = []
+    for arrivals, cap in workload:
+        for key, item in arrivals:
+            queue.submit(key, item)
+        batches.append(tuple(queue.drain(cap)))
+    # Draining a positive cap removes at least one item from a nonempty
+    # queue. Use that fact to bound the tail even if an arm regresses.
+    for _ in range(queue.pending()):
+        if not queue.pending():
+            break
         batches.append(tuple(queue.drain(drain_cap)))
-    return batches, counter
+    return batches, queue.pending()
 
 
 def main(argv=None) -> int:
@@ -45,50 +58,36 @@ def main(argv=None) -> int:
     parser.add_argument("--cap", type=int, default=32, help="max batch per tick")
     args = parser.parse_args(argv)
 
-    for round_index in range(args.rounds):
-        rng_seed = 500 + round_index
-        rng_a = random.Random(rng_seed)
-        rng_b = random.Random(rng_seed)
-        coalescer = qc.Coalescer()
-        flat = qc.FlatQueue()
+    if min(args.rounds, args.ticks, args.cap) < 1:
+        parser.error("--rounds, --ticks, and --cap must be positive")
+
+    def timed(cls, workload):
+        queue = cls()
         start = time.perf_counter()
-        coalescer_batches, submitted = run_workload(coalescer, rng_a, args.ticks, args.cap)
-        mid = time.perf_counter()
-        flat_batches, flat_submitted = run_workload(flat, rng_b, args.ticks, args.cap)
-        end = time.perf_counter()
-        if flat_batches != coalescer_batches or submitted != flat_submitted:
-            print(f"round {round_index}: drain sequences differ; not a matched pair",
-                  file=sys.stderr)
+        result = run_workload(queue, workload, args.cap)
+        return time.perf_counter() - start, result
+
+    coalescer_times, flat_times, ratios = [], [], []
+    for round_index in range(args.rounds):
+        workload, submitted = make_workload(500 + round_index, args.ticks, args.cap)
+        order = (qc.FlatQueue, qc.Coalescer, qc.Coalescer, qc.FlatQueue)
+        trials = [timed(cls, workload) for cls in order]
+        batches, pending = trials[0][1]
+        if pending or any(result != (batches, 0) for _, result in trials[1:]):
+            print(f"round {round_index}: mismatched drain sequences", file=sys.stderr)
             return 1
-        seen = sorted(item for batch in coalescer_batches for item in batch)
-        if seen != list(range(submitted)):
-            print(f"round {round_index}: drained items are not exactly 0..{submitted - 1}",
-                  file=sys.stderr)
+        if sorted(item for batch in batches for item in batch) != list(range(submitted)):
+            print(f"round {round_index}: dropped or duplicated submissions", file=sys.stderr)
             return 1
-        coalescer_ms = (mid - start) * 1000
-        flat_ms = (end - mid) * 1000
-        print(f"round {round_index}: {submitted} submissions, {args.ticks} ticks, "
-              f"flat-list scan {flat_ms:.2f} ms vs coalescer {coalescer_ms:.2f} ms "
-              f"({flat_ms / coalescer_ms:.2f}x); batches verified identical",
+        a0, b0, b1, a1 = [elapsed for elapsed, _ in trials]
+        flat_times.extend((a0, a1))
+        coalescer_times.extend((b0, b1))
+        ratios.append((a0 + a1) / (b0 + b1))
+        print(f"round {round_index}: {submitted} submissions; "
+              f"ABBA ms {1000 * a0:.2f}, {1000 * b0:.2f}, {1000 * b1:.2f}, {1000 * a1:.2f}",
               flush=True)
 
-    if args.rounds == 1:
-        return 0
-    # medians across rounds for the headline
-    coalescer_times, flat_times = [], []
-    for round_index in range(args.rounds):
-        rng_seed = 700 + round_index
-        rng_a = random.Random(rng_seed)
-        rng_b = random.Random(rng_seed)
-        coalescer, flat = qc.Coalescer(), qc.FlatQueue()
-        start = time.perf_counter()
-        run_workload(coalescer, rng_a, args.ticks, args.cap)
-        mid = time.perf_counter()
-        run_workload(flat, rng_b, args.ticks, args.cap)
-        end = time.perf_counter()
-        coalescer_times.append(mid - start)
-        flat_times.append(end - mid)
-    speedup = statistics.median(flat_times) / statistics.median(coalescer_times)
+    speedup = statistics.median(ratios)
     print(f"{args.rounds} ABBA blocks: flat-list scan {1000 * statistics.median(flat_times):.2f} ms "
           f"vs coalescer {1000 * statistics.median(coalescer_times):.2f} ms -> "
           f"{speedup:.2f}x matched median, identical drain sequences",
