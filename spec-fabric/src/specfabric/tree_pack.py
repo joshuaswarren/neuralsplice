@@ -594,33 +594,42 @@ def serial_chain_attention(
 
 
 def _split_masked_attention(q, k, v, kp, vp, allow_mask, scale):
-    """Fused split prefix+tree attention avoiding concat, strided slices, and exp(-inf) traps."""
+    """Fused in-place split prefix+tree attention avoiding concat, strided copies, and exp(-inf)."""
     import numpy as np
 
     s_pre = kp.shape[1]
-    allow = allow_mask[None, :, :]
-    s_tree = np.matmul(q, np.swapaxes(k, -1, -2)) * scale
-    m_tree = np.where(allow, s_tree, np.float32(-np.inf)).max(axis=-1, keepdims=True)
+    blocked = ~allow_mask
+
+    s_tree = np.matmul(q, np.swapaxes(k, -1, -2))
+    s_tree *= scale
+    s_tree[:, blocked] = np.float32(-np.inf)
+    m_tree = s_tree.max(axis=-1, keepdims=True)
 
     if s_pre > 0:
-        s_prefix = np.matmul(q, np.swapaxes(kp, -1, -2)) * scale
-        m_pre = s_prefix.max(axis=-1, keepdims=True)
-        m = np.maximum(m_pre, m_tree)
-        w_pre = np.exp(s_prefix - m)
-        w_tree = np.where(
-            allow,
-            np.exp(np.where(allow, s_tree - m, np.float32(0.0))),
-            np.float32(0.0),
-        )
-        denom = w_pre.sum(axis=-1, keepdims=True) + w_tree.sum(axis=-1, keepdims=True)
-        return (np.matmul(w_pre, vp) + np.matmul(w_tree, v)) / denom
+        s_prefix = np.matmul(q, np.swapaxes(kp, -1, -2))
+        s_prefix *= scale
+        m = np.maximum(s_prefix.max(axis=-1, keepdims=True), m_tree)
+        s_prefix -= m
+        np.exp(s_prefix, out=s_prefix)
 
-    w_tree = np.where(
-        allow,
-        np.exp(np.where(allow, s_tree - m_tree, np.float32(0.0))),
-        np.float32(0.0),
-    )
-    return np.matmul(w_tree, v) / w_tree.sum(axis=-1, keepdims=True)
+        s_tree -= m
+        s_tree[:, blocked] = np.float32(0.0)
+        np.exp(s_tree, out=s_tree)
+        s_tree[:, blocked] = np.float32(0.0)
+
+        denom = s_prefix.sum(axis=-1, keepdims=True) + s_tree.sum(axis=-1, keepdims=True)
+        out = np.matmul(s_prefix, vp)
+        out += np.matmul(s_tree, v)
+        out /= denom
+        return out
+
+    s_tree -= m_tree
+    s_tree[:, blocked] = np.float32(0.0)
+    np.exp(s_tree, out=s_tree)
+    s_tree[:, blocked] = np.float32(0.0)
+    out = np.matmul(s_tree, v)
+    out /= s_tree.sum(axis=-1, keepdims=True)
+    return out
 
 
 def packed_tree_attention(

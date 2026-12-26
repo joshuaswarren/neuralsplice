@@ -22,12 +22,79 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import ctypes
+import ctypes.util
 import json
 import statistics
 import time
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
+
+
+@contextmanager
+def _single_thread_blas() -> Iterator[None]:
+    """Pin OpenBLAS to 1 thread during microbenchmarks to prevent thread-pool oversubscription."""
+    try:
+        import threadpoolctl  # type: ignore[import-not-found]
+    except ImportError:
+        threadpoolctl = None
+
+    if threadpoolctl is not None:
+        with threadpoolctl.threadpool_limits(limits=1):
+            yield
+        return
+
+    # Fallback: locate already-loaded libopenblas via numpy's shared libraries or RTLD_DEFAULT.
+    set_fn = None
+    get_fn = None
+    prev_threads = None
+    candidates: list[Any] = [ctypes.CDLL(None)]
+    try:
+        import glob
+        import os
+
+        np_dir = os.path.dirname(np.__file__)
+        for pat in (
+            os.path.join(np_dir, "..", "numpy.libs", "lib*openblas*.so*"),
+            os.path.join(np_dir, ".libs", "lib*openblas*.so*"),
+        ):
+            for path in glob.glob(pat):
+                try:
+                    candidates.append(ctypes.CDLL(path))
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+    symbol_pairs = (
+        ("openblas_set_num_threads", "openblas_get_num_threads"),
+        ("scipy_openblas_set_num_threads64_", "scipy_openblas_get_num_threads64_"),
+        ("scipy_openblas_set_num_threads", "scipy_openblas_get_num_threads"),
+    )
+    for lib in candidates:
+        for set_name, get_name in symbol_pairs:
+            sf = getattr(lib, set_name, None)
+            gf = getattr(lib, get_name, None)
+            if sf is not None and gf is not None:
+                sf.argtypes = [ctypes.c_int]
+                sf.restype = None
+                gf.argtypes = []
+                gf.restype = ctypes.c_int
+                set_fn, get_fn = sf, gf
+                break
+        if set_fn is not None:
+            break
+
+    if set_fn is not None and get_fn is not None:
+        prev_threads = int(get_fn())
+        set_fn(1)
+    try:
+        yield
+    finally:
+        if set_fn is not None and prev_threads is not None and prev_threads > 0:
+            set_fn(prev_threads)
 
 from .spec_tree import TreeCost, build_spec_tree
 from .tree_pack import (
@@ -109,16 +176,17 @@ def bench_single_tree(
     # Interleaved ABBA schedule to cancel thermal/cache drift.
     before_ms: list[float] = []
     after_ms: list[float] = []
-    for rep in range(reps):
-        order = ("A", "B", "B", "A") if rep % 2 == 0 else ("B", "A", "A", "B")
-        for arm in order:
-            t0 = time.perf_counter()
-            if arm == "A":
-                serial_chain_attention(q, k, v, kp, vp, packed)
-                before_ms.append((time.perf_counter() - t0) * 1e3)
-            else:
-                packed_tree_attention(q, k, v, kp, vp, packed, tree_mask=tree_mask)
-                after_ms.append((time.perf_counter() - t0) * 1e3)
+    with _single_thread_blas():
+        for rep in range(reps):
+            order = ("A", "B", "B", "A") if rep % 2 == 0 else ("B", "A", "A", "B")
+            for arm in order:
+                t0 = time.perf_counter()
+                if arm == "A":
+                    serial_chain_attention(q, k, v, kp, vp, packed)
+                    before_ms.append((time.perf_counter() - t0) * 1e3)
+                else:
+                    packed_tree_attention(q, k, v, kp, vp, packed, tree_mask=tree_mask)
+                    after_ms.append((time.perf_counter() - t0) * 1e3)
 
     med_before = statistics.median(before_ms)
     med_after = statistics.median(after_ms)
@@ -210,16 +278,17 @@ def bench_shared_prefix_batch(
 
     before_ms: list[float] = []
     after_ms: list[float] = []
-    for rep in range(reps):
-        order = ("A", "B", "B", "A") if rep % 2 == 0 else ("B", "A", "A", "B")
-        for arm in order:
-            t0 = time.perf_counter()
-            if arm == "A":
-                _run_serial()
-                before_ms.append((time.perf_counter() - t0) * 1e3)
-            else:
-                packed_batch_tree_attention(q_all, k_all, v_all, kp, vp, batch, batch_mask=batch_mask)
-                after_ms.append((time.perf_counter() - t0) * 1e3)
+    with _single_thread_blas():
+        for rep in range(reps):
+            order = ("A", "B", "B", "A") if rep % 2 == 0 else ("B", "A", "A", "B")
+            for arm in order:
+                t0 = time.perf_counter()
+                if arm == "A":
+                    _run_serial()
+                    before_ms.append((time.perf_counter() - t0) * 1e3)
+                else:
+                    packed_batch_tree_attention(q_all, k_all, v_all, kp, vp, batch, batch_mask=batch_mask)
+                    after_ms.append((time.perf_counter() - t0) * 1e3)
 
     med_before = statistics.median(before_ms)
     med_after = statistics.median(after_ms)
