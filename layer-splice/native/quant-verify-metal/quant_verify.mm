@@ -28,7 +28,7 @@ id<MTLComputePipelineState> pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSSt
 }
 
 void dispatch_dot(id<MTLCommandBuffer> cmd, id<MTLComputePipelineState> p, NSString *label,
-                  Shape s, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y) {
+                  Shape s, unsigned rows_per_group, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y) {
     id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
     enc.label = label;
     [enc setComputePipelineState:p];
@@ -36,7 +36,7 @@ void dispatch_dot(id<MTLCommandBuffer> cmd, id<MTLComputePipelineState> p, NSStr
     [enc setBuffer:x offset:0 atIndex:1];
     [enc setBuffer:y offset:0 atIndex:2];
     [enc setBytes:&s length:sizeof(s) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake((s.rows + 3) / 4, 1, 1)
+    [enc dispatchThreadgroups:MTLSizeMake((s.rows + rows_per_group - 1) / rows_per_group, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [enc endEncoding];
 }
@@ -62,7 +62,7 @@ void Materialized::expand(id<MTLCommandBuffer> cmd, Shape s, id<MTLBuffer> packe
 
 void Materialized::dot(id<MTLCommandBuffer> cmd, Shape s, id<MTLBuffer> scratch,
                        id<MTLBuffer> x, id<MTLBuffer> y) const {
-    dispatch_dot(cmd, dot_[select(format_, s).value().index], @"Batched FP16 dot", s, scratch, x, y);
+    dispatch_dot(cmd, dot_[select(format_, s).value().index], @"Batched FP16 dot", s, 4, scratch, x, y);
 }
 
 Fused::Fused(id<MTLDevice> dev, id<MTLLibrary> lib, Format f) : format_(f) {
@@ -74,7 +74,7 @@ bool Fused::encode(id<MTLCommandBuffer> cmd, Shape s, id<MTLBuffer> packed,
                    id<MTLBuffer> x, id<MTLBuffer> y) const {
     const auto dispatch = select(format_, s);
     if (!dispatch) return false;
-    dispatch_dot(cmd, dot_[dispatch->index], @"Fused packed weight dot", s, packed, x, y);
+    dispatch_dot(cmd, dot_[dispatch->index], @"Fused packed weight dot", s, 8, packed, x, y);
     return true;
 }
 
