@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -164,9 +165,23 @@ def _token_count(usage: Mapping[str, Any], key: str) -> int:
     return value
 
 
+def _finite(value) -> bool:
+    # math.isfinite converts to a C double, so a whole number past the float
+    # range (a JSON like 10**400) raises OverflowError, not False.
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _tokens_per_filler(engine: OpenAICompletions, nonce: Callable[[], str], max_tokens: int) -> float:
     usage = _usage(engine.complete(f"[{nonce()}] {FILLER * 64}", max_tokens, ignore_eos=True))
-    return _token_count(usage, "prompt_tokens") / 64
+    counted = _token_count(usage, "prompt_tokens")
+    if not counted or not _finite(counted):
+        raise ValueError(f"the engine's usage gave no usable prompt_tokens count for the filler probe: {usage}")
+    return counted / 64
 
 
 def _decode_s_per_token(
@@ -178,8 +193,7 @@ def _decode_s_per_token(
     rather than failing the bench."""
     predicted_n = timings.get("predicted_n") if isinstance(timings, Mapping) else None
     predicted_ms = timings.get("predicted_ms") if isinstance(timings, Mapping) else None
-    numeric = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)  # noqa: E731
-    if numeric(predicted_n) and predicted_n >= 2 and numeric(predicted_ms) and predicted_ms > 0:
+    if _finite(predicted_n) and predicted_n >= 2 and _finite(predicted_ms) and predicted_ms > 0:
         return predicted_ms / 1000 / (predicted_n - 1), "server"
     return (total_s - prefill_s) / (generated - 1), "client"
 
