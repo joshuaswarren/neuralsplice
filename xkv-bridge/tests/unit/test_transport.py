@@ -412,6 +412,49 @@ def test_a_congested_wire_shrinks_the_staged_batch_bytes(monkeypatch):
     assert min(sock.requests) <= 8 << 10  # later batches stage no more than the floor's bytes
 
 
+def test_vector_staging_transfers_the_original_chunk_buffers():
+    payload = np.arange(64, dtype="<u2")
+    header = b"header"
+    packer = transport._StagedPacker([4096], iov_max=16)
+    assert packer.add((header, payload)) is None
+    parts, nbytes = packer.flush()
+    assert parts[0] is header and parts[1] is payload
+    assert nbytes == len(header) + payload.nbytes
+    assert packer.flush() is None
+
+
+@pytest.mark.parametrize("limit", [1, 2, 16])
+def test_vector_sends_resume_by_bytes_across_part_boundaries(limit):
+    class FragmentingSocket:
+        def __init__(self):
+            self.wire = bytearray()
+            self.caps = iter((2, 1, 5, 3, 2, 4, 99, 99, 99))
+            self.calls = 0
+
+        def sendmsg(self, parts):
+            assert 0 < len(parts) <= limit
+            chunk = b"".join(parts)[:next(self.caps)]
+            self.wire.extend(chunk)
+            self.calls += 1
+            return len(chunk)
+
+    # A partial write splits an element of the non-byte-format array.
+    # Include empty buffers at both an internal boundary and the tail.
+    parts = [b"hdr", b"", np.arange(6, dtype="<u2"), b"tail", b""]
+    reference = b"".join(parts)
+    sock = FragmentingSocket()
+    total = transport._send_vectors(sock, parts, len(reference), limit)
+    assert sock.wire == reference
+    assert total == sock.calls > 1
+
+
+def test_stage_cuts_the_batch_before_exceeding_the_os_vector_budget():
+    packer = transport._StagedPacker([4096], iov_max=4)
+    assert packer.add((b"a", b"b", b"c")) is None
+    assert packer.add((b"d", b"e")) == ([b"a", b"b", b"c"], 3)
+    assert packer.flush() == ([b"d", b"e"], 2)
+
+
 def test_adaptive_capacity_halves_on_split_sends_and_grows_back_on_clean_ones():
     assert transport._adapt(transport.STAGE_BYTES, 2) == transport.STAGE_BYTES // 2
     assert transport._adapt(transport.STAGE_BYTES, 1) == transport.STAGE_BYTES
@@ -432,14 +475,15 @@ class _WindowsSocket:
         self.wire += data
 
 
-def test_send_falls_back_to_sendall_where_sendmsg_is_missing():
+@pytest.mark.parametrize("name", list(CASES))
+def test_send_falls_back_to_sendall_where_sendmsg_is_missing(name):
     """Windows sockets have no sendmsg; the staged batch still goes out byte-identical.
 
     CPython exposes socket.sendmsg on Unix only (Cranot, #289). The staged send path
     must degrade to sendall instead of raising AttributeError, or every XKV transfer
     fails on Windows before the first layer.
     """
-    fmt, make = CASES["bf16"]
+    fmt, make = CASES[name]
     frames = _frame_parts(fmt, layers := make(), tokens_per_chunk=8)
     reference = b"".join(b"".join(f) for f in frames)
 
@@ -452,7 +496,7 @@ def test_send_falls_back_to_sendall_where_sendmsg_is_missing():
     # sendall cannot report a split, so the fallback always looks clean and keeps its
     # capacity where a splitting sendmsg run would halve it. Comparing call counts
     # would pin that internal divergence instead of the guarantee that matters.
-    assert bytes(windows.wire) == reference  # identical bytes on the wire
+    assert bytes(unix.wire) == bytes(windows.wire) == reference
     assert all(n > 0 for n in windows.requests)  # every sendall carried a staged batch
     assert windows.calls == len(windows.requests)
 

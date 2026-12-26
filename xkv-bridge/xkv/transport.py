@@ -3,13 +3,14 @@
 Both sides run CRC-32 on a small thread pool beside the socket: zlib and socket
 calls release the GIL, so the sender CRCs later frames while earlier ones are on
 the wire, and the receiver checks arrived chunks while the next ones arrive. The
-sender stages finished frames into one contiguous buffer per batch before the
-write, so a steady stream costs one send call per batch instead of one per
-frame, and the batch's byte capacity follows the wire's drain rate.
+sender stages finished frames as scatter/gather vectors on sockets with
+sendmsg, or joins the batch for sockets that only support sendall. A steady
+stream still costs one send call per batch instead of one per frame.
 """
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 from collections import deque
@@ -24,10 +25,10 @@ from .tensor import EncodedTensor
 _END, _ABORT = object(), object()
 CRC_THREADS = 4
 FRAMED_RING = 2 * CRC_THREADS  # ring 1: framed (CRC queued or done), not yet staged
-STAGE_FRAMES = 16  # CP-KV B: frames gathered into one contiguous send buffer
+STAGE_FRAMES = 16  # frames per send batch
 STAGE_BYTES = 1 << 20  # staged-batch byte capacity; a larger frame stages alone
 STAGE_FLOOR_BYTES = 64 << 10  # the floor a congested wire's staged bytes fall to
-STAGE_BATCHES = 4  # ring 2: staged contiguous buffers waiting for the wire
+STAGE_BATCHES = 4  # ring 2: staged batches waiting for the wire
 
 
 class _PooledWriter(wire.Writer):
@@ -50,32 +51,32 @@ def _adapt(cap: int, calls: int) -> int:
 
 
 class _StagedPacker:
-    """Packs frames' parts into contiguous staged buffers: at most `frames` frames
-    and `cap[0]` bytes per batch, in order; a frame larger than the byte capacity
-    stages alone. The capacity cell is shared with the wire thread, which adapts
-    it to the socket's drain rate."""
+    """Bound a stage by frame count, bytes, and (for sendmsg) vector length.
+    The wire thread adapts the byte capacity to the socket's drain rate."""
 
-    def __init__(self, cap: list[int], frames: int | None = None):
-        # frames resolves at call time so a retuned STAGE_FRAMES reaches running senders
+    def __init__(self, cap: list[int], frames: int | None = None, *, iov_max: int = 0):
         self.cap = cap
         self.frames = STAGE_FRAMES if frames is None else frames
+        self.iov_max = iov_max
         self.batch, self.bytes, self.n = [], 0, 0
 
-    def add(self, parts) -> bytes | None:
+    def add(self, parts):
         """Add one frame; return the batch it flushed, if any."""
         n = sum(memoryview(p).nbytes for p in parts)
         out = None
-        if self.n and (self.n >= self.frames or self.bytes + n > self.cap[0]):
-            out = b"".join(self.batch)
-            self.batch, self.bytes, self.n = [], 0, 0
+        if self.n and (self.n >= self.frames or self.bytes + n > self.cap[0]
+                       or (self.iov_max and len(self.batch) + len(parts) > self.iov_max)):
+            out = self.flush()
         self.batch += parts
         self.bytes += n
         self.n += 1
         return out
 
-    def flush(self) -> bytes | None:
-        """Return the partial batch, if any."""
-        out = b"".join(self.batch) if self.n else None
+    def flush(self):
+        """Transfer ownership of the batch, without copying any Unix payload."""
+        if not self.n:
+            return None
+        out = (self.batch, self.bytes) if self.iov_max else b"".join(self.batch)
         self.batch, self.bytes, self.n = [], 0, 0
         return out
 
@@ -111,9 +112,11 @@ def send(
     after the tokens. `layers` yields (K, V) in layer order, as prefill or a cache
     export produces them. A framer thread cuts layer l into frames while the
     iterator produces layer l + 1; CRC_THREADS compute frame CRCs; a stager
-    gathers finished frames into one contiguous staged buffer per batch
-    (`stage_batches`' packing) and a sender thread puts staged buffers on the
-    wire in order, one send call each. At most `depth` produced layers wait for
+    gathers finished frame parts into bounded batches and a sender thread puts
+    them on the wire in order. Sockets with sendmsg scatter/gather the original
+    buffers; sendall-only sockets keep the contiguous fallback. As with CRC
+    workers, input buffers must not be mutated until send returns.
+    At most `depth` produced layers wait for
     the framer, and a layer is pulled only once it has a place. The staged
     batch's byte capacity follows the wire's drain rate, and a partial batch is
     flushed whenever no further frame is framed, so a stalled producer never
@@ -126,6 +129,7 @@ def send(
     staged_q: queue.Queue = queue.Queue(maxsize=STAGE_BATCHES)
     sent, failure = [0], []
     cap = [STAGE_BYTES]
+    iov_max = _iov_limit() if _has_sendmsg(sock) else 0
 
     def sink(fut) -> None:
         if failure:
@@ -135,7 +139,7 @@ def send(
     def stager() -> None:
         fut = None
         try:
-            packer = _StagedPacker(cap)
+            packer = _StagedPacker(cap, iov_max=iov_max)
             while (fut := framed_q.get()) is not _END:
                 if failure:
                     continue  # the wire already failed; drain the ring
@@ -173,8 +177,13 @@ def send(
         while (buf := staged_q.get()) is not _END:
             if not failure:
                 try:
-                    calls = _sendmsg_all(sock, buf)
-                    sent[0] += len(buf)
+                    if iov_max:
+                        parts, nbytes = buf
+                        calls = _send_vectors(sock, parts, nbytes, iov_max)
+                    else:
+                        nbytes = len(buf)
+                        calls = _sendmsg_all(sock, buf)
+                    sent[0] += nbytes
                     cap[0] = _adapt(cap[0], calls)
                 except Exception as e:
                     failure.append(e)
@@ -333,6 +342,37 @@ def _has_sendmsg(sock) -> bool:
     Windows is picked up without an edit here.
     """
     return callable(getattr(sock, "sendmsg", None))
+
+
+def _iov_limit() -> int:
+    try:
+        limit = os.sysconf("SC_IOV_MAX")
+    except (AttributeError, OSError, ValueError):
+        limit = -1
+    return limit if limit > 0 else 16  # POSIX minimum if indeterminate
+
+
+def _send_vectors(sock, parts: list, total: int, limit: int) -> int:
+    """Write all buffers, preserving the exact byte offset after short sends."""
+    calls, first = 0, 0
+    while total:
+        end = first + limit
+        n = sock.sendmsg(parts if first == 0 and end >= len(parts) else parts[first:end])
+        if not n:
+            raise ConnectionError("XKV sendmsg wrote 0 bytes with data pending")
+        calls += 1
+        total -= n
+        if not total:
+            break
+        # Only inspect buffer lengths on a short write, not the one-call path.
+        while n >= (size := memoryview(parts[first]).nbytes):
+            n -= size
+            first += 1
+        if n:
+            # This is the sender's private list; the underlying data stays
+            # owned until the last write without a payload copy.
+            parts[first] = memoryview(parts[first]).cast("B")[n:]
+    return calls
 
 
 def _sendmsg_all(sock, buf) -> int:

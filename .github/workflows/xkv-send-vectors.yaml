@@ -1,0 +1,56 @@
+name: XKV vectored send
+
+on:
+  pull_request:
+    paths:
+      - 'xkv-bridge/xkv/transport.py'
+      - 'xkv-bridge/xkv/wire.py'
+      - 'xkv-bridge/tests/unit/test_transport.py'
+      - 'xkv-bridge/tools/bench_send_vectors.py'
+      - '.github/workflows/xkv-send-vectors.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  matched-wire:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, ns]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install benchmark dependencies
+        run: |
+          venv=$(mktemp -d "$RUNNER_TEMP/xkv-send-venv.XXXXXX")
+          python -m venv "$venv"
+          "$venv/bin/python" -m pip install 'numpy>=1.26' 'pytest>=8'
+          echo "XKV_BENCH_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
+      - name: Verify byte parity and partial writes
+        working-directory: xkv-bridge
+        run: |
+          "$XKV_BENCH_PYTHON" -m pytest -q tests/unit/test_transport.py
+      - name: Measure the exact PR base and head in ABBA order
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PYTHONPATH: xkv-bridge
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git show "$BASE_SHA:xkv-bridge/xkv/transport.py" > "$RUNNER_TEMP/baseline_transport.py"
+          "$XKV_BENCH_PYTHON" xkv-bridge/tools/bench_send_vectors.py \
+            --baseline "$RUNNER_TEMP/baseline_transport.py" --baseline-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" --json "$RUNNER_TEMP/xkv-send-vectors.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xkv-send-vectors-measurement
+          path: ${{ runner.temp }}/xkv-send-vectors.json
