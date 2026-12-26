@@ -95,19 +95,17 @@ def sample_from(dist: Mapping[int, float], u: float) -> int:
     return tail
 
 
+def _residual_weights(p_target: Mapping[int, float], q: Mapping[int, float]) -> dict[int, float]:
+    return {
+        token: weight
+        for token, p in p_target.items()
+        if (weight := p - q.get(token, 0.0)) > 0.0
+    }
+
+
 def residual_dist(p_target: Mapping[int, float], q: Mapping[int, float]) -> dict[int, float]:
-    """norm(max(p - q, 0)); the exact Leviathan/Chen correction.
-
-    One pass over p's keys: a token only in q contributes max(-q, 0) = 0
-    to the union the old code built, so the union itself is dead work
-    (two set allocations + a full-vocab comprehension per rejection).
-    Zero and negative entries were dropped on output either way."""
-
-    residual = {}
-    for token, p in p_target.items():
-        v = p - q.get(token, 0.0)
-        if v > 0.0:
-            residual[token] = v
+    """norm(max(p - q, 0)); the exact Leviathan/Chen correction."""
+    residual = _residual_weights(p_target, q)
     total = math.fsum(residual.values())
     if total <= 0.0:
         # q covered p entirely at this position: the acceptance test
@@ -115,6 +113,28 @@ def residual_dist(p_target: Mapping[int, float], q: Mapping[int, float]) -> dict
         # floating-point exhaustion; fall back to p itself.
         return _sorted_dist(p_target)
     return {t: v / total for t, v in residual.items()}
+
+
+def _sample_residual(p_target: Mapping[int, float], q: Mapping[int, float], rng: Uniform) -> int:
+    """Normalize as we draw, preserving the rounded division at each CDF step."""
+    residual = _residual_weights(p_target, q)
+    total = math.fsum(residual.values())
+    if total <= 0.0:
+        return sample_from(_sorted_dist(p_target), rng())
+
+    remaining = rng()
+    tail = None
+    for token in sorted(residual):
+        prob = residual[token] / total
+        if prob <= 0.0:
+            continue
+        remaining -= prob
+        if remaining < 0.0:
+            return token
+        tail = token
+    if tail is None:
+        raise ProtocolError("cannot sample from a distribution with no positive probability")
+    return tail
 
 
 def verify_sampled(
@@ -153,7 +173,7 @@ def verify_sampled(
         if rng() * q_t < p_t:
             n_accept += 1
             continue
-        replacement = sample_from(residual_dist(target_dists[i], q), rng())
+        replacement = _sample_residual(target_dists[i], q, rng)
         # No bonus on rejection: the target's position-(i+1) logits
         # depend on the draft token we just replaced, so only the
         # residual draw at position i is valid.
