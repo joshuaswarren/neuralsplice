@@ -16,7 +16,7 @@ PINS = {
     "layer-splice/native/splice-core/src/driver.zig": "d18ce7759a83f3b5245ed4590e506958d8ed930c0b83df7f0b52e9db87d75bf3",
     "layer-splice/native/ls_q4_rejection.h": "1526bc5ff1accede9b7be9154f4cd58c80172f6245aa97564779d2e19a4f00c0",
     "layer-splice/native/ls_q4_sample_window.h": "10df7e7fe1db08985574ae1c05dd4dacaf1e6f8d122d803bf902edb8e14d14c2",
-    "layer-splice/layersplice/ls_bench.py": "9253dea0f2e8ac726cda138402f74b3abec49a40432c5efa4b31ac08eed12d1b",
+    "layer-splice/layersplice/ls_bench.py": "fd1a0562ceb44024659d00ab0418a2c5f55e411a4e3d850b1b2401eec74522f4",
     # lsp1_progress() in the prompt loop bumps a counter the models do not have; no row or commit depends on it.
     # Prompt batch cuts (prompt_cuts.h) decide how a prompt is split, never which rows it has. A replay repeats them.
     # Prefill reuse stops at a matching batch cut within the proven token prefix. Replaying from
