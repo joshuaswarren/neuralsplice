@@ -23,10 +23,15 @@ fn findLast(haystack: []const u32, needle: []const u32) ?usize {
                 const ends: V = haystack[end + last ..][0..lanes].*;
                 matches = @select(bool, matches, ends == high, no_match);
             }
-            while (std.simd.lastTrue(matches)) |lane| {
-                const at = end + @as(usize, lane);
+            if (std.simd.lastTrue(matches)) |lane| {
+                var at = end + @as(usize, lane);
                 if (last < 2 or std.mem.eql(u32, haystack[at + 1 .. at + last], needle[1..last])) return at;
-                matches[lane] = false;
+                // Edge collisions are uncommon. Finish this one block in
+                // scalar order rather than mutating a runtime boolean lane.
+                while (at > end) {
+                    at -= 1;
+                    if (std.mem.eql(u32, haystack[at..][0..needle.len], needle)) return at;
+                }
             }
         }
     }
