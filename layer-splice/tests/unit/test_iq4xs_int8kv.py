@@ -623,9 +623,10 @@ def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates
     `vram` is what the layer budget is told the card has left."""
     model = _write_gguf(tmp_path / "model.gguf", file_type=file_type,
                         extra_kvs=[_gguf_kv_u32("qwen4exp.context_length", 262144)])
-    tool = tmp_path / "tool"
+    tool = tmp_path / "llama-server"
     tool.write_text("#!/bin/sh\nexit 0\n")
     tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(splice_cli, "find_splice_core", lambda: str(tool))
     monkeypatch.setattr(splice_cli, "find_llama_server", lambda: str(tool))
     monkeypatch.setattr(splice_cli, "find_tokenizer", lambda: ("", ""))
