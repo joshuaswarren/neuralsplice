@@ -1245,7 +1245,7 @@ def _managed_engine(name: str, engine: dict[str, Any]) -> tuple[Path | None, str
     return model, ""
 
 
-def _managed_model(route: Any, bind: str) -> tuple[Path | None, str, list[str], list[str]]:
+def _managed_model(route: Any, bind: str, *, n_ctx: int | None = None) -> tuple[Path | None, str, list[str], list[str]]:
     """The model managed decode can serve for this route, why it cannot, and
     the served engines it does not cover, and any engine-specific launcher arguments.
 
@@ -1278,9 +1278,12 @@ def _managed_model(route: Any, bind: str) -> tuple[Path | None, str, list[str], 
     for name, model in candidates:
         # The supervisor knows whether its binaries are built and an engine can load this model.
         engine_args = []
-        if endpoints[name].get("family") == "sandrune":
+        sandrune = endpoints[name].get("family") == "sandrune"
+        if sandrune:
             engine_args = ["--gguf-backend", "sandrune", "--require-sandrunes-abi",
                            "--tokenizer-url", endpoints[name]["url"]]
+        if n_ctx:
+            engine_args.extend(["--n-ctx", str(n_ctx)])
         try:
             plan = subprocess.run(
                 [door, "serve", "--model", str(model), *engine_args, "--dry-run"],
@@ -1292,7 +1295,7 @@ def _managed_model(route: Any, bind: str) -> tuple[Path | None, str, list[str], 
         if plan.returncode != 0:
             said = plan.stderr.strip().splitlines()
             detail = said[-1] if said else f"exit {plan.returncode}"
-            if not engine_args and recommend.find_managed_worker("llamacpp") is None:
+            if not sandrune and recommend.find_managed_worker("llamacpp") is None:
                 worker_name = "ls-worker-llamacpp.exe" if sys.platform == "win32" else "ls-worker-llamacpp"
                 detail += (f" (HTTP llama-server is proxy-only; build {worker_name} "
                            "or set LS_LLAMACPP_BIN for managed decode)")
@@ -1326,7 +1329,7 @@ def _up(args: argparse.Namespace) -> int:
         return rc
     try:
         route = json.loads(written["route"].read_text(encoding="utf-8"))
-        model, why_not, uncovered, engine_args = _managed_model(route, args.bind)
+        model, why_not, uncovered, engine_args = _managed_model(route, args.bind, n_ctx=args.n_ctx)
     except (OSError, ValueError, KeyError, AttributeError, TypeError) as error:
         model, why_not, uncovered, engine_args = None, f"unreadable route: {error}", [], []
     if model and _splice_core() is None:
@@ -2116,6 +2119,7 @@ def _parser() -> argparse.ArgumentParser:
     command.add_argument("--bind", default="127.0.0.1")
     command.add_argument("--port", type=_port, default=18092)
     command.add_argument("--gguf-backend", choices=("auto", "llamacpp", "sandrune"), default="auto")
+    command.add_argument("--n-ctx", type=_context, help="context size when launching a native worker")
     _prepare_args(command)
     command.set_defaults(run=_up, lengths=[32, 64, 128], decode_tokens=8)
 

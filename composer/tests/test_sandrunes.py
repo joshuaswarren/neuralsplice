@@ -113,3 +113,22 @@ def test_bare_up_preserves_http_slot_route(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_splice_serve", lambda args: calls.append(args.config) or 0)
     assert cli.main(["up", "--gguf-backend", "sandrune"]) == 0
     assert calls == [route]
+
+
+def test_bare_up_passes_context_to_managed_worker(tmp_path, monkeypatch):
+    route = tmp_path / "route.json"
+    route.write_text("{}")
+    weights = tmp_path / "model.gguf"
+    monkeypatch.setattr(cli, "_prepare", lambda _: ({"route": route, "modes": [], "spec_candidates": []}, 0))
+    monkeypatch.setattr(cli, "_engine_hint", lambda _: None)
+    monkeypatch.setattr(cli, "_splice_core", lambda: "splice-core")
+    calls = []
+
+    def managed(_route, _bind, *, n_ctx):
+        assert n_ctx == 246784
+        return weights, "", [], ["--gguf-backend", "sandrune", "--n-ctx", str(n_ctx)]
+
+    monkeypatch.setattr(cli, "_managed_model", managed)
+    monkeypatch.setattr(cli, "_up_model", lambda args: calls.append(args) or 0)
+    assert cli.main(["up", "--gguf-backend", "sandrune", "--n-ctx", "246784"]) == 0
+    assert calls == [[str(weights), "--port", "18092", "--gguf-backend", "sandrune", "--n-ctx", "246784"]]
