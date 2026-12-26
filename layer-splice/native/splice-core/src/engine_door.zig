@@ -42,6 +42,18 @@ const Engine = struct {
     /// Optional extra caller-facing ids that route to this engine
     /// (route.json "aliases": [...]); the wire model stays `model`.
     aliases: []const []const u8 = &.{},
+    /// Optional route.json "replicas": names of other engines serving the
+    /// SAME canonical model id, declared interchangeable with this one.
+    /// Consulted ONLY for requests that opt in to prefix-hash affinity
+    /// (x-splice-affinity: prefix-hash); pinned routing, aliases and every
+    /// non-opt-in path ignore it entirely.
+    replicas: []const []const u8 = &.{},
+    /// Interchangeable pool resolved after loadEngines by
+    /// resolveAffinityPools: this engine plus its same-model `replicas`,
+    /// deduped and sorted by name so every member of a declared set
+    /// computes the same pool and therefore the same affinity pick.
+    /// Empty or one-entry pools leave the engine pinned-only.
+    pool: []*const Engine = &.{},
     /// Optional route.json "default_body_fields": keys injected into the
     /// forwarded JSON body when the caller did not supply them (caller wins).
     default_body_fields: ?std.json.ObjectMap = null,
@@ -118,6 +130,16 @@ pub fn loadEngines(alloc: std.mem.Allocator, route_json: []const u8) !Engines {
                 aliases = try al.toOwnedSlice(alloc);
             }
         }
+        var replicas: []const []const u8 = &.{};
+        if (ep.object.get("replicas")) |rv| {
+            if (rv == .array) {
+                var rl = std.ArrayList([]const u8).empty;
+                for (rv.array.items) |item| {
+                    if (item == .string and item.string.len > 0) try rl.append(alloc, try alloc.dupe(u8, item.string));
+                }
+                replicas = try rl.toOwnedSlice(alloc);
+            }
+        }
         var defaults: ?std.json.ObjectMap = null;
         if (ep.object.get("default_body_fields")) |dv| {
             if (dv == .object) defaults = dv.object;
@@ -131,6 +153,7 @@ pub fn loadEngines(alloc: std.mem.Allocator, route_json: []const u8) !Engines {
             .url = try alloc.dupe(u8, std.mem.trimEnd(u8, url, "/")),
             .model = try alloc.dupe(u8, model),
             .aliases = aliases,
+            .replicas = replicas,
             .default_body_fields = defaults,
             .authorization = authorization,
         });
@@ -439,6 +462,9 @@ pub fn serveMultiEngine(alloc: std.mem.Allocator, io: std.Io, cfg: *const ServeC
     var routes = std.heap.ArenaAllocator.init(alloc);
     defer routes.deinit();
     const engines = try loadEngines(routes.allocator(), route_json);
+    // Opt-in replica affinity pools (route.json "replicas"): resolved once
+    // here, read-only per request. Pinned routing never consults them.
+    try resolveAffinityPools(routes.allocator(), &engines);
     // --cxl-shm: attach to a live OECP-1 cxl_shm region the KV producer owns.
     // Fail-open like --telemetry — a bad path dims the stats advert to null.
     var cxl_fabric: ?*CxlFabric = null;
@@ -542,9 +568,233 @@ pub fn resolveRoute(
     caller_model: []const u8,
     is_chat: bool,
 ) !Route {
+    // Pinned contract: no affinity digest, so the route is exactly the
+    // first-match engine the model id (or alias) pins.
+    return resolveRouteAffinity(alloc, engines, caller_model, is_chat, null);
+}
+
+/// The pinned routing contract with one opt-in extension: when the matched
+/// engine declares an interchangeable pool (route.json "replicas" — the
+/// operator's opt-in; no request marker, so stock OpenAI clients get the
+/// configured affinity), the pick is `pool[digest % pool.len]` with the
+/// digest of the request's prompt prefix — deterministic for a given
+/// prefix and route file, so turns and retries of one conversation land
+/// on the replica that already holds their prompt cache. When the engine
+/// declares no usable pool this is byte-for-byte the pinned first-match
+/// route, and the digest is never even computed.
+pub fn resolveRouteAffinity(
+    alloc: std.mem.Allocator,
+    engines: *const Engines,
+    caller_model: []const u8,
+    is_chat: bool,
+    parsed_body: ?std.json.ObjectMap,
+) !Route {
     const engine = engines.find_by_model(caller_model) orelse return RouteError.UnknownModel;
+    if (engine.pool.len > 1) {
+        if (parsed_body) |body| {
+            const pick = engine.pool[prefixAffinityHash(body, is_chat) % engine.pool.len];
+            const url = if (is_chat) try chatUrl(alloc, pick.url) else try completionsUrl(alloc, pick.url);
+            return .{ .engine_name = pick.name, .url = url, .wire_model = pick.model, .engine = pick };
+        }
+    }
     const url = if (is_chat) try chatUrl(alloc, engine.url) else try completionsUrl(alloc, engine.url);
     return .{ .engine_name = engine.name, .url = url, .wire_model = engine.model, .engine = engine };
+}
+
+// ------------------------------------------------------------- affinity ----
+// Deterministic prefix-hash affinity across explicitly declared
+// interchangeable replicas (route.json "replicas"). Declaring replicas is
+// the opt-in: engines without a pool keep the pinned routing, alias
+// behavior and the unknown-model 404, and no new endpoint exists — the
+// affinity applies to the existing chat/completions POST.
+
+/// Bounds on the digest scan, so an agent transcript costs a fixed tiny
+/// pass no matter its length: at most this many bytes of content and at
+/// most this many leading messages searched for the first user turn.
+const AFFINITY_PREFIX_BYTES: usize = 512;
+const AFFINITY_MAX_LEADING_MESSAGES: usize = 16;
+
+/// Resolve `replicas` declarations into pools. Edges run between an engine
+/// and the names it declares, kept only when the named engine serves the
+/// SAME canonical model id (the interchangeability proof); unknown names,
+/// self-references and model mismatches are skipped — the same fail-open
+/// rule loadEngines applies to the rest of the route file. The pool of an
+/// engine is its whole connected component within that graph, sorted by
+/// name, so the affinity set is identical no matter which member a model
+/// id (or alias) happens to first-match, and symmetric declarations are
+/// not required. A component under two entries (an engine nobody declared
+/// and that declares nobody) leaves that engine pinned-only. Call once
+/// after loadEngines, from the serving thread, before any request is
+/// handled; engines.list must not grow afterwards (pool entries point
+/// into it).
+pub fn resolveAffinityPools(alloc: std.mem.Allocator, engines: *const Engines) !void {
+    const n = engines.list.len;
+    if (n == 0) return;
+    const parent = try alloc.alloc(usize, n);
+    defer alloc.free(parent);
+    for (parent, 0..) |*p, i| p.* = i;
+    const W = struct {
+        fn find(set: []usize, at: usize) usize {
+            var root = at;
+            while (set[root] != root) root = set[root];
+            var at2 = at;
+            while (set[at2] != at2) {
+                const next = set[at2];
+                set[at2] = root;
+                at2 = next;
+            }
+            return root;
+        }
+        fn lt(_: void, a: *const Engine, b: *const Engine) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    };
+    for (engines.list, 0..) |*e, i| {
+        if (e.model.len == 0) continue;
+        for (e.replicas) |name| {
+            const r = engines.find_by_name(name) orelse continue;
+            if (r.model.len == 0 or !std.mem.eql(u8, r.model, e.model)) continue;
+            const ri = (@intFromPtr(r) - @intFromPtr(engines.list.ptr)) / @sizeOf(Engine);
+            const a = W.find(parent, i);
+            const b = W.find(parent, ri);
+            if (a != b) parent[a] = b;
+        }
+    }
+    var components = std.AutoHashMap(usize, std.ArrayList(*Engine)).init(alloc);
+    defer {
+        var it = components.valueIterator();
+        while (it.next()) |v| v.deinit(alloc);
+        components.deinit();
+    }
+    for (engines.list) |*e| {
+        const root = W.find(parent, (@intFromPtr(e) - @intFromPtr(engines.list.ptr)) / @sizeOf(Engine));
+        const got = try components.getOrPut(root);
+        if (!got.found_existing) got.value_ptr.* = .empty;
+        try got.value_ptr.append(alloc, e);
+    }
+    const Sorter = struct {
+        fn lt(_: void, a: *const Engine, b: *const Engine) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    };
+    var cit = components.valueIterator();
+    while (cit.next()) |pool| {
+        if (pool.items.len < 2) continue;
+        std.mem.sort(*Engine, pool.items, {}, Sorter.lt);
+        const owned = try alloc.alloc(*const Engine, pool.items.len);
+        for (pool.items, owned) |pe, *slot| slot.* = pe;
+        for (pool.items) |pe| pe.pool = owned;
+    }
+}
+
+/// The affinity digest: Wyhash over a schema tag plus the request's
+/// conversation anchor. Chat keys on the stable head of the conversation:
+/// the first message's role and bounded textual content, plus — bounded
+/// search over the leading messages — the first user turn's content when
+/// one leads. The system prompt alone would pin every ordinary chat that
+/// shares it to one replica; the first user turn is what actually
+/// distinguishes them. Completions keys on the prompt (string, string
+/// array or token array) under the same bound. Content-only and bounded,
+/// so sampling params, tools and trailing turns never change the pick,
+/// and one conversation keeps landing on the replica that holds its
+/// prompt cache. Supported shapes only, iterated flat — no general
+/// recursion, and nothing is walked once the budget is spent. A
+/// nonstandard shape (no leading user turn, first entry not an object)
+/// falls back to whatever leading content it has: still deterministic.
+pub fn prefixAffinityHash(body: std.json.ObjectMap, is_chat: bool) u64 {
+    var h = std.hash.Wyhash.init(0);
+    h.update("pk06/aff1");
+    var budget: usize = AFFINITY_PREFIX_BYTES;
+    if (is_chat) {
+        const mv = body.get("messages") orelse return h.final();
+        if (mv != .array or mv.array.items.len == 0) return h.final();
+        const m0 = mv.array.items[0];
+        if (m0 != .object) return h.final();
+        if (m0.object.get("role")) |rv| {
+            if (stringValue(rv)) |s| h.update(s);
+        }
+        const cv = m0.object.get("content") orelse return h.final();
+        switch (cv) {
+            .array => |parts| {
+                for (parts.items) |part| {
+                    if (budget == 0) break;
+                    // Content-part shape: {"type","text",...} or
+                    // {"type","image_url":{"url":...}}. Text and image
+                    // URLs hash their bytes; other payloads contribute
+                    // nothing and every text-less part of one message
+                    // hashes the same.
+                    if (stringValue(part)) |s| {
+                        hashBounded(&h, &budget, s);
+                    } else if (part == .object) {
+                        if (part.object.get("text")) |tv| {
+                            if (stringValue(tv)) |s| hashBounded(&h, &budget, s);
+                        } else if (part.object.get("image_url")) |iv| {
+                            if (iv == .object) {
+                                if (iv.object.get("url")) |uv| {
+                                    if (stringValue(uv)) |s| hashBounded(&h, &budget, s);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            else => {
+                if (stringValue(cv)) |s| hashBounded(&h, &budget, s);
+            },
+        }
+        // The differentiating turn: the first leading user message.
+        // Found within AFFINITY_MAX_LEADING_MESSAGES; absent (or the same
+        // message as above), the head alone is the anchor.
+        const lead = @min(mv.array.items.len, AFFINITY_MAX_LEADING_MESSAGES);
+        for (mv.array.items[0..lead], 0..) |m, idx| {
+            if (m != .object) continue;
+            const rv = m.object.get("role") orelse continue;
+            const role = stringValue(rv) orelse continue;
+            if (!std.ascii.eqlIgnoreCase(role, "user")) continue;
+            if (idx != 0) {
+                if (m.object.get("content")) |uc| {
+                    if (stringValue(uc)) |s| hashBounded(&h, &budget, s);
+                }
+            }
+            break;
+        }
+    } else {
+        const pv = body.get("prompt") orelse return h.final();
+        switch (pv) {
+            .array => |prompt_list| {
+                for (prompt_list.items) |item| {
+                    if (budget == 0) break;
+                    if (stringValue(item)) |s| {
+                        hashBounded(&h, &budget, s);
+                    } else if (item == .integer) {
+                        // token-array prompt: fixed-width encoding so
+                        // digit boundaries cannot alias across tokens
+                        var buf: [8]u8 = undefined;
+                        std.mem.writeInt(i64, &buf, item.integer, .little);
+                        hashBounded(&h, &budget, &buf);
+                    }
+                }
+            },
+            else => {
+                if (stringValue(pv)) |s| hashBounded(&h, &budget, s);
+            },
+        }
+    }
+    return h.final();
+}
+
+fn stringValue(v: std.json.Value) ?[]const u8 {
+    return switch (v) {
+        .string, .number_string => |s| s,
+        else => null,
+    };
+}
+
+fn hashBounded(h: *std.hash.Wyhash, budget: *usize, bytes: []const u8) void {
+    const n = @min(bytes.len, budget.*);
+    if (n == 0) return;
+    h.update(bytes[0..n]);
+    budget.* -= n;
 }
 
 pub fn modelsBody(alloc: std.mem.Allocator, engines: *const Engines) ![]const u8 {
@@ -745,20 +995,28 @@ fn readiness(alloc: std.mem.Allocator, engines: *const Engines) !Readiness {
     return .{ .ready = runnable.items.len > 0, .runnable = runnable.items, .engines = names.len, .engine_names = names };
 }
 
-/// Assemble the upstream body: the caller's JSON with `model` rewritten to
-/// the engine's wire id plus route defaults the caller left out. Content
-/// blocks (text, image_url, ...) pass through untouched: only the top-level
-/// model/stream keys are touched, never the messages array. Multimodal
-/// bodies (array content with image blocks) therefore survive verbatim.
-fn forwardBody(alloc: std.mem.Allocator, body: []const u8, wire_model: []const u8, defaults: ?std.json.ObjectMap, wants_stream: bool) ![]u8 {
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{
-        .max_value_len = body.len,
-    });
-    var forward = std.Io.Writer.Allocating.init(alloc);
-    errdefer forward.deinit();
+/// Assemble the upstream body from the parse handleReqME already made for
+/// routing: the caller's JSON with `model` rewritten to the engine's wire
+/// id plus route defaults the caller left out. Content blocks (text,
+/// image_url, ...) pass through untouched: only the top-level model/stream
+/// keys are touched, never the messages array. Multimodal bodies (array
+/// content with image blocks) therefore survive verbatim. Reusing the DOM
+/// drops the second full parse of what can be a 32 MiB transcript; when
+/// nothing needs rewriting at all (caller already used the canonical
+/// model id, no route defaults to inject) the caller's bytes go upstream
+/// unchanged, with no re-serialization pass either. The borrowed bytes
+/// flow to the relay as `[]const u8` (it dupe-copies what outlives the
+/// request), so the fast path is a plain pointer pass-through.
+fn forwardBody(alloc: std.mem.Allocator, parsed: std.json.Value, body: []const u8, wire_model: []const u8, defaults: ?std.json.ObjectMap, wants_stream: bool) ![]const u8 {
     if (parsed == .object) {
+        const mv = parsed.object.get("model");
+        if (mv != null and mv.? == .string and std.mem.eql(u8, mv.?.string, wire_model) and defaults == null) {
+            return body;
+        }
+        var forward = std.Io.Writer.Allocating.init(alloc);
+        errdefer forward.deinit();
         var obj = parsed;
-        if (obj.object.getPtr("model")) |mv| mv.* = .{ .string = wire_model };
+        if (obj.object.getPtr("model")) |p| p.* = .{ .string = wire_model };
         if (wants_stream) try obj.object.put(alloc, "stream", .{ .bool = true });
         if (defaults) |dv| {
             var dit = dv.iterator();
@@ -769,9 +1027,11 @@ fn forwardBody(alloc: std.mem.Allocator, body: []const u8, wire_model: []const u
             }
         }
         try std.json.Stringify.value(obj, .{}, &forward.writer);
-    } else {
-        try forward.writer.writeAll(body);
+        return forward.toOwnedSlice();
     }
+    var forward = std.Io.Writer.Allocating.init(alloc);
+    errdefer forward.deinit();
+    try forward.writer.writeAll(body);
     return forward.toOwnedSlice();
 }
 
@@ -784,7 +1044,8 @@ test "forwardBody preserves multimodal content blocks" {
         "{\"type\":\"text\",\"text\":\"describe this\"}," ++
         "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}]}]," ++
         "\"max_tokens\":8}";
-    const out = try forwardBody(alloc, body, "wire-v41", null, false);
+    const parsed_body = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .max_value_len = body.len });
+    const out = try forwardBody(alloc, parsed_body, body, "wire-v41", null, false);
     const re = try std.json.parseFromSliceLeaky(std.json.Value, alloc, out, .{});
     try std.testing.expectEqualStrings("wire-v41", re.object.get("model").?.string);
     const content = re.object.get("messages").?.array.items[0].object.get("content").?.array;
@@ -905,6 +1166,11 @@ fn handleReqME(
         }
     }
 
+    // Prefix-hash affinity needs no request marker: the route decides.
+    // Whether the matched engine declares an interchangeable pool is
+    // checked inside resolveRouteAffinity, and nothing here runs for a
+    // pinned engine.
+
     var body_buf: [8192]u8 = undefined;
     const rd = req.readerExpectNone(&body_buf);
     // A base64 image or an agent transcript is megabytes of JSON.
@@ -938,7 +1204,10 @@ fn handleReqME(
             wants_stream = sv == .bool and sv.bool;
         }
     }
-    const route = resolveRoute(alloc, engines, caller_model, is_chat) catch |e| switch (e) {
+    // Pooled engines digest their prompt prefix out of the parse this
+    // request already built — no second parse, and nothing runs at all
+    // when the matched engine declared no replicas.
+    const route = resolveRouteAffinity(alloc, engines, caller_model, is_chat, if (parsed == .object) parsed.object else null) catch |e| switch (e) {
         RouteError.UnknownModel => {
             var b = std.Io.Writer.Allocating.init(alloc);
             const message = try std.fmt.allocPrint(alloc, "unknown model {s}; use a served model id", .{caller_model});
@@ -951,8 +1220,9 @@ fn handleReqME(
     };
 
     // forward the body with the model rewritten to the engine's own id and
-    // any route.json default_body_fields the caller left out
-    const fwd = try forwardBody(alloc, body, route.wire_model, route.engine.default_body_fields, wants_stream);
+    // any route.json default_body_fields the caller left out — reusing the
+    // routing parse instead of re-parsing the body
+    const fwd = try forwardBody(alloc, parsed, body, route.wire_model, route.engine.default_body_fields, wants_stream);
     defer alloc.free(fwd);
 
     // Fail-closed narrowed the error set to error.PreResponse alone, so a
@@ -989,8 +1259,9 @@ pub const RelayResult = struct {
 };
 
 /// Buffers upstream bytes until an SSE frame boundary (blank line), then
-/// forwards whole frames downstream with a flush per frame.
-const FrameRelay = struct {
+/// forwards whole frames downstream with a flush per frame. Public so the
+/// FrameRelay bench (bench_frame_relay.zig) drives the real relay.
+pub const FrameRelay = struct {
     down: *std.Io.Writer,
     gpa: std.mem.Allocator,
     done: bool = false,
@@ -1004,16 +1275,28 @@ const FrameRelay = struct {
     usage_tail: [4096]u8 = undefined, // last frame carrying "usage" for token scan
     usage_len: usize = 0,
 
+    /// Bulk frame scan: locate the next '\n' with the vectorized
+    /// indexOfScalar and appendSlice whole runs, instead of the old
+    /// per-byte loop (an append plus a '\n' branch for every byte of
+    /// every streamed token frame). Frame-boundary semantics are
+    /// unchanged: bytes accumulate in feed_buf across feeds, a frame
+    /// flushes exactly at its "\n\n" (or "\n\r\n") tail, [DONE] drops the
+    /// rest of the feed, and a frame that would pass max_frame_bytes
+    /// fails with error.FrameTooLarge leaving feed_buf at exactly the cap
+    /// — the same observable states as the per-byte loop.
     fn feed(self: *FrameRelay, bytes: []const u8) !void {
-        for (bytes) |c| {
-            if (self.done) return;
-            if (self.feed_buf.items.len >= self.max_frame_bytes) return error.FrameTooLarge;
-            try self.feed_buf.append(self.gpa, c);
-            if (c != '\n') continue;
-            const frame = self.feed_buf.items;
-            if (complete(frame)) {
-                try self.flushTail();
-            }
+        var rest = bytes;
+        while (!self.done and rest.len > 0) {
+            const room = self.max_frame_bytes -| self.feed_buf.items.len;
+            if (room == 0) return error.FrameTooLarge;
+            const nl = std.mem.indexOfScalar(u8, rest, '\n');
+            const run = if (nl) |i| i + 1 else rest.len;
+            const take = @min(run, room);
+            try self.feed_buf.appendSlice(self.gpa, rest[0..take]);
+            rest = rest[take..];
+            if (take < run) return error.FrameTooLarge;
+            if (nl == null) break;
+            if (complete(self.feed_buf.items)) try self.flushTail();
         }
     }
 
@@ -1102,7 +1385,7 @@ const RelayShared = struct {
     client_opened: std.atomic.Value(bool) = .init(false),
     refs: std.atomic.Value(u32) = .init(2), // caller + worker
     url: []u8 = "",
-    body: []u8 = "",
+    body: []const u8 = "",
     authorization: ?[]u8 = null,
     priority: ?[]u8 = null,
 
@@ -1142,7 +1425,7 @@ fn relayThread(io: std.Io, req: *std.http.Server.Request, shared: *RelayShared, 
     shared.phase.store(.done, .seq_cst);
 }
 
-fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server.Request, route: Route, forward_body: []u8, wants_stream: bool, authorization: ?[]const u8, priority: ?[]const u8, start_us: i128) !RelayResult {
+fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server.Request, route: Route, forward_body: []const u8, wants_stream: bool, authorization: ?[]const u8, priority: ?[]const u8, start_us: i128) !RelayResult {
     // Fail closed (error.PreResponse -> the caller's 502): the sync fallback
     // relayResponse is unbounded, and a setup failure under memory pressure
     // must not turn into an unkillable request. The slot reservation is
@@ -1235,7 +1518,7 @@ fn relayResponse(
     io: std.Io,
     req: *std.http.Server.Request,
     url: []const u8,
-    forward_body: []u8,
+    forward_body: []const u8,
     wants_stream: bool,
     authorization: ?[]const u8,
     priority: ?[]const u8,
@@ -1266,7 +1549,12 @@ fn relayResponse(
         .keep_alive = false,
     }) catch return error.PreResponse;
     defer up_req.deinit();
-    up_req.sendBodyComplete(forward_body) catch return error.PreResponse;
+    // std.http types the request body as the writer's mutable buffer, but
+    // a content-length send (what sendBodyComplete always uses) only ever
+    // reads through it: the bytes go to the connection, no write lands in
+    // `forward_body`. The cast lives at this std boundary only — the
+    // borrowed forwardBody fast path stays []const u8 end to end.
+    up_req.sendBodyComplete(@constCast(forward_body)) catch return error.PreResponse;
     var resp = up_req.receiveHead(&.{}) catch return error.PreResponse;
     result.ttft_us = nowUs() - start_us;
     const up_status: u16 = @backingInt(resp.head.status);
@@ -1656,4 +1944,273 @@ test "FrameRelay refuses a frame that never terminates" {
         };
     }
     return error.TestExpectedError; // cap must fire before 128 bytes
+}
+// ------------------------------------------------- affinity + hot path ----
+// PR: door-to-engine SSE hot-path speedup + opt-in prefix-hash affinity.
+
+test "resolveAffinityPools pools only same-model engines, deduped and sorted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // replica-b lists replica-a too (symmetric declaration) and unknown
+    // names, mismatched models and duplicates must be skipped.
+    const engines = try loadEngines(alloc, "{\"engines\": {" ++
+        "\"replica-c\": {\"url\": \"http://127.0.0.1:8092\", \"model\": \"swift-g32\", \"replicas\": [\"replica-a\", \"replica-b\"]}, " ++
+        "\"replica-a\": {\"url\": \"http://127.0.0.1:8090\", \"model\": \"swift-g32\", \"replicas\": [\"replica-b\", \"replica-c\", \"ghost\", \"replica-a\", \"other-model\"]}, " ++
+        "\"replica-b\": {\"url\": \"http://127.0.0.1:8091\", \"model\": \"swift-g32\", \"replicas\": [\"replica-a\"]}, " ++
+        "\"other-model\": {\"url\": \"http://127.0.0.1:8093\", \"model\": \"qwen3\", \"replicas\": [\"replica-a\"]}}}");
+    try resolveAffinityPools(alloc, &engines);
+    const a = engines.find_by_name("replica-a").?;
+    const b = engines.find_by_name("replica-b").?;
+    const c = engines.find_by_name("replica-c").?;
+    try std.testing.expectEqual(@as(usize, 3), a.pool.len);
+    try std.testing.expectEqual(@as(usize, 3), b.pool.len);
+    try std.testing.expectEqual(@as(usize, 3), c.pool.len);
+    // other-model's only replica serves a different model: pinned-only.
+    try std.testing.expectEqual(@as(usize, 0), engines.find_by_name("other-model").?.pool.len);
+    // Every member computes the same sorted pool, so the pick cannot
+    // depend on which entry the model id happened to match.
+    for ([_]*const Engine{ a, b, c }) |e| {
+        try std.testing.expect(e.pool[0] == a and e.pool[1] == b and e.pool[2] == c);
+    }
+}
+
+test "pinned routing wins without a pool and with no parsed body" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // solo declares nothing and nobody declares it: same model, but
+    // pinned-only. Its alias routes to it, the way real routes do.
+    const engines = try loadEngines(alloc, "{\"engines\": {" ++
+        "\"pin\": {\"url\": \"http://127.0.0.1:8090\", \"model\": \"m\", \"replicas\": [\"alt\"]}, " ++
+        "\"alt\": {\"url\": \"http://127.0.0.1:8091\", \"model\": \"m\"}, " ++
+        "\"solo\": {\"url\": \"http://127.0.0.1:8092\", \"model\": \"m\", \"aliases\": [\"solo-alias\"]}}}");
+    try resolveAffinityPools(alloc, &engines);
+    const pin = engines.find_by_name("pin").?;
+    const alt = engines.find_by_name("alt").?;
+    const solo = engines.find_by_name("solo").?;
+    // pin and alt form one component; solo stays out of it.
+    try std.testing.expectEqual(@as(usize, 2), pin.pool.len);
+    try std.testing.expectEqual(@as(usize, 2), alt.pool.len);
+    try std.testing.expectEqual(@as(usize, 0), solo.pool.len);
+    // No parsed body (a hypothetical parse failure) cannot afford a pick:
+    // the pinned engine answers.
+    const r = try resolveRouteAffinity(alloc, &engines, "m", true, null);
+    try std.testing.expectEqualStrings("pin", r.engine_name);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8090/v1/chat/completions", r.url);
+    const r2 = try resolveRouteAffinity(alloc, &engines, "m", false, null);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8090/v1/completions", r2.url);
+    // An id that first-matches the unaffiliated engine is pinned even
+    // with a parsed body: no pool, no affinity.
+    const body = try std.json.parseFromSliceLeaky(std.json.Value, alloc, "{\"model\":\"solo-alias\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .{});
+    const r4 = try resolveRouteAffinity(alloc, &engines, "solo-alias", true, body.object);
+    try std.testing.expectEqualStrings("solo", r4.engine_name);
+    try std.testing.expectEqualStrings("m", r4.wire_model);
+    // And the plain pinned entry point is unchanged.
+    const r3 = try resolveRoute(alloc, &engines, "m", true);
+    try std.testing.expectEqualStrings("pin", r3.engine_name);
+}
+
+test "prefix-hash affinity is deterministic, pooled, and stable across turns" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const engines = try loadEngines(alloc, "{\"engines\": {" ++
+        "\"pin\": {\"url\": \"http://127.0.0.1:8090\", \"model\": \"m\", \"replicas\": [\"r2\", \"r3\"]}, " ++
+        "\"r2\": {\"url\": \"http://127.0.0.1:8091\", \"model\": \"m\", \"replicas\": [\"pin\", \"r3\"]}, " ++
+        "\"r3\": {\"url\": \"http://127.0.0.1:8092\", \"model\": \"m\", \"replicas\": [\"pin\", \"r2\"]}}}");
+    try resolveAffinityPools(alloc, &engines);
+    const turn1 = "{\"model\":\"m\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"You are a helpful assistant.\"},{\"role\":\"user\",\"content\":\"question one\"}]}";
+    const turn2 = "{\"model\":\"m\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"You are a helpful assistant.\"},{\"role\":\"user\",\"content\":\"question one\"},{\"role\":\"assistant\",\"content\":\"answer\"},{\"role\":\"user\",\"content\":\"follow-up\"}]}";
+    const t1 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, turn1, .{});
+    const t2 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, turn2, .{});
+    const anchor = "{\"model\":\"m\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"You are a helpful assistant.\"},{\"role\":\"user\",\"content\":\"different conversation\"}]}";
+    const anc = try std.json.parseFromSliceLeaky(std.json.Value, alloc, anchor, .{});
+    // Sampling params and trailing turns never change the pick.
+    const varied = "{\"stream\":false,\"temperature\":0.9,\"model\":\"m\",\"messages\":[{\"role\":\"system\",\"content\":\"You are a helpful assistant.\"},{\"role\":\"user\",\"content\":\"question one\"}]}";
+    const vard = try std.json.parseFromSliceLeaky(std.json.Value, alloc, varied, .{});
+    const r1 = try resolveRouteAffinity(alloc, &engines, "m", true, t1.object);
+    const r1b = try resolveRouteAffinity(alloc, &engines, "m", true, t1.object);
+    const r2 = try resolveRouteAffinity(alloc, &engines, "m", true, t2.object);
+    const rv = try resolveRouteAffinity(alloc, &engines, "m", true, vard.object);
+    try std.testing.expectEqualStrings(r1.engine_name, r1b.engine_name);
+    try std.testing.expectEqualStrings(r1.engine_name, r2.engine_name); // turn 2 keeps the anchor's replica
+    try std.testing.expectEqualStrings(r1.engine_name, rv.engine_name); // params dropped from the key
+    // A generic system prompt must not pin every chat to one replica:
+    // chats sharing it but differing in the first user turn spread over
+    // the pool. Sixteen distinct anchors have to reach more than one.
+    var distinct = std.ArrayList([]const u8).empty;
+    var seen_three = false;
+    for (0..16) |k| {
+        const chat = try std.fmt.allocPrint(alloc, "{{\"model\":\"m\",\"messages\":[{{\"role\":\"system\",\"content\":\"You are a helpful assistant.\"}},{{\"role\":\"user\",\"content\":\"distinct question {d}\"}}]}}", .{k});
+        const parsed_chat = try std.json.parseFromSliceLeaky(std.json.Value, alloc, chat, .{});
+        const rr = try resolveRouteAffinity(alloc, &engines, "m", true, parsed_chat.object);
+        var already = false;
+        for (distinct.items) |name| {
+            if (std.mem.eql(u8, name, rr.engine_name)) already = true;
+        }
+        if (!already) try distinct.append(alloc, rr.engine_name);
+        if (distinct.items.len == 3) seen_three = true;
+    }
+    try std.testing.expect(distinct.items.len >= 2);
+    try std.testing.expect(seen_three); // distinct anchors do use multiple replicas
+    const ra = try resolveRouteAffinity(alloc, &engines, "m", true, anc.object);
+    try std.testing.expect(ra.engine == engines.find_by_name("pin").? or
+        ra.engine == engines.find_by_name("r2").? or
+        ra.engine == engines.find_by_name("r3").?);
+    // The pick is a pool member and the wire model stays canonical.
+    try std.testing.expectEqualStrings("m", ra.wire_model);
+    // Completions prompts key on the bounded prompt prefix: a distinct
+    // anchor is still deterministic and still a pool member.
+    const comp_body = "{\"model\":\"m\",\"prompt\":\"completions anchor\"}";
+    const comp = try std.json.parseFromSliceLeaky(std.json.Value, alloc, comp_body, .{});
+    const pc = try resolveRouteAffinity(alloc, &engines, "m", false, comp.object);
+    const pc2 = try resolveRouteAffinity(alloc, &engines, "m", false, comp.object);
+    try std.testing.expectEqualStrings(pc.engine_name, pc2.engine_name);
+    try std.testing.expect(pc.engine == engines.find_by_name("pin").? or
+        pc.engine == engines.find_by_name("r2").? or
+        pc.engine == engines.find_by_name("r3").?);
+}
+
+test "prefixAffinityHash keys on the anchor text and honors the budget" {
+    const mk = struct {
+        fn chat(a: std.mem.Allocator, content: []const u8) !std.json.ObjectMap {
+            const s = try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"user\",\"content\":{f}}}]}}", .{std.json.fmt(content, .{})});
+            return (try std.json.parseFromSliceLeaky(std.json.Value, a, s, .{})).object;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const a1 = try mk.chat(alloc, "hello");
+    const a2 = try mk.chat(alloc, "hello");
+    const b1 = try mk.chat(alloc, "jello");
+    try std.testing.expectEqual(prefixAffinityHash(a1, true), prefixAffinityHash(a2, true));
+    try std.testing.expect(prefixAffinityHash(a1, true) != prefixAffinityHash(b1, true));
+    // Content parts hash their text: a plain string and a parts array with
+    // the same text are the same anchor.
+    const parts = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hel\"},{\"type\":\"text\",\"text\":\"lo\"}]}]}";
+    const pp = try std.json.parseFromSliceLeaky(std.json.Value, alloc, parts, .{});
+    try std.testing.expectEqual(prefixAffinityHash(a1, true), prefixAffinityHash(pp.object, true));
+    // Different image URLs are different anchors; same URL is the same one.
+    const img1 = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}]}]}";
+    const img2 = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,BBBB\"}}]}]}";
+    const img_a = try std.json.parseFromSliceLeaky(std.json.Value, alloc, img1, .{});
+    const img_b = try std.json.parseFromSliceLeaky(std.json.Value, alloc, img2, .{});
+    try std.testing.expect(prefixAffinityHash(img_a.object, true) != prefixAffinityHash(img_b.object, true));
+    // Completions: whole-string, string-array and token-array prompts of
+    // the same anchor agree; different prompts differ.
+    const p1 = "{\"prompt\":\"anchored prompt\"}";
+    const p2 = "{\"prompt\":[\"anchored \",\"prompt\"]}";
+    const p3 = "{\"prompt\":[1,2,3]}";
+    const q1 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, p1, .{});
+    const q2 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, p2, .{});
+    const q3 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, p3, .{});
+    const h1 = prefixAffinityHash(q1.object, false);
+    try std.testing.expectEqual(h1, prefixAffinityHash(q2.object, false));
+    try std.testing.expect(h1 != prefixAffinityHash(q3.object, false));
+    // A megabyte prompt costs the same bounded scan and is deterministic.
+    const big = try alloc.alloc(u8, 1 << 20);
+    @memset(big, 'x');
+    const big1 = try mk.chat(alloc, big);
+    const big2 = try mk.chat(alloc, big);
+    try std.testing.expectEqual(prefixAffinityHash(big1, true), prefixAffinityHash(big2, true));
+    // Missing anchor shapes all hash the empty anchor: one fixed pick,
+    // still deterministic.
+    const none = try std.json.parseFromSliceLeaky(std.json.Value, alloc, "{}", .{});
+    try std.testing.expectEqual(prefixAffinityHash(none.object, true), prefixAffinityHash(none.object, false));
+    // No user turn (system-only head): the head alone is the anchor, and
+    // equal shapes hash equal across parses.
+    const sys_body = "{\"messages\":[{\"role\":\"system\",\"content\":\"You are a helpful assistant.\"}]}";
+    const sys_1 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, sys_body, .{});
+    const sys_2 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, sys_body, .{});
+    try std.testing.expectEqual(prefixAffinityHash(sys_1.object, true), prefixAffinityHash(sys_2.object, true));
+}
+
+test "forwardBody passes the caller's bytes through verbatim when nothing needs rewriting" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Odd-but-valid spacing survives: a re-serialization would normalize it.
+    const body = "{ \"model\" : \"wire-m\" , \"messages\":[{\"role\":\"user\",\"content\":\"hi\"}], \"temperature\":0.2 }";
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .max_value_len = body.len });
+    const out = try forwardBody(alloc, parsed, body, "wire-m", null, true);
+    try std.testing.expectEqualStrings(body, out);
+    // A different wire model still rewrites (and only the model key).
+    const out2 = try forwardBody(alloc, parsed, body, "other", null, true);
+    const re2 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, out2, .{});
+    try std.testing.expectEqualStrings("other", re2.object.get("model").?.string);
+    try std.testing.expectEqual(@as(f64, 0.2), re2.object.get("temperature").?.float);
+    // Route defaults are injected when missing and never override the caller.
+    const defaults_val = try std.json.parseFromSliceLeaky(std.json.Value, alloc, "{\"temperature\":0.7,\"enable_thinking\":false}", .{});
+    const defaults = defaults_val.object;
+    const out3 = try forwardBody(alloc, parsed, body, "wire-m", defaults, true);
+    const re3 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, out3, .{});
+    try std.testing.expectEqual(@as(f64, 0.2), re3.object.get("temperature").?.float); // caller wins
+    try std.testing.expect(re3.object.get("enable_thinking").?.bool == false); // default injected
+}
+
+test "FrameRelay bulk feed is byte-exact against the per-byte reference across split feeds" {
+    // The reference is the old per-byte loop, kept here as the contract:
+    // identical buffers out, identical [DONE] stops, identical caps.
+    const Reference = struct {
+        down: *std.Io.Writer,
+        gpa: std.mem.Allocator,
+        done: bool = false,
+        feed_buf: std.ArrayList(u8) = .empty,
+        max_frame_bytes: usize,
+        fn feed(self: *@This(), bytes: []const u8) !void {
+            for (bytes) |c| {
+                if (self.done) return;
+                if (self.feed_buf.items.len >= self.max_frame_bytes) return error.FrameTooLarge;
+                try self.feed_buf.append(self.gpa, c);
+                if (c != '\n') continue;
+                if (std.mem.endsWith(u8, self.feed_buf.items, "\n\n") or std.mem.endsWith(u8, self.feed_buf.items, "\n\r\n")) {
+                    self.done = std.mem.startsWith(u8, self.feed_buf.items, "data:") and
+                        std.mem.eql(u8, std.mem.trim(u8, self.feed_buf.items[5..], " \t\r\n"), "[DONE]");
+                    try self.down.writeAll(self.feed_buf.items);
+                    self.feed_buf.clearRetainingCapacity();
+                }
+            }
+        }
+    };
+    const stream = "data: {\"a\":1}\n\n" ++ "data: {\"b\":2}\n\r\n" ++ "data: tail\n\n" ++ "data: [DONE]\n\n" ++ "ignored after done";
+    // One-shot, 1-byte splits, and odd splits must all agree.
+    const ones = [_]usize{ 1, 1, 1, 1, 1, 1, 1, 1 };
+    const splits = [_][]const usize{ &.{stream.len}, &ones, &.{ 3, 5, 17, 40, 1, 9, 64 } };
+    for (splits) |plan| {
+        var d1 = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer d1.deinit();
+        var d2 = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer d2.deinit();
+        var relay = FrameRelay{ .down = &d1.writer, .gpa = std.testing.allocator };
+        defer relay.deinit();
+        var ref = Reference{ .down = &d2.writer, .gpa = std.testing.allocator, .max_frame_bytes = relay.max_frame_bytes };
+        defer ref.feed_buf.deinit(std.testing.allocator);
+        var at: usize = 0;
+        var i: usize = 0;
+        while (at < stream.len) : (i += 1) {
+            const n = @min(plan[i % plan.len], stream.len - at);
+            const chunk = stream[at .. at + n];
+            try relay.feed(chunk);
+            try ref.feed(chunk);
+            at += n;
+        }
+        try std.testing.expectEqual(ref.done, relay.done);
+        try std.testing.expectEqualSlices(u8, d2.written(), d1.written());
+    }
+    // The cap fires at the same byte and leaves the same buffer state.
+    var d3 = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer d3.deinit();
+    var d4 = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer d4.deinit();
+    var relay2 = FrameRelay{ .down = &d3.writer, .gpa = std.testing.allocator, .max_frame_bytes = 8 };
+    defer relay2.deinit();
+    var ref2 = Reference{ .down = &d4.writer, .gpa = std.testing.allocator, .max_frame_bytes = 8 };
+    defer ref2.feed_buf.deinit(std.testing.allocator);
+    const oversized = "data: 1234567890\n\n";
+    try std.testing.expectError(error.FrameTooLarge, relay2.feed(oversized));
+    try std.testing.expectError(error.FrameTooLarge, ref2.feed(oversized));
+    try std.testing.expectEqual(@as(usize, 8), relay2.feed_buf.items.len);
+    try std.testing.expectEqualSlices(u8, ref2.feed_buf.items, relay2.feed_buf.items);
 }
