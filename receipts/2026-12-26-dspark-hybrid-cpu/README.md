@@ -9,7 +9,7 @@
 | MiniCPM-V-4.7-1B | MiniCPM-V-4.7-1B-DSpark | 15 | 3, 7, 11, 15, 19 | 3, 7, 11, 15, 19, 23 |
 | LFM2.5-1.2B-Instruct | LFM2.5-1.2B-Instruct-DSpark | 9 | 2, 5, 8, 11, 14 | 2, 5, 8, 10, 12, 14 (11 is a convolution) |
 
-## Managed worker: run the whole block, offer the first 7
+## Managed worker: run the whole block, offer the first K
 
 llama.cpp runs a DSpark drafter on as many slots as its draft limit. A limit below the trained block gives the drafter a
 shorter input than it was trained on. The worker can run the whole block and offer only its first K tokens.
@@ -25,6 +25,18 @@ Acceptance length is tokens per verification round, the target's own token inclu
 | **7** | **whole block** | **4.478** | 76 ms | **3.129** | 112 ms |
 
 All 144 drafted answers have the token IDs of the worker's own plain decode, so every arm drafted for the same text.
+
+Tokens per round are not speed. As an estimate, take the RTX 3090 costs of
+[the DFlash2 panel](../2026-12-16-rtx3090-qwen4-dflash2-managed/README.md): 2.6 ms of drafting per round, 15.0 ms to verify
+three rows, 3.0 ms for each further row, and 8.6 ms for a plain token.
+
+| Offered from the whole block | LFM2.5, ms per token | MiniCPM, ms per token |
+|---:|---:|---:|
+| 2 | 6.7 | **7.9** |
+| 4 | **6.5** | 8.5 |
+| 7 | 7.3 | 10.4, slower than plain |
+
+No single K is best, so `splice up` measures a DSpark drafter at 2, 4 and 7 and keeps the fastest exact arm.
 
 ## llama-server: one-pass verification
 

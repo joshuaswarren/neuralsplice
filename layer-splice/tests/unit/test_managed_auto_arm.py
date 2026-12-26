@@ -43,7 +43,7 @@ def served(tmp_path, monkeypatch):
             kind = "managed" if "--managed-decode" in door_cmd else "online"
             if probe:
                 calls["probes"].append(kind)
-                return managed if kind == "managed" else online
+                return online if kind == "online" else managed(door_cmd) if callable(managed) else managed
             calls["served"].append((kind, door_cmd, argv))
             return 0
 
@@ -75,17 +75,23 @@ def test_a_faster_token_identical_managed_arm_serves(served):
     assert _flag(door, "--native-us-per-token") == "100"
 
 
-@pytest.mark.parametrize("block, extra, offered", [(15, (), "7"), (5, (), "5"), (15, ("--spec-k", "3"), "3")])
-def test_a_dspark_arm_runs_its_whole_block_and_offers_what_one_verify_holds(served, tmp_path, block, extra, offered):
+@pytest.mark.parametrize("extra, measured, kept", [((), ["2", "4", "7"], "4"), (("--spec-k", "3"), ["3"], "3")])
+def test_the_fastest_dspark_depth_serves_on_the_whole_trained_block(served, tmp_path, extra, measured, kept):
     path = tmp_path / "dspark.gguf"
     _mk_gguf(path, arch="dflash", n_layers=5, vocab=3,
-             extra=[("dflash.block_size", 4, block), ("dflash.target_layers", 4, [4, 8, 12, 16, 20])])
-    calls = served[0]("--draft-candidate", "draft-dspark", str(path), *extra)
+             extra=[("dflash.block_size", 4, 15), ("dflash.target_layers", 4, [4, 8, 12, 16, 20])])
+    depths = []
+
+    def probe(door):
+        depths.append(_flag(door, "--spec-k"))
+        return _profile({"2": 80, "3": 75, "4": 70, "7": 110}[depths[-1]])
+
+    calls = served[0]("--draft-candidate", "draft-dspark", str(path), *extra, managed=probe)
     ((kind, door, argv),) = calls["served"]
-    assert kind == "managed"
+    assert depths == measured
+    assert kind == "managed" and _flag(door, "--spec-k") == kept
     assert (_flag(argv, "--draft-spec"), _flag(argv, "--draft-model")) == ("draft-dspark", str(path))
-    assert _flag(argv, "--draft-n-max") == str(block)
-    assert _flag(door, "--spec-k") == offered
+    assert _flag(argv, "--draft-n-max") == "15"
 
 
 def test_a_managed_arm_that_changes_a_token_never_serves(served):

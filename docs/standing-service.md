@@ -107,7 +107,8 @@ Hugging Face discovery.
 `splice up MODEL.gguf` compares the local DFlash2, DSpark and EAGLE3 candidates
 against the native server. A candidate must match the reference output,
 including all 128 token IDs on the holdout, and beat the reference timings.
-Use `--retune` to repeat the comparison. To choose a specific drafter
+A DSpark drafter is measured at 2, 4 and 7 tokens per round, or only at
+`--spec-k`. Use `--retune` to repeat the comparison. To choose a specific drafter
 instead, pass `--draft-spec draft-dflash2 --draft-model DRAFT.gguf`.
 
 On recurrent models such as Qwen4, the native server runs without speculation.

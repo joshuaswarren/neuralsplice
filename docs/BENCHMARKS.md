@@ -516,7 +516,8 @@ measured 0.996x.
 the managed worker runs the drafter on its whole trained block and offers the
 first 7 tokens. That gave 4.48 tokens per round on LFM2.5-1.2B (block 9) and
 3.13 on MiniCPM-V-4.7-1B (block 15). A drafter cut to 7 slots gave 4.35 and
-2.66. All 144 drafted answers had the token IDs of plain decode. llama-server
+2.66. More tokens per round can still be slower, so `splice up` measures 2, 4
+and 7. All 144 drafted answers had the token IDs of plain decode. llama-server
 verifies a draft in one pass and changed 6 to 12 of 24 answers from a draft
 limit of 4 up. No drafted arm was faster than plain decode on this 4-thread
 CPU, and there is no GPU measurement yet. Harness: `tools/dspark_bench.py`.
