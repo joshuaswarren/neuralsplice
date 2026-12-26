@@ -55,7 +55,7 @@ static void q8_bytes_and_scatter() {
     Fixture f({2, 2, 64, 32, 4, Format::q8_0, Order::interleaved});
     auto p = plan(f.s, {32, 256, true, true});
     const auto result = oracle(f, p);
-    const auto first = f.slots[0] * f.s.heads * p.row_bytes();
+    const auto first = std::size_t(f.slots[0]) * f.s.heads * p.row_bytes();
     const std::vector<std::uint8_t> bytes{0x00, 0x3c, 127, 129, 1, 255, 2, 254};
     require(std::equal(bytes.begin(), bytes.end(), result.v.begin() + first), "Q8 scale or half-away codes");
     require(std::all_of(result.k.begin() + first, result.k.begin() + first + p.row_bytes(),
