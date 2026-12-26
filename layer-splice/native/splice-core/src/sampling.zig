@@ -36,24 +36,39 @@ pub const Request = struct {
 pub const Sampler = struct {
     params: Params,
     prng: std.Random.DefaultPrng,
+    /// One per token, so its length is the vocabulary. The start of `table`.
     weights: []f64,
+    /// Scratch, one entry per token or per fp16 pattern, whichever is more.
+    table: []f64,
     order: []u32,
 
     pub fn init(alloc: std.mem.Allocator, params: Params, n_vocab: usize) !Sampler {
         if (n_vocab == 0 or params.temperature <= 0) return error.BadSampling;
-        const weights = try alloc.alloc(f64, n_vocab);
-        errdefer alloc.free(weights);
-        return .{ .params = params, .prng = .init(params.seed), .weights = weights, .order = try alloc.alloc(u32, n_vocab) };
+        const size = if (n_vocab < histogram_from) n_vocab else @max(n_vocab, patterns);
+        const table = try alloc.alloc(f64, size);
+        errdefer alloc.free(table);
+        return .{
+            .params = params,
+            .prng = .init(params.seed),
+            .weights = table[0..n_vocab],
+            .table = table,
+            .order = try alloc.alloc(u32, size),
+        };
     }
 
     pub fn deinit(self: *Sampler, alloc: std.mem.Allocator) void {
-        alloc.free(self.weights);
+        alloc.free(self.table);
         alloc.free(self.order);
     }
 
     /// Draw one token from a [n_vocab] fp16 logits row.
     pub fn sample(self: *Sampler, logits: []const u16) !u32 {
         if (logits.len != self.weights.len) return error.ProtocolViolation;
+        return if (logits.len < histogram_from) self.sampleSorted(logits) else self.sampleHistogram(logits);
+    }
+
+    /// The reference: weigh every token, sort the heavy ones. `sampleHistogram` draws the same token.
+    fn sampleSorted(self: *Sampler, logits: []const u16) !u32 {
         var max: f64 = -std.math.inf(f64);
         for (logits) |bits| {
             const v = f16Value(bits);
@@ -68,11 +83,33 @@ pub const Sampler = struct {
             sum += w.*;
         }
         const random = self.prng.random();
-        if (self.params.top_p >= 1) return pick(self.weights, null, random.float(f64) * sum);
-        // The nucleus is the shortest prefix of the descending order whose mass reaches
-        // top_p. Every weight below `floor` together holds at most (1 - top_p) of the mass,
-        // so the prefix lies among the weights at or above it: sort only those.
-        const floor = (1 - self.params.top_p) * sum / @as(f64, @floatFromInt(self.weights.len));
+        if (self.params.top_p >= 1) {
+            const r = random.float(f64) * sum;
+            var acc: f64 = 0;
+            var last: u32 = 0;
+            for (self.weights, 0..) |w, i| {
+                if (w == 0) continue;
+                last = @intCast(i);
+                acc += w;
+                if (r < acc) break;
+            }
+            return last;
+        }
+        const nucleus = self.sortedNucleus(sum);
+        const r = random.float(f64) * nucleus.mass;
+        var acc: f64 = 0;
+        for (nucleus.ids) |id| {
+            acc += self.weights[id];
+            if (r < acc) return id;
+        }
+        return nucleus.ids[nucleus.ids.len - 1];
+    }
+
+    /// The nucleus is the shortest prefix of the descending order whose mass reaches
+    /// top_p. Every weight below `massFloor` together holds at most (1 - top_p) of the
+    /// mass, so the prefix lies among the weights at or above it: sort only those.
+    fn sortedNucleus(self: *Sampler, sum: f64) struct { ids: []const u32, mass: f64 } {
+        const floor = self.massFloor(sum);
         var n: usize = 0;
         for (self.weights, 0..) |w, i| {
             if (w < floor) continue;
@@ -80,95 +117,139 @@ pub const Sampler = struct {
             n += 1;
         }
         const heavy = self.order[0..n];
-        const nucleus = rankNucleus(self.weights, heavy, self.params.top_p * sum);
-        return pick(self.weights, heavy[0..nucleus.len], random.float(f64) * nucleus.mass);
+        std.mem.sort(u32, heavy, self.weights, struct {
+            fn desc(ws: []const f64, a: u32, b: u32) bool {
+                return ws[a] > ws[b] or (ws[a] == ws[b] and a < b);
+            }
+        }.desc);
+        var mass: f64 = 0;
+        for (heavy, 1..) |id, len| {
+            mass += self.weights[id];
+            if (mass >= self.params.top_p * sum) return .{ .ids = heavy[0..len], .mass = mass };
+        }
+        return .{ .ids = heavy, .mass = mass };
     }
 
-    /// The token whose cumulative weight first passes `r`, over `ids` or the whole row.
-    fn pick(weights: []const f64, ids: ?[]const u32, r: f64) u32 {
-        var acc: f64 = 0;
-        if (ids) |set| {
-            for (set) |i| {
-                acc += weights[i];
-                if (r < acc) return i;
+    fn massFloor(self: *const Sampler, sum: f64) f64 {
+        return (1 - self.params.top_p) * sum / @as(f64, @floatFromInt(self.weights.len));
+    }
+
+    /// The same draw without a sort. An fp16 row has few distinct values, and its descending
+    /// order is known: by value, and by token id within a value. So weigh each value once, walk
+    /// the values from the top, and look for the token only when its value is known. All sums add
+    /// the same numbers in the same order as `sampleSorted`, so they are equal to the last bit.
+    fn sampleHistogram(self: *Sampler, logits: []const u16) !u32 {
+        const row_facts = try self.weigh(logits);
+        const random = self.prng.random();
+        const weight = self.table[0..patterns];
+        if (self.params.top_p >= 1) {
+            const r = random.float(f64) * row_facts.sum;
+            var acc: f64 = 0;
+            var last: u32 = 0;
+            for (logits, 0..) |bits, i| {
+                const w = weight[bits];
+                if (w == 0) continue;
+                last = @intCast(i);
+                acc += w;
+                if (r < acc) break;
             }
-            return set[set.len - 1];
+            return last;
         }
-        var last: u32 = 0;
-        for (weights, 0..) |w, i| {
-            if (w == 0) continue;
-            last = @intCast(i);
-            acc += w;
-            if (r < acc) return last;
+        const end = self.nucleusEnd(row_facts);
+        const r = random.float(f64) * end.mass;
+        var acc: f64 = 0;
+        for (row_facts.top..end.rank + 1) |rank| {
+            const bits = patternAt(rank);
+            const n = if (rank == end.rank) end.nth + 1 else self.order[bits];
+            for (0..n) |nth| {
+                acc += weight[bits];
+                if (r < acc) return nthToken(logits, bits, nth);
+            }
         }
-        return last;
+        return nthToken(logits, patternAt(end.rank), end.nth);
+    }
+
+    const Row = struct { top: usize, sum: f64 };
+    /// A place in the descending order: token `nth` (from 0) of the value at `rank`, and the mass up to there.
+    const Place = struct { rank: usize, nth: usize, mass: f64 };
+
+    /// Count each value into `order` and put its weight into `table`, both indexed by the fp16
+    /// pattern. Returns the rank of the largest value, and the weights summed in token order.
+    fn weigh(self: *Sampler, logits: []const u16) !Row {
+        const counts = self.order[0..patterns];
+        const weight = self.table[0..patterns];
+        @memset(counts, 0);
+        for (logits) |bits| counts[bits] += 1;
+        // +inf and the NaNs of both signs.
+        if (!std.mem.allEqual(u32, counts[0x7c00..0x8000], 0) or !std.mem.allEqual(u32, counts[0xfc01..], 0))
+            return error.ProtocolViolation;
+        counts[0] += counts[0x8000]; // -0 is the same value as 0
+        counts[0x8000] = 0;
+
+        var top: usize = 0;
+        while (counts[patternAt(top)] == 0) top += 1;
+        if (top == ranks - 1) return error.ProtocolViolation; // nothing but -inf
+        const max = f16Value(patternAt(top));
+        const inv_t = 1.0 / self.params.temperature;
+        for (top..ranks) |rank| {
+            const bits = patternAt(rank);
+            if (counts[bits] != 0) weight[bits] = @exp((f16Value(bits) - max) * inv_t);
+        }
+        weight[0x8000] = weight[0];
+
+        var sum: f64 = 0;
+        for (logits) |bits| sum += weight[bits];
+        return .{ .top = top, .sum = sum };
+    }
+
+    fn nucleusEnd(self: *const Sampler, of: Row) Place {
+        const floor = self.massFloor(of.sum);
+        const target = self.params.top_p * of.sum;
+        var end = Place{ .rank = of.top, .nth = 0, .mass = 0 };
+        for (of.top..ranks) |rank| {
+            const bits = patternAt(rank);
+            const n = self.order[bits];
+            if (n == 0) continue;
+            const w = self.table[bits];
+            if (w < floor) break;
+            for (0..n) |nth| {
+                end = .{ .rank = rank, .nth = nth, .mass = end.mass + w };
+                if (end.mass >= target) return end;
+            }
+        }
+        return end;
     }
 };
 
-const bucket_count = 64;
-const Bucket = struct { mass: f64 = 0, count: usize = 0 };
-const Nucleus = struct { len: usize, mass: f64 };
+const patterns = 1 << 16; // of an fp16
+const ranks = 0xf800; // values from the largest finite one down to -inf, without -0
+/// Smaller vocabularies are sorted: the histogram walks all patterns, however short the row is.
+const histogram_from = 1 << 14;
 
-fn weightBucket(w: f64) usize {
-    // Nonnegative weights <= 1. Their IEEE exponents are ordered, so every
-    // weight in a bucket outranks every weight in a lower bucket.
-    const exponent: usize = @intCast((@as(u64, @bitCast(w)) >> 52) & 0x7ff);
-    return @min(exponent -| (1023 - (bucket_count - 1)), bucket_count - 1);
+/// The fp16 pattern of the value at `rank` in descending order: 0x7bff to 0, then 0x8001 to 0xfc00.
+fn patternAt(rank: usize) u16 {
+    return @intCast(if (rank < 0x7c00) 0x7bff - rank else rank + 0x401);
 }
 
-fn candidateCutoff(weights: []const f64, ids: []const u32, target: f64) ?usize {
-    // For short or diffuse rows, keep the single-sort path. Only partition
-    // when the histogram predicts that at least a quarter of the sort is saved.
-    if (ids.len < 1024 or !std.math.isFinite(target)) return null;
-    var buckets: [bucket_count]Bucket = @splat(.{});
-    for (ids) |id| {
-        const w = weights[id];
-        const bin = &buckets[weightBucket(w)];
-        bin.mass += w;
-        bin.count += 1;
+/// The id of token `nth` (from 0) among those with the logit `bits`; -0 counts as 0.
+fn nthToken(logits: []const u16, bits: u16, nth: usize) u32 {
+    const lanes = 32;
+    const V = @Vector(lanes, u16);
+    const mask: u16 = if (bits == 0) 0x7fff else 0xffff;
+    var left = nth;
+    var at: usize = 0;
+    while (at + lanes <= logits.len) : (at += lanes) {
+        const block: V = logits[at..][0..lanes].*;
+        const n = std.simd.countTrues((block & @as(V, @splat(mask))) == @as(V, @splat(bits)));
+        if (n > left) break;
+        left -= n;
     }
-    var mass: f64 = 0;
-    var count: usize = 0;
-    var cutoff: usize = bucket_count - 1;
-    while (cutoff > 0) : (cutoff -= 1) {
-        mass += buckets[cutoff].mass;
-        count += buckets[cutoff].count;
-        if (count > ids.len - ids.len / 4) return null;
-        if (mass >= target) return cutoff;
+    for (logits[at..], at..) |x, id| {
+        if (x & mask != bits) continue;
+        if (left == 0) return @intCast(id);
+        left -= 1;
     }
-    return null;
-}
-
-fn descending(weights: []const f64, a: u32, b: u32) bool {
-    return weights[a] > weights[b] or (weights[a] == weights[b] and a < b);
-}
-
-fn sortedNucleus(weights: []const f64, ids: []u32, target: f64) Nucleus {
-    std.mem.sort(u32, ids, weights, descending);
-    var mass: f64 = 0;
-    for (ids, 1..) |id, len| {
-        mass += weights[id];
-        if (mass >= target) return .{ .len = len, .mass = mass };
-    }
-    return .{ .len = ids.len, .mass = mass };
-}
-
-fn rankNucleus(weights: []const f64, ids: []u32, target: f64) Nucleus {
-    if (candidateCutoff(weights, ids, target)) |cutoff| {
-        var n: usize = 0;
-        for (ids, 0..) |id, i| {
-            if (weightBucket(weights[id]) < cutoff) continue;
-            if (n != i) std.mem.swap(u32, &ids[n], &ids[i]);
-            n += 1;
-        }
-        // No tie can straddle the partition. Sorting this prefix produces the
-        // same ID order and FP additions as the full sort up to its boundary.
-        // Histogram sums are only a hint: if rounding put the cutoff too high,
-        // sort all IDs and recompute mass in the original order.
-        const ranked = sortedNucleus(weights, ids[0..n], target);
-        if (ranked.mass >= target) return ranked;
-    }
-    return sortedNucleus(weights, ids, target);
+    unreachable; // the histogram counted it
 }
 
 fn f16Value(bits: u16) f64 {
@@ -240,61 +321,105 @@ test "a logits row of the wrong width or with no finite value is refused" {
     try std.testing.expect(!Params.valid(-0.1, 1) and !Params.valid(2.5, 1) and !Params.valid(1, 0) and !Params.valid(1, 1.5));
 }
 
-fn expectNucleusMatchesFullSort(weights: []const f64, target: f64) !void {
+const TestRow = enum { gaussian, flat, spike, signed_zeros, masked };
+
+/// Rows that differ in what the histogram sees: many values, one value, one token with all the
+/// mass, both zeros with equal weight, and tokens that a mask took out.
+fn fillRow(shape: TestRow, random: std.Random, logits: []u16) void {
+    for (logits, 0..) |*out, i| {
+        const g = random.floatNorm(f64);
+        const v: f16 = switch (shape) {
+            .gaussian => @floatCast(2.5 * g),
+            .flat => 3.25,
+            .spike => if (i == logits.len / 3) 30 else @floatCast(g),
+            .signed_zeros => ([_]f16{ 0, -0.0, -1, 0.5 })[i * 7 % 4],
+            .masked => if (i % 3 != 0) -std.math.inf(f16) else @floatCast(-20 + g),
+        };
+        out.* = @bitCast(v);
+    }
+}
+
+test "the histogram draws the token that the sort draws" {
     const alloc = std.testing.allocator;
-    const baseline = try alloc.alloc(u32, weights.len);
-    defer alloc.free(baseline);
-    const candidate = try alloc.alloc(u32, weights.len);
-    defer alloc.free(candidate);
-    for (baseline, candidate, 0..) |*a, *b, i| {
-        a.* = @intCast(i);
-        b.* = @intCast(i);
-    }
-
-    const expected = sortedNucleus(weights, baseline, target);
-    const actual = rankNucleus(weights, candidate, target);
-    try std.testing.expectEqualSlices(u32, baseline[0..expected.len], candidate[0..actual.len]);
-    try std.testing.expectEqual(@as(u64, @bitCast(expected.mass)), @as(u64, @bitCast(actual.mass)));
-}
-
-test "nucleus prefix preserves tie order and exact mass across exponent buckets" {
-    var weights: [8192]f64 = undefined;
-    var ids: [weights.len]u32 = undefined;
-    var sum: f64 = 0;
-    for (&weights, &ids, 0..) |*w, *id, i| {
-        const j = (i * 277) % weights.len;
-        w.* = if (j < 128)
-            1.0 / @as(f64, @floatFromInt(1 + j % 8))
-        else
-            @as(f64, @floatFromInt(1 + j % 8)) / 32768.0;
-        id.* = @intCast(i);
-        sum += w.*;
-    }
-    try std.testing.expect(candidateCutoff(&weights, &ids, 0.95 * sum) != null);
-    for ([_]f64{ 0.1, 0.9, 0.95, 0.99, 0.9999 }) |p| {
-        try expectNucleusMatchesFullSort(&weights, p * sum);
+    var rng = std.Random.DefaultPrng.init(42);
+    for ([_]usize{ histogram_from, histogram_from + 33, patterns + 7 }) |n_vocab| {
+        const logits = try alloc.alloc(u16, n_vocab);
+        defer alloc.free(logits);
+        for (std.enums.values(TestRow)) |shape| {
+            fillRow(shape, rng.random(), logits);
+            for ([_]f64{ 0.05, 1.3 }) |temperature| {
+                for ([_]f64{ 0.1, 0.95, 1 }) |top_p| {
+                    const params = Params{ .temperature = temperature, .top_p = top_p, .seed = 5 };
+                    var a = try Sampler.init(alloc, params, n_vocab);
+                    defer a.deinit(alloc);
+                    var b = try Sampler.init(alloc, params, n_vocab);
+                    defer b.deinit(alloc);
+                    for (0..2) |_| {
+                        const drawn = try b.sampleHistogram(logits);
+                        try std.testing.expectEqual(try a.sampleSorted(logits), drawn);
+                    }
+                }
+            }
+        }
     }
 }
 
-test "nucleus retains the full sort on diffuse logits" {
-    const weights: [2048]f64 = @splat(0.5);
-    var ids: [weights.len]u32 = undefined;
-    for (&ids, 0..) |*id, i| id.* = @intCast(i);
-    try std.testing.expect(candidateCutoff(&weights, &ids, 0.95 * 1024) == null);
-    try expectNucleusMatchesFullSort(&weights, 0.95 * 1024);
+test "the histogram nucleus has the order and the mass bits of the sorted one" {
+    const alloc = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(43);
+    const n_vocab = histogram_from + 5;
+    const logits = try alloc.alloc(u16, n_vocab);
+    defer alloc.free(logits);
+    for (std.enums.values(TestRow)) |shape| {
+        fillRow(shape, rng.random(), logits);
+        for ([_]f64{ 0.3, 0.9, 0.9999 }) |top_p| {
+            const params = Params{ .temperature = 1, .top_p = top_p, .seed = 1 };
+            var a = try Sampler.init(alloc, params, n_vocab);
+            defer a.deinit(alloc);
+            var b = try Sampler.init(alloc, params, n_vocab);
+            defer b.deinit(alloc);
+            _ = try a.sampleSorted(logits); // leaves the weights
+            const facts = try b.weigh(logits);
+            var sum: f64 = 0;
+            for (a.weights) |w| sum += w;
+            try std.testing.expectEqual(@as(u64, @bitCast(sum)), @as(u64, @bitCast(facts.sum)));
+            const sorted = a.sortedNucleus(sum);
+            const end = b.nucleusEnd(facts);
+            try std.testing.expectEqual(@as(u64, @bitCast(sorted.mass)), @as(u64, @bitCast(end.mass)));
+            var len: usize = 0;
+            for (facts.top..end.rank + 1) |rank| {
+                const bits = patternAt(rank);
+                const n = if (rank == end.rank) end.nth + 1 else b.order[bits];
+                if (n != 0) {
+                    try std.testing.expectEqual(sorted.ids[len], nthToken(logits, bits, 0));
+                    try std.testing.expectEqual(sorted.ids[len + n - 1], nthToken(logits, bits, n - 1));
+                }
+                len += n;
+            }
+            try std.testing.expectEqual(sorted.ids.len, len);
+        }
+    }
 }
 
-test "nucleus retries if approximate bucket mass crosses before exact sorted mass" {
-    var weights: [2048]f64 = @splat(0x1p-60);
-    @memset(weights[0..4], 1.0);
-    @memset(weights[4..36], 0x1p-53);
-    var ids: [weights.len]u32 = undefined;
-    for (&ids, 0..) |*id, i| id.* = @intCast(i);
-    // The 32 tiny weights add enough in their own bin, but each rounds away
-    // when added one at a time to the leading four weights.
-    const target = 4.0 + 0x1p-49;
-    try std.testing.expect(candidateCutoff(&weights, &ids, target) != null);
-    try expectNucleusMatchesFullSort(&weights, target);
+test "the ranks run through every value once, in descending order" {
+    for (1..ranks) |rank| try std.testing.expect(f16Value(patternAt(rank - 1)) > f16Value(patternAt(rank)));
+    try std.testing.expectEqual(@as(f64, 65504), f16Value(patternAt(0)));
+    try std.testing.expectEqual(-std.math.inf(f64), f16Value(patternAt(ranks - 1)));
+}
+
+test "a large row with a NaN, +inf or no finite value is refused" {
+    const alloc = std.testing.allocator;
+    const logits = try alloc.alloc(u16, histogram_from);
+    defer alloc.free(logits);
+    var s = try Sampler.init(alloc, .{ .temperature = 1, .seed = 1 }, logits.len);
+    defer s.deinit(alloc);
+    for ([_]u16{ 0x7c00, 0x7c01, 0x7fff, 0xfc01, 0xffff }) |bad| {
+        @memset(logits, 0);
+        logits[77] = bad;
+        try std.testing.expectError(error.ProtocolViolation, s.sample(logits));
+    }
+    @memset(logits, 0xfc00);
+    try std.testing.expectError(error.ProtocolViolation, s.sample(logits));
 }
 
 test "end-of-generation ids are found in the sorted list" {

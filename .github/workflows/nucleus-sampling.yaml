@@ -45,10 +45,13 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
+          git fetch -q --depth=1 origin "$BASE_SHA"   # the checkout does not hold it once main has moved on
           git show "$BASE_SHA:layer-splice/native/splice-core/src/sampling.zig" > "$RUNNER_TEMP/base_sampling.zig"
-          printf 'Base: `%s`\nCandidate: `%s`\n\n' "$BASE_SHA" "$(git rev-parse HEAD)" | tee "$RUNNER_TEMP/nucleus-abba.txt"
-          zig run -lc -O ReleaseFast --dep base_sampling -Mroot=src/bench_nucleus.zig \
-            -O ReleaseFast -Mbase_sampling="$RUNNER_TEMP/base_sampling.zig" 2>&1 | tee -a "$RUNNER_TEMP/nucleus-abba.txt"
+          printf 'Base: `%s`\nCandidate: `%s`\nCPU: %s, both built for x86_64_v3\n\n' "$BASE_SHA" "$(git rev-parse HEAD)" \
+            "$(sed -n 's/^model name.*: //p;T;q' /proc/cpuinfo)" | tee "$RUNNER_TEMP/nucleus-abba.txt"
+          # The base arm takes up to 3x as long on some hosted CPUs as on others, so compare only runs on the same one.
+          zig run -lc -O ReleaseFast -mcpu=x86_64_v3 --dep base_sampling -Mroot=src/bench_nucleus.zig \
+            -O ReleaseFast -mcpu=x86_64_v3 -Mbase_sampling="$RUNNER_TEMP/base_sampling.zig" 2>&1 | tee -a "$RUNNER_TEMP/nucleus-abba.txt"
           { echo '```'; cat "$RUNNER_TEMP/nucleus-abba.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:

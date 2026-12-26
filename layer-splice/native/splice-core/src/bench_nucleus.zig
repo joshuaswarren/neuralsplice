@@ -8,7 +8,8 @@ const clock = @import("os_compat.zig");
 const row_count = 8;
 const draws = 40;
 const cycles = 5;
-const Params = struct { label: []const u8, vocab: usize, temperature: f64, top_p: f64, diffuse: bool = false };
+const Shape = enum { head, diffuse, gaussian };
+const Params = struct { label: []const u8, vocab: usize, temperature: f64, top_p: f64, shape: Shape = .head };
 const Sample = struct { ns_per_draw: f64, checksum: u64 };
 
 fn newRows(alloc: std.mem.Allocator, c: Params) ![]u16 {
@@ -21,7 +22,12 @@ fn newRows(alloc: std.mem.Allocator, c: Params) ![]u16 {
             // Spread a concentrated head over the vocabulary, rather than
             // handing the sorter an already ordered range of hot token IDs.
             const head = (i * 277 + r * 313) % c.vocab < c.vocab / 100;
-            const logit = if (c.diffuse) -0.5 * u else if (head) -2.0 * u else -6.0 - 7.0 * u;
+            const logit = switch (c.shape) {
+                .diffuse => -0.5 * u,
+                .head => if (head) -2.0 * u else -6.0 - 7.0 * u,
+                // Values around zero, where fp16 is finest: the most distinct values per row.
+                .gaussian => 2.5 * random.floatNorm(f64) + if ((i * 277 + r * 313) % c.vocab < 16) 8 + 4 * u else 0,
+            };
             const half: f16 = @floatCast(logit);
             out.* = @bitCast(half);
         }
@@ -91,7 +97,9 @@ pub fn main() !void {
     for ([_]Params{
         .{ .label = "concentrated 152K", .vocab = 151936, .temperature = 1.0, .top_p = 0.95 },
         .{ .label = "concentrated 248K", .vocab = 248320, .temperature = 0.8, .top_p = 0.9 },
-        .{ .label = "diffuse control", .vocab = 151936, .temperature = 1.0, .top_p = 0.95, .diffuse = true },
+        .{ .label = "diffuse control", .vocab = 151936, .temperature = 1.0, .top_p = 0.95, .shape = .diffuse },
+        .{ .label = "gaussian 152K", .vocab = 151936, .temperature = 0.7, .top_p = 0.95, .shape = .gaussian },
+        .{ .label = "gaussian 32K", .vocab = 32000, .temperature = 0.7, .top_p = 0.95, .shape = .gaussian },
         .{ .label = "no nucleus control", .vocab = 151936, .temperature = 1.0, .top_p = 1.0 },
     }) |c| try benchmark(std.heap.page_allocator, c);
 }

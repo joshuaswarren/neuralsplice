@@ -140,7 +140,7 @@ def _window_crcs(data: np.ndarray) -> list[int]:
     global _crc_pool
     with _crc_pool_lock:
         if _crc_pool is None:
-            _crc_pool = ThreadPoolExecutor(_CRC_POOL_SIZE, thread_name_prefix="xkv-crc-win")
+            _crc_pool = ThreadPoolExecutor(_CRC_POOL_SIZE, thread_name_prefix="xkv-ssd-crc")
         pool = _crc_pool
     return list(pool.map(zlib.crc32, windows))
 
