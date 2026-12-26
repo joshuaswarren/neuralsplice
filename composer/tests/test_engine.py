@@ -225,3 +225,36 @@ def test_generate_reads_top_logprobs_into_top2():
     assert engine.generate("p", 2) == Generation(
         "ab", (7, 9), (-0.1, -0.3), top2=(((7, -0.1), (9, -0.6)), ((9, -0.3), (7, -1.9)))
     )
+
+
+def test_generate_refuses_a_reply_whose_shapes_are_not_objects():
+    """A server reply is wire JSON: a missing or empty choices list, a choice that is not an object, a logprobs
+    block that is not an object, or logprob entries that are not objects used to end the parity run in
+    AttributeError, KeyError, IndexError or TypeError instead of this module's named ValueError."""
+    shapes = [
+        {},
+        {"choices": []},
+        {"choices": "ab"},
+        {"choices": ["ab"]},
+        {"choices": [{"logprobs": None}]},
+        {"choices": [{"text": "ab", "logprobs": ["a"]}]},
+        {"choices": [{"text": "ab", "logprobs": {"content": ["a"]}}]},
+        {"choices": [{"text": "ab", "logprobs": {"content": [None]}}]},
+        {"choices": [{"text": "ab", "logprobs": {"content": [{"id": 1, "logprob": -0.1, "top_logprobs": "ab"}]}}]},
+        {"choices": [{"text": "ab", "logprobs": {"content": [{"id": 1, "logprob": -0.1, "top_logprobs": [7]}]}}]},
+    ]
+    for shape in shapes:
+        engine = OpenAICompletions("http://engine:8080", "m", post=lambda url, body, timeout_s, s=shape: s)
+        with pytest.raises(ValueError):
+            engine.generate("p", 2)
+
+
+def test_generate_still_accepts_absent_and_empty_top_logprobs():
+    def post(url, body, timeout_s):
+        return {"choices": [{"text": "ab", "logprobs": {"content": [
+            {"id": 7, "logprob": -0.1, "top_logprobs": []},
+            {"id": 9, "logprob": -0.3},
+        ]}}]}
+
+    engine = OpenAICompletions("http://engine:8080", "m", post=post)
+    assert engine.generate("p", 2) == Generation("ab", (7, 9), (-0.1, -0.3))
