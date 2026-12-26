@@ -20,6 +20,10 @@ flags.
   python3 -m layersplice.auto_router --model /path/to/model \
       [--draft D] [--models-root DIR] [--budget-gb N] [--n-ctx N] \
       [--session S] [--emit-plan plan.json] [--json]
+
+Ling-3.3-flash returns a preflight receipt instead of managed stages. Pass
+--budget-gb for aggregate device bytes (decimal GB), --n-ctx for tokens per
+sequence, and --ling-sequences/--ling-checkpoints for cache-pool sizing.
 """
 
 from __future__ import annotations
@@ -35,9 +39,9 @@ import struct
 import subprocess
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 
-from . import adapters, checkout, gpu_budget, release_models, stage_plan
+from . import adapters, checkout, gpu_budget, ling_flash, release_models, stage_plan
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPECIAL_GGUF_FILE_TYPES = adapters.SPECIAL_GGUF_FILE_TYPES
@@ -105,6 +109,7 @@ class ModelProfile:
     dfly_tokens: int = 0
     file_type: int = -1            # GGUF general.file_type; zero means F32
     context_length: int = 0        # tokens a GGUF was trained for; 0 = unknown
+    ling: ling_flash.Layout | None = None
 
     @property
     def is_recurrent(self) -> bool:
@@ -134,6 +139,10 @@ class ModelProfile:
 
     def to_json(self):
         d = asdict(self)
+        if self.ling is None:
+            d.pop("ling")
+        else:
+            d["ling"]["index_topk_groups"] = self.ling.index_topk_groups
         d["params_total"] = round(self.params_total, 3)
         d["params_active"] = round(self.params_active, 3)
         return d
@@ -277,6 +286,13 @@ def profile_hf(path: str) -> ModelProfile:
                                         os.path.join(path, "**", "*.safetensors"),
                                         recursive=True)),
                      tokenizer_fp=_tok_fp(path))
+    if ling_flash.matches(cfg):
+        p.ling = ling_flash.Layout.from_config(cfg)
+        p.model_type = ling_flash.FAMILY
+        p.profile_only = ling_flash.PROFILE_ONLY
+        for k, v in ling_flash.profile_fields(cfg, p.ling).items():
+            setattr(p, k, v)
+        return p
     for k, v in estimate_params(cfg).items():
         setattr(p, k, v)
     qc = cfg.get("quantization_config") or {}
@@ -1142,6 +1158,56 @@ def emit_plan(p: ModelProfile, r: Route, session: str,
 
 # ----------------------------------------------------------------- main ----
 
+def _ling_preflight(p: ModelProfile, args, ap) -> int:
+    if args.emit_plan:
+        ap.error("Ling-3.3-flash has no managed stage plan; use --emit-receipt for RePAC preflight")
+    try:
+        memory = ling_flash.plan_memory(
+            p.ling, p.size_bytes,
+            context_tokens=default_context(p) if args.n_ctx is None else args.n_ctx,
+            live_sequences=args.ling_sequences, retained_checkpoints=args.ling_checkpoints,
+            cached_pages=args.ling_cached_pages, page_tokens=args.ling_page_tokens,
+            budget_bytes=int(args.budget_gb * 1e9) if args.budget_gb else None,
+        )
+        prefix = None
+        if args.ling_prefix_inventory:
+            with open(args.ling_prefix_inventory) as source:
+                raw = json.load(source)
+            prefix = ling_flash.route_prefix(
+                p.ling, raw["shared_tokens"],
+                kv_tokens={int(k): v for k, v in raw["kv_tokens"].items()},
+                index_groups={int(k): v for k, v in raw["index_groups"].items()},
+                state_checkpoints={int(k): v for k, v in raw["state_checkpoints"].items()},
+                alignment=args.ling_hit_alignment if args.ling_hit_alignment is not None else args.ling_page_tokens,
+            )
+    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+        ap.error(f"Ling RePAC preflight: {exc}")
+    out = {
+        "schema": "neuralsplice/ling-repac-preflight/1",
+        "model": p.to_json(),
+        "route": {"mode": "profile-only", "managed_decode": False, "reason": p.profile_only},
+        "memory": asdict(memory),
+        "prefix": asdict(prefix) if prefix else None,
+        "plan": None,
+    }
+    if args.emit_receipt:
+        with open(args.emit_receipt, "w") as f:
+            json.dump(out, f, indent=2)
+            f.write("\n")
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(p.profile_only)
+        print(f"aggregate estimate: {memory.total_bytes / 1e9:.2f} GB "
+              f"({memory.context_tokens:,} tokens x {memory.live_sequences} live sequences)")
+        if memory.fits_budget is not None:
+            print(f"budget: {'within aggregate estimate' if memory.fits_budget else 'over budget'}; "
+                  f"max context by estimate: {memory.max_context_tokens:,} tokens/sequence")
+        if prefix is not None:
+            print(f"RePAC: reuse {prefix.reuse_tokens:,}, replay {prefix.replay_tokens:,} shared tokens")
+    return int(memory.fits_budget is False)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="layersplice.auto_router")
     ap.add_argument("--model", required=True,
@@ -1152,9 +1218,14 @@ def main(argv=None) -> int:
                     help="dir to scan for draft candidates; default is the "
                     "model's parent dir + $LS_MODELS_ROOT")
     ap.add_argument("--budget-gb", type=float, default=0.0,
-                    help="single-worker memory budget; exceeding it forces "
-                    "a layer-range split")
+                    help="single-worker budget; exceeding it forces a layer-range split (Ling: aggregate preflight)")
     ap.add_argument("--n-ctx", type=int)
+    ap.add_argument("--ling-sequences", type=int, default=1, help="Ling: concurrently resident live sequences")
+    ap.add_argument("--ling-checkpoints", type=int, default=0, help="Ling: additional resident KDA checkpoints")
+    ap.add_argument("--ling-cached-pages", type=int, default=0, help="Ling: prefix pages not counted as live")
+    ap.add_argument("--ling-page-tokens", type=int, default=64, help="Ling: engine page size in tokens")
+    ap.add_argument("--ling-hit-alignment", type=int, help="Ling: resolved prefix hit alignment (default: page size)")
+    ap.add_argument("--ling-prefix-inventory", help="Ling: shared_tokens, kv_tokens, index_groups, state_checkpoints")
     ap.add_argument("--spec-k", type=int, default=0, choices=range(13),
                     help="override the router's draft depth")
     ap.add_argument("--session", default="auto")
@@ -1167,8 +1238,10 @@ def main(argv=None) -> int:
 
     try:
         p = profile_model(args.model)
-    except (ValueError, OSError, struct.error) as exc:
+    except (ValueError, OSError, KeyError, struct.error) as exc:
         ap.error(str(exc))
+    if p.ling is not None:
+        return _ling_preflight(p, args, ap)
     engines = probe_engines()
 
     roots = []
