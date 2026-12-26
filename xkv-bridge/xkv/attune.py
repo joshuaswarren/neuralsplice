@@ -33,6 +33,7 @@ TERMS = ("transport_s", "splice_s", "probe_s", "score_s", "recompute_s", "compac
 _SAME = ("model_id", "n_layer", "n_head_kv", "head_dim", "head_dim_v", "rope_style", "rope_theta", "k", "v")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _EPS = 1e-6
+_ENTRY_TILE = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,12 +121,17 @@ def removal_scores(attention: np.ndarray, values: np.ndarray,
     a_sel = a64 if sel is None else a64[:, sel]
     inv = a_sel / np.maximum(1 - a_sel, _EPS)
     out = np.empty((hq, a_sel.shape[1]), dtype=np.float64)
+    # Entry tiles keep the [group, tile, D] temporaries cache-resident when
+    # the message spans the whole cache; the math per element is unchanged.
+    tile = _ENTRY_TILE
     for g in range(values.shape[0]):
         sl = slice(g * group, (g + 1) * group)
         o = a64[sl] @ v64[g]                        # [group, D]: one GEMM per KV head, not per query head
         v_sel = v64[g] if sel is None else v64[g][sel]
-        diff = v_sel[None, :, :] - o[:, None, :]    # [group, E, D]
-        out[sl] = inv[sl] * np.linalg.norm(diff, axis=-1)
+        for c0 in range(0, v_sel.shape[0], tile):
+            c1 = min(c0 + tile, v_sel.shape[0])
+            diff = v_sel[None, c0:c1, :] - o[:, None, :]    # [group, tile, D]
+            out[sl, c0:c1] = inv[sl, c0:c1] * np.linalg.norm(diff, axis=-1)
     return out
 
 
