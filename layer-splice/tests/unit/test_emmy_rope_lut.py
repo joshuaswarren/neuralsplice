@@ -34,14 +34,17 @@ class _FakePositions(list):
 
 
 class _FakeLUT:
-    """Tensor-like stub: .shape[0] + [a:b, None, :] slicing + .to(dtype)."""
+    """Track which position rows a tensor-like slice selects."""
 
-    def __init__(self, rows: int, half: int):
-        self._rows = rows
+    def __init__(self, rows: int, half: int, first: int = 0):
+        self.positions = range(first, first + rows)
         self.shape = (rows, 1, half)
 
     def __getitem__(self, idx):
-        return self
+        rows, axis, columns = idx
+        assert axis is None and columns == slice(None)
+        selected = self.positions[rows]
+        return _FakeLUT(len(selected), self.shape[-1], selected.start)
 
     def to(self, dtype):
         return self
@@ -59,7 +62,7 @@ class _FakeRope:
         start = int(row[0])
         length = len(row)
         self.calls.append((start, length))
-        rows = _FakeLUT(max(length, 1), self.half)
+        rows = _FakeLUT(max(length, 1), self.half, first=start)
         return rows, rows
 
 
@@ -162,16 +165,14 @@ def test_decode_step_computes_rope_once_for_all_layers(monkeypatch):
     assert stage._rope_cache_key == (0, 1)
 
 
-def test_lut_slice_matches_per_call_math(monkeypatch):
-    stage, _rope = _install_stage(monkeypatch)
-    # the LUT built by the module's own forward must carry per-position rows
-    # bit-identical to a fresh per-call computation: same inv_freq, same
-    # fp32 matmul, same device. Pin the structural contract here and the
-    # math parity in the torch-backed receipt.
-    assert stage._rope_lut_cos is not None
-    assert len(stage._rope_lut_cos) == 64
+def test_lut_slice_uses_only_the_requested_position_rows(monkeypatch):
+    stage, rope = _install_stage(monkeypatch)
+    assert stage._rope_lut_cos.shape[0] == 64
+    stage.pos = 7
     cos, sin = stage._rope_cos_sin(4, stage.h_dtype)
-    assert cos is not None and sin is not None
+    assert cos.shape == sin.shape == (4, 1, 8)
+    assert cos.positions == sin.positions == range(7, 11)
+    assert rope.calls == []
 
 
 def test_cache_rekeys_when_position_advances(monkeypatch):
