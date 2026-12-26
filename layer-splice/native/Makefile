@@ -52,6 +52,45 @@ ls-worker-llamacpp: ls_worker_llamacpp.cpp cuda_verify.h draft_pick.h ls_managed
 	    -L$(LLAMA_BUILD)/bin $(LLAMA_COMMON_LIBS) -lllama -lggml -lggml-base \
 	    -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin)
 
+# Zero-patch SandRunes build: same worker source linked against SandRunes main
+# (KyaniteLabs/sandrune >= 0344df2, pin 1b95ed2 added llama_ls_* + llama_oecp_*),
+# which ships both inside libllama. No engine patch is applied or needed. The
+# dedicated -DBUILD_SANDRUNES build adds --sandrunes-abi and exclusive --oecp-fd.
+# Needs a built tree: cmake -B build-ls -DCMAKE_BUILD_TYPE=Release \
+#   && cmake --build build-ls --target llama ggml-base ggml common
+SANDRUNE_SRC   ?= $(HOME)/src/sandrune
+SANDRUNE_BUILD ?= $(SANDRUNE_SRC)/build-ls
+SANDRUNE_COMMON := $(if $(wildcard $(SANDRUNE_SRC)/common/speculative.h),$(wildcard $(SANDRUNE_BUILD)/bin/libllama-common.so $(SANDRUNE_BUILD)/bin/libllama-common.dylib))
+SANDRUNE_COMMON_FLAGS := $(if $(SANDRUNE_COMMON),-DHAVE_LLAMA_COMMON -I$(SANDRUNE_SRC)/common)
+SANDRUNE_COMMON_LIBS := $(if $(SANDRUNE_COMMON),-lllama-common)
+
+ls-worker-sandrunes: ls_worker_llamacpp.cpp cuda_verify.h draft_pick.h ls_managed.h chonk.h lsp1.o lsp1.h $(SANDRUNE_SRC)/include/llama.h
+	$(CXX) $(CXXFLAGS) $(call llama_flags,$(SANDRUNE_SRC)) $(SANDRUNE_COMMON_FLAGS) -DBUILD_SANDRUNES -I$(SANDRUNE_SRC)/include -I$(SANDRUNE_SRC)/ggml/include -o $@ \
+	    ls_worker_llamacpp.cpp lsp1.o \
+	    -L$(SANDRUNE_BUILD)/bin $(SANDRUNE_COMMON_LIBS) -lllama -lggml -lggml-base \
+	    -Wl,-rpath,$(abspath $(SANDRUNE_BUILD)/bin)
+
+# Model-free ABI validation against the actual pinned headers: assert the tree
+# really ships the LS/OECP API (an older tree would silently compile the legacy
+# path), then type-check the whole worker, drafter seam included. No engine
+# libs, no model, no link. Validated against pin 0344df2 on 2026-12-26.
+check-sandrunes-abi:
+	@grep -q llama_ls_resid_width $(SANDRUNE_SRC)/include/llama.h || { echo "SandRunes too old: no llama_ls_* (need >= 1b95ed2)" >&2; exit 1; }
+	@grep -q llama_oecp_uds_handle_client_fd $(SANDRUNE_SRC)/include/oecp.h || { echo "SandRunes too old: no llama_oecp_* (need >= 1b95ed2)" >&2; exit 1; }
+	$(CXX) $(CXXFLAGS) $(call llama_flags,$(SANDRUNE_SRC)) -DHAVE_LLAMA_COMMON -I$(SANDRUNE_SRC)/common -DBUILD_SANDRUNES -fsyntax-only \
+	    -I$(SANDRUNE_SRC)/include -I$(SANDRUNE_SRC)/ggml/include ls_worker_llamacpp.cpp
+	@echo "check-sandrunes-abi: pinned-header compile OK ($(SANDRUNE_SRC))"
+# Flag contract for the sandrunes-only flags. Model-free: every probe dies in
+# argument validation, before any model load. Needs the linked binary.
+test-sandrunes-abi: ls-worker-sandrunes ls-worker-llamacpp
+	@[ "$$(./ls-worker-sandrunes --sandrunes-abi)" = "sandrunes-abi:1" ] || { echo "--sandrunes-abi must report sandrunes-abi:1" >&2; exit 1; }
+	@if ./ls-worker-llamacpp --sandrunes-abi >/dev/null 2>&1; then echo "stock build must not accept --sandrunes-abi" >&2; exit 1; fi
+	@./ls-worker-sandrunes --model m.gguf --session s --oecp-fd 3 3</etc/hostname && { echo "--oecp-fd must reject non-socket fds" >&2; exit 1; } || true
+	@./ls-worker-sandrunes --model m.gguf --session s --oecp-fd 3 --chan-in c && { echo "--oecp-fd must reject LSP1 channels" >&2; exit 1; } || true
+	@./ls-worker-sandrunes --model m.gguf --session s --oecp-fd 3 --draft-model d.gguf && { echo "--oecp-fd must reject a drafter" >&2; exit 1; } || true
+	@./ls-worker-sandrunes --model m.gguf --session s --oecp-fd bogus && { echo "--oecp-fd must reject non-numeric fds" >&2; exit 1; } || true
+	@echo "test-sandrunes-abi: flag contract OK"
+
 test_cuda_verify: test_cuda_verify.cpp cuda_verify.h $(LLAMA_SRC)/include/llama.h
 	$(CXX) $(CXXFLAGS) -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include -o $@ $< \
 	    -L$(LLAMA_BUILD)/bin -lllama -lggml -lggml-base \
@@ -373,4 +412,4 @@ clean:
 	    merlin_build test_q4_prefix test_q4_rejection test_global_kv_tap \
 	    ls-worker-* ls_engine_stub.o ls_splash.o ls_nano.o ls_tensorfold.o
 
-.PHONY: all test test-nano clean ls-worker-splash ls-worker-nanoattention ls-worker-tensorfold ls-worker-tqllm test_tqllm_driver
+.PHONY: all test test-nano clean ls-worker-splash ls-worker-nanoattention ls-worker-tensorfold ls-worker-tqllm test_tqllm_driver ls-worker-sandrunes check-sandrunes-abi test-sandrunes-abi

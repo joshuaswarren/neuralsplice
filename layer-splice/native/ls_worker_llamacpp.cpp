@@ -28,6 +28,18 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+// BUILD_SANDRUNES: the zero-patch SandRunes build (make ls-worker-sandrunes).
+// SandRunes main ships llama_ls_* and the OECP-1 engine bridge in libllama;
+// this build additionally exposes --sandrunes-abi and the exclusive --oecp-fd
+// serving mode, and links the same OECP_API surface the engine implements.
+#ifdef BUILD_SANDRUNES
+#include "oecp.h"
+#include <csignal>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <chrono>
@@ -301,6 +313,9 @@ int main(int argc, char ** argv) {
     // models (spec-decode COMMIT); parsed unconditionally so the flag is
     // accepted on builds without HAVE_LLAMA_RS_SEQ (snapshot-only there)
     int n_rs_seq = 32;
+#ifdef BUILD_SANDRUNES
+    int oecp_fd = -1;
+#endif
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -334,6 +349,15 @@ int main(int argc, char ** argv) {
         else if (a == "--report")     report = need("--report");
         else if (a == "--n-ctx")      n_ctx = atoi(need("--n-ctx"));
         else if (a == "--n-rs-seq")   n_rs_seq = atoi(need("--n-rs-seq"));
+#ifdef BUILD_SANDRUNES
+        else if (a == "--sandrunes-abi") { printf("sandrunes-abi:1\n"); return 0; }
+        else if (a == "--oecp-fd") {
+            const char * v = need("--oecp-fd");
+            char * end = nullptr;
+            oecp_fd = (int) strtol(v, &end, 10);
+            if (!v[0] || *end != '\0' || oecp_fd < 0) die("--oecp-fd needs a descriptor number");
+        }
+#endif
         else if (a == "--threads")    n_threads = atoi(need("--threads"));
         else if (a == "--n-gpu-layers") n_gpu_layers = atoi(need("--n-gpu-layers"));
         else if (a == "--main-gpu") main_gpu = atoi(need("--main-gpu"));
@@ -347,6 +371,30 @@ int main(int argc, char ** argv) {
         }
         else die("unknown arg");
     }
+#ifdef BUILD_SANDRUNES
+    if (oecp_fd >= 0) {
+        // OECP is exclusive: one protocol owns the model context, and no
+        // extra weights (drafter/MTP/chonk) may attach beside it.
+        if (!chan_in.empty() || !chan_out.empty() || !chan_tok.empty() || !chan_out2.empty() ||
+            !chan_kv.empty() || !chan_kv_in.empty() || !loaded_file.empty())
+            die("--oecp-fd is exclusive: no LSP1 channels");
+        if (!draft_spec.empty() || !draft_model.empty() || draft_chain || chonk_cache ||
+            hop_mode || first || last)
+            die("--oecp-fd is exclusive: whole-model serving only (no drafter, chonk, hop, LSP1 payload modes)");
+        if (lo > 0) die("--oecp-fd serves the whole model: no --layers cut");
+        // Trust boundary: the descriptor arrives from another process.
+        struct stat st = {};
+        if (fstat(oecp_fd, &st) != 0 || !S_ISSOCK(st.st_mode)) die("--oecp-fd is not a socket");
+        int type = 0; socklen_t tl = sizeof(type);
+        if (getsockopt(oecp_fd, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_STREAM)
+            die("--oecp-fd must be SOCK_STREAM");
+        struct sockaddr_un peer = {}; socklen_t pl = sizeof(peer);
+        if (getpeername(oecp_fd, (struct sockaddr *) &peer, &pl) != 0 ||
+            pl < (socklen_t) sizeof(peer.sun_family) || peer.sun_family != AF_UNIX)
+            die("--oecp-fd must be a connected AF_UNIX socket");
+        if (model_path.empty()) die("required: --model");
+    } else
+#endif
     if (model_path.empty() || session.empty() || lo < 0)
         die("required: --model --session --layers lo:hi");
 #ifndef HAVE_LLAMA_COMMON
@@ -714,6 +762,26 @@ int main(int argc, char ** argv) {
             fclose(f);
         }
     }
+
+#ifdef BUILD_SANDRUNES
+    // Exclusive OECP-1 mode: serve the whole loaded model over the passed
+    // connected AF_UNIX fd. Width 1 is the upstream exact default — the CUDA
+    // logit calibration behind cuda_verify_limit does not apply here.
+    if (oecp_fd >= 0) {
+        if (const int32_t nl = llama_model_n_layer(model); hi > 0 && hi < nl)
+            die("--oecp-fd serves the whole model: no --layers cut");
+        signal(SIGPIPE, SIG_IGN);
+        oecp_engine_t * eng = nullptr;
+        if (llama_oecp_engine_create(model, ctx, 1, &eng) != OECP_OK) die("oecp engine create failed");
+        fprintf(stderr, "ls-worker-llamacpp: serving OECP-1 on fd %d\n", oecp_fd);
+        // Serves frames until the peer closes; a single passed fd cannot
+        // reconnect, so one call ends the worker.
+        const oecp_status_t st = llama_oecp_uds_handle_client_fd(eng, oecp_fd);
+        if (st != OECP_OK) die(oecp_status_name(st));
+        oecp_engine_destroy(eng);
+        return 0;
+    }
+#endif
 
     char p_in[LSP1_PATH_MAX], p_out[LSP1_PATH_MAX];
     lsp1_channel_path(p_in, session.c_str(), chan_in.c_str());
