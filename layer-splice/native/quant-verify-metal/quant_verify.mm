@@ -28,7 +28,7 @@ id<MTLComputePipelineState> pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSSt
 }
 
 void dispatch_dot(id<MTLCommandBuffer> cmd, id<MTLComputePipelineState> p, NSString *label,
-                  Shape s, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y) {
+                  Shape s, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y, unsigned rows_per_group = 4) {
     id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
     enc.label = label;
     [enc setComputePipelineState:p];
@@ -36,7 +36,7 @@ void dispatch_dot(id<MTLCommandBuffer> cmd, id<MTLComputePipelineState> p, NSStr
     [enc setBuffer:x offset:0 atIndex:1];
     [enc setBuffer:y offset:0 atIndex:2];
     [enc setBytes:&s length:sizeof(s) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake((s.rows + 3) / 4, 1, 1)
+    [enc dispatchThreadgroups:MTLSizeMake((s.rows - 1) / rows_per_group + 1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [enc endEncoding];
 }
@@ -66,15 +66,19 @@ void Materialized::dot(id<MTLCommandBuffer> cmd, Shape s, id<MTLBuffer> scratch,
 }
 
 Fused::Fused(id<MTLDevice> dev, id<MTLLibrary> lib, Format f) : format_(f) {
+    // A prior metallib remains usable as the scalar control for ABBA.
+    const bool paired = f == Format::mxfp4 && [lib.functionNames containsObject:@"fused_mxfp4_pair_w1"];
+    if (paired) rows_per_group_ = 8;
+    NSString *layout = paired ? @"mxfp4_pair" : suffix(f);
     for (unsigned i = 0; i < 4; ++i)
-        dot_[i] = pipeline(dev, lib, [NSString stringWithFormat:@"fused_%@_w%u", suffix(f), widths[i]]);
+        dot_[i] = pipeline(dev, lib, [NSString stringWithFormat:@"fused_%@_w%u", layout, widths[i]]);
 }
 
 bool Fused::encode(id<MTLCommandBuffer> cmd, Shape s, id<MTLBuffer> packed,
                    id<MTLBuffer> x, id<MTLBuffer> y) const {
     const auto dispatch = select(format_, s);
     if (!dispatch) return false;
-    dispatch_dot(cmd, dot_[dispatch->index], @"Fused packed weight dot", s, packed, x, y);
+    dispatch_dot(cmd, dot_[dispatch->index], @"Fused packed weight dot", s, packed, x, y, rows_per_group_);
     return true;
 }
 

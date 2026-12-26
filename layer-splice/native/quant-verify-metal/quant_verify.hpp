@@ -29,7 +29,7 @@ constexpr std::size_t packed_bytes(Format f, Shape s) {
 }
 constexpr std::size_t scratch_bytes(Shape s) { return std::size_t(s.rows) * s.cols * 2; }
 
-// One SIMD group per output channel; width buckets limit register pressure.
+// Width buckets limit register pressure in the per-output-channel dot.
 // Ineligible shapes should use the caller's existing projection path.
 struct Dispatch { unsigned width, index; };
 constexpr std::optional<Dispatch> select(Format f, Shape s) {
@@ -64,6 +64,7 @@ public:
     bool encode(id<MTLCommandBuffer>, Shape, id<MTLBuffer> packed, id<MTLBuffer> x, id<MTLBuffer> y) const;
 private:
     Format format_;
+    unsigned rows_per_group_ = 4;
     id<MTLComputePipelineState> dot_[4];
 };
 

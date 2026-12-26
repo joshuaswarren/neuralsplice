@@ -6,6 +6,10 @@ on:
       - 'layer-splice/native/quant-verify-metal/**'
       - '.github/workflows/quant-verify-metal.yaml'
   workflow_dispatch:
+    inputs:
+      control_sha:
+        description: Commit containing the control quant_verify.metal for a matched MXFP4 benchmark
+        type: string
 
 permissions:
   contents: read
@@ -63,6 +67,19 @@ jobs:
             cat "$RUNNER_TEMP/quant-profile/paired-gemv.csv"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Run matched control/candidate MXFP4 ABBA
+        if: inputs.control_sha != ''
+        shell: bash
+        env:
+          CONTROL_SHA: ${{ inputs.control_sha }}
+        run: |
+          [[ "$CONTROL_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth 1 origin "$CONTROL_SHA"
+          git show "$CONTROL_SHA:layer-splice/native/quant-verify-metal/quant_verify.metal" > "$RUNNER_TEMP/control.metal"
+          xcrun -sdk macosx metal -std=macos-metal2.4 -fno-fast-math -O3 -c "$RUNNER_TEMP/control.metal" -o "$RUNNER_TEMP/control.air"
+          xcrun -sdk macosx metallib "$RUNNER_TEMP/control.air" -o "$RUNNER_TEMP/control.metallib"
+          "$RUNNER_TEMP/bench_quant_verify" "$RUNNER_TEMP/quant_verify.metallib" --compare-mxfp4 "$RUNNER_TEMP/control.metallib" \
+            2> >(tee "$RUNNER_TEMP/quant-profile/mxfp4-abba-samples.log" >&2) | tee "$RUNNER_TEMP/quant-profile/mxfp4-abba.csv"
       - uses: actions/upload-artifact@v4
         with:
           name: quant-verify-metal

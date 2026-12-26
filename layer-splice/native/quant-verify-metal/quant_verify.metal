@@ -19,6 +19,25 @@ static inline float read_half(const device uchar *p) {
 }
 
 constant char e2m1_twice[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+// The GGML layout gives each byte one weight in each 16-column half.
+#define E2M1_ROW(h) \
+    char2(0, h), char2(1, h), char2(2, h), char2(3, h), \
+    char2(4, h), char2(6, h), char2(8, h), char2(12, h), \
+    char2(0, h), char2(-1, h), char2(-2, h), char2(-3, h), \
+    char2(-4, h), char2(-6, h), char2(-8, h), char2(-12, h)
+constant char2 e2m1_pairs[256] = {
+    E2M1_ROW(0), E2M1_ROW(1), E2M1_ROW(2), E2M1_ROW(3),
+    E2M1_ROW(4), E2M1_ROW(6), E2M1_ROW(8), E2M1_ROW(12),
+    E2M1_ROW(0), E2M1_ROW(-1), E2M1_ROW(-2), E2M1_ROW(-3),
+    E2M1_ROW(-4), E2M1_ROW(-6), E2M1_ROW(-8), E2M1_ROW(-12),
+};
+#undef E2M1_ROW
+
+static inline float e8m0_halfscale(uint e) {
+    // GGML stores E2M1 values doubled and uses E8M0 / 2.
+    return as_type<float>(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+}
+
 
 template <uint F>
 static inline half dequant(const device uchar *p, uint i) {
@@ -38,11 +57,9 @@ static inline half dequant(const device uchar *p, uint i) {
         const auto scale = as_type<char>(p[192 + i / 16]);
         return half((read_half(p + 208) * float(scale)) * float(q));
     } else {
-        const uint e = p[0], pair = p[1 + i % 16];
+        const uint pair = p[1 + i % 16];
         const uint q = (pair >> (4 * (i / 16))) & 15u;
-        // GGML stores the E2M1 decode values doubled and uses E8M0 / 2.
-        const uint scale_bits = e < 2 ? 0x00200000u << e : (e - 1) << 23;
-        return half(as_type<float>(scale_bits) * float(e2m1_twice[q]));
+        return half(e8m0_halfscale(p[0]) * float(e2m1_twice[q]));
     }
 }
 
@@ -147,6 +164,49 @@ kernel void fused_dot(const device uchar *packed [[buffer(0)]],
 #define FUSED_WIDTHS(F, NAME) FUSED(F, NAME, 1) FUSED(F, NAME, 2) FUSED(F, NAME, 4) FUSED(F, NAME, 8)
 FUSED_WIDTHS(Q4K, q4k)
 FUSED_WIDTHS(Q6K, q6k)
-FUSED_WIDTHS(MXFP4, mxfp4)
 #undef FUSED_WIDTHS
 #undef FUSED
+
+// A half wave handles each row. One packed read/per-lane supplies the
+// original lanes' two weights; keep separate accumulators until the first
+// (xor 16) step of the original reduction, then use its remaining steps.
+template <uint W>
+kernel void fused_mxfp4_pair(const device uchar *packed [[buffer(0)]],
+                             const device float *x [[buffer(1)]],
+                             device float *y [[buffer(2)]],
+                             constant Shape &s [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = group * 8 + sg * 2 + lane / 16;
+    if (row >= s.rows) return;
+    const uint pair = lane % 16;
+    const uint blocks = s.cols / 32;
+    const device uchar *w = packed + ulong(row) * blocks * 17;
+    float lo[W] = {}, hi[W] = {};
+    for (uint block = 0; block < blocks; ++block) {
+        const device uchar *p = w + ulong(block) * 17;
+        const float2 weights = float2(half2(e8m0_halfscale(p[0]) * float2(e2m1_pairs[p[1 + pair]])));
+        const uint col = block * 32 + pair;
+        accumulate<W>(lo, x, col, s, weights.x);
+        accumulate<W>(hi, x, col + 16, s, weights.y);
+    }
+    #pragma unroll
+    for (uint b = 0; b < W; ++b) {
+        if (b < s.batch) {
+            float v = lo[b] + hi[b];
+            #pragma unroll
+            for (uint delta = 8; delta > 0; delta >>= 1) v += simd_shuffle_xor(v, delta);
+            if (pair == 0) y[ulong(b) * s.rows + row] = v;
+        }
+    }
+}
+
+#define PAIRED(W) \
+    template [[host_name("fused_mxfp4_pair_w" #W)]] kernel void fused_mxfp4_pair<W>( \
+        const device uchar *, const device float *, device float *, constant Shape &, uint, uint, uint);
+PAIRED(1)
+PAIRED(2)
+PAIRED(4)
+PAIRED(8)
+#undef PAIRED
