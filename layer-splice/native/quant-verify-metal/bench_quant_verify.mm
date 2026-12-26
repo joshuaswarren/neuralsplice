@@ -202,6 +202,37 @@ void parity(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q) {
     }
 }
 
+void parity_mxfp4_pairs(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q) {
+    constexpr auto fmt = Format::mxfp4;
+    const Fused fused(dev, lib, fmt);
+    const Materialized base(dev, lib, fmt);
+    const Shape s{257, 32, 8};
+    const Fixture f(dev, fmt, s);
+    auto *p = static_cast<std::uint8_t *>(f.packed.contents);
+    auto *x = static_cast<float *>(f.x.contents);
+    for (const unsigned scale : {0u, 1u, 103u, 104u, 127u, 140u}) {
+        for (unsigned row = 0; row < s.rows; ++row) {
+            p[row * 17] = scale;
+            for (unsigned lane = 0; lane < 16; ++lane)
+                p[row * 17 + 1 + lane] = (row + 17 * lane) & 255;
+        }
+        // One-hot inputs check both nibbles in every byte position without
+        // cancellations hiding swapped or missing products.
+        for (unsigned col = 0; col < s.cols; col += s.batch) {
+            std::fill_n(x, s.batch * s.cols, 0.0f);
+            for (unsigned b = 0; b < s.batch; ++b) x[b * s.cols + col + b] = 1.0f;
+            poison_output(f);
+            run_baseline(q, base, s, f);
+            const auto ref = snapshot(f, s);
+            check(f, ref);
+            poison_output(f);
+            run_fused(q, fused, s, f);
+            check(f, ref);
+        }
+    }
+    std::puts("MXFP4: all 256 packed bytes in all 16 byte positions, both nibbles, six scales: bit-exact");
+}
+
 double median(std::vector<double> values) {
     std::sort(values.begin(), values.end());
     return (values[(values.size() - 1) / 2] + values[values.size() / 2]) * 0.5;
@@ -246,13 +277,80 @@ void benchmark(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q) {
     }
 }
 
+void compare_mxfp4(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLLibrary> control, id<MTLCommandQueue> q) {
+    const Fused a(dev, control, Format::mxfp4);
+    const Fused b(dev, lib, Format::mxfp4);
+    constexpr unsigned reps = 24;
+    std::puts("batch,rows,cols,control_ms,paired_ms,paired_speedup,repetitions_per_arm");
+    for (const Shape dims : {Shape{4096, 4096, 1}, Shape{2304, 5120, 1}, Shape{5120, 2304, 1}}) {
+        for (unsigned batch : {1u, 2u, 4u, 8u}) {
+            const Shape s{dims.rows, dims.cols, batch};
+            const Fixture f(dev, Format::mxfp4, s);
+            for (unsigned i = 0; i < 4; ++i) {
+                run_fused(q, a, s, f);
+                run_fused(q, b, s, f);
+            }
+            poison_output(f);
+            run_fused(q, a, s, f);
+            const auto ref = snapshot(f, s);
+            check(f, ref);
+            poison_output(f);
+            run_fused(q, b, s, f);
+            check(f, ref);
+
+            std::vector<double> control_ms, paired_ms, ratio;
+            for (unsigned i = 0; i < reps; ++i) {
+                double ta, tb;
+                if (i % 2 == 0) {
+                    ta = run_fused(q, a, s, f);
+                    tb = run_fused(q, b, s, f);
+                } else {
+                    tb = run_fused(q, b, s, f);
+                    ta = run_fused(q, a, s, f);
+                }
+                control_ms.push_back(ta);
+                paired_ms.push_back(tb);
+                ratio.push_back(ta / tb);
+                std::fprintf(stderr, "sample,%u,%u,%u,%u,%s,%.6f,%.6f\n",
+                             s.batch, s.rows, s.cols, i, i % 2 ? "BA" : "AB", ta, tb);
+            }
+            std::printf("%u,%u,%u,%.6f,%.6f,%.4f,%u\n", s.batch, s.rows, s.cols,
+                        median(control_ms), median(paired_ms), median(ratio), reps);
+        }
+    }
+}
+
+void profile_mxfp4(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q) {
+    const Fused fused(dev, lib, Format::mxfp4);
+    std::puts("{\"traceEvents\":[");
+    const char *sep = "";
+    for (unsigned batch : {1u, 2u, 4u, 8u}) {
+        const Shape s{4096, 4096, batch};
+        const Fixture f(dev, Format::mxfp4, s);
+        for (unsigned sample = 0; sample < 13; ++sample) @autoreleasepool {
+            id<MTLCommandBuffer> cmd = [q commandBuffer];
+            if (!fused.encode(cmd, s, f.packed, f.x, f.y))
+                throw std::runtime_error("cannot profile the MXFP4 projection");
+            complete(cmd);
+            if (!sample) continue;
+            std::printf("%s{\"name\":\"fused MXFP4 B%u\",\"cat\":\"Metal GPU\",\"ph\":\"X\","
+                        "\"pid\":1,\"tid\":1,\"ts\":%.3f,\"dur\":%.3f}",
+                        sep, batch, cmd.GPUStartTime * 1e6, (cmd.GPUEndTime - cmd.GPUStartTime) * 1e6);
+            sep = ",\n";
+        }
+    }
+    std::puts("\n]}");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        if (argc != 3 || (std::strcmp(argv[2], "--profile") && std::strcmp(argv[2], "--test") &&
-                          std::strcmp(argv[2], "--benchmark"))) {
-            std::fprintf(stderr, "usage: %s quant_verify.metallib --profile|--test|--benchmark\n", argv[0]);
+        const bool compare = argc == 4 && !std::strcmp(argv[2], "--compare-mxfp4");
+        if (!compare && (argc != 3 || (std::strcmp(argv[2], "--profile") && std::strcmp(argv[2], "--test") &&
+                                      std::strcmp(argv[2], "--benchmark") && std::strcmp(argv[2], "--profile-mxfp4")))) {
+            std::fprintf(stderr, "usage: %s candidate.metallib --profile|--profile-mxfp4|--test|--benchmark|"
+                                 "--compare-mxfp4 control.metallib\n", argv[0]);
             return 2;
         }
         try {
@@ -266,9 +364,17 @@ int main(int argc, char **argv) {
             if (!lib) throw std::runtime_error(err.localizedDescription.UTF8String);
             id<MTLCommandQueue> queue = [dev newCommandQueue];
             if (!queue) throw std::runtime_error("Metal command queue unavailable");
-            if (!std::strcmp(argv[2], "--profile")) profile(dev, lib, queue);
-            else if (!std::strcmp(argv[2], "--test")) parity<Fused>(dev, lib, queue);
-            else benchmark<Fused>(dev, lib, queue);
+            if (compare) {
+                auto control = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[3]]]
+                                                error:&err];
+                if (!control) throw std::runtime_error(err.localizedDescription.UTF8String);
+                compare_mxfp4(dev, lib, control, queue);
+            } else if (!std::strcmp(argv[2], "--profile")) profile(dev, lib, queue);
+            else if (!std::strcmp(argv[2], "--profile-mxfp4")) profile_mxfp4(dev, lib, queue);
+            else if (!std::strcmp(argv[2], "--test")) {
+                parity<Fused>(dev, lib, queue);
+                parity_mxfp4_pairs(dev, lib, queue);
+            } else benchmark<Fused>(dev, lib, queue);
         } catch (const std::exception &e) {
             std::fprintf(stderr, "%s\n", e.what());
             return 1;

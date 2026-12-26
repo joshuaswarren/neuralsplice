@@ -34,17 +34,21 @@ jobs:
           xcrun -sdk macosx metallib "$RUNNER_TEMP/quant_verify.air" -o "$RUNNER_TEMP/quant_verify.metallib"
           xcrun clang++ -std=c++20 -O3 -fobjc-arc -framework Foundation -framework Metal \
             quant_verify.mm bench_quant_verify.mm -o "$RUNNER_TEMP/bench_quant_verify"
-      - name: Profile materialization and FP16 dot separately with Coreglass xray
+      - name: Profile the reference stages and fused MXFP4 with Coreglass xray
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/quant-profile" "$RUNNER_TEMP/coreglass"
           "$RUNNER_TEMP/bench_quant_verify" "$RUNNER_TEMP/quant_verify.metallib" --profile \
             > "$RUNNER_TEMP/quant-profile/materialized-trace.json"
+          "$RUNNER_TEMP/bench_quant_verify" "$RUNNER_TEMP/quant_verify.metallib" --profile-mxfp4 \
+            > "$RUNNER_TEMP/quant-profile/mxfp4-trace.json"
           git -C "$RUNNER_TEMP/coreglass" init -q
           git -C "$RUNNER_TEMP/coreglass" fetch -q --depth 1 https://github.com/joshuaswarren/coreglass.git "$COREGLASS_PIN"
           git -C "$RUNNER_TEMP/coreglass" checkout -q --detach FETCH_HEAD
           PYTHONPATH="$RUNNER_TEMP/coreglass" python3 -m coreglass xray --summary --top 16 \
             "$RUNNER_TEMP/quant-profile/materialized-trace.json" | tee "$RUNNER_TEMP/quant-profile/coreglass-xray.txt"
+          PYTHONPATH="$RUNNER_TEMP/coreglass" python3 -m coreglass xray --summary \
+            "$RUNNER_TEMP/quant-profile/mxfp4-trace.json" | tee "$RUNNER_TEMP/quant-profile/mxfp4-xray.txt"
       - name: Verify packed goldens and bit parity at widths one through eight
         run: |
           "$RUNNER_TEMP/bench_quant_verify" "$RUNNER_TEMP/quant_verify.metallib" --test
