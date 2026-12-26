@@ -64,12 +64,35 @@ def test_alloc_split_frauds_cannot_double_allocate():
     assert lease.start == 0
 
 
-def test_bad_arguments_refused():
+@pytest.mark.parametrize("bad", [0, -1, True, False, 1.0])
+def test_bad_arguments_refused(bad):
     with pytest.raises(ValueError, match="positive whole number"):
-        ks.KVSlab(0)
+        ks.KVSlab(bad)
     slab = ks.KVSlab(4)
     with pytest.raises(ValueError, match="positive whole number"):
-        slab.alloc(0)
+        slab.alloc(bad)
+    assert slab.free_runs() == [(0, 4)]
+
+
+def test_neighbor_removal_preserves_fifo_and_the_sorted_size_index():
+    slab = ks.KVSlab(16)
+    leases = [slab.alloc(2) for _ in range(8)]
+    for i in (4, 0, 2, 6):
+        leases[i].release()
+    assert slab._lens_sorted == [2]
+    assert list(slab._free_by_len[2]) == [8, 0, 4, 12]
+
+    leases[3].release()  # removes starts 4 and 8 from the same size bucket
+    assert slab._lens_sorted == [2, 6]
+    assert list(slab._free_by_len[2]) == [0, 12]
+    assert slab.alloc(2).start == 0
+    assert slab._lens_sorted == [2, 6]
+    assert slab.alloc(2).start == 12
+    assert slab._lens_sorted == [6]
+
+    assert slab.alloc(3).start == 4  # drop length 6 and insert its length-3 remainder
+    assert slab._lens_sorted == [3]
+    assert slab.live_blocks_consistent()
 
 
 def test_workload_preserves_capacity_under_churn():
@@ -97,61 +120,57 @@ def test_workload_preserves_capacity_under_churn():
     assert slab.free_runs() == [(0, 512)]
 
 
-def test_parity_with_naive_allocator_state():
-    """Same seeded workload against the naive scan allocator: both must end
-    with the same free-block total and the same set of live starts."""
+def test_seeded_trace_matches_list_based_fifo_best_fit():
+    """Check policy and state after every operation against an independent scan."""
     import random
 
-    class Naive:
+    class Reference:
         def __init__(self, n):
-            self.free = [(0, n)]
-            self.live = {}
+            self.free = [(0, n)]  # insertion order across all sizes
 
         def alloc(self, length):
-            for i, (start, run_len) in enumerate(self.free):
-                if run_len >= length:
-                    self.free.pop(i)
-                    if run_len > length:
-                        self.free.insert(i, (start + length, run_len - length))
-                    self.live[start] = length
-                    return start
-            raise ks.SlabExhausted("no fit")
+            fits = [(i, start, size) for i, (start, size) in enumerate(self.free) if size >= length]
+            if not fits:
+                raise ks.SlabExhausted("no fit")
+            i, start, size = min(fits, key=lambda run: run[2])
+            self.free.pop(i)
+            if size > length:
+                self.free.append((start + length, size - length))
+            return start
 
-        def live_items(self):
-            return self.live.items()
-
-        def free_run(self, start, length):
-            del self.live[start]
-            runs = sorted(self.free + [(start, length)])
-            merged = []
-            for run_start, run_len in runs:
-                if merged and merged[-1][0] + merged[-1][1] == run_start:
-                    merged[-1] = (merged[-1][0], merged[-1][1] + run_len)
+        def release(self, start, length):
+            lo, hi = start, start + length
+            rest = []
+            for at, size in self.free:
+                if at + size == start:
+                    lo = at
+                elif at == start + length:
+                    hi = at + size
                 else:
-                    merged.append((run_start, run_len))
-            self.free = merged
+                    rest.append((at, size))
+            self.free = rest + [(lo, hi - lo)]
 
-    rng_a = random.Random(99)
-    rng_b = random.Random(99)
+    rng = random.Random(99)
     slab = ks.KVSlab(256)
-    naive = Naive(256)
-    live_a, live_b = [], []
-    for _ in range(1500):
-        for rng, live, is_slab in ((rng_a, live_a, True), (rng_b, live_b, False)):
-            if live and rng.random() < 0.5:
-                lease = live.pop(rng.randrange(len(live)))
-                if is_slab:
-                    lease.release()
-                else:
-                    naive.free_run(lease[0], lease[1])
-            elif rng.random() < 0.8:
-                want = rng.randint(1, 12)
-                try:
-                    if is_slab:
-                        live_a.append(slab.alloc(want))
-                    else:
-                        live_b.append((naive.alloc(want), want))
-                except ks.SlabExhausted:
-                    pass
-    assert slab.free_blocks() == sum(r[1] for r in naive.free)
-    assert sorted(slab.live_runs.items()) == sorted(naive.live.items())
+    reference = Reference(256)
+    live = []
+    for _ in range(2000):
+        if live and rng.random() < 0.48:
+            lease = live.pop(rng.randrange(len(live)))
+            reference.release(lease.start, lease.length)
+            lease.release()
+        else:
+            length = rng.randint(1, 32)
+            try:
+                want = reference.alloc(length)
+            except ks.SlabExhausted:
+                with pytest.raises(ks.SlabExhausted):
+                    slab.alloc(length)
+            else:
+                lease = slab.alloc(length)
+                assert (lease.start, lease.length) == (want, length)
+                live.append(lease)
+        assert slab.free_runs() == sorted(reference.free)
+        assert slab.live_runs == {lease.start: lease.length for lease in live}
+        assert slab._lens_sorted == sorted({size for _, size in reference.free})
+        assert slab.live_blocks_consistent()

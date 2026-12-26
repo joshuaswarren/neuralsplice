@@ -5,10 +5,11 @@ free-list slab under a seeded serving workload.
 The baseline arm is the shape the naive allocator uses: keep a list of free
 runs, scan it first-fit on every alloc, and rebuild-merge the whole list on
 every free. The candidate is layersplice.kv_slab.KVSlab (bucketed free list,
-O(1) neighbor coalescing). Both run the SAME seeded workload (same sizes,
-same order, same release picks) and the same invariants are checked on both
-after every operation: no run overlap, live blocks + free blocks == capacity,
-and no two adjacent free runs (the slab coalesces; the naive merge must too).
+O(1) neighbor lookup and bucket unlink, O(B) key shifts when a size bucket
+appears or disappears). Both arms run the same seeded workload generator.
+First-fit and best-fit can admit different requests, so the resulting
+operation traces need not be identical. Both check block conservation and
+coalescing every 512 operations and at the end.
 
 The workload mirrors admission churn: many small block runs (prefill and
 decode leases), a steady release stream, and periodic large batch slots.
@@ -133,7 +134,7 @@ def main(argv=None) -> int:
           f"{1000 * statistics.median(old):.2f} ms; free-list slab "
           f"{1000 * statistics.median(new):.2f} ms; "
           f"{statistics.median(speedups):.2f}x matched median "
-          f"({args.rounds} ABBA blocks); identical workload + invariants on both arms",
+          f"({args.rounds} ABBA blocks); same workload generator + invariants on both arms",
           flush=True)
     return 0
 
