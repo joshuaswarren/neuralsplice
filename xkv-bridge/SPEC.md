@@ -53,7 +53,24 @@ state header (8 B): u32 model layer | u32 kind (0 conv, 1 delta)
 
 ## Transport
 
-On a stream socket (TCP), frames follow each other with no other bytes. `xkv.transport.send` takes layers from an iterator in layer order and cuts layer `l` into frames on a second thread while the iterator produces layer `l + 1`. A pool of `CRC_THREADS` threads computes the frame CRCs. Finished frames are gathered in `seq` order into one contiguous staged send buffer per batch — at most `STAGE_FRAMES` (16) frames and 1 MiB, a larger frame staged alone — and each batch is written with a single send call, so a steady stream costs one send per batch instead of one per frame. Two bounded rings pace the pipeline, framed frames awaiting staging and staged buffers awaiting the wire, so the pipeline buffers at most `depth` produced layers plus those rings. A partial batch is flushed whenever no further frame is framed, so a stalled producer never holds staged bytes hostage. The staged batch's byte capacity follows the wire: a send the socket had to split (its buffer filled) halves the capacity toward a 64 KiB floor, and a clean one-call send doubles it back, so coalescing tracks the drain rate. At most `depth` produced layers wait for the framer, and the sender takes a layer from the iterator only when one of those places is free. When the iterator raises, the sender writes no `END`, so the receiver reports a truncated stream. When the writer fails, the sender stops taking layers from the iterator and raises the writer's error. A send that writes 0 bytes while data is pending is a connection failure.
+On a stream socket (TCP), frames follow each other with no other bytes.
+`xkv.transport.send` cuts layers into frames on a second thread while
+the iterator produces the next layer. `CRC_THREADS` workers compute
+the checksums. Finished frames are batched in `seq` order (up to 16
+frames and 1 MiB; larger frames go alone). On sockets with `sendmsg`,
+the batch retains the original frame buffers and writes them as a
+vector up to the system's iovec limit, with no userspace gather copy.
+Short writes resume at the exact byte offset across the buffers.
+On sockets with only `sendall`, the sender joins the same frame
+parts into a contiguous batch. The wire format is identical.
+
+Two bounded rings hold framed frames and staged batches. At most
+`depth` produced layers wait for the framer, and a partial batch
+flushes when production stalls. A split send halves the batch's
+byte capacity toward 64 KiB; a clean one-call send doubles it back.
+If the iterator raises, the sender writes no `END`. A writer failure
+stops iteration and is propagated to the caller. A zero-byte send
+with bytes pending is a connection failure.
 
 `xkv.transport.receive` reads each 24-byte header and checks the payload length. A chunk's bytes go from the socket straight into the layer's final arrays. A pool of `CRC_THREADS` threads verifies the CRC over them there while later chunks arrive. A corrupt chunk fails the receive, which names the earliest bad `seq`. It calls `on_descriptor(desc)` once the descriptor arrives: `next_token` lets a server emit the first token before any KV lands. When the chunks of a layer's K and V both tile `[0, n_tokens)`, it calls `on_layer(l, K, V)`, after every CRC up to that chunk has passed. A decoder can load layer `l` while later layers are still on the wire. The receiver stops reading at `END`.
 
