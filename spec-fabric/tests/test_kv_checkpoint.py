@@ -313,6 +313,19 @@ class TestSamePromptAgain(unittest.TestCase):
 
 
 class TestVerifyCheckpoint(unittest.TestCase):
+    def test_long_optimistic_tail_is_trimmed_before_forwarding(self):
+        state = {"fed_rows": []}
+        prefix = list(range(7000))
+        cache = _PlainCache()
+        with mock.patch.dict(sys.modules, _fake_mx(state)):
+            v = _make_verify([cache], state)
+            v._fed = [*prefix, 9001, 9002, 9003]
+            cache.feed(v._fed)
+            v.verify([*prefix, 8001, 8002], [8003, 8004])
+            self.assertEqual(state["fed_rows"], [[8001], [8002, 8003, 8004]])
+            self.assertEqual(v._fed, [*prefix, 8001, 8002, 8003, 8004])
+            self.assertEqual(cache.buf, v._fed)
+
     def test_plain_cache_trims_and_never_snapshots(self):
         state = {"fed_rows": []}
         with mock.patch.dict(sys.modules, _fake_mx(state)):
