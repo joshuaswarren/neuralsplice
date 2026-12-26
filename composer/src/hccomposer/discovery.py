@@ -199,25 +199,31 @@ def probe_llamacpp_kv_types(props: Mapping[str, Any]) -> tuple[str, str]:
     return tk.strip().lower(), tv.strip().lower()
 
 
-def _is_sandrune_oecp(doc: Any) -> bool:
-    if not isinstance(doc, Mapping):
+def is_sandrune_l0(doc: Any) -> bool:
+    if not isinstance(doc, Mapping) or doc.get("oecp_version") != "1.0":
         return False
     engine = doc.get("engine")
-    return isinstance(engine, Mapping) and str(engine.get("name", "")).strip().lower() == "sandrune"
+    levels = doc.get("supported_levels")
+    return (isinstance(engine, Mapping) and str(engine.get("name", "")).strip().lower() == "sandrune"
+            and isinstance(levels, list) and any(type(lvl) is int and lvl == 0 for lvl in levels))
 
 
 def _probe_oecp_l0(base: str, *, get: GetJson, timeout_s: float) -> dict[str, Any] | None:
-    """Best-effort OECP-1.0 L0 discovery summary from GET /.well-known/oecp."""
-    try:
-        doc = get(f"{base}/.well-known/oecp", timeout_s)
-    except (OSError, ValueError, urllib.error.URLError):
-        return None
-    if not isinstance(doc, Mapping) or doc.get("oecp_version") != "1.0":
+    """Best-effort SandRunes OECP-1.0 L0 discovery summary."""
+    for suffix in ("/.well-known/oecp", "/v1/oecp/capabilities"):
+        try:
+            doc = get(base + suffix, timeout_s)
+        except (OSError, ValueError):
+            continue
+        if is_sandrune_l0(doc):
+            break
+    else:
         return None
     engine = doc.get("engine")
     levels = doc.get("supported_levels")
     models_out = []
-    for entry in doc.get("models") or ():
+    models = doc.get("models")
+    for entry in models if isinstance(models, list) else ():
         if not isinstance(entry, Mapping):
             continue
         mid = entry.get("model_id")
@@ -238,6 +244,7 @@ def _probe_oecp_l0(base: str, *, get: GetJson, timeout_s: float) -> dict[str, An
         "supported_levels": [int(lvl) for lvl in levels if isinstance(lvl, int) and not isinstance(lvl, bool)]
         if isinstance(levels, list) else [],
         "models": models_out,
+        "transports": dict(doc["transports"]) if isinstance(doc.get("transports"), Mapping) else {},
     }
 
 
@@ -281,11 +288,8 @@ def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _
                     return "strata"
             except (OSError, ValueError, urllib.error.URLError):
                 pass
-            try:
-                if _is_sandrune_oecp(get(f"{root}/.well-known/oecp", timeout_s)):
-                    return "sandrune"
-            except (OSError, ValueError, urllib.error.URLError):
-                pass
+            if _probe_oecp_l0(root, get=get, timeout_s=timeout_s) is not None:
+                return "sandrune"
             return "llamacpp"
         if props.get("role") == "omarchy-ane" or "ane" in str(props.get("device", "")).lower():
             return "omarchy-ane"
@@ -346,11 +350,8 @@ def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _
         for family in ("solospec", "fusespec"):
             if family in m.lower():
                 return family
-    try:
-        if _is_sandrune_oecp(get(f"{root}/.well-known/oecp", timeout_s)):
-            return "sandrune"
-    except (OSError, ValueError, urllib.error.URLError):
-        pass
+    if _probe_oecp_l0(root, get=get, timeout_s=timeout_s) is not None:
+        return "sandrune"
     return "openai"
 
 

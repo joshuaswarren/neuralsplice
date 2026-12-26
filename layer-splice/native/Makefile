@@ -69,7 +69,7 @@ sandrunes_flags = $(call llama_flags,$(SANDRUNES_SRC)) -DBUILD_SANDRUNES \
 check-sandrunes-abi:
 	$(CXX) $(CXXFLAGS) $(sandrunes_flags) -fsyntax-only ls_worker_llamacpp.cpp
 
-ls-worker-sandrunes: ls_worker_llamacpp.cpp cuda_verify.h verify_rows.h prompt_cuts.h verify_limit.h draft_pick.h ls_llama_kv.h ls_managed.h chonk.h lsp1.o lsp1.h $(SANDRUNES_SRC)/include/llama.h $(SANDRUNES_SRC)/include/oecp.h
+ls-worker-sandrune: ls_worker_llamacpp.cpp cuda_verify.h verify_rows.h prompt_cuts.h verify_limit.h draft_pick.h ls_llama_kv.h ls_managed.h chonk.h lsp1.o lsp1.h $(SANDRUNES_SRC)/include/llama.h $(SANDRUNES_SRC)/include/oecp.h
 	$(CXX) $(CXXFLAGS) $(sandrunes_flags) -o $@ ls_worker_llamacpp.cpp lsp1.o \
 	    -L$(SANDRUNES_BUILD)/bin -lllama -lggml -lggml-base \
 	    -Wl,-rpath,$(abspath $(SANDRUNES_BUILD)/bin)

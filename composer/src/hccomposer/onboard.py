@@ -21,6 +21,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from hccomposer import discovery, drafters, recommend
@@ -237,6 +238,20 @@ def _locate(family: str, which: Which, build_dirs: Sequence[str]) -> tuple[str |
     return _off_path(family, build_dirs), False
 
 
+def _sandrunes_install(which: Which, env: Mapping[str, str]) -> bool:
+    if which("sandrunes"):
+        return True
+    configured = env.get("SANDRUNES_ROOT")
+    roots = [Path(configured).expanduser()] if configured else [Path.home() / "src" / name
+                                                              for name in ("SandRunes", "sandrunes")]
+    dirs = [root / sub for root in roots for sub in ("bin", "build/bin", "lib")]
+    if bin_dir := env.get("SANDRUNES_BIN_DIR"):
+        dirs.insert(0, Path(bin_dir).expanduser())
+    return any((directory / "libllama-server-impl.so").is_file()
+               or any(shutil.which(name, path=str(directory)) for name in ("sandrunes", "llama-server"))
+               for directory in dirs)
+
+
 def detect_installed(which: Which = _which, env: Mapping[str, str] | None = None,
                      build_dirs: Sequence[str] | None = None) -> tuple[str, ...]:
     """Families whose binary exists regardless of any running server — the
@@ -244,11 +259,12 @@ def detect_installed(which: Which = _which, env: Mapping[str, str] | None = None
     are probed, so callers that already know the ports are silent use this."""
     env = os.environ if env is None else env
     build_dirs = BUILD_DIRS if build_dirs is None else build_dirs
-    return tuple(
+    installed = tuple(
         family for family, names in BINARIES.items()
         if any(which(n) for n in names) or _off_path(family, build_dirs)
         or (family == PORTABLE and env.get("LS_LLAMA_SERVER_BIN"))
     )
+    return (*installed, "sandrune") if _sandrunes_install(which, env) else installed
 
 
 def detect_engines(which: Which = _which, probe: Probe | None = None,
@@ -258,7 +274,7 @@ def detect_engines(which: Which = _which, probe: Probe | None = None,
     probe = probe or (lambda url: discovery.probe_endpoint(
         url, clock=time.perf_counter, now=lambda: datetime.now(UTC)))
     for engine in discovery.probe_all(discovery.default_endpoint_urls(), probe):
-        if engine.healthy and engine.family in recommend.ENGINE_CATALOG:
+        if engine.healthy and (engine.family in recommend.ENGINE_CATALOG or engine.family == "sandrune"):
             found[engine.family] = "running"
     return found
 

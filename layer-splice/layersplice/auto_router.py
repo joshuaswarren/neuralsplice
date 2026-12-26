@@ -792,6 +792,16 @@ def _probe_llama_kv(binp: str, timeout: float = 5.0) -> tuple[str, ...]:
     return ("fp16",) if "unknown arg" in proc.stderr else ("fp16", "int8")
 
 
+def _probe_sandrunes_abi(binp: str) -> bool:
+    try:
+        exe = binp if os.path.isfile(binp) else shutil.which(binp)
+        result = subprocess.run([exe or binp, "--sandrunes-abi"], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == b"1"
+
+
 def probe_engines() -> dict:
     """{engine: {'spawnable': bool, 'kind': 'bin'|'py', 'verify': bool}}.
     Spawnable = the binary (or python + worker script) actually exists here
@@ -841,6 +851,9 @@ def probe_engines() -> dict:
                     "kind": "bin" if binp else "py",
                     "verify": verify,
                     "kv_precisions": kv_precisions}
+        if eng == "sandrune":
+            abi_ok = bin_ok and _probe_sandrunes_abi(binp)
+            out[eng].update(sandrunes_abi=abi_ok, verify=abi_ok)
     return out
 
 

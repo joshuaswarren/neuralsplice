@@ -127,13 +127,9 @@ SPECS = {
         "worker": PHOSPHENE_WORKER,
     },
     "sandrune": {
-        # KyaniteLabs sandrune (llama.cpp fork): the same ls_worker_llamacpp
-        # source linked against SandRunes — main (post-PR #395) ships all 9
-        # llama_ls_* C API exports natively with zero patch required; older
-        # trees (<= v0.10.3) require native/sandrune-ls-partial.patch:
-        #   make ls-worker-llamacpp LLAMA_SRC=<sandrune> \
-        #       LLAMA_BUILD=<sandrune>/build-ls
-        # then rename/copy the output to ls-worker-sandrune.
+        # Build main (post-PR #395) with `make ls-worker-sandrune` for OECP.
+        # The legacy LSP1 worker (sandrune-ls-partial.patch) still works for
+        # explicit GGUF routing, but cannot serve OECP.
         "bin": "ls-worker-sandrune",
         "extra": ["--n-ctx", "8192", "--n-gpu-layers", "99"],
         "gguf": True,
