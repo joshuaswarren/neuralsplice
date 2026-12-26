@@ -122,26 +122,48 @@ def _crc32_combine(crc1: int, crc2: int, len2: int) -> int:
     return (c ^ (crc2 & 0xFFFFFFFF)) & 0xFFFFFFFF
 
 
+# zlib.crc32 releases the GIL, so the 16 MiB windows of one record can
+# verify/chunk in parallel. A small dedicated pool: the read-ahead pool
+# must never run these (a layer read waiting on its own CRC futures
+# inside the same bounded pool would deadlock).
+_CRC_POOL_SIZE = 4
+_crc_pool: ThreadPoolExecutor | None = None
+_crc_pool_lock = threading.Lock()
+
+
+def _window_crcs(data: np.ndarray) -> list[int]:
+    """One CRC-32 per CRC_CHUNK window of `data`, in order. A single
+    window needs no pool; two or more run on the shared CRC threads."""
+    windows = [data[at : at + CRC_CHUNK] for at in range(0, len(data), CRC_CHUNK)]
+    if len(windows) < 2:
+        return [zlib.crc32(w) for w in windows]
+    global _crc_pool
+    with _crc_pool_lock:
+        if _crc_pool is None:
+            _crc_pool = ThreadPoolExecutor(_CRC_POOL_SIZE, thread_name_prefix="xkv-crc-win")
+        pool = _crc_pool
+    return list(pool.map(zlib.crc32, windows))
+
+
 def _crc32_chunks(data: np.ndarray) -> tuple[int, tuple[int, ...]]:
     """Whole-record CRC-32 and each CRC_CHUNK (16 MiB) window's own, in a single pass."""
-    crc, windows = 0, []
-    for at in range(0, len(data), CRC_CHUNK):
-        window = data[at : at + CRC_CHUNK]
-        w_crc = zlib.crc32(window)
-        windows.append(w_crc)
-        crc = w_crc if at == 0 else _crc32_combine(crc, w_crc, len(window))
+    windows = _window_crcs(data)
+    crc = 0
+    for i, w_crc in enumerate(windows):
+        win_len = min(CRC_CHUNK, len(data) - i * CRC_CHUNK)
+        crc = w_crc if i == 0 else _crc32_combine(crc, w_crc, win_len)
     return crc, tuple(windows)
 
 
 def _verify_crc(data: np.ndarray, rec: Record) -> None:
     """Verify the record in CRC_CHUNK (16 MiB) windows in a single pass; a differing window is named."""
+    window_crcs = _window_crcs(data)
     crc, expected = 0, rec.chunk_crcs
-    for i, at in enumerate(range(0, len(data), CRC_CHUNK)):
-        window = data[at : at + CRC_CHUNK]
-        w_crc = zlib.crc32(window)
+    for i, w_crc in enumerate(window_crcs):
         if i < len(expected) and w_crc != expected[i]:
-            raise KVReadError(errno.EIO, f"NVMe KV record failed its CRC-32 in window {i} at byte {at}")
-        crc = w_crc if at == 0 else _crc32_combine(crc, w_crc, len(window))
+            raise KVReadError(errno.EIO, f"NVMe KV record failed its CRC-32 in window {i} at byte {i * CRC_CHUNK}")
+        win_len = min(CRC_CHUNK, len(data) - i * CRC_CHUNK)
+        crc = w_crc if i == 0 else _crc32_combine(crc, w_crc, win_len)
     if crc != rec.crc:
         raise KVReadError(errno.EIO, "NVMe KV record failed its CRC-32")
 

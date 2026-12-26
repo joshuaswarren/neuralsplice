@@ -314,3 +314,34 @@ def test_blockstore_reuses_write_stage_and_zeros_alignment_tail(store):
     rec_bigger = store.write([bigger])
     assert store._stage_mm is not stage_mm
     assert store.read(rec_bigger).tobytes() == bigger
+
+
+def test_window_crcs_hash_in_order_and_match_the_serial_pass(monkeypatch):
+    """The pooled window pass gives the serial loop's CRCs in the same
+    order, and a single window never reaches the pool."""
+    monkeypatch.setattr(ssd_kv, "CRC_CHUNK", 64)
+    blob = np.arange(200, dtype=np.uint8)
+    got = ssd_kv._window_crcs(blob)
+    want = [zlib.crc32(blob[at : at + 64].tobytes()) for at in range(0, 200, 64)]
+    assert got == want
+    # one window: no pool submission (the map path needs >= 2)
+    assert ssd_kv._window_crcs(blob[:40]) == [zlib.crc32(blob[:40].tobytes())]
+
+
+def test_parallel_window_crcs_still_name_the_first_bad_window(tmp_path, monkeypatch):
+    """A corrupt middle window raises the same index the serial scan
+    would have named."""
+    monkeypatch.setattr(ssd_kv, "CRC_CHUNK", 64)
+    store = ssd_kv.BlockStore(str(tmp_path), 4 * ssd_kv.ALIGN)
+    try:
+        blob = np.arange(200, dtype=np.uint8)
+        rec = store.write([blob.tobytes()])
+        page = ssd_kv.aligned(len(rec.pages) * store.page)
+        page[: rec.nbytes] = blob
+        page[140] ^= 1  # window 2 (bytes 128..191); window 0..1 stay clean
+        for i, first, count in ssd_kv._runs(rec.pages):
+            store._io(os.pwrite, page[i * store.page : (i + count) * store.page], first * store.page)
+        with pytest.raises(ssd_kv.KVReadError, match="window 2 at byte 128"):
+            store.read(rec)
+    finally:
+        store.close()
