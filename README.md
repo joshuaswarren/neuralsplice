@@ -171,7 +171,7 @@ All CLI entrypoints (`splice`, `neuralsplice`, `hc-composer`) share the exact sa
 **Run any of 20+ engines completely unmodified today:**
 
 - **Tier-1 live-tested:** `llama.cpp`, `omarchy-mlx`, `mlx-serve`, `vLLM`, `SGLang`
-- **Additional & capability-delegated adapters:** `Strata`, `TensorFold` (v1.4.7+ auto-delegates via `/v1/myelin/status` and `/metrics` with zero double-speculation), `Ollama`, `ik_llama.cpp`, `Betelgeuse`, `Phosphene`, `sandrune`, `splash`, `emmy`, `Sushi`, `YASAKANI`, `oMLX`, `omarchy-ane`
+- **Additional & capability-delegated adapters:** `Strata`, `TensorFold` (v1.4.7+ auto-delegates via `/v1/myelin/status` and `/metrics` with zero double-speculation), `Ollama`, `ik_llama.cpp`, `Betelgeuse`, `Phosphene`, [SandRunes](docs/engine-compatibility.md#the-matrix) (experimental split adapter), `splash`, `emmy`, `Sushi`, `YASAKANI`, `oMLX`, `omarchy-ane`
 
 **For Engine Authors - Support `OECP-1`:**
 
