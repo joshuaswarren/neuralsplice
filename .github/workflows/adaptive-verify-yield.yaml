@@ -1,0 +1,62 @@
+name: Splice-core adaptive verification scheduling
+
+on:
+  pull_request:
+    paths:
+      - 'layer-splice/native/splice-core/src/adaptive_k.zig'
+      - 'layer-splice/native/splice-core/src/draft_budget.zig'
+      - 'layer-splice/native/splice-core/src/bench_adaptive_yield.zig'
+      - '.github/workflows/adaptive-verify-yield.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  adaptive-abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install repository-pinned Zig 0.17.1
+        shell: bash
+        run: |
+          curl -fsSL https://ziglang.org/download/index.json -o "$RUNNER_TEMP/zig-index.json"
+          release=$(jq -ce '."0.17.1"."x86_64-linux" | select(.tarball and .shasum)' "$RUNNER_TEMP/zig-index.json")
+          curl -fsSL "$(jq -r .tarball <<< "$release")" -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "$(jq -r .shasum <<< "$release")  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -C "$RUNNER_TEMP/zig" --strip-components=1 -xf "$RUNNER_TEMP/zig.tar.xz"
+          test "$("$RUNNER_TEMP/zig/zig" version)" = 0.17.1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - name: Check exact score bits and adaptive policy regressions
+        working-directory: layer-splice/native/splice-core
+        run: |
+          zig test src/adaptive_k.zig
+          zig test -O ReleaseFast src/adaptive_k.zig
+      - name: Measure matched base and candidate scheduling
+        working-directory: layer-splice/native/splice-core
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          prefix=layer-splice/native/splice-core/src
+          mkdir -p "$RUNNER_TEMP/base-adaptive"
+          git show "$BASE_SHA:$prefix/adaptive_k.zig" > "$RUNNER_TEMP/base-adaptive/adaptive_k.zig"
+          git show "$BASE_SHA:$prefix/draft_budget.zig" > "$RUNNER_TEMP/base-adaptive/draft_budget.zig"
+          printf 'Base: `%s`\nCandidate: `%s`\n\n' "$BASE_SHA" "$(git rev-parse HEAD)" | tee "$RUNNER_TEMP/adaptive-abba.txt"
+          zig run -lc -O ReleaseFast --dep base_adaptive -Mroot=src/bench_adaptive_yield.zig \
+            -O ReleaseFast -Mbase_adaptive="$RUNNER_TEMP/base-adaptive/adaptive_k.zig" 2>&1 \
+            | tee -a "$RUNNER_TEMP/adaptive-abba.txt"
+          { echo '```'; cat "$RUNNER_TEMP/adaptive-abba.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: splice-core-adaptive-abba
+          path: ${{ runner.temp }}/adaptive-abba.txt
+          if-no-files-found: error
