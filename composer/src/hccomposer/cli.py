@@ -23,6 +23,7 @@ from hccomposer import (
     devices,
     discovery,
     drafters,
+    fleet_mesh,
     hardware,
     host_profile,
     llamacpp_sdk,
@@ -916,6 +917,22 @@ def _splice_serve(args: argparse.Namespace) -> int:
         return _up_model([str(args.config), "--port", str(args.port)])
     try:
         route = json.loads(args.config.read_text(encoding="utf-8"))
+        if fleet_mesh.is_fleet_mesh_config(route):
+            mesh_cfg = fleet_mesh.FleetMeshConfig.from_dict(route)
+            mesh_router = fleet_mesh.FleetMeshRouter(mesh_cfg)
+            models_out = mesh_router.models_list()
+            with fleet_mesh.make_mesh_server(mesh_router, args.bind, args.port) as server:
+                port = server.server_address[1]
+                print(
+                    f"OpenAI base URL: http://{args.bind}:{port}/v1\n"
+                    f"Models: {', '.join(models_out)}\n"
+                    "Fleet Mesh routing (mode=fleet-mesh, spec_decode_active=false): "
+                    "multi-path TB4/10GbE health, prefix affinity, concurrent spillover and "
+                    "graceful peer fallback.",
+                    file=sys.stderr,
+                )
+                server.serve_forever()
+            return 0
         models = [e["model"] for e in route["engines"].values() if e.get("model") and e.get("url")]
         if not models:
             raise ValueError("No served model in the route. Start a model and run `splice up`.")
@@ -1537,6 +1554,102 @@ def _port_or_any(text: str) -> int:
     return _port(text, 0)
 
 
+def _mesh_init(args: argparse.Namespace) -> int:
+    """Generate a validated M5 Max <-> M2 Max (TB4 + 10GbE) + RX 9070 eGPU Fleet Mesh config."""
+    try:
+        cfg = fleet_mesh.m5_m2_rx9070_topology(
+            m5_host=args.m5_host,
+            m5_port=args.m5_port,
+            m2_tb4_host=args.m2_tb4_host,
+            m2_10gbe_host=args.m2_10gbe_host,
+            m2_unified_port=args.m2_unified_port,
+            m2_rx9070_port=args.m2_rx9070_port,
+            m2_rx9070_draft_port=None if args.no_drafter else args.m2_rx9070_draft_port,
+            primary_model=args.primary_model,
+            primary_aliases=tuple(args.alias) if args.alias else ("darkhorse/assistant",),
+            oversized_models=tuple(args.oversized_model),
+            rx9070_models=tuple(args.rx9070_model),
+            drafter_model=None if args.no_drafter else args.drafter_model,
+            vocab_fingerprint=args.vocab_fingerprint or None,
+        )
+    except ValueError as error:
+        print(f"splice mesh init: {error}", file=sys.stderr)
+        return 2
+    if args.out:
+        cfg.save(args.out)
+    _emit(cfg.as_dict())
+    return 0
+
+
+def _mesh_status(args: argparse.Namespace) -> int:
+    """Show node links, endpoint circuits, OECP L0 discovery, and drafter-offload readiness."""
+    try:
+        router = fleet_mesh.FleetMeshRouter.from_file(args.config)
+    except (OSError, ValueError) as error:
+        print(f"splice mesh status: {error}", file=sys.stderr)
+        return 1
+    if not args.no_probe:
+        router.health.probe_all(force=True)
+    status = router.status()
+    _emit(status)
+    ok, _ = router.ready()
+    return 0 if ok else 1
+
+
+def _mesh_plan(args: argparse.Namespace) -> int:
+    """Dry-run route selection and speculative drafter offloading for a Fleet Mesh config."""
+    try:
+        router = fleet_mesh.FleetMeshRouter.from_file(args.config)
+    except (OSError, ValueError) as error:
+        print(f"splice mesh plan: {error}", file=sys.stderr)
+        return 1
+    if not args.no_probe:
+        router.health.probe_all(force=True)
+    try:
+        route_plan = router.plan_route(
+            {"model": args.model},
+            prefix_hash=args.prefix_hash or "",
+            prompt_tokens=args.prompt_tokens,
+            priority=fleet_mesh.parse_priority(body={"priority": args.priority}),
+        )
+    except fleet_mesh.MeshError as error:
+        print(f"splice mesh plan: {error}", file=sys.stderr)
+        return 1
+    try:
+        drafter = router.plan_drafter_offload(
+            prompt_tokens=args.prompt_tokens,
+            output_tokens=args.output_tokens,
+            allow_unverified_vocab=args.allow_unverified_vocab,
+        ).as_dict()
+    except fleet_mesh.MeshError:
+        drafter = None
+    _emit({"route": route_plan.as_dict(), "drafter": drafter})
+    return 0
+
+
+def _mesh_serve(args: argparse.Namespace) -> int:
+    """Start the NeuralSplice Fleet Mesh OpenAI + OECP L0 front door."""
+    try:
+        router = fleet_mesh.FleetMeshRouter.from_file(args.config)
+    except (OSError, ValueError) as error:
+        print(f"splice mesh serve: {error}", file=sys.stderr)
+        return 1
+    if args.probe_on_start:
+        router.health.probe_all(force=True)
+    with fleet_mesh.make_mesh_server(router, args.bind, args.port) as server:
+        port = server.server_address[1]
+        print(
+            f"OpenAI base URL: http://{args.bind}:{port}/v1\n"
+            f"Models: {', '.join(router.models_list())}\n"
+            "Fleet Mesh routing (mode=fleet-mesh, spec_decode_active=false): "
+            "multi-path TB4/10GbE health, prefix affinity, concurrent spillover and "
+            "graceful peer fallback.",
+            file=sys.stderr,
+        )
+        server.serve_forever()
+    return 0
+
+
 def _bisect(args: argparse.Namespace) -> int:
     """Run xkv/bisect.py through admit.py. Composer does not import xkv."""
     from hccomposer.router import RouteError, _xkv_admit_cli
@@ -2050,6 +2163,56 @@ def _parser() -> argparse.ArgumentParser:
     command.add_argument("--state", type=Path, default=discovery.DEFAULT_STATE)
     command.add_argument("--out", type=Path, default=service.DEFAULT_SERVICE_STATE)
     command.set_defaults(run=_engines_install)
+
+    mesh = commands.add_parser(
+        "mesh",
+        help="multi-node Fleet Mesh (M5 Max <-> M2 Max TB4/10GbE + RX 9070 eGPU) config, planning and serving",
+    )
+    mesh_cmds = mesh.add_subparsers(required=True)
+
+    m_init = mesh_cmds.add_parser(
+        "init",
+        help="emit a validated M5 Max <-> M2 Max (TB4 + 10GbE) + RX 9070 eGPU Fleet Mesh topology JSON",
+    )
+    m_init.add_argument("--m5-host", default="127.0.0.1")
+    m_init.add_argument("--m5-port", type=_port, default=18082)
+    m_init.add_argument("--m2-tb4-host", default="169.254.10.2", help="M2 Max direct Thunderbolt 4 IP/host")
+    m_init.add_argument("--m2-10gbe-host", default="192.168.2.142", help="M2 Max 10GbE LAN fallback IP/host (empty to disable)")
+    m_init.add_argument("--m2-unified-port", type=_port, default=18082)
+    m_init.add_argument("--m2-rx9070-port", type=_port, default=18084)
+    m_init.add_argument("--m2-rx9070-draft-port", type=_port, default=18085)
+    m_init.add_argument("--primary-model", default="Qwen4-35B-A3B-4bit")
+    m_init.add_argument("--alias", action="append", default=[], help="OpenAI model alias (repeatable; default darkhorse/assistant)")
+    m_init.add_argument("--oversized-model", action="append", default=[], help="peer-only oversized model served on M2 Max unified RAM")
+    m_init.add_argument("--rx9070-model", action="append", default=[], help="model served for concurrent chat/spillover on RX 9070 eGPU")
+    m_init.add_argument("--drafter-model", default="Qwen4-1.7B-Q4_K_M", help="speculative drafter model on RX 9070 eGPU")
+    m_init.add_argument("--no-drafter", action="store_true", help="omit the RX 9070 drafter endpoint")
+    m_init.add_argument("--vocab-fingerprint", default="", help="OECP-1.0 SHA-256 vocab fingerprint shared by target & drafter")
+    m_init.add_argument("--out", type=Path, help="write the generated mesh config JSON to this path")
+    m_init.set_defaults(run=_mesh_init)
+
+    m_status = mesh_cmds.add_parser("status", help="probe and inspect Fleet Mesh link/endpoint health and OECP L0 state")
+    m_status.add_argument("config", type=Path, help="Fleet Mesh topology JSON (or route.json with a fleet_mesh block)")
+    m_status.add_argument("--no-probe", action="store_true", help="skip live HTTP probes and print configured state")
+    m_status.set_defaults(run=_mesh_status)
+
+    m_plan = mesh_cmds.add_parser("plan", help="dry-run route and speculative drafter-offload planning")
+    m_plan.add_argument("config", type=Path, help="Fleet Mesh topology JSON")
+    m_plan.add_argument("--model", default="splice", help="requested model ID or alias")
+    m_plan.add_argument("--prompt-tokens", type=int, default=2048)
+    m_plan.add_argument("--output-tokens", type=int, default=128)
+    m_plan.add_argument("--priority", default="p1", help="p0/interactive, p1/normal, p2/low, p3/background")
+    m_plan.add_argument("--prefix-hash", default="", help="optional 16-char prefix affinity hash")
+    m_plan.add_argument("--no-probe", action="store_true", help="skip live HTTP probes before planning")
+    m_plan.add_argument("--allow-unverified-vocab", action="store_true", help="allow drafter plan without OECP vocab_fingerprint")
+    m_plan.set_defaults(run=_mesh_plan)
+
+    m_serve = mesh_cmds.add_parser("serve", help="run the Fleet Mesh OpenAI + OECP L0 front door")
+    m_serve.add_argument("config", type=Path, help="Fleet Mesh topology JSON (or route.json with a fleet_mesh block)")
+    m_serve.add_argument("--bind", default="127.0.0.1")
+    m_serve.add_argument("--port", type=_port_or_any, default=18092)
+    m_serve.add_argument("--probe-on-start", action="store_true", help="probe all endpoints and links before serving")
+    m_serve.set_defaults(run=_mesh_serve)
     return parser
 
 
