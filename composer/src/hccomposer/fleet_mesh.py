@@ -1191,7 +1191,8 @@ class PeerHealthTracker:
                     continue
                 half_open_rank = 1 if state == "half_open" else 0
                 rtt = cs.measured_rtt_ms if cs.measured_rtt_ms is not None else link.rtt_ms
-                ranked.append((half_open_rank, link.effective_priority, rtt, -link.effective_Bps, link))
+                # A preferred link must get a recovery attempt even while its backup works.
+                ranked.append((link.effective_priority, half_open_rank, rtt, -link.effective_Bps, link))
         ranked.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
         return [item[4] for item in ranked]
 
@@ -1966,10 +1967,11 @@ class FleetMeshRouter:
         parsed = urllib.parse.urlsplit(url)
         conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        conn = conn_cls(parsed.hostname or "127.0.0.1", port, timeout=timeout_s)
+        conn = conn_cls(parsed.hostname or "127.0.0.1", port, timeout=self.config.policy.probe_timeout_s)
         try:
             conn.connect()
             if conn.sock is not None:
+                conn.sock.settimeout(timeout_s)
                 try:
                     conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:

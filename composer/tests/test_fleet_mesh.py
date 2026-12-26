@@ -384,11 +384,10 @@ def test_link_selection_circuit_breaker_and_half_open_recovery():
     # Second failure doubles backoff to 20s
     clock.advance(11.0)
     assert tracker.snapshot()["nodes"]["jw14m2"]["links"][0]["state"] == "half_open"
-    # Closed healthy 10GbE still ranks ahead of half_open TB4 until TB4 proves healthy
-    assert tracker.candidate_links("jw14m2")[0].name == "lan-10gbe"
-    assert tracker.candidate_links("jw14m2")[1].name == "tb4-direct"
+    # Retry the preferred link after cooldown even when 10GbE is healthy.
+    assert [link.name for link in tracker.candidate_links("jw14m2")] == ["tb4-direct", "lan-10gbe"]
 
-    # Successful TB4 probe closes circuit and restores TB4 precedence + EWMA RTT
+    # Successful TB4 probe closes the circuit and updates the RTT.
     tracker.record_link_success("jw14m2", "tb4-direct", rtt_ms=0.19)
     assert tracker.best_link("jw14m2").name == "tb4-direct"  # type: ignore[union-attr]
     assert tracker.effective_link_rtt_ms("jw14m2", cfg.node("jw14m2").link_by_name("tb4-direct")) == pytest.approx(0.19)  # type: ignore[arg-type]
@@ -673,7 +672,7 @@ def test_drafter_offload_fail_closed_on_vocab_native_spec_and_high_rtt():
 # ----------------------- live simulated multi-node TB4/10GbE HTTP/SSE tests --
 
 
-def test_live_tb4_unplug_failover_to_10gbe_buffered_and_streaming():
+def test_live_tb4_unplug_failover_to_10gbe_buffered_and_streaming(monkeypatch):
     """Simulate a real TB4 cable unplug: `127.0.0.1` (TB4) drops while `127.0.0.2` (10GbE) stays live."""
     p_m5 = _free_port(("127.0.0.1",))
     p_m2 = _free_port(("127.0.0.1", "127.0.0.2"))
@@ -692,7 +691,8 @@ def test_live_tb4_unplug_failover_to_10gbe_buffered_and_streaming():
         oversized_models=("Qwen4-122B-Q4_K_M",),
         policy=MeshPolicy(circuit_base_ttl_s=30.0, probe_timeout_s=1.0),
     )
-    router = FleetMeshRouter(cfg)
+    clock = FakeClock()
+    router = FleetMeshRouter(cfg, clock=clock)
     mesh_srv = make_mesh_server(router, "127.0.0.1", 0)
     mesh_port = mesh_srv.server_address[1]
     t = threading.Thread(target=mesh_srv.serve_forever, daemon=True)
@@ -741,6 +741,24 @@ def test_live_tb4_unplug_failover_to_10gbe_buffered_and_streaming():
         _, _, oecp = _http_json(f"{base}/.well-known/oecp")
         assert oecp["oecp_version"] == "1.0"
         assert oecp["supported_levels"] == [0]
+
+        # Retry TB4 after cooldown without spending the inference timeout on a TCP connect.
+        connect = socket.create_connection
+        tb4_timeouts = []
+
+        def record_connect(address, timeout=None, *args, **kwargs):
+            if address == ("127.0.0.1", p_m2):
+                tb4_timeouts.append(timeout)
+            return connect(address, timeout, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "create_connection", record_connect)
+        m2_tb4.start()
+        clock.advance(31.0)
+        code, hdrs, body = _http_json(f"{base}/v1/chat/completions", method="POST", body=oversized_req)
+        assert code == 200
+        assert hdrs["X-Splice-Mesh-Link"] == "tb4-direct"
+        assert body["choices"][0]["message"]["content"] == "from:m2-tb4"
+        assert tb4_timeouts == [cfg.policy.probe_timeout_s]
     finally:
         mesh_srv.shutdown()
         mesh_srv.server_close()
