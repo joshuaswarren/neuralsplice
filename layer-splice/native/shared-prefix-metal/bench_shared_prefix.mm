@@ -147,15 +147,22 @@ double check(std::span<const float> got, std::span<const float> want) {
 }
 
 void poison_output(const Fixture &f) {
-    std::fill_n(static_cast<float *>(f.b.out.contents), f.output().size(),
-                std::numeric_limits<float>::quiet_NaN());
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    std::fill_n(static_cast<float *>(f.b.part_o.contents), f.s.part_rows() * f.s.head_dim, nan);
+    std::fill_n(static_cast<float *>(f.b.part_ms.contents), f.s.part_rows() * 2, nan);
+    std::fill_n(static_cast<float *>(f.b.out.contents), f.output().size(), nan);
 }
 
 void parity(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> queue) {
-    const Shape cases[] = {{1, 2, 3, 64, 0, 40}, {7, 1, 4, 64, 1, 40},
-                           {8, 2, 3, 128, 7, 40}, {8, 2, 4, 64, 64, 40},
-                           {8, 2, 3, 64, 511, 40}, {9, 2, 4, 128, 513, 40},
-                           {15, 2, 3, 128, 517, 40}, {16, 2, 4, 128, 1025, 40}};
+    const Shape cases[] = {{1, 2, 3, 64, 0, 40},     {7, 1, 4, 64, 1, 40},
+                           {8, 2, 3, 128, 7, 40},    {8, 2, 4, 64, 64, 40},
+                           {8, 2, 3, 128, 128, 40},  {8, 2, 4, 128, 129, 40},
+                           {8, 2, 3, 64, 511, 40},   {9, 2, 4, 128, 513, 40},
+                           {15, 2, 3, 128, 517, 40}, {8, 2, 3, 128, 640, 40},
+                           {16, 2, 4, 128, 1025, 40},
+                           // Exact attn_merge partition boundaries: 32, 33, and >64 fallback.
+                           {8, 1, 4, 64, 15872, 40}, {8, 1, 3, 64, 16384, 40},
+                           {1, 1, 4, 64, 33000, 40}};
     for (const auto s : cases) {
         const Attention kernel(dev, lib, s.ratio, s.head_dim);
         const Fixture f(dev, s);
@@ -167,6 +174,32 @@ void parity(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> queue) {
         run(queue, kernel, f, true);
         const double tiled_error = check(f.output(), reference);
         std::printf("parity B=%u G=%u R=%u D=%u T=%u: scalar abs %.3g, tiled abs %.3g\n",
+                    s.agents, s.kv_heads, s.ratio, s.head_dim, s.prefix_len, scalar_error, tiled_error);
+    }
+
+    // Non-dyadic float32 Q, flat K without logit spikes, and short/empty tails (0..3 < ATTN_TAIL_SG).
+    for (unsigned d : {64u, 128u}) for (unsigned r : {3u, 4u}) {
+        const Shape s{8, 2, r, d, 641, 8};
+        const Attention kernel(dev, lib, s.ratio, s.head_dim);
+        Fixture f(dev, s);
+        auto *q = static_cast<float *>(f.b.q.contents);
+        for (std::size_t i = 0; i < s.rows() * d; ++i)
+            q[i] = std::sin(float(i) * 0.3712345f) * 0.75f;
+        // Remove the synthetic 64.0 logit spike and exercise 0/1/2/3-token tails.
+        auto *pk = static_cast<Half *>(f.b.prefix_k.contents);
+        const auto stride = prefix_stride(s.prefix_len);
+        for (unsigned g = 0; g < s.kv_heads; ++g)
+            pk[(std::size_t(g) * stride + (s.prefix_len - 1)) * d] = Half(0.125f);
+        auto *lengths = static_cast<std::uint32_t *>(f.b.tail_lengths.contents);
+        for (unsigned a = 0; a < s.agents; ++a) lengths[a] = a % 4;
+        const auto reference = f.reference();
+        poison_output(f);
+        run(queue, kernel, f, false);
+        const double scalar_error = check(f.output(), reference);
+        poison_output(f);
+        run(queue, kernel, f, true);
+        const double tiled_error = check(f.output(), reference);
+        std::printf("parity-edge B=%u G=%u R=%u D=%u T=%u: scalar abs %.3g, tiled abs %.3g\n",
                     s.agents, s.kv_heads, s.ratio, s.head_dim, s.prefix_len, scalar_error, tiled_error);
     }
 }
