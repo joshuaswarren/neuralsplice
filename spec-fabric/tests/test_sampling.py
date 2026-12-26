@@ -19,6 +19,7 @@ import unittest
 from specfabric.adapters import LocalReferenceDraft, LocalReferenceVerify, make_verdict
 from specfabric.protocol import (
     NO_TOKEN,
+    DraftStep,
     ProtocolError,
     decode_draft_step,
     decode_verify_verdict,
@@ -200,6 +201,35 @@ class TestTwoBranchOracle(unittest.TestCase):
 
 
 class TestComposedThroughWire(unittest.TestCase):
+    def test_sampled_wire_verdict_matches_eager_probabilities(self) -> None:
+        class Target:
+            vocab = VOCAB
+
+            def verify(self, context, drafted):
+                return (), tuple({token: 0.4, 63: 0.6} for token in drafted) + ({63: 1.0},)
+
+        tokens = (1, 2, 3, 4)
+        target = Target()
+        for with_tables in (False, True):
+            step = DraftStep(
+                17, VOCAB, tokens, (math.log(0.75),) * len(tokens),
+                tuple(((token, math.log(0.75)), (62, math.log(0.25))) for token in tokens)
+                if with_tables else None,
+            )
+            step = decode_draft_step(encode_draft_step(step))
+            tables = step.topk or [((token, lp),) for token, lp in zip(tokens, step.selected_logprobs)]
+            linear = [{t: math.exp(lp) for t, lp in table} for table in tables]
+            _, dists = target.verify((), tokens)
+            for accepted in (0, 2, len(tokens)):
+                with self.subTest(with_tables=with_tables, accepted=accepted):
+                    draws = [0.25] * accepted + [0.75, 0.125, 0.875]
+                    a, b = iter(draws), iter(draws)
+                    expected = verify_sampled(step.step_id, VOCAB, dists, tokens, linear, a.__next__)
+                    actual = make_verdict(step, target, "sampled", b.__next__, ())
+                    self.assertEqual(actual.n_accept, accepted)
+                    self.assertEqual(encode_verify_verdict(expected), encode_verify_verdict(actual))
+                    self.assertEqual(next(a), next(b))
+
     def test_reference_engines_over_protocol_encoding(self) -> None:
         """Full loop: encode -> decode -> verify -> encode -> decode, the
         exact wire path, with reference engines."""

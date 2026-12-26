@@ -14,7 +14,7 @@ the target's, token for token, whatever q is.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from .protocol import NO_TOKEN, ProtocolError, VerifyVerdict, VocabFingerprint
 
@@ -142,15 +142,15 @@ def verify_sampled(
     vocab: VocabFingerprint,
     target_dists: Sequence[Mapping[int, float]],
     draft_tokens: Sequence[int],
-    draft_q: Sequence[Mapping[int, float]],
+    draft_q: Iterable[Mapping[int, float]],
     rng: Uniform,
 ) -> VerifyVerdict:
     """Leviathan/Chen rejection sampling with a committed draft q.
 
     target_dists[i] is the target's FULL distribution at drafted
-    position i (linear probabilities). draft_q[i] is the committed
-    draft distribution from the wire. On the first rejection the
-    replacement token is drawn from norm(max(p - q, 0)).
+    position i (linear probabilities). draft_q yields committed draft
+    rows from the wire and is consumed only through the first rejection.
+    On rejection the replacement token is drawn from norm(max(p - q, 0)).
 
     One draw per position: acceptance test uses a fresh uniform; the
     resample uses a second uniform only when a rejection happens. All
