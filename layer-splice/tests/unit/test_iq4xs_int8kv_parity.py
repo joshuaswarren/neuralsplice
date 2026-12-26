@@ -20,6 +20,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "layer-splice"))
 
+import layersplice.iq4xs_int8kv as iq4xs_int8kv  # noqa: E402
 from layersplice.iq4xs_int8kv import (  # noqa: E402
     KVALUES_IQ4NL,
     f16_bits_to_f32,
@@ -237,6 +238,40 @@ def test_q8_0_bytes_round_trip_the_peak_code():
     scale = f16_bits_to_f32(struct.unpack_from("<H", blob)[0])
     assert scale == pytest.approx(1.0, abs=1e-3)
     assert llama_q8_0_dequantize(blob) == pytest.approx([127.0 * scale] * 32)
+
+
+def test_vectorized_codecs_match_scalar_reference_twins():
+    numpy = pytest.importorskip("numpy")
+    rng = numpy.random.default_rng(7331)
+
+    for n in (64, 4096, 64000):
+        values = (rng.standard_normal(n) * 5).tolist()
+        blob = llama_q8_0_quantize(values)
+        assert blob == iq4xs_int8kv._llama_q8_0_quantize_ref(values)
+        assert llama_q8_0_dequantize(blob) == iq4xs_int8kv._llama_q8_0_dequantize_ref(blob)
+        codes, scales = strata_int8_quantize(values)
+        ref_codes, ref_scales = iq4xs_int8kv._strata_int8_quantize_ref(values)
+        assert codes == ref_codes and scales == ref_scales
+        assert strata_int8_dequantize(codes, scales) == iq4xs_int8kv._strata_int8_dequantize_ref(codes, scales)
+
+    # Dead groups, underflowed scales and the sign-wrapping peak edge.
+    for edge in ([0.0] * 64, [1e-45] * 64, [peak := 127 * 1.4 * 2.0**-24, -peak] * 32):
+        assert strata_int8_quantize(edge) == iq4xs_int8kv._strata_int8_quantize_ref(edge)
+
+    # Both iq4_xs consumers walk the same nibbles as the scalar walks.
+    parts = []
+    for _ in range(64):
+        scale = float(rng.uniform(0.0, 4.0))
+        sh = int(rng.integers(0, 65536))
+        sl = rng.integers(0, 256, 4).astype(numpy.uint8).tobytes()
+        qs = rng.integers(0, 256, 128).astype(numpy.uint8).tobytes()
+        try:
+            parts.append(pack_iq4_xs_block(scale, sh, sl, qs))
+        except ValueError:
+            parts.append(pack_iq4_xs_block(1.0, sh, sl, qs))
+    blob = b"".join(parts)
+    assert llama_iq4_xs_dequantize(blob) == iq4xs_int8kv._llama_iq4_xs_dequantize_ref(blob)
+    assert strata_iq4_xs_dequantize(blob) == iq4xs_int8kv._strata_iq4_xs_dequantize_ref(blob)
 
 
 def _pin_table() -> dict[str, str]:

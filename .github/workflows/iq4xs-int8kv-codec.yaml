@@ -1,0 +1,52 @@
+name: iq4xs int8 KV codec
+
+on:
+  pull_request:
+    paths:
+      - 'layer-splice/layersplice/iq4xs_int8kv.py'
+      - 'layer-splice/tests/unit/test_iq4xs_int8kv_parity.py'
+      - 'layer-splice/scripts/bench_iq4xs_codec.py'
+      - '.github/workflows/iq4xs-int8kv-codec.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  iq4xs-codec-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install layer-splice test deps
+        run: python -m pip install ./layer-splice 'pytest>=8,<9' numpy
+      - name: Test codec parity and byte goldens
+        run: python -m pytest -q layer-splice/tests/unit/test_iq4xs_int8kv_parity.py
+      - name: Measure base vs candidate in ABBA order
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$BASE_SHA:layer-splice/layersplice/iq4xs_int8kv.py" > "$RUNNER_TEMP/iq4xs_base.py"
+          python layer-splice/scripts/bench_iq4xs_codec.py \
+            --base-file "$RUNNER_TEMP/iq4xs_base.py" \
+            --values 524288 --blocks 4096 --reps 3 \
+            --json "$RUNNER_TEMP/iq4xs-codec-abba.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: iq4xs-codec-abba
+          path: ${{ runner.temp }}/iq4xs-codec-abba.json
+          if-no-files-found: error
