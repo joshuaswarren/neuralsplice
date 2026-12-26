@@ -110,8 +110,9 @@ def from_sequence(seq, dtype=None):
 
 def to_mlx(ks: list[EncodedTensor], vs: list[EncodedTensor], dtype=None):
     """Build mlx-lm caches. Keep MLX_AFFINE blocks in a QuantizedKVCache only
-    when this backend agrees with XKV's two-round dequantization. Otherwise
-    expand them using the wire codec, not the receiving device's dequantizer.
+    when both tensors are unrotated in HF order and this backend agrees with
+    XKV's two-round dequantization. Otherwise use the wire codec to expand the
+    blocks and undo any layout transforms.
     Q8_0 blocks in HF order dequantize on the device, with any Hadamard rotation
     undone there too. Dense caches are cast to dtype (default float32)."""
     import mlx.core as mx
@@ -123,9 +124,10 @@ def to_mlx(ks: list[EncodedTensor], vs: list[EncodedTensor], dtype=None):
     packed = {}
     for k, v in zip(ks, vs, strict=True):
         n = k.shape[1]
-        if k.encoding == MLX_AFFINE:
-            if v.encoding != MLX_AFFINE or k.params != v.params:
-                raise ValueError("an MLX quantized cache needs K and V in the same affine format")
+        if k.encoding == MLX_AFFINE and (v.encoding != MLX_AFFINE or k.params != v.params):
+            raise ValueError("an MLX quantized cache needs K and V in the same affine format")
+        if (k.encoding == MLX_AFFINE and k.dim_order == v.dim_order == rope.HF
+                and not (k.hadamard or v.hadamard)):
             group, bits = k.params["group_size"], k.params["bits"]
             scale_dtype = getattr(mx, _SCALE_DTYPE_NAME[k.params["scale_dtype"]])
             fmt = (scale_dtype, group, bits)
