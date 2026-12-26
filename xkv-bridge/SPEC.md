@@ -101,12 +101,26 @@ omitted for original v1 readers.
 The advertised `(prefix_hash, tail_offset_tokens)` pair needs no prior full match
 in the cache: the client may advertise any prefix length it can prove, in
 practice the longest block-aligned stem it shares with a stored snapshot,
-since `prefix_digest` hashes only the layout, the first `tail_offset_tokens`
+since the digest covers only the layout, the first `tail_offset_tokens`
 IDs and their encoded KV. The producer digests its own first `shared` tokens
 the same way, so a partially shared prompt hits at the aligned boundary and a
 digest that does not match falls back to a full stream. `node.fetch` keeps the
 cache as a `PREFIX_CACHE_SLOTS`-deep LRU per node; a hit at a shorter stem
 also re-publishes the reassembled prefix at the request's claimed length.
+
+A digest is 32 bytes in one of two forms (`xkv/prefix_digest.py`):
+
+- one SHA-256 over the layout JSON, the token IDs, then the encoded K and V of
+  every layer in order;
+- the 4 bytes `XKt1`, then the first 28 bytes of a SHA-256 over the layout JSON,
+  the token IDs, and one SHA-256 per tensor (K, then V, of every layer in order).
+  A node hashes the tensors of this form in parallel.
+
+The requester picks the form. It sends the second when the digest it advertises
+starts with `XKt1`; with no prefix to advertise it sends `XKt1` and 28 zero bytes.
+The producer answers in the form it was asked in. A producer that knows only the
+first form finds no match and answers in that one, and the requester checks the
+digest in the form it arrives in.
 
 `next_token` is the first token the prefill engine sampled, and the decode engine feeds it at position `pos0 + n_tokens`. This follows the disaggregated-serving convention: the receiver does not recompute the last prompt token.
 
