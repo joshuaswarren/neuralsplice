@@ -35,6 +35,9 @@ class LsQ4TieredImages {
     };
     std::array<Usage, 3> usage_{};
     std::array<Entry, 3 * slots_per_tier> entries_{};
+    // Stable slots let promotion and demotion leave the prefix order alone.
+    std::array<uint8_t, 3 * slots_per_tier> by_length_{};
+    size_t live_ = 0;
     Owner owner_{};
     uint64_t epoch_ = 0, tick_ = 0;
     bool tagged_ = false;
@@ -57,15 +60,24 @@ class LsQ4TieredImages {
         return const_cast<Entry*>(std::as_const(*this).find(ids, n, chunk));
     }
     const Entry* find(const int32_t* ids, int n, int chunk) const {
-        const Entry* best = nullptr;
-        for (const Entry& e : entries_) {
-            if (e.tier == Tier::miss || !same_owner(e)) continue;
+        for (size_t i = 0; i < live_; ++i) {
+            const Entry& e = entries_[by_length_[i]];
             const int len = static_cast<int>(e.ids.size());
-            if (len != n && (chunk == 0 || !e.boundary || len > n || len % chunk != 0)) continue;
-            if (best && len <= static_cast<int>(best->ids.size())) continue;
-            if (std::equal(e.ids.begin(), e.ids.end(), ids)) best = &e;
+            if (len > n) continue;
+            if (len < n && chunk == 0) break;
+            if (!same_owner(e)) continue;
+            if (len != n && (!e.boundary || len % chunk != 0)) continue;
+            if (std::equal(e.ids.begin(), e.ids.end(), ids)) return &e;
         }
-        return best;
+        return nullptr;
+    }
+    void index(const Entry& e) {
+        auto end = by_length_.begin() + live_;
+        auto at = std::upper_bound(by_length_.begin(), end, e.ids.size(),
+                                  [&](size_t len, uint8_t slot) { return len > entries_[slot].ids.size(); });
+        std::move_backward(at, end, end + 1);
+        *at = static_cast<uint8_t>(&e - entries_.data());
+        ++live_;
     }
     Entry* victim(Tier tier, unsigned max_priority, const Entry* pinned = nullptr) {
         Entry* best = nullptr;
@@ -93,6 +105,10 @@ class LsQ4TieredImages {
         u.bytes += e.bytes;
     }
     void erase(Entry& e) {
+        const auto end = by_length_.begin() + live_;
+        const auto at = std::find(by_length_.begin(), end, &e - entries_.data());
+        std::move(at + 1, end, at);
+        --live_;
         unaccount(e);
         e = Entry{};
     }
@@ -192,6 +208,7 @@ public:
             e.bytes = bytes;
             touch(e);
             install(e, tier, std::move(image));
+            index(e);
             return tier;
         }
         return Tier::miss;
