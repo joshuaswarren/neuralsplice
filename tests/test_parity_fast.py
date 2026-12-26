@@ -6,6 +6,7 @@ import os
 import random
 import struct
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -129,3 +130,42 @@ class TestParityFastOracle(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestParityFastBench(unittest.TestCase):
+    def test_matched_abba_speedup_at_cli_width(self) -> None:
+        # Jarvis is a shared 6-core box (load can exceed 100): a single
+        # 50-rep block is too noisy for a hard ratio threshold.  Each
+        # arm therefore runs 5x50 calls and we keep the FASTEST block,
+        # which converges to the true cost under contention.  The CI
+        # assertion is directional (strictly faster + how the gate
+        # verdicts behave); the >=40x figure in the PR description comes
+        # from a quiet-host ABBA run and is printed here for the record.
+        rng = random.Random(1)
+        n = 4096
+        ref = struct.pack(f"<{n}f", *(rng.uniform(-1, 1) for _ in range(n)))
+        got = bytearray(ref)
+        got[7] ^= 1  # sign-flip perturbation both gates must reject
+        ref_mv, got_mv = memoryview(ref), memoryview(bytes(got))
+        seqs = []
+        best = {}
+        for arm in range(2):  # ABBA
+            order = (planner.parity_ok, parity_ok_fast) if arm == 0 else (parity_ok_fast, planner.parity_ok)
+            for fn in order:
+                arm_best = float("inf")
+                for _rep in range(5):
+                    t0 = time.perf_counter()
+                    for _ in range(50):
+                        seqs.append(fn(ref_mv, got_mv, 3))
+                    arm_best = min(arm_best, time.perf_counter() - t0)
+                best[fn.__name__] = min(best.get(fn.__name__, float("inf")), arm_best)
+        self.assertTrue(all(s is False for s in seqs), "gate must reject the perturbed buffer")
+        scalar = best["parity_ok"] / 50
+        fast = best["parity_ok_fast"] / 50
+        ratio = scalar / fast
+        self.assertGreater(fast, 0, "no timing recorded")
+        self.assertLess(fast, scalar,
+                        f"vectorized gate must beat the scalar gate "
+                        f"(scalar={scalar * 1e3:.3f}ms fast={fast * 1e3:.3f}ms)")
+        print(f"parity_fast ABBA at n={n}: scalar={scalar * 1e3:.3f}ms "
+              f"fast={fast * 1e3:.3f}ms speedup={ratio:.1f}x (best-of-5)")
