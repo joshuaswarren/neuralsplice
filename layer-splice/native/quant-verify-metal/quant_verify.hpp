@@ -64,7 +64,7 @@ public:
     bool encode(id<MTLCommandBuffer>, Shape, id<MTLBuffer> packed, id<MTLBuffer> x, id<MTLBuffer> y) const;
 private:
     Format format_;
-    unsigned rows_per_group_ = 4;
+    bool mxfp4_pairs_ = false;
     id<MTLComputePipelineState> dot_[4];
 };
 

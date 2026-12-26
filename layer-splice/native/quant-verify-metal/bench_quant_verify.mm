@@ -206,7 +206,7 @@ void parity_mxfp4_pairs(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueu
     constexpr auto fmt = Format::mxfp4;
     const Fused fused(dev, lib, fmt);
     const Materialized base(dev, lib, fmt);
-    const Shape s{257, 32, 8};
+    const Shape s{257, 32, 2};
     const Fixture f(dev, fmt, s);
     auto *p = static_cast<std::uint8_t *>(f.packed.contents);
     auto *x = static_cast<float *>(f.x.contents);
@@ -281,7 +281,7 @@ void compare_mxfp4(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLLibrary> control
     const Fused a(dev, control, Format::mxfp4);
     const Fused b(dev, lib, Format::mxfp4);
     constexpr unsigned reps = 24;
-    std::puts("batch,rows,cols,control_ms,paired_ms,paired_speedup,repetitions_per_arm");
+    std::puts("batch,rows,cols,control_ms,candidate_ms,paired_speedup,repetitions_per_arm");
     for (const Shape dims : {Shape{4096, 4096, 1}, Shape{2304, 5120, 1}, Shape{5120, 2304, 1}}) {
         for (unsigned batch : {1u, 2u, 4u, 8u}) {
             const Shape s{dims.rows, dims.cols, batch};
@@ -298,7 +298,7 @@ void compare_mxfp4(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLLibrary> control
             run_fused(q, b, s, f);
             check(f, ref);
 
-            std::vector<double> control_ms, paired_ms, ratio;
+            std::vector<double> control_ms, candidate_ms, ratio;
             for (unsigned i = 0; i < reps; ++i) {
                 double ta, tb;
                 if (i % 2 == 0) {
@@ -309,13 +309,13 @@ void compare_mxfp4(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLLibrary> control
                     ta = run_fused(q, a, s, f);
                 }
                 control_ms.push_back(ta);
-                paired_ms.push_back(tb);
+                candidate_ms.push_back(tb);
                 ratio.push_back(ta / tb);
                 std::fprintf(stderr, "sample,%u,%u,%u,%u,%s,%.6f,%.6f\n",
                              s.batch, s.rows, s.cols, i, i % 2 ? "BA" : "AB", ta, tb);
             }
             std::printf("%u,%u,%u,%.6f,%.6f,%.4f,%u\n", s.batch, s.rows, s.cols,
-                        median(control_ms), median(paired_ms), median(ratio), reps);
+                        median(control_ms), median(candidate_ms), median(ratio), reps);
         }
     }
 }

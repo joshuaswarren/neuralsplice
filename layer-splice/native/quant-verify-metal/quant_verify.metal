@@ -164,6 +164,10 @@ kernel void fused_dot(const device uchar *packed [[buffer(0)]],
 #define FUSED_WIDTHS(F, NAME) FUSED(F, NAME, 1) FUSED(F, NAME, 2) FUSED(F, NAME, 4) FUSED(F, NAME, 8)
 FUSED_WIDTHS(Q4K, q4k)
 FUSED_WIDTHS(Q6K, q6k)
+// Wider verify batches retain the one-wave dot: paired accumulators cost
+// more registers and the B8 timings regressed.
+FUSED(MXFP4, mxfp4, 4)
+FUSED(MXFP4, mxfp4, 8)
 #undef FUSED_WIDTHS
 #undef FUSED
 
@@ -207,6 +211,4 @@ kernel void fused_mxfp4_pair(const device uchar *packed [[buffer(0)]],
         const device uchar *, const device float *, device float *, constant Shape &, uint, uint, uint);
 PAIRED(1)
 PAIRED(2)
-PAIRED(4)
-PAIRED(8)
 #undef PAIRED

@@ -67,18 +67,19 @@ void Materialized::dot(id<MTLCommandBuffer> cmd, Shape s, id<MTLBuffer> scratch,
 
 Fused::Fused(id<MTLDevice> dev, id<MTLLibrary> lib, Format f) : format_(f) {
     // A prior metallib remains usable as the scalar control for ABBA.
-    const bool paired = f == Format::mxfp4 && [lib.functionNames containsObject:@"fused_mxfp4_pair_w1"];
-    if (paired) rows_per_group_ = 8;
-    NSString *layout = paired ? @"mxfp4_pair" : suffix(f);
-    for (unsigned i = 0; i < 4; ++i)
+    mxfp4_pairs_ = f == Format::mxfp4 && [lib.functionNames containsObject:@"fused_mxfp4_pair_w1"];
+    for (unsigned i = 0; i < 4; ++i) {
+        NSString *layout = mxfp4_pairs_ && widths[i] <= 2 ? @"mxfp4_pair" : suffix(f);
         dot_[i] = pipeline(dev, lib, [NSString stringWithFormat:@"fused_%@_w%u", layout, widths[i]]);
+    }
 }
 
 bool Fused::encode(id<MTLCommandBuffer> cmd, Shape s, id<MTLBuffer> packed,
                    id<MTLBuffer> x, id<MTLBuffer> y) const {
     const auto dispatch = select(format_, s);
     if (!dispatch) return false;
-    dispatch_dot(cmd, dot_[dispatch->index], @"Fused packed weight dot", s, packed, x, y, rows_per_group_);
+    const unsigned rows_per_group = mxfp4_pairs_ && dispatch->width <= 2 ? 8 : 4;
+    dispatch_dot(cmd, dot_[dispatch->index], @"Fused packed weight dot", s, packed, x, y, rows_per_group);
     return true;
 }
 
