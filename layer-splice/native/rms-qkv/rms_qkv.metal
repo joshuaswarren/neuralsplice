@@ -94,6 +94,7 @@ kernel void qkv_project(device const uint *weights [[buffer(2)]], device const f
     float sum = 0;
     for (uint g = lane; g < groups; g += qkv_simd) {
         int dot = 0;
+        #pragma unroll
         for (uint j = 0; j < 8; ++j) {
             uint i = j * groups + g;
             dot += qkv_dot4(words[i], w[i]);
@@ -103,3 +104,92 @@ kernel void qkv_project(device const uint *weights [[buffer(2)]], device const f
     sum = sum_simd(sum);
     if (!lane) out[row * columns + column] = sum;
 }
+
+template<uint RowTile, bool FullTile>
+inline void qkv_project_tiled_impl(device const uint *weights, device const float *ws,
+    device const uint *activation, device const float *act_scales, device float *out,
+    constant QkvParams &p, uint total_rows, uint2 tile, uint tid,
+    threadgroup uint (*sh_words)[8][qkv_simd], threadgroup float (*sh_scales)[qkv_simd]) {
+    const uint lane = tid & 31u, warp = tid >> 5u;
+    const uint groups = p.dim / qkv_simd;
+    const uint columns = p.q + p.k + p.v;
+    const uint row0 = tile.x * RowTile;
+    const uint rem = total_rows - row0;
+    const uint row_count = FullTile ? RowTile : min(rem, RowTile);
+    const ulong column = ulong(tile.y) * qkv_tile_columns + warp;
+    const bool active_col = column < columns;
+    device const uint *weight = active_col ? (weights + column * groups * 8) : nullptr;
+    device const float *wscales = active_col ? (ws + column * groups) : nullptr;
+
+    float sum[RowTile];
+    #pragma unroll
+    for (uint r = 0; r < RowTile; ++r) sum[r] = 0.f;
+
+    for (uint g0 = 0; g0 < groups; g0 += qkv_simd) {
+        const uint g = g0 + lane;
+        const bool valid_g = g < groups;
+        for (uint r = warp; r < row_count; r += qkv_tile_columns) {
+            if (valid_g) sh_scales[r][lane] = act_scales[ulong(row0 + r) * groups + g];
+        }
+        for (uint idx = warp; idx < row_count * 8u; idx += qkv_tile_columns) {
+            const uint r = idx >> 3u;
+            const uint j = idx & 7u;
+            if (valid_g) {
+                sh_words[r][j][lane] = activation[(ulong(row0 + r) * 8u + j) * groups + g];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active_col && valid_g) {
+            int dot[RowTile];
+            #pragma unroll
+            for (uint r = 0; r < RowTile; ++r) dot[r] = 0;
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j) {
+                const uint w = weight[j * groups + g];
+                #pragma unroll
+                for (uint r = 0; r < RowTile; ++r) {
+                    if (FullTile || r < row_count) {
+                        dot[r] += qkv_dot4(sh_words[r][j][lane], w);
+                    }
+                }
+            }
+            const float ws_g = wscales[g];
+            #pragma unroll
+            for (uint r = 0; r < RowTile; ++r) {
+                if (FullTile || r < row_count) {
+                    sum[r] = fma(float(dot[r]), sh_scales[r][lane] * ws_g, sum[r]);
+                }
+            }
+        }
+        if (g0 + qkv_simd < groups) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (active_col) {
+        #pragma unroll
+        for (uint r = 0; r < RowTile; ++r) {
+            if (FullTile || r < row_count) {
+                const float total = sum_simd(sum[r]);
+                if (!lane) out[ulong(row0 + r) * columns + column] = total;
+            }
+        }
+    }
+}
+
+#define DEFINE_PROJECT_TILED(NAME, ROW_TILE, FULL_TILE) \
+kernel void NAME(device const uint *weights [[buffer(2)]], device const float *ws [[buffer(3)]], \
+    device const uint *activation [[buffer(4)]], device const float *act_scales [[buffer(5)]], \
+    device float *out [[buffer(6)]], constant QkvParams &p [[buffer(8)]], \
+    constant uint &total_rows [[buffer(9)]], \
+    uint2 tile [[threadgroup_position_in_grid]], uint2 local [[thread_position_in_threadgroup]]) { \
+    threadgroup uint sh_words[ROW_TILE][8][qkv_simd]; \
+    threadgroup float sh_scales[ROW_TILE][qkv_simd]; \
+    qkv_project_tiled_impl<ROW_TILE, FULL_TILE>(weights, ws, activation, act_scales, out, p, \
+        total_rows, tile, local.x, sh_words, sh_scales); \
+}
+
+DEFINE_PROJECT_TILED(qkv_project_r4_full, 4, true)
+DEFINE_PROJECT_TILED(qkv_project_r4_tail, 4, false)
+DEFINE_PROJECT_TILED(qkv_project_r8_full, 8, true)
+DEFINE_PROJECT_TILED(qkv_project_r8_tail, 8, false)
+#undef DEFINE_PROJECT_TILED

@@ -31,6 +31,11 @@ static void packed_ties_and_cpu_reference() {
     const auto word = qkv_pack(127, 1, QkvWord(-1), 2);
     check(word == 0x02ff017fu, "signed low-byte-first word");
     check(qkv_dot4(word, 0xfe01ff01u) == 121, "signed four-lane dot");
+    // Extreme int8 corners: (-128)*(-128)*4 = 65536 (exceeds int16 max 32767
+    // in sum, but each individual lane product 16384 fits in int16).
+    check(qkv_dot4(0x80808080u, 0x80808080u) == 65536, "max positive int8x4 dot");
+    check(qkv_dot4(0x80808080u, 0x7f7f7f7fu) == -65024, "max negative int8x4 dot");
+    check(qkv_dot4(0x7f7f7f7fu, 0x7f7f7f7fu) == 64516, "max 127*127 int8x4 dot");
     Result result(p);
     result.words[0] = word;
     result.words[2] = 0xfeu;  // second word of block zero, not block one
