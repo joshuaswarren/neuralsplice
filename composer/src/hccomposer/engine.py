@@ -38,6 +38,15 @@ def json_object(reply: Any) -> Mapping[str, Any]:
     return reply
 
 
+def reply_object(value: Any, what: str) -> Mapping[str, Any]:
+    """One object out of an engine reply, or a named refusal. generate() reads a server's JSON: a reply whose
+    choices, logprobs or logprob entries are not objects used to end the run in AttributeError, KeyError,
+    IndexError or TypeError instead of this module's ValueError."""
+    if not isinstance(value, Mapping):
+        raise ValueError(f"the engine reply's {what} is not an object: {value!r:.200}")
+    return value
+
+
 def complete_json(root: str, model: str, body: Mapping[str, Any], timeout_s: float, post: PostJson = post_json) -> Mapping[str, Any]:
     """POST /v1/completions; a chat-only engine (oMLX and other OpenAI surfaces without /v1/completions) gets the
     same request re-shaped as a one-message chat, with each choice's `message.content` normalized back to `text`."""
@@ -84,14 +93,30 @@ class OpenAICompletions:
     def generate(self, prompt: str, max_new_tokens: int) -> Generation:
         """Reads the legacy completions logprobs (`tokens`, `token_logprobs`) or llama.cpp's (`content`: one entry
         per generated token, with its `id` and `logprob`)."""
-        choice = self.complete(prompt, max_new_tokens, logprobs=2)["choices"][0]
-        logprobs = choice.get("logprobs") or {}
-        if isinstance(logprobs.get("content"), list):
-            tokens = [entry.get("id") for entry in logprobs["content"]]
-            values = [entry.get("logprob") for entry in logprobs["content"]]
+        reply = self.complete(prompt, max_new_tokens, logprobs=2)
+        choices = reply.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ValueError(f"the engine reply has no choices: {reply!r:.200}")
+        choice = reply_object(choices[0], "choices[0]")
+        if "text" not in choice:
+            raise ValueError(f"the engine reply's choices[0] has no text: {choice!r:.200}")
+        logprobs = reply_object(choice.get("logprobs") or {}, "choices[0].logprobs")
+        content = logprobs.get("content")
+        if isinstance(content, list):
+            for index, entry in enumerate(content):
+                reply_object(entry, f"logprobs.content[{index}]")
+                alternatives = entry.get("top_logprobs") or []
+                if not isinstance(alternatives, list):
+                    raise ValueError(
+                        f"the engine reply's logprobs.content[{index}].top_logprobs is not a list: "
+                        f"{alternatives!r:.200}")
+                for position, alternative in enumerate(alternatives[:2]):
+                    reply_object(alternative, f"logprobs.content[{index}].top_logprobs[{position}]")
+            tokens = [entry.get("id") for entry in content]
+            values = [entry.get("logprob") for entry in content]
             top2 = [
                 tuple((alt.get("id"), alt.get("logprob")) for alt in (entry.get("top_logprobs") or [])[:2])
-                for entry in logprobs["content"]
+                for entry in content
             ]
         else:
             tokens, values = logprobs.get("tokens"), logprobs.get("token_logprobs")
