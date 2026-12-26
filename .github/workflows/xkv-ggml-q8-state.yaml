@@ -1,0 +1,49 @@
+name: XKV Q8 llama.cpp handoff
+
+on:
+  pull_request:
+    paths:
+      - 'xkv-bridge/xkv/engines/ggml_state.py'
+      - 'xkv-bridge/tests/unit/test_ggml_q8_state.py'
+      - 'xkv-bridge/tools/bench_ggml_q8_state.py'
+      - '.github/workflows/xkv-ggml-q8-state.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  q8-state-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install NumPy and pytest
+        run: python -m pip install 'numpy==2.2.6' 'pytest>=8,<9'
+      - name: Test llama.cpp state and XKV framing parity
+        working-directory: xkv-bridge
+        run: python -m pytest -q tests/unit/test_ggml_q8_state.py tests/unit/test_ggml_state_copies.py
+      - name: Measure base vs candidate in ABBA order
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$BASE_SHA:xkv-bridge/xkv/engines/ggml_state.py" > "$RUNNER_TEMP/ggml_state_base.py"
+          python xkv-bridge/tools/bench_ggml_q8_state.py \
+            --baseline "$RUNNER_TEMP/ggml_state_base.py" --base-sha "$BASE_SHA" \
+            --candidate-sha "$(git rev-parse HEAD)" --output "$RUNNER_TEMP/xkv-ggml-q8-state.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xkv-ggml-q8-state-abba
+          path: ${{ runner.temp }}/xkv-ggml-q8-state.json
+          if-no-files-found: error
