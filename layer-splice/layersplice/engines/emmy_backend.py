@@ -81,6 +81,39 @@ class _Stage:
         self._kc = [None] * self.n_owned
         self._vc = [None] * self.n_owned
 
+        # Rotary lookup table: (cos, sin) for every position 0..max_ctx, built
+        # ONCE here by the module's own forward over the full position range.
+        # Rows are bit-identical to the per-call rows the old path recomputed
+        # (same inv_freq buffer, same fp32 matmul, same device): during decode
+        # every owned layer sees the SAME position, and the old path re-ran
+        # the trig + an arange launch PER LAYER PER STEP — n_owned redundant
+        # rope rounds per token, growing with depth. The table is [T, 1, half]
+        # fp32, cast to the carrier dtype at slice time like the module does.
+        # A dynamic-NTK/YaRN rope (scaling != none) keeps the per-call path:
+        # its frequencies depend on the SEQUENCE LENGTH seen so far, so a
+        # position-indexed table would be wrong. Qwen3 default has none.
+        rope_scaling = getattr(self.hf_config, "rope_scaling", None) or {}
+        self._rope_dynamic = bool(
+            getattr(self._rope_mod, "rope_type", None) not in (None, "none")
+            or (rope_scaling.get("rope_type", rope_scaling.get("type")) not in (None, "none", "",))
+        )
+        if not self._rope_dynamic and n_ctx > 0:
+            with torch.inference_mode():
+                lut_pos = torch.arange(n_ctx, dtype=torch.int64,
+                                       device=device).unsqueeze(0)
+                dummy = torch.zeros(1, n_ctx, 1, self.head_dim,
+                                    device=device, dtype=torch.float32)
+                lut_cos, lut_sin = self._rope_mod(dummy, lut_pos)
+            # squeeze the batch head: [1, T, half] fp32 masters; _attend
+            # slices rows and casts to the live dtype per call.
+            self._rope_lut_cos = lut_cos[0]
+            self._rope_lut_sin = lut_sin[0]
+        else:
+            self._rope_lut_cos = None
+            self._rope_lut_sin = None
+        self._rope_cache_key = None
+        self._rope_cache = None
+
         # The runner only keeps the embed table on the stage that owns the
         # embedding; the tail stage needs the head weight regardless.
         # Tied checkpoints carry it as embed_tokens.weight.
@@ -118,6 +151,8 @@ class _Stage:
     def kv_reset(self):
         """RESET|COMMIT or COMMIT(0xFFFFFFFF): drop the whole prefix."""
         self.pos = 0
+        self._rope_cache_key = None
+        self._rope_cache = None
         self._kc = [None] * self.n_owned
         self._vc = [None] * self.n_owned
 
@@ -126,6 +161,8 @@ class _Stage:
         if n > self.pos:
             raise RuntimeError("commit trim underflow")
         self.pos -= n
+        self._rope_cache_key = None
+        self._rope_cache = None
         for i in range(self.n_owned):
             if self._kc[i] is not None:
                 self._kc[i] = self._kc[i][:, :, :self.pos]
@@ -137,17 +174,48 @@ class _Stage:
 
     # ---- attention stitch --------------------------------------------------
 
+    def _rope_cos_sin(self, s: int, dtype):
+        """(cos, sin) rows for positions [self.pos, self.pos + s), shared by
+        every owned layer within one forward/step.
+
+        LUT path: one slice of the load-time table + a dtype cast — no trig,
+        no arange launch, and one result reused across layers instead of one
+        rope round per layer. Dynamic (NTK/YaRN) rope keeps the module call:
+        its frequencies depend on the sequence length, which a position table
+        cannot index. The per-(pos, s) cache hands layers 1..n-1 the layer-0
+        result; forward()/kv_reset()/kv_trim() advance or roll back self.pos,
+        which rekeys it.
+        """
+        torch = self._torch
+        key = (self.pos, s)
+        if key != self._rope_cache_key:
+            if self._rope_lut_cos is not None:
+                end = self.pos + s
+                lut_len = int(self._rope_lut_cos.shape[0])
+                if end > lut_len:
+                    raise RuntimeError(
+                        f"position {self.pos}+{s} exceeds the rope table "
+                        f"({lut_len} positions)")
+                cos = self._rope_lut_cos[self.pos:end, None, :].to(dtype)
+                sin = self._rope_lut_sin[self.pos:end, None, :].to(dtype)
+            else:
+                pos = torch.arange(self.pos, self.pos + s,
+                                   dtype=torch.int64, device=self.device)
+                dummy = torch.zeros(1, s, 1, self.head_dim,
+                                    device=self.device, dtype=torch.float32)
+                cos, sin = self._rope_mod(dummy, pos.unsqueeze(0))
+                cos = cos.to(dtype)
+                sin = sin.to(dtype)
+            self._rope_cache_key = key
+            self._rope_cache = (cos, sin)
+        return self._rope_cache
+
     def _attend(self, layer_i, q, k, v, gate):
         torch = self._torch
         s = q.shape[0]
-        pos = torch.arange(self.pos, self.pos + s,
-                           dtype=torch.int64, device=self.device)
         q4 = q.reshape(1, s, self.n_heads, self.head_dim).transpose(1, 2)
         k4 = k.reshape(1, s, self.n_kv, self.head_dim).transpose(1, 2)
-        cos, sin = self._rope_mod(
-            torch.zeros(1, s, 1, self.head_dim, device=self.device,
-                        dtype=q.dtype),
-            pos.unsqueeze(0))
+        cos, sin = self._rope_cos_sin(s, self.h_dtype)
         q4, k4 = self._apply_rope(q4, k4.to(self.h_dtype), cos, sin)
         v4 = v.reshape(1, s, self.n_kv, self.head_dim).transpose(1, 2)
 
@@ -211,6 +279,8 @@ class _Stage:
                 h = self.runner.forward_layer_post_device(
                     i, attn_out.to(self.h_dtype), residual, *gate)
         self.pos += s
+        self._rope_cache_key = None
+        self._rope_cache = None
         return h.unsqueeze(0) if h.dim() == 2 else h
 
     def step_component(self, h, cursor: int):
@@ -262,6 +332,8 @@ class _Stage:
                 out = out.unsqueeze(0) if out.dim() == 2 else out
         if cursor == self.n_owned - 1:
             self.pos += s
+            self._rope_cache_key = None
+            self._rope_cache = None
         return out
 
     def argmax_last(self, h):
