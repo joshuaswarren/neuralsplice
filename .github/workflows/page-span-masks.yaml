@@ -1,0 +1,51 @@
+name: XKV page span planning
+
+on:
+  pull_request:
+    paths:
+      - 'xkv-bridge/xkv/shared_page.py'
+      - 'xkv-bridge/tests/unit/test_page_span_masks.py'
+      - 'xkv-bridge/tools/bench_page_span_masks.py'
+      - '.github/workflows/page-span-masks.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  page-span-abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install NumPy and pytest
+        run: python -m pip install 'numpy==2.2.6' 'pytest>=8,<9'
+      - name: Verify partition order, fetches, and exact KV payloads
+        working-directory: xkv-bridge
+        run: |
+          python -m pytest -q tests/unit/test_page_span_masks.py tests/unit/test_shared_page.py \
+            tests/unit/test_paged_compaction.py tests/unit/test_paged_batch.py
+      - name: Measure exact base vs candidate in ABBA order
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          git show "$BASE_SHA:xkv-bridge/xkv/shared_page.py" > "$RUNNER_TEMP/base_shared_page.py"
+          python xkv-bridge/tools/bench_page_span_masks.py \
+            --baseline "$RUNNER_TEMP/base_shared_page.py" --base-sha "$BASE_SHA" \
+            --candidate-sha "$(git rev-parse HEAD)" --output "$RUNNER_TEMP/page-span-abba.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xkv-page-span-abba
+          path: ${{ runner.temp }}/page-span-abba.json
+          if-no-files-found: error

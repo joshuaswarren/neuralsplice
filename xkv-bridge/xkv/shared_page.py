@@ -58,21 +58,41 @@ class Span:
         return max((len(g.readers) for g in self.groups), default=0)
 
 
-def column_counts(block_tables: Sequence[Sequence[int]], block_size: int,
-             lengths: Sequence[int]) -> int:
+def _column_counts(block_tables: Sequence[Sequence[int]], block_size: int,
+                   lengths: Sequence[int]) -> list[int]:
     if block_size <= 0:
         raise ValueError(f"block_size must be positive, got {block_size}")
     if len(block_tables) != len(lengths):
         raise ValueError(f"{len(block_tables)} block tables vs {len(lengths)} lengths")
     cols = []
-    for q, (table, n) in enumerate(zip(block_tables, lengths)):
+    for q, (table, n) in enumerate(zip(block_tables, lengths, strict=True)):
         if n < 0:
             raise ValueError(f"query {q} length must be >= 0, got {n}")
         need = -(-n // block_size)
         if len(table) < need:
             raise ValueError(f"query {q}: {len(table)} blocks cannot hold {n} tokens")
         cols.append(need)
-    return max(cols, default=0)
+    return cols
+
+
+def column_counts(block_tables: Sequence[Sequence[int]], block_size: int,
+                  lengths: Sequence[int]) -> int:
+    return max(_column_counts(block_tables, block_size, lengths), default=0)
+
+
+def _readers(mask: int) -> frozenset[int]:
+    ids = []
+    while mask:
+        bit = mask & -mask
+        ids.append(bit.bit_length() - 1)
+        mask ^= bit
+    return frozenset(ids)
+
+
+def _span(c0: int, c1: int, masks: tuple[int, ...], streams: list[list[int]]) -> Span:
+    return Span(c0, c1, tuple(
+        Group(_readers(mask), tuple(blocks)) for mask, blocks in zip(masks, streams, strict=True)
+    ))
 
 
 def plan_spans(block_tables: Sequence[Sequence[int]], block_size: int,
@@ -85,35 +105,36 @@ def plan_spans(block_tables: Sequence[Sequence[int]], block_size: int,
     is not trusted back: it leaves the group at that column and reads its
     own blocks — the emitted width reflects what the tables prove.
     """
-    n_cols = column_counts(block_tables, block_size, lengths)
+    counts = _column_counts(block_tables, block_size, lengths)
+    n_cols = max(counts, default=0)
+    readers = [(table, count, 1 << q)
+               for q, (table, count) in enumerate(zip(block_tables, counts, strict=True)) if count]
     spans: list[Span] = []
     c0 = 0
-    sig: tuple[frozenset[int], ...] = ()
-    acc: dict[frozenset[int], list[int]] = {}
-    for c in range(n_cols + 1):
-        if c < n_cols:
-            by_block: dict[int, set[int]] = {}
-            for q, table in enumerate(block_tables):
-                if c * block_size < lengths[q]:
-                    by_block.setdefault(table[c], set()).add(q)
-            new_sig = tuple(sorted(
-                (frozenset(rs) for rs in by_block.values()), key=sorted))
-            new_blocks = {
-                frozenset(rs): blk for blk, rs in by_block.items()}
-        else:
-            new_sig, new_blocks = (), {}
-        if c == 0:
-            sig, acc = new_sig, {rs: [blk] for rs, blk in new_blocks.items()}
-            continue
+    sig: tuple[int, ...] = ()
+    streams: list[list[int]] = []
+    by_block: dict[int, int] = {}
+    for c in range(n_cols):
+        by_block.clear()
+        for table, count, bit in readers:
+            if c < count:
+                block = table[c]
+                by_block[block] = by_block.get(block, 0) | bit
+
+        # Reader iteration is ascending, so a group's first insertion is at
+        # its least reader ID. That is also the old sorted-partition order:
+        # no two disjoint groups can have the same first reader.
+        new_sig = tuple(by_block.values())
         if new_sig != sig:
             if sig:
-                spans.append(Span(c0, c, tuple(
-                    Group(rs, tuple(blocks)) for rs, blocks in acc.items())))
+                spans.append(_span(c0, c, sig, streams))
             c0, sig = c, new_sig
-            acc = {rs: [blk] for rs, blk in new_blocks.items()}
+            streams = [[block] for block in by_block]
         else:
-            for rs, blk in new_blocks.items():
-                acc[rs].append(blk)
+            for blocks, block in zip(streams, by_block, strict=True):
+                blocks.append(block)
+    if sig:
+        spans.append(_span(c0, n_cols, sig, streams))
     return spans
 
 
