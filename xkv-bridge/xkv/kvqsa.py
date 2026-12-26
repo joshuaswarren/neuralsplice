@@ -36,10 +36,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import operator
 import struct
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
 SCHEMA = "kvqsa-bitset/1"
@@ -189,10 +191,14 @@ class QsaSummary:
     def __post_init__(self) -> None:
         if self.page_tokens <= 0 or self.n_pages <= 0:
             raise ValueError("page_tokens and n_pages must be positive")
-        bad = [p for p in self.selected if not 0 <= p < self.n_pages]
-        if bad:
+        # the checks below are the same predicates as the original scans,
+        # written so the common case runs at C speed: range via min/max
+        # (any out-of-range element is a bad min or max), sorted+unique via
+        # strictly-increasing neighbours (equal or inverted pairs fail).
+        if self.selected and (min(self.selected) < 0 or max(self.selected) >= self.n_pages):
+            bad = [p for p in self.selected if not 0 <= p < self.n_pages]
             raise ValueError(f"selected pages out of range: {bad}")
-        if tuple(sorted(set(self.selected))) != tuple(self.selected):
+        if any(map(operator.ge, self.selected, islice(self.selected, 1, None))):
             raise ValueError("selected must be sorted and unique")
         if len(self.selected) > self.top_k:
             raise ValueError(
@@ -308,8 +314,40 @@ def encode_summary(summary: QsaSummary) -> bytes:
                       summary.top_k) + bytes(bits)
 
 
-def decode_summary(data: bytes) -> QsaSummary:
-    """Inverse of encode_summary; malformed frames raise ValueError."""
+# One tuple per byte value: the set-bit page offsets inside that byte
+# (MSB-first, matching encode_summary's 0x80 >> (page % 8) layout).
+_BYTE_SET_BITS: tuple[tuple[int, ...], ...] = tuple(
+    tuple(bit for bit in range(8) if byte & (0x80 >> bit)) for byte in range(256))
+
+try:  # optional: the module stays importable stdlib-only for lane subprocesses
+    import numpy as _np
+except ImportError:
+    _np = None
+
+
+def _decode_summary_payload(payload: bytes, n_pages: int) -> list[int]:
+    """The selected page ids of a canonical bitset payload. numpy's unpackbits
+    covers the whole map in C when present; the byte-table walk skips empty
+    bytes and still beats the per-page bit probe on stdlib alone."""
+    pop = int.from_bytes(payload, "big").bit_count()
+    if pop == 0:
+        return []
+    if pop == len(payload) * 8:
+        return list(range(len(payload) * 8))  # all-set incl. tail bits; the canonical check rejects them
+    if _np is not None:
+        bits = _np.unpackbits(_np.frombuffer(payload, dtype=_np.uint8),
+                              count=n_pages, bitorder="big")
+        return _np.flatnonzero(bits).tolist()
+    selected: list[int] = []
+    for i, byte in enumerate(payload):
+        if byte:
+            base = i * 8
+            selected.extend(base + bit for bit in _BYTE_SET_BITS[byte])
+    return selected
+
+
+def _decode_summary_ref(data: bytes) -> QsaSummary:
+    """The original per-page bit walk, kept as the parity oracle and ABBA arm."""
     if len(data) < _HEAD.size:
         raise ValueError("summary too short for header")
     magic, page_tokens, n_pages, top_k = _HEAD.unpack_from(data)
@@ -324,6 +362,25 @@ def decode_summary(data: bytes) -> QsaSummary:
     for page in range(n_pages):
         if payload[page // 8] & (0x80 >> (page % 8)):
             selected.append(page)
+    if n_pages % 8 and payload[-1] & (0xFF >> (n_pages % 8)):
+        raise ValueError("non-canonical summary: tail bits set beyond n_pages")
+    return QsaSummary(page_tokens=page_tokens, n_pages=n_pages,
+                      top_k=top_k, selected=tuple(selected))
+
+
+def decode_summary(data: bytes) -> QsaSummary:
+    """Inverse of encode_summary; malformed frames raise ValueError."""
+    if len(data) < _HEAD.size:
+        raise ValueError("summary too short for header")
+    magic, page_tokens, n_pages, top_k = _HEAD.unpack_from(data)
+    if magic != _MAGIC:
+        raise ValueError(f"bad summary magic {magic!r}")
+    n_bytes = (n_pages + 7) // 8
+    payload = data[_HEAD.size:]
+    if len(payload) != n_bytes:
+        raise ValueError(
+            f"summary carries {len(payload)} bitset bytes, expected {n_bytes}")
+    selected = _decode_summary_payload(payload, n_pages)
     if n_pages % 8 and payload[-1] & (0xFF >> (n_pages % 8)):
         raise ValueError("non-canonical summary: tail bits set beyond n_pages")
     return QsaSummary(page_tokens=page_tokens, n_pages=n_pages,
