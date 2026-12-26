@@ -5,7 +5,7 @@ import pytest
 
 from xkv import rope, shared_page
 from xkv.engines import shared_paged, vllm_paged
-from xkv.tensor import BF16, F8E4M3, F16
+from xkv.tensor import BF16, F8E4M3, F16, EncodedTensor
 
 H, D, BS = 2, 64, 16
 
@@ -154,6 +154,26 @@ def test_fused_width4_bitwise_equal_to_serial_width1(encoding, dtype):
         assert np.array_equal(out[q], serial[0])
     for block in shared:
         assert reader.fetches[block] == 1
+
+
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+def test_fp8_tiles_match_encoded_tensor_decode_bitwise(layout):
+    h, bs, d = 2, 8, 16
+    rows = np.tile(np.arange(256, dtype=np.uint8), h).reshape(h, bs, 2 * d)
+    if layout == "NHD":
+        rows = np.ascontiguousarray(rows.transpose(1, 0, 2)).transpose(1, 0, 2)
+    scales = (vllm_paged._scales(0.75, h), vllm_paged._scales([0.3, 1.1], h))
+    expected = [
+        EncodedTensor(F8E4M3, (h, bs, d), data={"x": part, "scale": scale}).decode()
+        for part, scale in zip((rows[..., :d], rows[..., d:]), scales, strict=True)
+    ]
+    k, v = shared_paged._decode_block(
+        rows, F8E4M3, tuple(scale[:, None, None] for scale in scales)
+    )
+    rows.fill(0)  # A staging reader can overwrite the input as it fetches.
+    for got, want in zip((k, v), expected, strict=True):
+        assert got.flags.c_contiguous
+        np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
 
 
 def test_fused_matches_direct_softmax():
