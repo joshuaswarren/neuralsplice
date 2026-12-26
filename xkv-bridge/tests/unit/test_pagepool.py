@@ -1,7 +1,6 @@
 """The page pool's recycling contract, and its wire.Reader integration."""
 
 import gc
-
 from dataclasses import replace
 
 import numpy as np
@@ -45,7 +44,26 @@ def test_a_dead_buffer_is_reissued_for_the_same_shape_and_dtype():
     a = pool.acquire((4, 4), np.uint8)
     del a
     b = pool.acquire((4, 4), np.uint8)
+    assert b.shape == (4, 4)
     assert pool.hits == 1 and pool.releases == 1 and pool.retained == 0
+
+
+def test_acquire_and_reissue_share_the_raw_allocation():
+    pool = pagepool.PagePool()
+    a = pool.acquire((3, 5), np.float32)
+    raw = a.base
+    address = a.__array_interface__["data"][0]
+    assert address == raw.__array_interface__["data"][0]
+    a.fill(17)
+    np.testing.assert_array_equal(raw, np.full((3, 5), 17, dtype=np.float32))
+    del a
+
+    b = pool.acquire((3, 5), np.float32)
+    assert pool.hits == 1
+    assert b.base is raw
+    assert b.__array_interface__["data"][0] == address
+
+
 def test_the_pool_survives_three_cycles_without_degrading():
     """Recycling must not rely on ``__del__``: handing the dying object back
     resurrects it and CPython never runs ``__del__`` again, so a pool built
@@ -83,8 +101,30 @@ def test_a_live_view_keeps_its_buffer_out_of_the_pool():
     assert pool.retained == 1
 
 
+@pytest.mark.parametrize("plain_view", [np.asarray, lambda a: a.view(np.ndarray)])
+def test_a_base_ndarray_view_keeps_the_lease(plain_view):
+    pool = pagepool.PagePool()
+    a = pool.acquire((4,), np.uint8)
+    a.fill(23)
+    view = plain_view(a)
+    assert type(view) is np.ndarray and np.shares_memory(view, a)
+    address = a.__array_interface__["data"][0]
+    del a
+    gc.collect()
+
+    assert pool.retained == 0
+    b = pool.acquire((4,), np.uint8)
+    assert b.__array_interface__["data"][0] != address
+    b.fill(99)
+    np.testing.assert_array_equal(view, [23, 23, 23, 23])
+
+    del view
+    gc.collect()
+    assert pool.retained == 1
+
+
 def test_a_view_never_recycles_itself():
-    # Views share a parent's __dict__; none of them may return the buffer early.
+    # A view has no lease of its own and cannot return the buffer early.
     pool = pagepool.PagePool()
     a = pool.acquire((4, 4), np.uint8)
     v1, v2, v3 = a[:2], a[0], a.reshape(-1)[1:3]
@@ -110,6 +150,29 @@ def test_release_returns_a_buffer_early_and_a_second_release_is_a_noop():
     assert pool.retained == 1 and pool.releases == 1
 
 
+def test_release_and_gc_remove_leases_without_recycling_a_new_issue():
+    pool = pagepool.PagePool()
+    for _ in range(16):
+        early = pool.acquire((4,), np.uint8)
+        assert len(pool._finalizers) == 1
+        pool.release(early)
+        assert not pool._finalizers
+
+        current = pool.acquire((4,), np.uint8)
+        assert current.base is early.base
+        released = pool.releases
+        pool.release(early)  # the old wrapper cannot release the new lease
+        del early
+        gc.collect()
+        assert pool.releases == released
+        assert len(pool._finalizers) == 1 and pool.retained == 0
+
+        del current
+        gc.collect()
+        assert not pool._finalizers
+        assert pool.retained == 1 and pool.releases == released + 1
+
+
 def test_release_refuses_anything_the_pool_did_not_issue():
     pool, other = pagepool.PagePool(), pagepool.PagePool()
     for bad in (np.zeros(4), other.acquire((4,), np.uint8), pool.acquire((4,), np.uint8)[:2]):
@@ -122,6 +185,7 @@ def test_over_budget_buffers_are_freed_not_retained():
     a = pool.acquire((4, 4), np.uint8)
     del a
     assert pool.retained == 0 and pool.releases == 0
+    assert not pool._finalizers
     assert pool.acquire((4, 4), np.uint8) is not None and pool.misses == 2
 
 

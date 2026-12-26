@@ -7,12 +7,11 @@ die, and the next request re-mmaps the same hundreds of megabytes. At
 128K-240K tokens an np.empty of that size is an mmap whose pages are faulted
 in on first write — once per request, per layer, per tensor.
 
-PagePool recycles those buffers. acquire() returns a _PooledArray that owns
-its memory outright; when its last reference dies — counting views, since a
-slice or memoryview holds .base here — __del__ returns the buffer to its
-(shape, dtype) freelist instead of freeing it. Eviction, snapshot
-replacement, and ordinary garbage collection all recycle automatically; no
-call site has to name the pool at release time.
+PagePool recycles those buffers. acquire() wraps a raw allocation without
+copying it; when the last reference to the wrapper dies (including views),
+a finalizer returns the raw allocation to its (shape, dtype) freelist.
+Eviction and snapshot replacement recycle automatically; no call site has
+to name the pool at release time.
 
 The pool is zero-copy by construction: the object callers write through IS
 the freelist buffer, never a copy of it. A buffer is reissued only when
@@ -33,27 +32,25 @@ import numpy as np
 POOL_MAX_BYTES = 16 << 30
 
 
-class _PooledArray(np.ndarray):
-    """A buffer a PagePool issued.
-
-    Constructed directly (not as a view), so it owns its memory and every
-    downstream view keeps .base pointed here. Recycling is driven by
-    ``weakref.finalize`` on the wrapper, not ``__del__``: appending the dying
-    object to a freelist resurrects it, and CPython runs ``__del__`` at most
-    once — the second death would never recycle. The pool holds the *raw*
-    buffer and hands out a fresh wrapper per issue, so every issue's death
-    returns the buffer exactly once.
+class _PageStorage(np.ndarray):
+    """Owns the bytes. Use a distinct type so NumPy does not collapse a plain
+    ndarray view's base chain past the issued wrapper to the raw buffer.
     """
 
-    def __new__(cls, shape, dtype, pool):
-        obj = super().__new__(cls, shape, dtype)
-        obj._pool = pool
+
+class _PooledArray(np.ndarray):
+    """One lease on a raw allocation; a fresh wrapper for each issue."""
+
+    def __new__(cls, shape, dtype, pool, *, buffer):
+        obj = super().__new__(cls, shape, dtype, buffer=buffer)
+        obj._pool_ref = weakref.ref(pool)
+        obj._lease = object()  # independent of Python wrapper address reuse
         return obj
 
     def __array_finalize__(self, obj):
-        # Views inherit the parent's __dict__; one is not the buffer's owner and
-        # must never recycle itself while the pooled buffer lives on beneath it.
-        self._pool = None
+        # Views hold the issued wrapper alive but do not own its lease.
+        self._pool_ref = None
+        self._lease = None
 
 
 class PagePool:
@@ -74,15 +71,16 @@ class PagePool:
         if max_bytes < 0:
             raise ValueError("page pool budget must not be negative")
         self.max_bytes = max_bytes
-        self._free: dict[tuple[tuple[int, ...], np.dtype], list[_PooledArray]] = {}
+        self._free: dict[tuple[tuple[int, ...], np.dtype], list[_PageStorage]] = {}
         self._bytes = 0
         self.hits = self.misses = self.releases = 0
         self._lock = threading.Lock()
-        self._finalizers = {}
+        self._finalizers: dict[object, weakref.finalize] = {}
 
     def acquire(self, shape, dtype) -> np.ndarray:
         """A writable buffer of exactly (shape, dtype): recycled if free, else fresh."""
         key = (tuple(int(s) for s in shape), np.dtype(dtype))
+        raw = None
         with self._lock:
             free = self._free.get(key)
             if free:
@@ -90,40 +88,37 @@ class PagePool:
                 self._bytes -= raw.nbytes
                 self.hits += 1
             else:
-                raw = np.empty(shape, dtype)
                 self.misses += 1
+        if raw is None:
+            raw = np.ndarray.__new__(_PageStorage, *key)
         return self._issue(raw)
 
-    def _issue(self, raw) -> np.ndarray:
+    def _issue(self, raw: _PageStorage) -> np.ndarray:
         """A fresh wrapper around `raw`; its true death returns the raw buffer."""
-        wrapper = _PooledArray.__new__(_PooledArray, raw.shape, raw.dtype, self)
-        wrapper[...] = raw
-        finalize = weakref.finalize(wrapper, self._recycle_ref, raw)
-        # Holding the finalize on the pool (not the wrapper) keeps the callback
-        # callable even if the pool itself dies after the wrapper.
-        self._finalizers.setdefault(id(wrapper), finalize)
+        wrapper = _PooledArray(raw.shape, raw.dtype, self, buffer=raw)
+        lease = wrapper._lease
+        finalize = weakref.finalize(wrapper, self._recycle_ref, lease, raw)
+        with self._lock:
+            self._finalizers[lease] = finalize
         return wrapper
 
     def release(self, a) -> None:
         """Return a pool-issued buffer to its freelist. Anything else is refused;
         a second release of the same buffer is a no-op."""
-        if not isinstance(a, _PooledArray):
+        if not isinstance(a, _PooledArray) or a._pool_ref is None or a._pool_ref() is not self:
             raise ValueError("not a buffer this pool issued")
-        if getattr(a, "_pool", None) is not self:
-            if id(a) not in self._finalizers:
-                raise ValueError("not a buffer this pool issued")
-            return  # already returned early; a second release is a no-op
-        finalize = self._finalizers.get(id(a))
-        if finalize is None:
-            raise ValueError("not a buffer this pool issued")
-        finalize()
-        a._pool = None
-
-    def _recycle_ref(self, raw) -> None:
         with self._lock:
+            finalize = self._finalizers.get(a._lease)
+        if finalize is not None:
+            finalize()  # one-shot; recycles outside the lookup lock
+
+    def _recycle_ref(self, lease: object, raw: _PageStorage) -> None:
+        key = (raw.shape, raw.dtype)
+        free: list[_PageStorage] = []
+        with self._lock:
+            del self._finalizers[lease]
             if self._bytes + raw.nbytes <= self.max_bytes:
-                key = (tuple(raw.shape), raw.dtype)
-                self._free.setdefault(key, []).append(raw)
+                self._free.setdefault(key, free).append(raw)
                 self._bytes += raw.nbytes
                 self.releases += 1
 
