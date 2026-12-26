@@ -1,0 +1,81 @@
+name: dspark-bench
+
+# Acceptance length and token parity of published DSpark drafters on small hybrid targets, on a hosted CPU runner.
+# It uses llama.cpp at the commit that docs/standing-service.md pins: the b13001 release for llama-server, and a build
+# with this repo's patch for the managed worker. It runs by hand and when the harness changes. The speed is that of a
+# 4-core CPU and says nothing about a GPU.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [tools/dspark_bench.py, layer-splice/layersplice/dspark.py, .github/workflows/dspark-bench.yaml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LLAMA_COMMIT: fb8774a79f7138415cb6d48d5fc85c632bfcdc0f
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: LFM2.5-1.2B
+            target: LiquidAI/LFM2.5-1.2B-Instruct-GGUF/resolve/8ed288026e23958ad9dfa92d53ed773a8eee7125/LFM2.5-1.2B-Instruct-Q4_K_M.gguf
+            target_sha256: b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5
+            draft: LiquidAI/LFM2.5-1.2B-Instruct-DSpark-GGUF/resolve/9235d674d3bbda8a775ca42a4275d11a8c0ab008/LFM2.5-1.2B-Instruct-DSpark-Q8_0.gguf
+            draft_sha256: 9f2fd36f4ea26e66b2732cefead2586d90220d829d70e63de8030e3878d49ef5
+          - name: MiniCPM-V-4.7-1B
+            target: openbmb/MiniCPM-V-4.7-1B-gguf/resolve/e81247fa2eac0d99e43aeac55da199221959af15/MiniCPM-V-4_7-1B-Q4_K_M.gguf
+            target_sha256: f18f594747e5317ab490cff9c06339c9cfb89acbe2f02ebc48a4e167bc23576d
+            draft: openbmb/MiniCPM-V-4.7-1B-DSpark-gguf/resolve/2158deac9b84332810676e8dee826135af92014d/dspark-MiniCPM-V-4_7-1B-Q8_0.gguf
+            draft_sha256: 3ab2149d8820038907f2d2ea24d0a3299f4f6fcf5c1c5713970f3023cdfb27cf
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: fetch llama.cpp b13001 and the two models
+        run: |
+          fetch() { curl -fsSL --retry 3 -O "$1" && echo "$2  $(basename "$1")" | sha256sum -c -; }
+          fetch https://github.com/ggml-org/llama.cpp/releases/download/b13001/llama-b13001-bin-ubuntu-x64.tar.gz \
+            8030e9f4111158b5cdf7e02796689f2376258e6e6f0a63314f7b635ff98f1729
+          mkdir llama && tar -xzf llama-b13001-bin-ubuntu-x64.tar.gz -C llama
+          fetch "https://huggingface.co/${{ matrix.target }}" ${{ matrix.target_sha256 }}
+          fetch "https://huggingface.co/${{ matrix.draft }}" ${{ matrix.draft_sha256 }}
+      - uses: actions/cache@v4
+        with:
+          path: llama-src
+          key: dspark-llama-${{ env.LLAMA_COMMIT }}-${{ hashFiles('layer-splice/native/llama-ls-partial.patch') }}
+      - name: build the managed worker as docs/standing-service.md does
+        run: |
+          python3 -m pip install numpy
+          if [ ! -d llama-src/build-ls/bin ]; then
+            git init -q llama-src
+            git -C llama-src fetch -q --depth 1 https://github.com/ggml-org/llama.cpp "$LLAMA_COMMIT"
+            git -C llama-src checkout -q FETCH_HEAD
+            git -C llama-src apply "$PWD/layer-splice/native/llama-ls-partial.patch"
+            cmake -S llama-src -B llama-src/build-ls -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+              -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON
+            cmake --build llama-src/build-ls --target llama-common -j4
+          fi
+          make -C layer-splice/native LLAMA_SRC="$PWD/llama-src" LLAMA_BUILD="$PWD/llama-src/build-ls" ls-worker-llamacpp
+      - name: bench
+        run: |
+          set -o pipefail
+          python3 tools/dspark_bench.py --server "$(find "$PWD/llama" -name llama-server -type f)" \
+            --model "$(basename "${{ matrix.target }}")" --draft "$(basename "${{ matrix.draft }}")" \
+            --n-max 2,4,7,block --worker layer-splice/native/ls-worker-llamacpp \
+            --out "bench/${{ matrix.name }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dspark-${{ matrix.name }}
+          path: bench/
