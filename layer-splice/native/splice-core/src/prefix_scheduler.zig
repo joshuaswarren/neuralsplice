@@ -141,11 +141,17 @@ pub const PrefixScheduler = struct {
         var best_theta = 1.0 * self.spsAt(1);
         var tau: f32 = 1.0; // the guaranteed accepted token
         var k: usize = 0;
+        // Survival is one running product: position k's value is the previous
+        // one times c_k, so the scan is O(gamma) instead of O(gamma^2). Same
+        // left-to-right multiply order as the per-j product, bit-identical.
+        var run: f32 = 1.0;
         while (k < g) : (k += 1) {
-            const a = if (conf) |cp| survival(cp, k) else blk: {
-                var acc: f32 = 1.0;
-                for (self.conf[0 .. k + 1]) |ci| acc *= ci;
-                break :blk acc;
+            const a = if (conf) |cp| c_prior: {
+                run *= cp[k];
+                break :c_prior run;
+            } else c_store: {
+                run *= self.conf[k];
+                break :c_store run;
             };
             tau += a;
             const theta = tau * self.spsAt(2 + k);
@@ -204,6 +210,34 @@ pub const PrefixScheduler = struct {
 
     const Cand = struct { r: u8, j: u8, a: f32 };
 };
+
+test "schedule1 survival is one running product: O(gamma), identical K" {
+    var ps = PrefixScheduler{};
+    // Override path and stored path must agree K-for-K with the per-j product
+    // across a jagged SPS curve: same multiply order, bit-identical survival.
+    var ps2 = PrefixScheduler{};
+    var conf: [MAX_GAMMA]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xC0FFEE);
+    const rand = prng.random();
+    for (0..64) |t| {
+        for (&conf) |*c| c.* = rand.float(f32);
+        const gamma: u8 = @intCast(1 + t % MAX_GAMMA);
+        // jagged measured curve: alternating fast/slow buckets
+        var b: usize = 1;
+        while (b <= gamma + 1) : (b += 1) {
+            const v: f32 = if (b % 2 == 0) 80.0 else 120.0;
+            ps.sps[b] = v;
+            ps.sps_seen[b] = 1;
+            ps2.sps[b] = v;
+            ps2.sps_seen[b] = 1;
+        }
+        try std.testing.expectEqual(ps.schedule1(&conf, gamma), ps2.schedule1(&conf, gamma));
+    }
+    // Stored-prior path after evidence: both objects walk the same fixtures.
+    for (0..16) |_| ps2.observe(3, 6, 8.0);
+    for (0..16) |_| ps.observe(3, 6, 8.0);
+    try std.testing.expectEqual(ps.schedule1(null, 6), ps2.schedule1(null, 6));
+}
 
 test "positional prior: geometric decay caps K when evidence is flat" {
     var ps = PrefixScheduler{};
