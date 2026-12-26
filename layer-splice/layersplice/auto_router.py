@@ -33,6 +33,7 @@ import glob
 import hashlib
 import json
 import math
+import mmap
 import os
 import shutil
 import struct
@@ -329,70 +330,88 @@ def profile_hf(path: str) -> ModelProfile:
 
 # --- minimal GGUF metadata reader ---------------------------------------
 
-_GGUF_SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i",
-                 6: "f", 7: "?", 10: "q", 11: "Q", 12: "d"}
+_GGUF_CODES = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i",
+               6: "f", 7: "?", 10: "q", 11: "Q", 12: "d"}
+_GGUF_SCALARS = {k: struct.Struct("<" + code) for k, code in _GGUF_CODES.items()}
+_GGUF_HEADER = struct.Struct("<IIQQ")
+_GGUF_ARRAY = struct.Struct("<IQ")
+_GGUF_U64 = _GGUF_SCALARS[11]
+_GGUF_U32 = _GGUF_SCALARS[4]
+_GGUF_LAYOUT_SUFFIXES = (
+    ".attention.head_count", ".attention.head_count_kv",
+    ".attention.sliding_window_pattern", ".feed_forward_length",
+    ".expert_feed_forward_length", ".target_layers",
+    ".attention.recurrent_layers", ".attention.indexer.types",
+)
 
 
-def _gguf_str(f):
-    (n,) = struct.unpack("<Q", f.read(8))
-    return f.read(n).decode("utf-8", "replace")
+def _gguf_str(data: mmap.mmap, off: int) -> tuple[str, int]:
+    (n,) = _GGUF_U64.unpack_from(data, off)
+    start = off + _GGUF_U64.size
+    end = start + n
+    if end > len(data):
+        raise ValueError("truncated GGUF string")
+    return data[start:end].decode("utf-8", "replace"), end
 
 
 def read_gguf_meta(path: str, want_arrays: bool = False) -> dict:
-    """Hash the tokenizer and keep small layout vectors, not full token arrays."""
+    """Map the local GGUF read-only; touch metadata pages, not tensor data."""
     out = {}
     token_map = None
     token_count = 0
-    with open(path, "rb") as f:
-        magic, ver, _nt, n_kv = struct.unpack("<IIQQ", f.read(24))
+    read_length = _GGUF_U64.unpack_from
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        magic, _ver, _nt, n_kv = _GGUF_HEADER.unpack_from(data)
         if magic != 0x46554747:  # 'GGUF'
             raise ValueError(f"{path}: not a GGUF file")
+        off = _GGUF_HEADER.size
         for _ in range(n_kv):
-            key = _gguf_str(f)
-            (ty,) = struct.unpack("<I", f.read(4))
+            key, off = _gguf_str(data, off)
+            (ty,) = _GGUF_U32.unpack_from(data, off)
+            off += _GGUF_U32.size
             if ty == 9:  # array
-                (ety, cnt) = struct.unpack("<IQ", f.read(12))
+                ety, cnt = _GGUF_ARRAY.unpack_from(data, off)
+                off += _GGUF_ARRAY.size
                 if ety == 8:
-                    tokens = key == "tokenizer.ggml.tokens"
-                    if tokens:
-                        token_map = hashlib.sha256()
-                        token_count = cnt
+                    start = off
                     if want_arrays:
-                        out[key] = []
-                    for _ in range(cnt):
-                        size = f.read(8)
-                        n, = struct.unpack("<Q", size)
-                        raw = f.read(n)
-                        if len(raw) != n:
+                        values = []
+                        for _ in range(cnt):
+                            value, off = _gguf_str(data, off)
+                            values.append(value)
+                        out[key] = values
+                    else:
+                        # Walk the length fields; skip text (including merges)
+                        # without allocating bytes or decoding UTF-8 per entry.
+                        for _ in range(cnt):
+                            off += _GGUF_U64.size + read_length(data, off)[0]
+                        if off > len(data):
                             raise ValueError("truncated GGUF string")
-                        if tokens:
-                            token_map.update(size)
-                            token_map.update(raw)
-                        if want_arrays:
-                            out[key].append(raw.decode("utf-8", "replace"))
-                elif ety in _GGUF_SCALARS:
-                    sz = struct.calcsize(_GGUF_SCALARS[ety])
-                    data = f.read(cnt * sz)
-                    layout = key.endswith((".attention.head_count", ".attention.head_count_kv",
-                                           ".attention.sliding_window_pattern", ".feed_forward_length",
-                                           ".expert_feed_forward_length", ".target_layers",
-                                           ".attention.recurrent_layers", ".attention.indexer.types"))
-                    if want_arrays or layout:
-                        out[key] = list(struct.unpack(f"<{cnt}{_GGUF_SCALARS[ety]}", data))
-                        if any(isinstance(v, float) and not math.isfinite(v) for v in out[key]):
+                    if key == "tokenizer.ggml.tokens":
+                        token_count = cnt
+                        # The wire bytes are exactly the old sequence of length
+                        # and token updates, including empty/non-UTF-8 tokens.
+                        with memoryview(data)[start:off] as span:
+                            token_map = hashlib.sha256(span)
+                elif scalar := _GGUF_SCALARS.get(ety):
+                    if want_arrays or key.endswith(_GGUF_LAYOUT_SUFFIXES):
+                        values = struct.unpack_from(f"<{cnt}{_GGUF_CODES[ety]}", data, off)
+                        if ety in (6, 12) and not all(map(math.isfinite, values)):
                             raise ValueError(f"{key}: non-finite GGUF metadata")
+                        out[key] = list(values)
+                    off += cnt * scalar.size
                 else:
                     raise ValueError(f"gguf array elem type {ety}")
             elif ty == 8:
-                out[key] = _gguf_str(f)
-            elif ty not in _GGUF_SCALARS:
-                raise ValueError(f"unknown GGUF metadata type {ty}")
-            else:
-                out[key] = struct.unpack(
-                    "<" + _GGUF_SCALARS[ty], f.read(
-                        struct.calcsize(_GGUF_SCALARS[ty])))[0]
-                if isinstance(out[key], float) and not math.isfinite(out[key]):
+                out[key], off = _gguf_str(data, off)
+            elif scalar := _GGUF_SCALARS.get(ty):
+                (value,) = scalar.unpack_from(data, off)
+                off += scalar.size
+                if ty in (6, 12) and not math.isfinite(value):
                     raise ValueError(f"{key}: non-finite GGUF metadata")
+                out[key] = value
+            else:
+                raise ValueError(f"unknown GGUF metadata type {ty}")
     if token_map is not None:
         special = {k: v for k, v in out.items() if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
         token_map.update(json.dumps(special, sort_keys=True).encode())
