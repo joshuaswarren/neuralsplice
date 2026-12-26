@@ -86,7 +86,9 @@ class _Reader:
 def _rows_to_tensor(raw, ty: str, s: int, h: int, d: int, dim_order: str, rot: int) -> EncodedTensor:
     if ty == Q8_0:
         dd, qs = codecs.q8_0_unpack(raw, (s, h), d)
-        data = {"d": np.ascontiguousarray(dd.transpose(1, 0, 2)), "qs": np.ascontiguousarray(qs.transpose(1, 0, 2, 3))}
+        # Keep the packed mmap alive through the field views. The wire writer
+        # already packs head-major chunks, so parse need not split whole layers.
+        data = {"d": dd.swapaxes(0, 1), "qs": qs.swapaxes(0, 1)}
     else:
         x = np.frombuffer(raw, dtype=_ELEM[ty], count=s * h * d).reshape(s, h, d)
         # A view of the state, not a copy: wire.Writer copies one chunk at a time, and emit() of an
@@ -193,9 +195,27 @@ def _flat(a: np.ndarray, el: np.dtype) -> memoryview:
     return memoryview(np.ascontiguousarray(a).astype(el, copy=False)).cast("B")
 
 
-def _tensor_rows(t: EncodedTensor) -> bytes | memoryview:
+def _q8_0_rows(t: EncodedTensor) -> memoryview:
+    d, qs = t.data["d"], t.data["qs"]
+    records = codecs.q8_0_records(d, qs)
+    if records is not None:
+        # The wire receiver already interleaved scales and codes in head order.
+        # Transpose opaque 34-byte blocks as units, preserving every scale bit.
+        blocks = records.view(f"V{codecs.Q8_0_BLOCK_BYTES}")
+        rows = np.ascontiguousarray(blocks.swapaxes(0, 1))
+    else:
+        # Requantized or sliced tensors may not have one packed backing array.
+        # Write the strided fields directly; flattening them would copy first.
+        scales = d.swapaxes(0, 1)
+        rows = np.empty(scales.shape, dtype=codecs.Q8_0_BLOCK)
+        rows["d"] = scales
+        rows["qs"] = qs.swapaxes(0, 1)
+    return memoryview(rows.view(np.uint8).reshape(-1))
+
+
+def _tensor_rows(t: EncodedTensor) -> memoryview:
     if t.encoding == Q8_0:
-        return codecs.q8_0_pack(t.data["d"].transpose(1, 0, 2), t.data["qs"].transpose(1, 0, 2, 3))
+        return _q8_0_rows(t)
     return _flat(t.data["x"].transpose(1, 0, 2), _ELEM[t.encoding])
 
 
