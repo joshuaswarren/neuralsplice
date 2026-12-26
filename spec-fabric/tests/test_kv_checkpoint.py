@@ -482,8 +482,13 @@ class TestCompactCheckpoint(unittest.TestCase):
 
             v._reset_cache = fake_reset
             v.verify([1, 2, 3, 4, 9, 42], [5])
-            # reset -> the whole committed prefix is re-evaled, not restored
-            self.assertEqual(state["fed_rows"], [[1, 2, 3, 4, 9], [42, 5]])
+            # reset -> the whole committed prefix is re-evaled, not restored:
+            # fed_rows carries the first verify's own forwards (want-3 gap
+            # then the rows) followed by the one-batch re-eval after reset.
+            self.assertEqual(
+                state["fed_rows"],
+                [[1, 2, 3], [4, 9, 8, 7], [1, 2, 3, 4, 9], [42, 5]],
+            )
             # the stale ckpt (len 3) is gone; the row batch took a fresh one
             self.assertEqual(v._ckpt_len, 5)
 
