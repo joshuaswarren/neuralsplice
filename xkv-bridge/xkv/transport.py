@@ -133,8 +133,9 @@ def send(
         framed_q.put(fut)
 
     def stager() -> None:
-        packer = _StagedPacker(cap)
+        fut = None
         try:
+            packer = _StagedPacker(cap)
             while (fut := framed_q.get()) is not _END:
                 if failure:
                     continue  # the wire already failed; drain the ring
@@ -159,6 +160,12 @@ def send(
         except Exception as e:
             if not failure:
                 failure.append(e)
+            # A framer already blocked in put() can't see failure until there
+            # is room. Keep consuming until it can enqueue its terminal marker.
+            # The final flush can fail after that marker was already taken.
+            if fut is not _END:
+                for _ in iter(framed_q.get, _END):
+                    pass
         finally:
             staged_q.put(_END)
 
