@@ -52,6 +52,27 @@ jobs:
           zig run -lc -O ReleaseFast -mcpu=x86_64_v3 --dep base_sampling -Mroot=src/bench_nucleus.zig \
             -O ReleaseFast -mcpu=x86_64_v3 -Mbase_sampling="$RUNNER_TEMP/base_sampling.zig" 2>&1 | tee -a "$RUNNER_TEMP/nucleus-abba.txt"
           { echo '```'; cat "$RUNNER_TEMP/nucleus-abba.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: DIAGNOSTIC, not to be merged
+        working-directory: layer-splice/native/splice-core
+        shell: bash
+        run: |
+          set -x
+          git fetch -q --depth=1 origin 021efc6f406f4e37a278f3ace9f30aa838b835d9 8d3a825194f2e41d9eba2d38129b245cf661d147
+          D=$RUNNER_TEMP/d; mkdir -p $D/a $D/b
+          for x in sampling os_compat bench_nucleus; do git show 021efc6f406f4e37a278f3ace9f30aa838b835d9:layer-splice/native/splice-core/src/$x.zig > $D/a/$x.zig; done
+          git show 8d3a825194f2e41d9eba2d38129b245cf661d147:layer-splice/native/splice-core/src/sampling.zig > $D/a/base.zig
+          lscpu | grep -E 'Model name|MHz'
+          grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -E 'f16c|fma|avx' | tr '\n' ' '
+          for flags in "" "-mcpu=x86_64_v3" "-mcpu=x86_64_v4"; do
+            echo "### bench of 501, flags: $flags"
+            zig build-exe -femit-bin=$D/a/bench -lc -O ReleaseFast $flags --dep base_sampling -Mroot=$D/a/bench_nucleus.zig -O ReleaseFast $flags -Mbase_sampling=$D/a/base.zig
+            $D/a/bench 2>&1 | grep -E 'V=|cycle 3'
+            nm $D/a/bench | grep -iE ' (exp|__extend[a-z0-9]*)(@.*)?$' || true
+          done
+          echo "### bench of this branch, native"
+          zig build-exe -femit-bin=$D/b/bench -lc -O ReleaseFast --dep base_sampling -Mroot=src/bench_nucleus.zig -O ReleaseFast -Mbase_sampling=$RUNNER_TEMP/base_sampling.zig
+          $D/b/bench 2>&1 | grep -E 'V=|cycle 3'
+          nm $D/b/bench | grep -iE ' (exp|__extend[a-z0-9]*)(@.*)?$' || true
       - uses: actions/upload-artifact@v4
         with:
           name: splice-core-nucleus-abba
