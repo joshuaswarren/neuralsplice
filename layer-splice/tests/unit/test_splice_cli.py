@@ -336,6 +336,20 @@ class NativeFloor(unittest.TestCase):
             self.assertIn("--spec-draft-n-max", arms[0])
             self.assertEqual(len([c for c in cmds if "draft-simple" in c]), 0)
 
+    def test_dspark_native_candidate_drafts_its_trained_block(self):
+        from test_auto_router import _mk_gguf
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(splice_cli, "find_llama_server", return_value="/srv/llama-server"), \
+             mock.patch.object(splice_cli.shutil, "which", return_value=None):
+            model = Path(tmp, "qwen.gguf")
+            model.touch()
+            drafter = Path(tmp, "dspark.gguf")
+            _mk_gguf(drafter, arch="dflash", n_layers=5, extra=[("dflash.block_size", 4, 7)])
+            cmds = splice_cli.native_commands(_args(model=str(model)), candidates=[("draft-dspark", str(drafter))])
+            (arm,) = [c for c in cmds if "draft-dspark" in c]
+            self.assertEqual(arm[arm.index("--spec-draft-n-max") + 1], "7")
+
     def test_dflash2_probe_never_sets_verify_env(self):
         # agent on #97: pre-setting LS_Q4_SPLIT_VERIFY in fastest_native leaked
         # split VERIFY onto a plain winner when a non-dflash2 arm won. The

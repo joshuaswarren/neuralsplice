@@ -35,7 +35,7 @@ def served(tmp_path, monkeypatch):
     monkeypatch.delenv("LS_DFLASH2_DRAFT", raising=False)
     calls = {"probes": [], "served": [], "native": []}
 
-    def run(native=BASE, managed=FAST, online=SLOW):
+    def run(*flags, native=BASE, managed=FAST, online=SLOW):
         monkeypatch.setattr(splice_cli, "fastest_native", lambda *_: native and (native, NATIVE))
 
         def run_plan(_args, _p, _r, plan, door_cmd, _env, _tok_port, _tok_bin, _tok_kind, probe=0):
@@ -43,7 +43,7 @@ def served(tmp_path, monkeypatch):
             kind = "managed" if "--managed-decode" in door_cmd else "online"
             if probe:
                 calls["probes"].append(kind)
-                return managed if kind == "managed" else online
+                return online if kind == "online" else managed(door_cmd) if callable(managed) else managed
             calls["served"].append((kind, door_cmd, argv))
             return 0
 
@@ -52,7 +52,7 @@ def served(tmp_path, monkeypatch):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        assert splice_cli.main(["serve", "--model", str(model), "--port", str(port)]) == 0
+        assert splice_cli.main(["serve", "--model", str(model), "--port", str(port), *flags]) == 0
         return calls
 
     return run, str(drafter)
@@ -73,6 +73,25 @@ def test_a_faster_token_identical_managed_arm_serves(served):
     # The respawned worker keeps its drafter, and the door still hands off to native when it falls behind.
     assert f"--draft-model {drafter}" in _flag(door, "--worker-cmd")
     assert _flag(door, "--native-us-per-token") == "100"
+
+
+@pytest.mark.parametrize("extra, measured, kept", [((), ["2", "4", "7"], "4"), (("--spec-k", "3"), ["3"], "3")])
+def test_the_fastest_dspark_depth_serves_on_the_whole_trained_block(served, tmp_path, extra, measured, kept):
+    path = tmp_path / "dspark.gguf"
+    _mk_gguf(path, arch="dflash", n_layers=5, vocab=3,
+             extra=[("dflash.block_size", 4, 15), ("dflash.target_layers", 4, [4, 8, 12, 16, 20])])
+    depths = []
+
+    def probe(door):
+        depths.append(_flag(door, "--spec-k"))
+        return _profile({"2": 80, "3": 75, "4": 70, "7": 110}[depths[-1]])
+
+    calls = served[0]("--draft-candidate", "draft-dspark", str(path), *extra, managed=probe)
+    ((kind, door, argv),) = calls["served"]
+    assert depths == measured
+    assert kind == "managed" and _flag(door, "--spec-k") == kept
+    assert (_flag(argv, "--draft-spec"), _flag(argv, "--draft-model")) == ("draft-dspark", str(path))
+    assert _flag(argv, "--draft-n-max") == "15"
 
 
 def test_a_managed_arm_that_changes_a_token_never_serves(served):
