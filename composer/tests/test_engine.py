@@ -108,7 +108,9 @@ def test_bench_rejects_an_engine_that_stops_early():
 
 @pytest.mark.parametrize(
     "bad_usage",
-    [[], "many", {"total_tokens": 3}, {"prompt_tokens": "64"}, {"prompt_tokens": 8, "completion_tokens": "x"}],
+    [[], "many", {"total_tokens": 3}, {"prompt_tokens": "64"},
+     {"prompt_tokens": 8, "completion_tokens": "x"}, {"prompt_tokens": 0},
+     {"prompt_tokens": 10**400}],
 )
 def test_bench_rejects_usage_counts_it_cannot_read(bad_usage):
     """A non-llama engine's usage block in an unexpected shape is a ValueError, never a KeyError/TypeError."""
@@ -131,6 +133,11 @@ def test_bench_rejects_usage_counts_it_cannot_read(bad_usage):
         {"predicted_n": "64", "predicted_ms": 12.0},
         {"predicted_n": 1, "predicted_ms": 12.0},
         {"predicted_n": 64, "predicted_ms": 0},
+        {"predicted_n": 64, "predicted_ms": float("inf")},
+        {"predicted_n": 64, "predicted_ms": 10**400},
+        {"predicted_n": float("inf"), "predicted_ms": 12.0},
+        {"predicted_n": 10**400, "predicted_ms": 12.0},
+        {"predicted_n": 64, "predicted_ms": True},
     ],
 )
 def test_bench_falls_back_to_the_client_clock_on_foreign_timings(bad_timings):
