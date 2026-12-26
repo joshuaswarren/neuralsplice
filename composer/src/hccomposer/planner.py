@@ -328,7 +328,24 @@ class XKVBridge:
         return mode_label("xkv", (self.prefill.name, self.decode.name), self.link.name)
 
 
-Mode = Single | SpecFabric | XKVBridge
+@dataclass(frozen=True)
+class UnifiedMemoryKV:
+    """In-process prefill/decode sharing one IOSurface; no network or KV export."""
+
+    prefill: EngineCost
+    decode: EngineCost
+    attach_s: float
+
+    def __post_init__(self) -> None:
+        if not _finite_nonneg(self.attach_s):
+            raise ValueError("attach_s must be a finite non-negative duration")
+
+    @property
+    def label(self) -> str:
+        return mode_label("unified-kv", (self.prefill.name, self.decode.name), "iosurface")
+
+
+Mode = Single | SpecFabric | XKVBridge | UnifiedMemoryKV
 
 
 @dataclass(frozen=True)
@@ -387,6 +404,14 @@ def estimate(mode: Mode, request: Request) -> Estimate:
             # and the hop out and back, the same setup `start` charges.
             ttft = mode.handoff_s + mode.link.rtt_s + prefill_s
             return Estimate(mode.label, ttft, start + mode.decode.decode_run(prompt + 1, remaining), detail)
+        case UnifiedMemoryKV():
+            ttft = mode.prefill.prefill(prompt)
+            # The prefill backend emits token one. Attach only if the GPU must
+            # continue, and never bill for a serialized KV payload.
+            total = ttft
+            if remaining:
+                total += mode.attach_s + mode.decode.decode_run(prompt + 1, remaining)
+            return Estimate(mode.label, ttft, total, "IOSurface attach; no KV transfer")
         case _:
             assert_never(mode)
 
