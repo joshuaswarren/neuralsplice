@@ -56,7 +56,7 @@ class Recorded:
         at = self.rows + 1
         self.rows += len(ids)
         known = self.ids[at:at + len(ids)]
-        return np.array(known + [0] * (len(ids) - len(known)), dtype=np.int32)
+        return np.array(known + [0] * (len(ids) - len(known)), dtype=np.int32), np.ones(len(ids))
 
     def trim(self, n):
         self.rows = max(0, self.rows - n)

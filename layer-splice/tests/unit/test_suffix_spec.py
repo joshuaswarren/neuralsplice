@@ -96,7 +96,7 @@ def test_the_drafts_are_those_of_a_plain_reading_of_the_method(xp):
                 draft = speculator.draft(anchor)
                 assert draft == plain_draft([*text, anchor], answers, buckets)
                 sources[draft.corpus, draft.match > 0] += 1
-                speculator.follow(anchor, [], xp.array(np.array([0], np.int32)))
+                speculator.follow(anchor, [], xp.array(np.array([0], np.int32)), None)
                 text.append(anchor)
             speculator.rewind(0xFFFFFFFF)
             answers.append(text[max(0, len(prompt) - 3):])
@@ -109,7 +109,7 @@ def test_an_overwritten_answer_is_not_drafted_from(xp):
     for start in (100, 200, 300, 400):
         speculator.feed([1])
         for t in range(start, start + 30):
-            speculator.follow(t, [], xp.array(np.array([0], np.int32)))
+            speculator.follow(t, [], xp.array(np.array([0], np.int32)), None)
         speculator.rewind(0xFFFFFFFF)
     speculator.feed([7])
     drafts = {}
@@ -131,18 +131,25 @@ def test_a_million_tokens_are_kept_in_20_mib(xp):
 
 
 class Target:
-    """Emits ``answer`` after ``prompt`` for as long as its KV holds that text, and 9999 after any other."""
+    """Emits ``answer`` after ``prompt`` for as long as its KV holds that text, and 9999 after any other.
 
-    def __init__(self, xp, prompt, answer):
-        self.xp, self.text, self.kv = xp, [*prompt, *answer], []
+    At the places in ``ties`` two tokens are nearly even, and a pass of several rows picks the wrong one.
+    """
+
+    def __init__(self, xp, prompt, answer, ties=()):
+        self.xp, self.text, self.kv, self.ties, self.flips = xp, [*prompt, *answer], [], set(ties), 0
 
     def forward(self, ids):
-        out = []
+        out, margin = [], []
         for t in ids:
             self.kv.append(t)
             n = len(self.kv)
-            out.append(self.text[n] if n < len(self.text) and self.kv == self.text[:n] else 9999)
-        return self.xp.array(np.array([out], np.uint32))
+            known = n < len(self.text) and self.kv == self.text[:n]
+            flip = known and n in self.ties and len(ids) > 1
+            self.flips += flip
+            out.append(self.text[n] if known and not flip else 9999)
+            margin.append(0.1 if n in self.ties else 3.0)
+        return self.xp.array(np.array([out], np.uint32)), self.xp.array(np.array([margin], np.float32))
 
     def trim(self, n):
         del self.kv[max(0, len(self.kv) - n):]
@@ -183,6 +190,18 @@ def test_a_round_emits_only_the_target_s_tokens_and_leaves_its_kv_exact(xp):
         assert passes < 0.9 * tokens
 
 
+def test_a_near_tie_in_a_pass_of_several_rows_is_decoded_alone(xp):
+    prompt, answer = [7, 8, 9], [1, 2, 3, 4, 5, 6] * 20
+    flips = 0
+    for step in (1, 2, 5, 7, 11):       # ties next to each other, and at every place of a draft
+        for first in range(3, 3 + min(step, 7)):
+            target = Target(xp, prompt, answer, ties=range(first, 123, step))
+            managed = ManagedSuffix(xp, target.forward, target.trim, corpus_tokens=0)
+            assert decode(managed, target, prompt, len(answer))[0] == answer
+            flips += target.flips
+    assert flips > 100
+
+
 def test_an_answer_that_came_before_is_drafted_in_the_next_request(xp):
     answer = random.Random(2).sample(range(1000), 200)        # nothing repeats inside it
     managed = ManagedSuffix(xp, None, None, corpus_tokens=1 << 12)
@@ -218,6 +237,18 @@ def test_a_wire_commit_takes_the_draft_text_back_too(xp):
 # --- how much to verify --------------------------------------------------------
 
 
+def test_a_slow_outlier_in_the_startup_timing_does_not_stay():
+    """Width 2 took 27 ms once on the runner, between 15 ms for width 1 and 14.6 ms for width 3."""
+    now, slow = [0.0], {2: 27, 5: 25}
+
+    def forward(ids):
+        now[0] += slow.get(len(ids), 14 + len(ids)) / 1000
+        return np.zeros(len(ids), np.int32), np.ones(len(ids))
+    managed = ManagedSuffix(np, forward, lambda n: None, corpus_tokens=0, clock=lambda: now[0])
+    managed.calibrate()
+    assert [round(us / 1000) for us in managed.length.pass_us] == [15, 17, 17, 18, 20, 20, 21, 22, 23]
+
+
 @pytest.mark.parametrize("acceptance, exact, stock", [(0.95, 7, 7), (0.5, 1, 2), (0.1, 0, 0)])
 def test_the_verified_length_follows_acceptance_and_the_measured_cost(acceptance, exact, stock):
     """RTX 3090: another row costs 3.0 ms on the exact kernels and 1.0 ms on the stock ones, a plain step 8.1 ms."""
@@ -233,11 +264,11 @@ def test_a_draft_that_never_pays_is_tried_again_now_and_then():
     offered = []
     for _ in range(200):
         offered.append(length.pick(draft, 8))
-        length.observe(draft, offered[-1], 0, length.pass_us[offered[-1]])
+        length.observe(draft, 0, min(1, offered[-1]))
     assert 0 < sum(offered[20:]) < 10
     for _ in range(300):                # the text starts to repeat
         offered.append(length.pick(draft, 8))
-        length.observe(draft, offered[-1], offered[-1], length.pass_us[offered[-1]])
+        length.observe(draft, offered[-1], offered[-1])
     assert offered[-1] == 2
 
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Decode the same prompts through worker_mlx.py with and without `--draft-spec suffix`, over the real mailbox.
 
-Every arm is one worker process that answers all prompts in turn, as it would behind the door. Plain decode runs first
-and last, so drift of the machine shows. No prompt comes twice in one arm: an answer the worker has given before would
-be drafted from memory. Exits 1 when an arm emits another token than plain decode.
+Every run is one worker process that answers all prompts in turn, as it would behind the door. Plain decode is a worker
+without the drafter, one record per token. Each arm runs twice, in the order A B C D D C B A, so that drift of the
+machine falls on all of them. No prompt comes twice in one run: an answer the worker has given before would be drafted
+from memory. Exits 1 when an arm emits another token than plain decode.
 
     python3 layer-splice/tools/bench_suffix_worker.py --model DIR --device cpu --json out.json
 """
@@ -23,6 +24,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from layersplice import mailbox as mb  # noqa: E402
+from layersplice import suffix_spec  # noqa: E402
 from layersplice import worker_mlx as wire  # noqa: E402
 
 CODE = '''def load_config(path):
@@ -55,8 +57,9 @@ PROMPTS = {
     "chat": ["Explain why the sky is blue.", "Give me a plan for a weekend in Lisbon.",
              "What is the difference between a process and a thread?", "Write a short story about a lighthouse."],
 }
-ARMS = {"plain": (0, []), "whole draft": (8, ["--draft-length", "full"]), "adaptive": (8, []),
-        "adaptive, this request only": (8, ["--draft-corpus-tokens", "0"]), "plain again": (0, [])}
+SUFFIX = ["--draft-spec", "suffix"]
+ARMS = {"plain": [], "whole draft": [*SUFFIX, "--draft-length", "full"], "adaptive": SUFFIX,
+        "adaptive, this request only": [*SUFFIX, "--draft-corpus-tokens", "0"]}
 
 
 class Worker:
@@ -71,7 +74,7 @@ class Worker:
         self.process = subprocess.Popen(
             [sys.executable, "-m", "layersplice.worker_mlx", "--model", model, "--layers", f"0:{layers}",
              "--first", "--last", "--session", self.session, "--chan-in", "in", "--chan-out", "out", "--device", device,
-             "--ready-file", str(ready), "--draft-spec", "suffix", *extra], cwd=ROOT)
+             "--ready-file", str(ready), *extra], cwd=ROOT)
         for _ in range(1200):
             if ready.exists():
                 return
@@ -87,16 +90,20 @@ class Worker:
         words, _, flags, _ = self.back.recv_frame(int(600e9))
         return np.frombuffer(words, dtype=np.uint32).tolist(), flags
 
-    def decode(self, prompt, limit, k):
-        """(tokens, seconds after the first token, counters summed over the rounds)"""
+    def decode(self, prompt, limit, managed):
+        """(tokens, seconds after the first token, rounds, counters summed over the rounds)"""
         self.send(prompt)
         tokens, flags = self.receive()
         counters, rounds, began = np.zeros(6, dtype=np.int64), 0, time.perf_counter()
         while not flags >> 16 and len(tokens) < limit:
-            self.send([tokens[-1], min(k, limit - len(tokens) - 1)], wire.MANAGED)
+            if managed:
+                self.send([tokens[-1], min(suffix_spec.MAX_DRAFT, limit - len(tokens) - 1)], wire.MANAGED)
+            else:
+                self.send([tokens[-1]])
             new, flags = self.receive()
-            assert flags & wire.MANAGED_DONE == wire.MANAGED_DONE
-            counters += self.receive()[0]
+            if managed:
+                assert flags & wire.MANAGED_DONE == wire.MANAGED_DONE
+                counters += self.receive()[0]
             tokens += new[:flags >> 16] if flags >> 16 else new
             rounds += 1
         seconds = time.perf_counter() - began
@@ -111,6 +118,24 @@ class Worker:
         mb.destroy(self.session)
 
 
+def search_us(xp, request=4096, answers=256):
+    """Median time to find and choose a draft after ``request`` tokens, with a full corpus."""
+    rng = np.random.default_rng(0)
+    phrases = rng.integers(0, 30000, (64, 40))
+    speculator = suffix_spec.SuffixSpeculator(xp)
+    for _ in range(answers):
+        speculator._remember(phrases[rng.integers(0, 64, 102)].reshape(-1).tolist())
+    speculator.warm()
+    speculator.feed(phrases[rng.integers(0, 64, request // 40)].reshape(-1).tolist())
+    times = []
+    for anchor in phrases[7].tolist() * 6:
+        began = time.perf_counter()
+        speculator.draft(anchor)
+        times.append((time.perf_counter() - began) * 1e6)
+        speculator.feed([anchor])
+    return float(np.median(times[40:]))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--model", required=True)
@@ -123,29 +148,33 @@ def main():
     prompts = [(kind, tokenizer.encode(tokenizer.apply_chat_template(
         [{"role": "user", "content": text}], tokenize=False, add_generation_prompt=True)))
         for kind, texts in PROMPTS.items() for text in texts]
-    runs = {}
-    for arm, (k, extra) in ARMS.items():
-        worker = Worker(args.model, args.device, extra)
-        runs[arm] = [(kind, *worker.decode(ids, args.tokens, k)) for kind, ids in prompts]
+    runs = {arm: [] for arm in ARMS}
+    for arm in [*ARMS, *reversed(ARMS)]:
+        worker = Worker(args.model, args.device, ARMS[arm])
+        runs[arm].append([(kind, *worker.decode(ids, args.tokens, bool(ARMS[arm]))) for kind, ids in prompts])
         worker.close()
     if args.json:
         Path(args.json).write_text(json.dumps(runs))
 
-    def speed(arm, kind):
-        rows = [r for r in runs[arm] if kind in ("all", r[0])]
+    def speed(passes, kind="all"):
+        rows = [r for rows in passes for r in rows if kind in ("all", r[0])]
         return sum(len(r[1]) - 1 for r in rows) / sum(r[2] for r in rows)
     kinds = [*PROMPTS, "all"]
-    print(f"| arm | {' | '.join(kinds)} | tokens per round | accepted |\n|---|{'---:|' * (len(kinds) + 2)}")
-    for arm, rows in runs.items():
+    print(f"| arm | {' | '.join(kinds)} | each run | tokens per round | accepted |\n|---|{'---:|' * (len(kinds) + 3)}")
+    for arm, passes in runs.items():
+        rows = [r for rows in passes for r in rows]
         offered, accepted = (sum(r[4][i] for r in rows) for i in (0, 1))
-        cells = [f"{speed(arm, kind):.1f} ({speed(arm, kind) / speed('plain', kind):.2f}x)" for kind in kinds]
-        print(f"| {arm} | {' | '.join(cells)} | {sum(len(r[1]) - 1 for r in rows) / sum(r[3] for r in rows):.2f} | "
-              f"{accepted}/{offered} |")
-    print("\nTokens per second after the first token, and the ratio to the first plain arm.")
-    draft_us, rounds = sum(r[4][3] for r in runs["adaptive"]), sum(r[3] for r in runs["adaptive"])
-    print(f"Host time to choose a draft: {draft_us / rounds:.0f} us a round (the search is part of the pass).")
-    other = [(arm, i) for arm, rows in runs.items() for i, r in enumerate(rows) if r[1] != runs["plain"][i][1]]
-    print(f"Answers that differ from plain decode: {other or 'none'} of {len(prompts)} in each arm.")
+        cells = [f"{speed(passes, kind):.1f} ({speed(passes, kind) / speed(runs['plain'], kind):.2f}x)" for kind in kinds]
+        print(f"| {arm} | {' | '.join(cells)} | {', '.join(f'{speed([rows]):.1f}' for rows in passes)} | "
+              f"{sum(len(r[1]) - 1 for r in rows) / sum(r[3] for r in rows):.2f} | {accepted}/{offered} |")
+    print("\nTokens per second after the first token, and the ratio to plain decode.")
+    print(f"To find and choose a draft after 4096 tokens, with 1M tokens of answers: {search_us(wire.mx):.0f} us with MLX, "
+          f"{search_us(np):.0f} us with numpy on the host.")
+    other = [(arm, i, next((j for j, (x, y) in enumerate(zip(r[1], p[1], strict=False)) if x != y), "length"))
+             for arm, passes in runs.items() for rows in passes
+             for i, (r, p) in enumerate(zip(rows, runs["plain"][0], strict=True)) if r[1] != p[1]]
+    print(f"Answers that differ from plain decode (arm, prompt, token): {other or 'none'}, of "
+          f"{2 * len(ARMS) * len(prompts)}.")
     return 1 if other else 0
 
 

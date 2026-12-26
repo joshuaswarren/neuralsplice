@@ -425,12 +425,17 @@ def main():
         def target(ids):
             h = model.model.embed_tokens(mx.array([ids]))
             h, _ = fwd(h, create_attention_mask(h, caches[0]), caches)
-            return mx.argmax(lm_head(model.model.norm(h)), axis=-1)
+            logits = lm_head(model.model.norm(h))
+            top = mx.argmax(logits, axis=-1, keepdims=True)
+            others = mx.put_along_axis(logits, top, mx.array(-mx.inf, dtype=logits.dtype), axis=-1)
+            margin = mx.take_along_axis(logits, top, axis=-1).squeeze(-1) - others.max(axis=-1)
+            return top, margin.astype(mx.float32)
 
         def drop(n):
             for c in caches:
                 c.trim(n)
         managed = suffix_spec.ManagedSuffix(mx, target, drop, args.draft_corpus_tokens)
+        managed.text.warm()
         if args.draft_length == "adaptive":
             managed.calibrate()
             print("pass time by rows, us:", [round(us) for us in managed.length.pass_us], flush=True)

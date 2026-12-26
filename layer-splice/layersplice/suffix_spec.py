@@ -17,6 +17,9 @@ The arrays live where ``xp`` puts them: on the device with mlx.core, on the host
 of the evaluation that produces the target's tokens, so a round still waits for the device once. A draft only chooses
 which rows are verified. Every token that is emitted is the target's own argmax.
 
+A pass of several rows can round differently from the pass of one row that plain decode makes. That matters where two
+tokens are nearly tied, so a row of such a pass whose margin is below TIE is not used. Its place is decoded again alone.
+
 At the defaults the ring and its tables hold 1M tokens in 20 MiB. vLLM needs 36 MB for the same: its entries carry the
 number of the answer, and here the distance to the write position gives the age.
 """
@@ -37,6 +40,7 @@ KEYS = (4, 2)             # tokens hashed by each table
 SLOTS = 8                 # answers kept per bucket, the newest place in each
 PROMPT_CONTEXT = 3        # prompt tokens kept before an answer, so that its first tokens can be found
 EMPTY = -2                # no token; the ring uses -1 between answers, so the two never match
+TIE = 0.5                 # logits between the best two tokens; the tie guard of ls_bench.py uses the same
 _MUL = 0x9E3779B1
 
 
@@ -44,6 +48,9 @@ class Draft(NamedTuple):
     tokens: list[int]
     corpus: bool          # from a finished answer, not from the request itself
     match: int            # tokens that matched before the first proposal
+
+
+NO_DRAFT = Draft([], False, 0)
 
 
 def _hash(xp, newest_first):
@@ -159,6 +166,11 @@ class SuffixSpeculator:
         corpus = (self.ring, self.index) if self.answers else ()
         return self._compiled(self.text, length, *corpus)
 
+    def warm(self):
+        """Build the search now: the first one takes seconds on Metal."""
+        for corpus in ((), (self.ring, self.index)) if self.ring is not None else ((),):
+            np.asarray(self._compiled(self.text, self.xp.array(1), *corpus))
+
     def feed(self, tokens):
         """The target decoded these: a part of the prompt, or a plain step."""
         tokens = [int(t) for t in tokens]
@@ -170,28 +182,33 @@ class SuffixSpeculator:
         self._write(len(self.ids), self._array([anchor]))
         return self.vote(np.asarray(self._find(self.xp.array(len(self.ids) + 1))))
 
-    def follow(self, anchor: int, proposals, top) -> tuple[list[int], Draft]:
-        """Take ``top``, the target's argmax after ``anchor`` and after each proposal.
+    def follow(self, anchor: int, proposals, top, margin) -> tuple[list[int], Draft, int, bool]:
+        """Take ``top``, the target's argmax after ``anchor`` and after each proposal, and its ``margin`` over the next.
 
-        Returns the tokens that are now certain and the draft for the round after. One evaluation gives both.
+        Returns the tokens that are now certain, the draft for the round after, how many proposals held, and whether the
+        row after those was clear. When it was a near-tie its token is left out, and there is no draft: the place has to
+        be decoded alone. One evaluation gives all of it.
         """
         xp, n, at = self.xp, len(proposals), len(self.ids) + 1
         if self.answer is None:
             self.answer = len(self.ids)
-        top = top.reshape(-1).astype(xp.int32)
-        matched = xp.zeros((1,), dtype=xp.int32)
+        top, clear = top.reshape(-1).astype(xp.int32), xp.ones((1,), dtype=xp.int32)
+        held = xp.zeros((1,), dtype=xp.int32)
         if n:
-            matched = xp.cumprod((top[:n] == self._array(proposals)).astype(xp.int32)).sum().reshape(1)
+            clear = (margin.reshape(-1) >= TIE).astype(xp.int32)
+            held = xp.cumprod((top[:n] == self._array(proposals)).astype(xp.int32) * clear[:n]).sum().reshape(1)
         self._write(at, top)
-        out = np.asarray(xp.concatenate([matched.astype(xp.int32), top, self._find(at + 1 + matched[0])]))
-        tokens = out[1:2 + int(out[0])].tolist()
-        self.ids += [anchor, *tokens[:-1]]
-        return tokens, self.vote(out[2 + n:])
+        out = np.asarray(xp.concatenate([held.astype(xp.int32), clear[held], top, self._find(at + 1 + held[0])]))
+        held, clear = int(out[0]), bool(out[1])
+        tokens = out[2:2 + held + clear].tolist()
+        if tokens:
+            self.ids += [anchor, *tokens[:-1]]
+        return tokens, self.vote(out[3 + n:]) if clear else NO_DRAFT, held, clear
 
     def vote(self, found) -> Draft:
         own = Draft(_until_gap(found[1:1 + MAX_DRAFT]), False, int(found[0]))
         if not own.match:
-            own = Draft([], False, 0)
+            own = NO_DRAFT
         rest, count = found[1 + MAX_DRAFT:], len(KEYS) * SLOTS
         if not rest.size:
             return own
@@ -282,13 +299,15 @@ class VerifyLength:
             self.passed, best = 0, 1
         return best
 
-    def observe(self, draft: Draft, offered: int, accepted: int, us: float):
-        """``accepted`` of ``offered`` proposals held, in a pass that took ``us``."""
-        self.drift += 0.1 * (us - self.pass_us[offered] - self.drift)
-        # The proposals after the first rejected one say nothing: they followed a wrong token.
-        for i in range(min(accepted + 1, offered)):
+    def timed(self, rows: int, us: float):
+        """A pass of ``rows`` took ``us``."""
+        self.drift += 0.1 * (us - self.pass_us[rows - 1] - self.drift)
+
+    def observe(self, draft: Draft, held: int, tried: int):
+        """The first ``held`` of ``tried`` proposals held. The ones after a rejected one were not tried."""
+        for i in range(tried):
             count = self.seen.setdefault((*self._kind(draft), i), [0, 0])
-            count[0] += i < accepted
+            count[0] += i < held
             count[1] += 1
         self.rounds += 1
         if self.rounds % self.HALVE_EVERY == 0:
@@ -298,8 +317,8 @@ class VerifyLength:
 class ManagedSuffix:
     """The MANAGED round of ABI.md: draft, verify and commit in the worker, for one reply.
 
-    ``forward(ids)`` decodes ``ids`` on the target and returns its argmax after each of them. It need not be evaluated.
-    ``trim(n)`` drops the last n rows of the target's KV.
+    ``forward(ids)`` decodes ``ids`` on the target and returns its argmax after each of them, and the margin of that
+    logit over the next best. Neither need be evaluated. ``trim(n)`` drops the last n rows of the target's KV.
     """
 
     def __init__(self, xp, forward, trim, corpus_tokens: int = CORPUS_TOKENS, clock=time.perf_counter):
@@ -310,18 +329,24 @@ class ManagedSuffix:
 
     def calibrate(self, prompt: int = 64):
         """Time a pass of each width on this host. Without this, every round verifies the whole draft."""
-        np.asarray(self.forward([1] * prompt))
+        def run(rows):
+            began = self.clock()
+            top, margin = self.forward([1] * rows)
+            np.asarray(top)
+            if rows > 1:
+                np.asarray(margin)       # a pass of one row does not use it
+            return (self.clock() - began) * 1e6
+        run(prompt)
         pass_us = []
         for rows in range(1, MAX_DRAFT + 2):
-            runs = []
-            for _ in range(4):
-                began = self.clock()
-                np.asarray(self.forward([1] * rows))
-                runs.append((self.clock() - began) * 1e6)
+            fastest = float("inf")       # other work on the host only ever makes a pass slower
+            for _ in range(6):
+                fastest = min(fastest, run(rows))
                 self.trim(rows)
-            pass_us.append(statistics.median(runs[1:]))
+            pass_us.append(fastest)
         self.trim(prompt)
-        self.length = VerifyLength(pass_us)
+        # A pass costs no more than a wider one, so a wider one that was faster corrects it.
+        self.length = VerifyLength([min(pass_us[w:]) for w in range(len(pass_us))])
 
     def feed(self, tokens):
         self.held = None
@@ -338,14 +363,18 @@ class ManagedSuffix:
         n = self.length.pick(draft, k) if self.length else min(k, len(draft.tokens))
         proposals = draft.tokens[:n]
         drafted = self.clock()
-        tokens, following = self.text.follow(anchor, proposals, self.forward([anchor, *proposals]))
-        verified = self.clock()
-        accepted = len(tokens) - 1
-        if accepted < n:
-            self.trim(n - accepted)
-        self.held = tokens[-1], following
-        verify_us = (verified - drafted) * 1e6
+        tokens, following, held, clear = self.text.follow(anchor, proposals, *self.forward([anchor, *proposals]))
         if self.length:
-            self.length.observe(draft, n, accepted, verify_us)
-        return tokens, [n, accepted, n + 1, round((drafted - began) * 1e6), round(verify_us),
+            self.length.timed(n + 1, (self.clock() - drafted) * 1e6)
+            self.length.observe(draft, held, min(held + clear, n))
+        drop = n + 1 - len(tokens)
+        if not tokens:       # a near-tie right after the anchor
+            self.trim(n + 1)
+            drop = 0
+            tokens, following, *_ = self.text.follow(anchor, [], *self.forward([anchor]))
+        verified = self.clock()
+        if drop:
+            self.trim(drop)
+        self.held = tokens[-1], following
+        return tokens, [n, len(tokens) - 1, n + 1, round((drafted - began) * 1e6), round((verified - drafted) * 1e6),
                         round((self.clock() - verified) * 1e6)]
