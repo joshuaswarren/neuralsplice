@@ -6,6 +6,8 @@ float32, which holds every value of every supported encoding exactly.
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 import numpy as np
 
 # Values per pass of the encode/quantize/dequantize loops. A long context holds
@@ -226,6 +228,13 @@ def q8_0_quantize(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return d, qs
 
 
+def _q8_0_flattenable(d: np.ndarray, qs: np.ndarray) -> bool:
+    # Adjacent block axes must coalesce in both fields. Testing via a
+    # reshape or .shape assignment can allocate a full discarded copy.
+    axes = [(n, ds, s) for n, ds, s in zip(d.shape, d.strides, qs.strides[:-1], strict=True) if n > 1]
+    return all(ds == n * nds and s == n * ns for (_, ds, s), (n, nds, ns) in pairwise(axes))
+
+
 def q8_0_dequantize(d: np.ndarray, qs: np.ndarray) -> np.ndarray:
     """ggml dequantize_row_q8_0: y = GGML_FP16_TO_FP32(d) * qs (float32)."""
     d_arr = np.asarray(d, dtype=np.float16)
@@ -236,22 +245,22 @@ def q8_0_dequantize(d: np.ndarray, qs: np.ndarray) -> np.ndarray:
     flat_out = out.reshape(-1, QK8_0)
     n_blocks = len(flat_out)
     step = max(1, CHUNK_VALUES // QK8_0)
-    buf_d = np.empty(min(n_blocks, step), dtype=np.float32)
-    try:
-        flat_qs = qs_arr.view()
-        flat_qs.shape = (n_blocks, QK8_0)
-        flat_d = d_arr.view()
-        flat_d.shape = (n_blocks,)
-    except AttributeError:
-        nb_last = qs_arr.shape[-2]
-        out_blocks = out.reshape(*qs_arr.shape[:-1], QK8_0)
-        buf_row_d = np.empty(nb_last, dtype=np.float32)
-        for idx in np.ndindex(qs_arr.shape[:-2]):
-            dst = out_blocks[idx]
-            np.copyto(dst, qs_arr[idx], casting="safe")
-            np.copyto(buf_row_d, d_arr[idx], casting="safe")
-            dst *= buf_row_d[:, None]
+    if not _q8_0_flattenable(d_arr, qs_arr):
+        # A window of packed KV has gaps between heads. Decode a tile of
+        # rows at a time without flattening (copying) the input or issuing
+        # three NumPy calls for every token. Widen each scale once per block.
+        out_blocks = out.reshape(qs_arr.shape)
+        rows = qs_arr.shape[-3]
+        tile_rows = max(1, step // qs_arr.shape[-2])
+        for idx in np.ndindex(qs_arr.shape[:-3]):
+            for i in range(0, rows, tile_rows):
+                tile = idx + (slice(i, i + tile_rows),)
+                scales = d_arr[tile].astype(np.float32)
+                np.multiply(qs_arr[tile], scales[..., None], out=out_blocks[tile], dtype=np.float32)
         return out
+    flat_qs = qs_arr.reshape(n_blocks, QK8_0)
+    flat_d = d_arr.reshape(n_blocks)
+    buf_d = np.empty(min(n_blocks, step), dtype=np.float32)
     for i in range(0, n_blocks, step):
         end = min(i + step, n_blocks)
         m = end - i

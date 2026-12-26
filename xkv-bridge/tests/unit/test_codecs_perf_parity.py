@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from xkv import codecs
+from xkv import codecs, tensor, wire
 
 TOOLS_DIR = Path(__file__).resolve().parents[2] / "tools"
 if str(TOOLS_DIR) not in sys.path:
@@ -101,6 +101,30 @@ def test_q8_0_chunked_bit_exact_across_layouts_and_empty(monkeypatch):
     de, qse = codecs.q8_0_quantize(empty)
     assert de.shape == (2, 0, 2) and qse.shape == (2, 0, 2, 32)
     assert codecs.q8_0_dequantize(de, qse).shape == (2, 0, 64)
+
+
+def test_q8_0_decode_packed_token_window_bit_exact(monkeypatch):
+    monkeypatch.setattr(codecs, "CHUNK_VALUES", 384)  # 3 token rows per tile
+    rng = np.random.default_rng(12)
+    records = np.empty((3, 17, 4), dtype=codecs.Q8_0_BLOCK)
+    records["qs"] = rng.integers(-128, 128, (3, 17, 4, 32), dtype=np.int8)
+    scale_bits = [0x0000, 0x8000, 0x0001, 0x8001, 0x7BFF, 0xFBFF, 0x0400, 0x3C00]
+    records["d"] = rng.choice(np.array(scale_bits, dtype=np.uint16).view(np.float16), size=records.shape)
+    d, qs = codecs.q8_0_unpack(records.tobytes(), (3, 17), 128)
+    kv = tensor.EncodedTensor(tensor.Q8_0, (3, 17, 128), data={"d": d, "qs": qs})
+    window = wire.slice_tokens(kv, 2, 13)
+
+    expected = bench_codecs.ref_q8_0_dequantize(d, qs)
+    np.testing.assert_array_equal(window.decode().view(np.uint32), expected[:, 2:13].view(np.uint32))
+    reversed_rows = codecs.q8_0_dequantize(d[:, 12:1:-2], qs[:, 12:1:-2])
+    np.testing.assert_array_equal(reversed_rows.view(np.uint32), expected[:, 12:1:-2].view(np.uint32))
+
+
+def test_q8_0_decode_packed_window_scratch_is_bounded(monkeypatch):
+    monkeypatch.setattr(codecs, "CHUNK_VALUES", 1 << 12)
+    records = np.zeros((4, 8194, 4), dtype=codecs.Q8_0_BLOCK)[:, 1:-1]
+    output_bytes = records.size * codecs.QK8_0 * np.dtype(np.float32).itemsize
+    assert _peak(lambda: codecs.q8_0_dequantize(records["d"], records["qs"])) < output_bytes + (1 << 18)
 
 
 # ---------------------------------------------------------------------------
