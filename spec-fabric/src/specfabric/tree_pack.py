@@ -485,11 +485,11 @@ def build_tree_attention_mask(
         bits = np.uint64(1) << np.arange(n, dtype=np.uint64)[None, :]
         allow = (masks & bits) != 0
     else:
-        allow = np.zeros((n, n), dtype=np.bool_)
-        for i, m in enumerate(packed.ancestor_masks):
-            for j in range(i + 1):
-                if (m >> j) & 1:
-                    allow[i, j] = True
+        # Column j is bit j, with the final byte padded to a whole byte.
+        width = (n + 7) // 8
+        encoded = b"".join(mask.to_bytes(width, "little") for mask in packed.ancestor_masks)
+        rows = np.frombuffer(encoded, dtype=np.uint8).reshape(n, width)
+        allow = np.unpackbits(rows, axis=1, count=n, bitorder="little").view(np.bool_)
     if not additive:
         return allow
     out = np.full((n, n), -np.inf, dtype=np.float32)
