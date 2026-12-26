@@ -110,10 +110,14 @@ jobs:
           python -m pip install --no-deps "$GITHUB_WORKSPACE/.ci-metal-xray" "$GITHUB_WORKSPACE/.ci-coreglass"
           dir="$RUNNER_TEMP/quantized-decode"
           mkdir -p "$dir"
-          # The chip here is an AIR model. Timings separately name the actual Metal device.
-          metal-xray analyze quantized/decode.metal --chip m1_mini_8c --output-format json > "$dir/air.json"
-          coreglass xray "$dir/air.json" --json > "$dir/coreglass-xray.json"
           git rev-parse HEAD > "$dir/commit.txt"
+          # The chip here is an AIR model. Timings separately name the actual Metal device.
+          # Analyze each exported control explicitly; AIR selection is ambiguous otherwise.
+          for kernel in q8_gqa_serial q8_mla_serial; do
+            metal-xray analyze quantized/decode.metal --chip m1_mini_8c --offline \
+              --function "$kernel" --format json > "$dir/$kernel.air.json"
+            coreglass xray "$dir/$kernel.air.json" --json > "$dir/$kernel.coreglass-xray.json"
+          done
       - name: Measure the resident Q8_0 control on Metal
         shell: bash
         run: |
