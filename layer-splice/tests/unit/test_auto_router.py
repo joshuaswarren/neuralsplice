@@ -521,6 +521,39 @@ def test_alternate_gguf_families(tmp_path, monkeypatch, capsys):
         assert (int(env['SPLICE_SPECHASH_ALT'], 16) == 0) == (arch in {'qwen35moe', 'glm4moe', 'kimi-linear'})
 
 
+def test_inprocess_spec_hash_matches_xkv_swapgate(tmp_path):
+    """The in-process spec hash is byte-equal to the xkv.swapgate subprocess
+    output (the call it replaced) for every RoPE style, and matches the
+    commit-pinned golden. xkv-bridge ships beside layer-splice in the repo,
+    so the live check is skipped, not faked, on trees without it."""
+    import os
+    import subprocess
+    from layersplice import splice_cli
+    bridge = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))), "xkv-bridge")
+    golden = {"qwen3": "0x68887bb7c9754469"}  # commit-pinned vector
+    for arch, style, kw in (
+            ("qwen3", "split_half", dict(n_layers=64, n_kv=8, head_dim=128,
+                                         head_dim_v=128, rope_theta=1000000.0)),
+            ("llama", "interleaved", dict(n_layers=32, n_kv=8, head_dim=128,
+                                          head_dim_v=128, rope_theta=500000.0)),
+            ("gemma3", "split_half", dict(n_layers=48, n_kv=4, head_dim=256,
+                                          head_dim_v=256, rope_theta=10000.0))):
+        desc = dict(version=1, model_id=f"{arch}-t", n_layer=kw["n_layers"],
+                    n_head_kv=kw["n_kv"], head_dim=kw["head_dim"],
+                    head_dim_v=kw["head_dim_v"], rope_style=style,
+                    rope_theta=kw["rope_theta"], n_tokens=0, pos0=0,
+                    k={"encoding": "f16"}, v={"encoding": "f16"})
+        got = splice_cli._xkv_spec_hash(desc)
+        if arch in golden:
+            assert got == golden[arch]
+        if os.path.isdir(os.path.join(bridge, "xkv")):
+            out = subprocess.check_output(
+                [sys.executable, "-m", "xkv.swapgate", "hash"], cwd=bridge,
+                input=json.dumps(desc, allow_nan=False), text=True).strip()
+            assert got == out, f"{arch}: in-process {got} != swapgate {out}"
+
+
 def test_public_dense_draft_override_actually_starts_a_drafter(tmp_path, monkeypatch, capsys):
     from layersplice import splice_cli
     monkeypatch.delenv("LS_CUDA_VERIFY", raising=False)
