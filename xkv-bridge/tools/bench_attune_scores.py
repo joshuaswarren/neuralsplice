@@ -57,7 +57,7 @@ def main():
     print(f"Base: {args.base_sha}; attune.score over one handoff; us/call")
     for name, n_layer, hq, hkv, n, d, m in (
         ("28L 40q/8kv 2K-msg of 4K", 28, 40, 8, 4096, 128, 2048),
-        ("60L 64q/8kv 4K-msg of 16K", 60, 64, 8, 16384, 128, 4096),
+        ("24L 64q/8kv 1K-msg of 8K", 24, 64, 8, 8192, 128, 1024),
         ("28L 40q/8kv 8K-msg of 8K", 28, 40, 8, 8192, 128, 8192),
     ):
         layers, message = workload(11, n_layer, hq, hkv, n, d, m)
