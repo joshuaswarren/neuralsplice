@@ -4,6 +4,8 @@
 
 Long prompts are a prefill problem. The engine that decodes well is often not the engine that prefills fast, and prefill cost grows with the prompt. xkv-bridge lets one engine prefill and another decode: it carries a sequence's KV cache from the engine that built it to the engine that will use it, translated exactly.
 
+See [SandRunes](sandrunes.md#xkv1-state-exchange) for its XKV1 capabilities. Same-worker SandRunes prefix reuse is separate: no KV crosses the wire.
+
 ## The result
 
 One 16-inch M1 Max laptop running Linux, with a 16 GB RTX 5060 Ti attached as an eGPU. llama.cpp prefills on the CUDA card and the KV cache streams over loopback. The decode device differs per row: the 16K and 48K rows decode with mlx-omarchy on the RTX 5060 Ti (CUDA), while the 64K row decodes with mlx-omarchy on the Apple iGPU (Vulkan), its local legs chunked with `LOCAL_STEP=512` because of the Asahi ~4 GiB window. The baseline is MLX doing its own prefill and decode on the same device as that row's bridge leg. Model: Qwen3-0.6B in bf16, a matched pair with identical effective weights on both sides.
