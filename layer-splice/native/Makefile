@@ -59,6 +59,21 @@ ls-worker-llamacpp ls-worker-prismml: ls_worker_llamacpp.cpp cuda_verify.h verif
 	    -L$(LLAMA_BUILD)/bin $(LLAMA_COMMON_LIBS) -lllama -lggml -lggml-base \
 	    -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin)
 
+# SandRunes main (#395) exports the LS and OECP APIs directly from libllama.
+SANDRUNES_SRC ?= $(HOME)/src/SandRunes
+SANDRUNES_BUILD ?= $(SANDRUNES_SRC)/build
+sandrunes_flags = $(call llama_flags,$(SANDRUNES_SRC)) -DBUILD_SANDRUNES \
+    -I$(SANDRUNES_SRC)/include -I$(SANDRUNES_SRC)/ggml/include
+
+.PHONY: check-sandrunes-abi
+check-sandrunes-abi:
+	$(CXX) $(CXXFLAGS) $(sandrunes_flags) -fsyntax-only ls_worker_llamacpp.cpp
+
+ls-worker-sandrunes: ls_worker_llamacpp.cpp cuda_verify.h verify_rows.h prompt_cuts.h verify_limit.h draft_pick.h ls_llama_kv.h ls_managed.h chonk.h lsp1.o lsp1.h $(SANDRUNES_SRC)/include/llama.h $(SANDRUNES_SRC)/include/oecp.h
+	$(CXX) $(CXXFLAGS) $(sandrunes_flags) -o $@ ls_worker_llamacpp.cpp lsp1.o \
+	    -L$(SANDRUNES_BUILD)/bin -lllama -lggml -lggml-base \
+	    -Wl,-rpath,$(abspath $(SANDRUNES_BUILD)/bin)
+
 test_cuda_verify: test_cuda_verify.cpp cuda_verify.h verify_rows.h $(LLAMA_SRC)/include/llama.h
 	$(CXX) $(CXXFLAGS) -I$(LLAMA_SRC)/include -I$(LLAMA_SRC)/ggml/include -o $@ $< \
 	    -L$(LLAMA_BUILD)/bin -lllama -lggml -lggml-base \
