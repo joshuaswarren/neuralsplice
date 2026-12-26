@@ -44,9 +44,9 @@ const Engine = struct {
     aliases: []const []const u8 = &.{},
     /// Optional route.json "replicas": names of other engines serving the
     /// SAME canonical model id, declared interchangeable with this one.
-    /// Consulted ONLY for requests that opt in to prefix-hash affinity
-    /// (x-splice-affinity: prefix-hash); pinned routing, aliases and every
-    /// non-opt-in path ignore it entirely.
+    /// Consulted ONLY for models whose route resolves to a pool with
+    /// prefix-hash affinity configured; pinned routing, aliases and every
+    /// unpooled path ignore it entirely.
     replicas: []const []const u8 = &.{},
     /// Interchangeable pool resolved after loadEngines by
     /// resolveAffinityPools: this engine plus its same-model `replicas`,
@@ -714,37 +714,12 @@ pub fn prefixAffinityHash(body: std.json.ObjectMap, is_chat: bool) u64 {
             if (stringValue(rv)) |s| h.update(s);
         }
         const cv = m0.object.get("content") orelse return h.final();
-        switch (cv) {
-            .array => |parts| {
-                for (parts.items) |part| {
-                    if (budget == 0) break;
-                    // Content-part shape: {"type","text",...} or
-                    // {"type","image_url":{"url":...}}. Text and image
-                    // URLs hash their bytes; other payloads contribute
-                    // nothing and every text-less part of one message
-                    // hashes the same.
-                    if (stringValue(part)) |s| {
-                        hashBounded(&h, &budget, s);
-                    } else if (part == .object) {
-                        if (part.object.get("text")) |tv| {
-                            if (stringValue(tv)) |s| hashBounded(&h, &budget, s);
-                        } else if (part.object.get("image_url")) |iv| {
-                            if (iv == .object) {
-                                if (iv.object.get("url")) |uv| {
-                                    if (stringValue(uv)) |s| hashBounded(&h, &budget, s);
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            else => {
-                if (stringValue(cv)) |s| hashBounded(&h, &budget, s);
-            },
-        }
+        hashContent(&h, &budget, cv);
         // The differentiating turn: the first leading user message.
         // Found within AFFINITY_MAX_LEADING_MESSAGES; absent (or the same
-        // message as above), the head alone is the anchor.
+        // message as above), the head alone is the anchor. It gets its own
+        // byte budget: a system prompt that exhausts the head's budget
+        // must not starve the turn that actually distinguishes the chat.
         const lead = @min(mv.array.items.len, AFFINITY_MAX_LEADING_MESSAGES);
         for (mv.array.items[0..lead], 0..) |m, idx| {
             if (m != .object) continue;
@@ -752,9 +727,8 @@ pub fn prefixAffinityHash(body: std.json.ObjectMap, is_chat: bool) u64 {
             const role = stringValue(rv) orelse continue;
             if (!std.ascii.eqlIgnoreCase(role, "user")) continue;
             if (idx != 0) {
-                if (m.object.get("content")) |uc| {
-                    if (stringValue(uc)) |s| hashBounded(&h, &budget, s);
-                }
+                var user_budget: usize = AFFINITY_PREFIX_BYTES;
+                if (m.object.get("content")) |uc| hashContent(&h, &user_budget, uc);
             }
             break;
         }
@@ -795,6 +769,39 @@ fn hashBounded(h: *std.hash.Wyhash, budget: *usize, bytes: []const u8) void {
     if (n == 0) return;
     h.update(bytes[0..n]);
     budget.* -= n;
+}
+
+/// Hashes a chat "content" value under `budget`: a plain string hashes
+/// its bytes; a content-part array hashes each part's text or image url.
+/// Content-part shape: {"type","text",...} or
+/// {"type","image_url":{"url":...}}. Text and image URLs hash their
+/// bytes; other payloads contribute nothing and every text-less part of
+/// one message hashes the same. Shared by messages[0] and the first
+/// leading user turn so structured (multimodal) parts anchor both.
+fn hashContent(h: *std.hash.Wyhash, budget: *usize, cv: std.json.Value) void {
+    switch (cv) {
+        .array => |parts| {
+            for (parts.items) |part| {
+                if (budget.* == 0) break;
+                if (stringValue(part)) |s| {
+                    hashBounded(h, budget, s);
+                } else if (part == .object) {
+                    if (part.object.get("text")) |tv| {
+                        if (stringValue(tv)) |s| hashBounded(h, budget, s);
+                    } else if (part.object.get("image_url")) |iv| {
+                        if (iv == .object) {
+                            if (iv.object.get("url")) |uv| {
+                                if (stringValue(uv)) |s| hashBounded(h, budget, s);
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        else => {
+            if (stringValue(cv)) |s| hashBounded(h, budget, s);
+        },
+    }
 }
 
 pub fn modelsBody(alloc: std.mem.Allocator, engines: *const Engines) ![]const u8 {
@@ -2114,6 +2121,29 @@ test "prefixAffinityHash keys on the anchor text and honors the budget" {
     const sys_1 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, sys_body, .{});
     const sys_2 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, sys_body, .{});
     try std.testing.expectEqual(prefixAffinityHash(sys_1.object, true), prefixAffinityHash(sys_2.object, true));
+    // A system prompt >= AFFINITY_PREFIX_BYTES exhausts the head budget but
+    // must not starve the first user turn — the user turn gets its own
+    // budget, so chats sharing the big system prompt still split by it.
+    const sys_pad = try alloc.alloc(u8, 600);
+    @memset(sys_pad, 's');
+    const mkSys = struct {
+        fn chat(a: std.mem.Allocator, sys: []const u8, user: []const u8) !std.json.ObjectMap {
+            const s = try std.fmt.allocPrint(a, "{{\"messages\":[{{\"role\":\"system\",\"content\":{f}}},{{\"role\":\"user\",\"content\":{f}}}]}}", .{ std.json.fmt(sys, .{}), std.json.fmt(user, .{}) });
+            return (try std.json.parseFromSliceLeaky(std.json.Value, a, s, .{})).object;
+        }
+    };
+    const su_a = try mkSys.chat(alloc, sys_pad, "turn-A");
+    const su_b = try mkSys.chat(alloc, sys_pad, "turn-B");
+    const su_a2 = try mkSys.chat(alloc, sys_pad, "turn-A");
+    try std.testing.expect(prefixAffinityHash(su_a, true) != prefixAffinityHash(su_b, true));
+    try std.testing.expectEqual(prefixAffinityHash(su_a, true), prefixAffinityHash(su_a2, true));
+    // A structured (parts-array) user turn after the head anchors on its
+    // part text too, not only on plain string content.
+    const sysp = "{\"messages\":[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"part-1\"}]}]}";
+    const sysq = "{\"messages\":[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"part-2\"}]}]}";
+    const sys_p = try std.json.parseFromSliceLeaky(std.json.Value, alloc, sysp, .{});
+    const sys_q = try std.json.parseFromSliceLeaky(std.json.Value, alloc, sysq, .{});
+    try std.testing.expect(prefixAffinityHash(sys_p.object, true) != prefixAffinityHash(sys_q.object, true));
 }
 
 test "forwardBody passes the caller's bytes through verbatim when nothing needs rewriting" {
