@@ -16,7 +16,11 @@ PINS = {
     # The models cover commits, rollback and sampling. The request deadline (Lease) is not modelled: it decides
     # how long a wait may last, never which tokens are committed.
     # resetForSeed() adds the prompt length to the reset before a root seed. The models start after a reset.
-    "layer-splice/native/splice-core/src/driver.zig": "d18ce7759a83f3b5245ed4590e506958d8ed930c0b83df7f0b52e9db87d75bf3",
+    # ngram/history/prompt suffix proposals moved verbatim into suffix_lookup.zig and now return
+    # borrowed slices of the same tokens (findLast is bit-identical, pinned by referenceNgram parity
+    # tests). Which tokens a draft proposes is unchanged; borrow discipline (sendVerify copies,
+    # draft_len snapshots before emitBatch) is a memory concern below the VERIFY/COMMIT model.
+    "layer-splice/native/splice-core/src/driver.zig": "a407c1d21a2b05011409bb357b0741e15fa7779f8dfd40ff3acacda139f30ecd",
     "layer-splice/native/ls_q4_rejection.h": "1526bc5ff1accede9b7be9154f4cd58c80172f6245aa97564779d2e19a4f00c0",
     "layer-splice/native/ls_q4_sample_window.h": "10df7e7fe1db08985574ae1c05dd4dacaf1e6f8d122d803bf902edb8e14d14c2",
     "layer-splice/layersplice/ls_bench.py": "fd1a0562ceb44024659d00ab0418a2c5f55e411a4e3d850b1b2401eec74522f4",
