@@ -266,6 +266,7 @@ def receive(
     *,
     prefix_cache: dict | None = None,
     stats: dict | None = None,
+    pool=None,
 ) -> wire.Sequence:
     """Read one sequence; call on_descriptor(desc) when the descriptor arrives, and
     on_layer(l, K, V) as soon as layer l is complete and its CRCs are checked. An
@@ -274,8 +275,9 @@ def receive(
     The descriptor carries the prefill engine's first token, so a server can
     emit it before the KV arrives. Chunk bytes go from the socket straight
     into the layer's final arrays; their CRCs are checked beside the socket.
+    `pool` (a pagepool.PagePool) recycles those arrays across requests.
     """
-    r = wire.Reader(prefix_cache)
+    r = wire.Reader(prefix_cache, pool)
     header, chunk_head = bytearray(wire.FRAME.size), bytearray(wire.CHUNK.size)
     verifier = _Verifier()
     rx = 0

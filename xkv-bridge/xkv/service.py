@@ -26,7 +26,7 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from . import admit, cold_store, node, precision, ssd_kv
+from . import admit, cold_store, node, pagepool, precision, ssd_kv
 
 MAX_BODY = 64 << 20
 
@@ -65,11 +65,15 @@ def endpoint(prefill: str) -> tuple[str, int]:
     return host.strip("[]"), int(port)
 
 
+_POOL_AUTO = object()  # Service default: run its own PagePool
+
+
 class Service(HTTPServer):
     def __init__(self, addr, engine, kind: str, *, allow=(), allow_prefill=(), proofs=(),
                  require_admission: bool = True, prefix_spill: ssd_kv.PrefixSpill | None = None,
                  prefix_cache_slots: int = node.PREFIX_CACHE_SLOTS,
-                 prefix_cache_budget: int | None = None, cold_store: cold_store.ColdStore | None = None):
+                 prefix_cache_budget: int | None = None, cold_store: cold_store.ColdStore | None = None,
+                 page_pool=_POOL_AUTO):
         self.peers = node.allowed_peers(addr[0], allow)
         self.allow_prefill = frozenset(allow_prefill)
         super().__init__(addr, _Handler)
@@ -79,6 +83,8 @@ class Service(HTTPServer):
         self.prefix_cache_budget = prefix_cache_budget
         self.prefix_spill = prefix_spill
         self.cold_store = cold_store
+        # One pool serves every request: imported KV buffers recycle across fetches.
+        self.page_pool = pagepool.PagePool() if page_pool is _POOL_AUTO else page_pool
         self.proofs = tuple(proofs)
         self.require_admission = require_admission
 
@@ -130,7 +136,7 @@ class Service(HTTPServer):
                 self.engine, prefill, prompt, n_gen, prefix_tokens=prefix, prefix_cache=self.prefix_cache,
                 proof=proof, queue_s=queue_s, overlap_s=overlap_s, prefix_spill=self.prefix_spill,
                 cache_slots=self.prefix_cache_slots, cache_budget=self.prefix_cache_budget,
-                cold_store=self.cold_store,
+                cold_store=self.cold_store, pool=self.page_pool,
             )
         except admit.AdmissionError as e:
             return 409, {"error": str(e), "admission": {"admitted": False, "reason": str(e)}}
@@ -211,6 +217,8 @@ def main() -> None:
                    help="keep a shared prefix that has answered a hit in DIR across restarts of this service")
     p.add_argument("--cold-store-max-gb", type=float, default=0.0, metavar="GB",
                    help="evict oldest-used entries past this size (0: no budget)")
+    p.add_argument("--page-pool-gb", type=float, default=pagepool.POOL_MAX_BYTES / (1 << 30), metavar="GB",
+                   help="recycle imported-KV buffers up to this size across requests (0: allocate fresh)")
     a = p.parse_args()
     port, kind = a.port, a.kind
     proofs = []
@@ -223,9 +231,12 @@ def main() -> None:
         if a.cold_store_max_gb < 0:
             p.error("--cold-store-max-gb must not be negative")
         cold = cold_store.ColdStore(a.cold_store, max_bytes=int(a.cold_store_max_gb * (1 << 30)))
+    if a.page_pool_gb < 0:
+        p.error("--page-pool-gb must not be negative")
     srv = Service((a.bind, port), _engine(kind, a.args), kind, allow=a.allow,
                   allow_prefill=a.allow_prefill, proofs=proofs, require_admission=True, prefix_spill=spill,
-                  cold_store=cold)
+                  cold_store=cold,
+                  page_pool=pagepool.PagePool(int(a.page_pool_gb * (1 << 30))) if a.page_pool_gb else None)
     print(f"xkv decode service: {kind} {srv.engine.model_id} on :{port}", flush=True)
     srv.serve_forever()
 
