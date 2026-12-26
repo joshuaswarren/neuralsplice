@@ -17,6 +17,8 @@ END_OF_SESSION on the last input record ends the worker.
   attn -> h += self_attn(input_layernorm(h))        (owns the KV cache)
   mlp  -> h += mlp(post_attention_layernorm(h))
   all  -> both, i.e. a whole transformer layer
+Recurrent layers require --parts all and cannot use the plain K/V channels.
+Qwen4 additionally needs the whole model in one worker.
 """
 
 import argparse
@@ -246,12 +248,17 @@ def main():
     model, tok = mlx_lm.load(args.model)
     eog_ids = getattr(tok, "eos_token_ids", None) or {tok.eos_token_id}
     print("model loaded", flush=True)
-    layers = model.model.layers
+    lm = model if hasattr(model, "model") else model.language_model
+    trunk = lm.model
+    layers = trunk.layers
     assert 0 <= lo < hi <= len(layers)
     owned = layers[lo:hi]
-    hybrid = any(hasattr(l, "is_linear") for l in owned)
-    if args.draft_spec and (hybrid or not (args.first and args.last) or len(owned) != len(layers)
-                            or args.parts != "all" or args.hop):
+    # Qwen4's trunk owns the multi-stream residual, token-dependent PLE and final mixer.
+    qwen4 = hasattr(trunk, "hyper_connection_mixer")
+    linear = [getattr(layer, "is_linear", False) for layer in owned]
+    hybrid = qwen4 or any(linear)
+    whole_model = args.first and args.last and len(owned) == len(layers)
+    if args.draft_spec and (hybrid or not whole_model or args.parts != "all" or args.hop):
         # A recurrent state cannot drop the rows of a rejected draft.
         ap.error("--draft-spec needs the whole model in this worker, without recurrent layers")
     if args.parts == "sampler":
@@ -313,8 +320,17 @@ def main():
                     "normed input the monolith used)",
             },
         }
+        if hybrid:
+            for cut in ("attn", "mlp", "shared_expert", "routed_experts", "hop", "kv_export", "kv_import"):
+                man["cut_points"][cut] = False
+        if qwen4:
+            man["cut_points"]["layer_range"] = False
         print(json.dumps(man, indent=1))
         return
+    if qwen4 and not whole_model:
+        ap.error("Qwen4 hyper-connections require a whole-model worker")
+    if hybrid and (args.parts != "all" or args.chan_kv or args.chan_kv_in):
+        ap.error("hybrid layers do not support component cuts or plain KV import/export")
     if hybrid:
         caches = mcache.make_prompt_cache(model)[lo:hi]
     else:
@@ -322,9 +338,11 @@ def main():
     # caches that can't trim (hybrid GDN ArraysCache) get per-position
     # state snapshots so COMMIT trims roll them back cleanly
     untrim = _UntrimLedger(caches)
-    lm_head = getattr(model, "lm_head", None)
+    embed = (lambda ids: ids) if qwen4 else trunk.embed_tokens
+    norm = (lambda h: h) if qwen4 else trunk.norm
+    lm_head = getattr(lm, "lm_head", None)
     if args.last and lm_head is None:
-        emb = model.model.embed_tokens
+        emb = trunk.embed_tokens
         if hasattr(emb, "as_linear"):
             lm_head = emb.as_linear
         else:
@@ -342,7 +360,7 @@ def main():
              "layers": [lo, hi], "parts": args.parts, "chunks": []}
 
     # model's native activation dtype (bf16 here); channel payloads are fp32
-    h_dtype = model.model.embed_tokens(mx.array([[1]])).dtype
+    h_dtype = trunk.embed_tokens(mx.array([[1]])).dtype
     print("channels open, h_dtype", h_dtype, flush=True)
 
     def _step(layer, c, h, mask, comp_x=None):
@@ -383,12 +401,12 @@ def main():
         # mlp stage consumes that and emits h+mlp(norm2(h)).
         # comp: optional [n_owned,S,D] post-attn residuals carried by an
         # upstream attn stage for expert parts.
+        if qwen4:
+            return trunk(h, cache=cache_list), []
         fa_mask = ssm_mask = None
         if hybrid:
-            fa_c = next((c for l, c in zip(owned, cache_list)
-                         if not l.is_linear), None)
-            ssm_c = next((c for l, c in zip(owned, cache_list)
-                          if l.is_linear), None)
+            fa_c = next((c for is_linear, c in zip(linear, cache_list) if not is_linear), None)
+            ssm_c = next((c for is_linear, c in zip(linear, cache_list) if is_linear), None)
             if fa_c is not None:
                 fa_mask = create_attention_mask(h, fa_c)
             if ssm_c is not None and create_ssm_mask is not None:
@@ -397,7 +415,7 @@ def main():
         for li, (layer, c) in enumerate(zip(owned, cache_list)):
             if hybrid:
                 # hybrid DecoderLayer owns its residual contract
-                m = ssm_mask if layer.is_linear else fa_mask
+                m = ssm_mask if linear[li] else fa_mask
                 h = layer(h, m, c)
                 continue
             cx = (mx.array(comp[li]).astype(h_dtype)
@@ -411,11 +429,11 @@ def main():
     for ws in (4, 128):
         warm = (mcache.make_prompt_cache(model)[lo:hi] if hybrid
                 else [mcache.KVCache() for _ in owned])
-        hw = model.model.embed_tokens(mx.array([[1] * ws]))
+        hw = embed(mx.array([[1] * ws]))
         mw = None if hybrid else create_attention_mask(hw, warm[0])
         hw, _ = fwd(hw, mw, warm)
         if args.last:
-            mx.eval(lm_head(model.model.norm(hw[:, -1:, :])))
+            mx.eval(lm_head(norm(hw[:, -1:, :])))
         mx.eval(hw)
         del warm
         print("warmup done S=", ws, flush=True)
@@ -423,9 +441,9 @@ def main():
     managed = None
     if args.draft_spec:
         def target(ids):
-            h = model.model.embed_tokens(mx.array([ids]))
+            h = embed(mx.array([ids]))
             h, _ = fwd(h, create_attention_mask(h, caches[0]), caches)
-            logits = lm_head(model.model.norm(h))
+            logits = lm_head(norm(h))
             top = mx.argmax(logits, axis=-1, keepdims=True)
             others = mx.put_along_axis(logits, top, mx.array(-mx.inf, dtype=logits.dtype), axis=-1)
             margin = mx.take_along_axis(logits, top, axis=-1).squeeze(-1) - others.max(axis=-1)
@@ -492,14 +510,12 @@ def main():
                         break
                     continue
                 if args.first:
-                    h = model.model.embed_tokens(
-                        mx.array(arr.reshape(1, -1)))
+                    h = embed(mx.array(arr.reshape(1, -1)))
                 else:
                     h = mx.array(arr).astype(h_dtype)
                 for i, (layer, c) in enumerate(zip(owned, caches)):
                     mask = create_attention_mask(h, c)
-                    h = h + layer.self_attn(
-                        layer.input_layernorm(h), mask, c)
+                    h, _ = _step(layer, c, h, mask)
                     mx.eval(h)
                     _produce(out_ch, np.asarray(h.astype(mx.float32)),
                              flags=flags)
@@ -544,7 +560,7 @@ def main():
                     else:
                         ended = end
                         if args.last:
-                            normed = model.model.norm(h[:, -1:, :])
+                            normed = norm(h[:, -1:, :])
                             top, logits = _greedy_top(normed, lm_head)
                             if flags & SEND_LOGITS:
                                 mx.eval(logits)
@@ -611,11 +627,11 @@ def main():
                 raise ValueError("DRAFT length exceeds output capacity")
             drafts = []
             for _ in range(k):
-                h = model.model.embed_tokens(mx.array([[t]]))
+                h = embed(mx.array([[t]]))
                 untrim.note(1)
                 h, _ = fwd(h, None, caches)
                 mx.eval(h)
-                normed = model.model.norm(h[:, -1:, :])
+                normed = norm(h[:, -1:, :])
                 top, _ = _greedy_top(normed, lm_head)
                 t = int(top.reshape(-1)[0])
                 drafts.append(t)
@@ -626,7 +642,7 @@ def main():
                 break
             continue
         if args.first:
-            h = model.model.embed_tokens(mx.array(arr.reshape(1, -1)))
+            h = embed(mx.array(arr.reshape(1, -1)))
             if managed:
                 managed.feed(arr.reshape(-1))
         else:
@@ -685,8 +701,7 @@ def main():
             {"S": int(h.shape[1]), "ms": round((time.perf_counter() - t0) * 1e3, 2)})
 
         if args.last:
-            normed = model.model.norm(
-                h if flags & VERIFY else h[:, -1:, :])
+            normed = norm(h if flags & VERIFY else h[:, -1:, :])
             top, logits = _greedy_top(normed, lm_head, verify_rows=bool(flags & VERIFY))
             if flags & SEND_LOGITS:
                 mx.eval(logits)

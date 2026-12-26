@@ -1,8 +1,9 @@
-"""--chan-kv-in of worker_mlx: the real main() over real mailboxes, with a small numpy model in place of mlx.
+"""worker_mlx main() over real mailboxes, with small numpy models in place of MLX.
 
 The model's next token depends on every row that its caches hold, so a worker that continues from an imported prefix
 gives the token of the worker that computed the prefix, and any other cache content gives another one."""
 
+import json
 import os
 import sys
 import threading
@@ -125,7 +126,7 @@ class Worker:
 def start(monkeypatch, tmp_path):
     session = f"kvimport{os.getpid()}-{time.monotonic_ns()}"
 
-    def run(model, cache_class=KVCache):
+    def run(model, cache_class=KVCache, *, kv_import=True, extra=()):
         fake_mx = types.SimpleNamespace(array=np.array, argmax=np.argmax, eval=lambda *_: None,
                                         float16=np.float16, float32=np.float32, uint16=np.uint16)
         monkeypatch.setattr(worker_mlx, "mx", fake_mx)
@@ -135,13 +136,16 @@ def start(monkeypatch, tmp_path):
         lm.load = lambda _path: (model, types.SimpleNamespace(eos_token_ids={VOCAB}))
         lm.models, models.cache, models.base = models, cache, base
         cache.KVCache = cache_class
-        base.create_attention_mask = lambda _h, _cache: None
+        cache.__dict__["make_prompt_cache"] = lambda m: m.make_cache()
+        base.create_attention_mask = lambda _h, _cache: "full"
+        base.__dict__["create_ssm_mask"] = lambda _h, _cache: "linear"
         for module in (lm, models, cache, base):
             monkeypatch.setitem(sys.modules, module.__name__, module)
         ready = tmp_path / "ready"
         monkeypatch.setattr(sys, "argv", [
             "worker_mlx", "--model", "toy", "--layers", "0:2", "--first", "--last", "--session", session,
-            "--chan-in", "in", "--chan-out", "out", "--chan-kv-in", "kvin", "--ready-file", str(ready)])
+            "--chan-in", "in", "--chan-out", "out", "--ready-file", str(ready),
+            *(["--chan-kv-in", "kvin"] if kv_import else []), *extra])
         return Worker(session, ready)
 
     yield run
@@ -185,3 +189,105 @@ def test_a_cache_that_is_not_a_plain_one_is_refused(start):
     worker.send_kv(exported(model, [3, 5, 2])[1])
     error = worker.refusal()
     assert isinstance(error, ValueError) and "RotatingKVCache" in str(error), repr(error)
+
+
+class ArraysCache:
+    def __init__(self):
+        self.cache = [None]
+        self.left_padding = self.lengths = None
+
+    def is_trimmable(self):
+        return False
+
+
+class CacheList(tuple):
+    def is_trimmable(self):
+        return True
+
+
+class DecoderLayer:
+    def __init__(self, linear, qwen4):
+        if qwen4:
+            self.layer_type = "linear_attention" if linear else "full_attention"
+        else:
+            self.is_linear = linear
+        if linear:
+            self.linear_attn = self.recur
+        else:
+            self.self_attn = Layer(2).self_attn
+
+    def recur(self, h, mask, cache):
+        assert mask == "linear" and isinstance(cache, ArraysCache)
+        cache.cache[0] = h
+        return 2 * h
+
+    def __call__(self, h, mask, cache):
+        if hasattr(self, "linear_attn"):
+            return h + self.linear_attn(h, mask, cache)
+        assert mask == "full" and isinstance(cache, KVCache)
+        return h + self.self_attn(h, mask, cache)
+
+
+class Qwen4Trunk:
+    def __init__(self, trunk):
+        self.layers = trunk.layers
+        self.embed_tokens = trunk.embed_tokens
+
+    def hyper_connection_mixer(self, h):
+        return h + 1
+
+    def __call__(self, ids, *, cache):
+        assert ids.ndim == 2 and ids.dtype.kind in "iu"
+        assert isinstance(cache[1], CacheList)
+        h = self.layers[0](self.embed_tokens(ids), "linear", cache[0])
+        h = self.layers[1](h, "full", cache[1][0])
+        return self.hyper_connection_mixer(h)
+
+
+class HybridModel(Model):
+    def __init__(self, qwen4):
+        super().__init__()
+        self.qwen4 = qwen4
+        self.model.layers = [DecoderLayer(True, qwen4), DecoderLayer(False, qwen4)]
+        if qwen4:
+            self.model = Qwen4Trunk(self.model)
+
+    def make_cache(self):
+        full = CacheList((KVCache(), KVCache())) if self.qwen4 else KVCache()
+        return [ArraysCache(), full]
+
+
+@pytest.mark.parametrize("qwen4, expected", [(True, 48), (False, 46)], ids=["qwen4", "qwen3.5"])
+def test_linear_first_hybrid_warms_and_decodes(start, qwen4, expected):
+    worker = start(HybridModel(qwen4), kv_import=False)
+    assert worker.last_token(7) == expected
+
+
+def test_qwen35_moe_uses_its_wrapped_language_model(start):
+    lm = HybridModel(False)
+    model = types.SimpleNamespace(language_model=lm, make_cache=lm.make_cache)
+    assert start(model, kv_import=False).last_token(7) == 46
+
+
+@pytest.mark.parametrize("qwen4, extra, error", [
+    (True, ("--layers", "0:1"), "Qwen4 hyper-connections require a whole-model worker"),
+    (False, ("--parts", "attn", "--hop"), "hybrid layers do not support component cuts"),
+    (False, ("--chan-kv", "kvout"), "hybrid layers do not support component cuts"),
+    (True, ("--chan-kv-in", "kvin"), "hybrid layers do not support component cuts"),
+])
+def test_hybrid_refuses_cuts_that_cannot_carry_its_state(start, capsys, qwen4, extra, error):
+    worker = start(HybridModel(qwen4), kv_import=False, extra=extra)
+    refusal = worker.refusal()
+    assert isinstance(refusal, SystemExit) and refusal.code == 2
+    assert error in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("qwen4", [True, False], ids=["qwen4", "qwen3.5"])
+def test_hybrid_capabilities_do_not_advertise_unsupported_cuts(start, capsys, qwen4):
+    worker = start(HybridModel(qwen4), kv_import=False, extra=("--capabilities",))
+    worker.thread.join(30)
+    assert not worker.thread.is_alive() and worker.errors == []
+    cuts = json.loads(capsys.readouterr().out.split("\n", 1)[1])["cut_points"]
+    assert all(cuts[name] is False for name in (
+        "attn", "mlp", "shared_expert", "routed_experts", "hop", "kv_import", "kv_export"))
+    assert (cuts["layer_range"] is False) == qwen4
