@@ -14,10 +14,14 @@ inline double percentile(std::vector<double> x, bool p95 = false) {
     return x.size() % 2 ? x[mid] : (x[mid - 1] + x[mid]) / 2;
 }
 
-inline constexpr std::array<Shape, 4> parity_shapes{{
+inline constexpr std::array<Shape, 8> parity_shapes{{
     {1, {64, 13, 5, 3, 0.f}},
     {3, {96, 21, 7, 5, 1e-5f}},
+    {4, {96, 21, 7, 5, 1e-5f}},
+    {5, {128, 17, 9, 7, 1e-5f}},
     {2, {1536, 33, 7, 13, 1e-5f}},
+    {8, {1536, 33, 7, 13, 1e-5f}},
+    {9, {4096, 25, 9, 7, 1e-5f}},
     {2, {8192, 9, 5, 3, 1e-5f}},
 }};
 inline constexpr std::array<Shape, 4> timing_shapes{{
@@ -35,7 +39,10 @@ int run(std::string_view backend, std::string_view mode, Caps caps, MakeSession 
     if (timing)
         std::cout << "backend,rows,hidden,q,k,v,staged_ns,staged_p95_ns,fused_ns,fused_p95_ns,"
                      "norm_scratch_bytes_eliminated,staged_launches,fused_launches\n";
-    for (auto shape : timing ? timing_shapes : parity_shapes) {
+    const Shape *shapes_begin = timing ? timing_shapes.data() : parity_shapes.data();
+    const Shape *shapes_end = shapes_begin + (timing ? timing_shapes.size() : parity_shapes.size());
+    for (const Shape *it = shapes_begin; it != shapes_end; ++it) {
+        const auto shape = *it;
         const auto staged = plan(shape, caps, Request::control);
         const auto fused = plan(shape, caps, Request::trial);
         check(staged.path == Path::staged && fused.path == Path::fused, "shape is not eligible for the device");
