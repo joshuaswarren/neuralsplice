@@ -12,12 +12,14 @@ These are the tests that carry the "provably lossless" claim:
   target is bounded. The seed makes every run identical.
 """
 
+import math
 import random
 import unittest
 
 from specfabric.adapters import LocalReferenceDraft, LocalReferenceVerify, make_verdict
 from specfabric.protocol import (
     NO_TOKEN,
+    ProtocolError,
     decode_draft_step,
     decode_verify_verdict,
     encode_draft_step,
@@ -25,6 +27,7 @@ from specfabric.protocol import (
 )
 from specfabric.sampling import (
     emitted_tokens,
+    sample_from,
     price_two_branch,
     residual_dist,
     verify_greedy,
@@ -188,3 +191,76 @@ class TestComposedThroughWire(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _old_sorted_dist(dist):
+    return {t: dist[t] for t in sorted(dist) if dist[t] > 0.0}
+
+
+def _old_sample_from(dist, u):
+    """The pre-pass sample_from, verbatim."""
+    if not dist:
+        raise ProtocolError("cannot sample from an empty distribution")
+    remaining = u
+    for token, prob in _old_sorted_dist(dist).items():
+        remaining -= prob
+        if remaining < 0.0:
+            return token
+    return next(reversed(list(_old_sorted_dist(dist).keys())))
+
+
+def _old_residual_dist(p_target, q):
+    """The pre-pass residual_dist, verbatim."""
+    residual = {
+        t: max(p_target.get(t, 0.0) - q.get(t, 0.0), 0.0)
+        for t in set(p_target) | set(q)
+    }
+    total = math.fsum(residual.values())
+    if total <= 0.0:
+        return _old_sorted_dist(p_target)
+    return {t: v / total for t, v in residual.items() if v > 0.0}
+
+
+class TestOnePassParity(unittest.TestCase):
+    """The vectorized draw helpers are byte-identical to the sorted-dict
+    constructions they replaced, across seeded vocab-scale dicts."""
+
+    def test_sample_from_draws_identically_on_every_uniform(self) -> None:
+        rng = random.Random(3)
+        for vocab in (7, 256, 4096):
+            dist = {t: (rng.random() if rng.random() > 0.1 else 0.0)
+                    for t in range(vocab)}
+            for u in (0.0, 0.25, 0.5, 0.9, 0.999999, 1.0,
+                      rng.random(), rng.random()):
+                self.assertEqual(sample_from(dist, u),
+                                 _old_sample_from(dist, u))
+
+    def test_sample_from_fallthrough_token_identical(self) -> None:
+        # u >= total mass: the draw is the last positive-prob token in
+        # ascending id order -- the old code's second sorted pass.
+        dist = {0: 0.0, 1: 0.4, 2: 0.0, 3: 0.1}
+        self.assertEqual(sample_from(dist, 1.5), _old_sample_from(dist, 1.5))
+        self.assertEqual(sample_from(dist, 1.5), 3)
+
+    def test_sample_from_all_nonpositive_refuses(self) -> None:
+        # the old code's reversed() over an empty view raised
+        # StopIteration; the one-pass version names the refusal
+        self.assertRaises(ProtocolError, sample_from, {1: 0.0, 2: -0.5}, 0.5)
+        self.assertRaises(ProtocolError, sample_from, {}, 0.5)
+
+    def test_residual_dist_matches_the_union_construction(self) -> None:
+        rng = random.Random(9)
+        for _ in range(30):
+            p = {t: rng.random() for t in range(rng.randrange(1, 64))}
+            # q covers some of p's keys and adds q-only keys: the union
+            # work the new pass skips
+            q = {t: rng.random() for t in
+                 random.Random(rng.random()).sample(sorted(p), k=min(len(p), rng.randrange(0, len(p))))}
+            for t in range(100, 100 + rng.randrange(0, 8)):
+                q[t] = rng.random()
+            self.assertEqual(residual_dist(p, q), _old_residual_dist(p, q))
+
+    def test_residual_dist_exact_cancellation_matches(self) -> None:
+        p = {1: 0.5, 2: 0.5}
+        q = {1: 0.5, 2: 0.5}  # total 0 -> fallback to _sorted_dist(p)
+        self.assertEqual(residual_dist(p, q), _old_residual_dist(p, q))
