@@ -233,12 +233,137 @@ int main() {
         auto h = make_h(d, r, Q, 0.05f, rng);
         auto ix = merlin_index_build(W.data(), V, d, r, Q.data());
         double s1 = 0, ev = 0;
-        merlin_argmax(ix, h.data(),
+        const int32_t got = merlin_argmax(ix, h.data(),
             [&](uint32_t v, const float * hh) { return dot_f64(v, hh, W, d); },
             &s1, &ev);
+        assert(got == brute(W, V, d, h));
         fprintf(stderr, "prod shape V=%u d=%d r=%d: stage2 evals=%.0f (%.3f%% of rows)\n",
                V, d, r, ev, 100.0 * ev / V);
         assert(ev < V / 20); // must prune ~95%+ of full dots
+    }
+
+    // 8. SIMD boundaries & tail shapes: V and r spanning non-multiples of 4/8,
+    //    including specialized r=16/r=32, r=1/2/3/5/7/15/17/29/33/64/65, and
+    //    V=1/2/3/7/8/9/15/16/17/31/32/33/63/64/65/129.
+    {
+        const uint32_t Vs[] = {1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129};
+        const int32_t rs[] = {1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 29, 31, 32, 33, 64, 65};
+        for (int32_t r : rs) {
+            const int32_t d = std::max<int32_t>(r + 8, 72);
+            auto Q = rand_orthonormal(d, r, rng);
+            for (uint32_t V : Vs) {
+                auto W = make_lowrank(V, d, r, Q, 0.01f, rng);
+                auto ix = merlin_index_build(W.data(), V, d, r, Q.data());
+                // Check numerical parity of proj and res_norm against naive fp64 reference.
+                for (uint32_t v = 0; v < std::min<uint32_t>(V, 9); v++) {
+                    const float * w = W.data() + (size_t) v * d;
+                    double w2 = 0.0, p2 = 0.0;
+                    for (int32_t i = 0; i < d; i++) w2 += (double) w[i] * (double) w[i];
+                    for (int32_t j = 0; j < r; j++) {
+                        double s = 0.0;
+                        for (int32_t i = 0; i < d; i++)
+                            s += (double) w[i] * (double) Q[(size_t) j * d + i];
+                        assert(std::fabs((double) ix.proj[(size_t) v * r + j] - (double) (float) s) <= 1e-4 * (1.0 + std::fabs(s)));
+                        p2 += s * s;
+                    }
+                    const double ref_rn = std::sqrt(std::max(0.0, w2 - p2));
+                    assert(std::fabs(ix.res_norm[v] - ref_rn) <= 1e-5 * (1.0 + ref_rn));
+                }
+                for (int q_idx = 0; q_idx < 3; q_idx++) {
+                    auto h = make_h(d, r, Q, 0.05f, rng);
+                    const int32_t got = merlin_argmax(ix, h.data(),
+                        [&](uint32_t v, const float * hh) { return dot_f64(v, hh, W, d); });
+                    assert(got == brute(W, V, d, h));
+                }
+            }
+        }
+    }
+
+    // 9. Strictly negative scores + multi-way ties spanning SIMD lanes and tails.
+    {
+        const uint32_t V = 135; const int32_t d = 48; const int32_t r = 16;
+        auto Q = rand_orthonormal(d, r, rng);
+        auto h = make_h(d, r, Q, 0.05f, rng);
+        std::vector<float> W((size_t) V * d);
+        for (uint32_t v = 0; v < V; v++) {
+            const float scale = -(2.0f + (float) (v % 17));
+            for (int32_t i = 0; i < d; i++) W[(size_t) v * d + i] = scale * h[i];
+        }
+        // Plant exact tied negative maxima across lane boundaries (7, 8, 31, 32, 134).
+        for (uint32_t idx : {7u, 8u, 31u, 32u, 134u}) {
+            for (int32_t i = 0; i < d; i++) W[(size_t) idx * d + i] = -0.5f * h[i];
+        }
+        auto ix = merlin_index_build(W.data(), V, d, r, Q.data());
+        const int32_t got = merlin_argmax(ix, h.data(),
+            [&](uint32_t v, const float * hh) { return dot_f64(v, hh, W, d); });
+        assert(got == 7);
+    }
+
+    // 10. Adversarial near-complete cancellation in <proj_v, hq> + extreme scale fallback.
+    {
+        const uint32_t V = 256; const int32_t d = 64; const int32_t r = 32;
+        auto Q = rand_orthonormal(d, r, rng);
+        std::vector<float> W((size_t) V * d, 0.f), h(d, 0.f);
+        for (int32_t j = 0; j < r; j++) {
+            const float c = (j & 1) ? 1000.f : -1000.f;
+            for (int32_t i = 0; i < d; i++) h[i] += 100.f * Q[(size_t) j * d + i];
+            for (uint32_t v = 0; v < V; v++) {
+                float coeff = c + (j == 0 ? 1e-4f * (float) v : 0.f);
+                for (int32_t i = 0; i < d; i++) W[(size_t) v * d + i] += coeff * Q[(size_t) j * d + i];
+            }
+        }
+        auto ix = merlin_index_build(W.data(), V, d, r, Q.data());
+        const int32_t got = merlin_argmax(ix, h.data(),
+            [&](uint32_t v, const float * hh) { return dot_f64(v, hh, W, d); });
+        assert(got == brute(W, V, d, h));
+
+        // Extreme scale (triggers fp64 Stage-1 fallback when max_abs_hq > 1e15).
+        std::vector<float> h_big(d);
+        for (int32_t i = 0; i < d; i++) h_big[i] = h[i] * 1e14f;
+        const int32_t got_big = merlin_argmax(ix, h_big.data(),
+            [&](uint32_t v, const float * hh) { return dot_f64(v, hh, W, d); });
+        assert(got_big == brute(W, V, d, h_big));
+    }
+
+    // 11. Lazy scratch init (read_index-style struct without calling merlin_index_build)
+    //     and external mutation of ix.res_norm between queries.
+    {
+        const uint32_t V = 513; const int32_t d = 64; const int32_t r = 16;
+        auto Q = rand_orthonormal(d, r, rng);
+        auto W = make_lowrank(V, d, r, Q, 0.01f, rng);
+        auto built = merlin_index_build(W.data(), V, d, r, Q.data());
+        MerlinHead raw;
+        raw.d = built.d; raw.r = built.r; raw.V = built.V;
+        raw.q = built.q; raw.proj = built.proj; raw.res_norm = built.res_norm;
+        // Leave raw.ub, raw.rows, raw.start, raw.proj_norm_f empty as read_index/caller might.
+        auto h = make_h(d, r, Q, 0.05f, rng);
+        const int32_t got = merlin_argmax(raw, h.data(),
+            [&](uint32_t v, const float * hh) { return dot_f64(v, hh, W, d); });
+        assert(got == brute(W, V, d, h));
+        // Mutating res_norm directly must take effect immediately on the next query.
+        raw.res_norm[V - 1] = 1e6;
+        const int32_t got2 = merlin_argmax(raw, h.data(),
+            [&](uint32_t v, const float * hh) {
+                return v == V - 1 ? 1e9 : dot_f64(v, hh, W, d);
+            });
+        assert(got2 == (int32_t) (V - 1));
+    }
+
+    // 12. High-survivor isotropic regime with V > 4096 (exercises >4096 bucket fallback).
+    {
+        const uint32_t V = 6000; const int32_t d = 96; const int32_t r = 16;
+        auto Q = rand_orthonormal(d, r, rng);
+        std::vector<float> W((size_t) V * d), h(d);
+        for (auto & x : W) x = nd(rng);
+        for (auto & x : h) x = nd(rng);
+        auto ix = merlin_index_build(W.data(), V, d, r, Q.data());
+        double ev = 0;
+        const int32_t got = merlin_argmax(ix, h.data(),
+            [&](uint32_t v, const float * hh) { return dot_f64(v, hh, W, d); },
+            nullptr, &ev);
+        assert(got == brute(W, V, d, h));
+        fprintf(stderr, "isotropic V=%u: stage2 evals=%.0f (%.0f%% of V) — exact\n",
+                V, ev, 100.0 * ev / V);
     }
 
     fprintf(stderr, "merlin_head: all tests passed\n");
