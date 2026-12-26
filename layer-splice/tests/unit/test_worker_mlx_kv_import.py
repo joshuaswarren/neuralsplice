@@ -34,6 +34,9 @@ class KVCache:
         self.keys, self.values, self.offset = keys, values, keys.shape[2]
         return keys, values
 
+    def is_trimmable(self):
+        return True
+
 
 class Layer:
     def __init__(self, scale):
@@ -107,10 +110,10 @@ class Worker:
             assert time.monotonic() < deadline, "the worker did not become ready"
             time.sleep(0.01)
         self.inp.send_frame(np.array([[token]], "<u4").tobytes(), (1, 1), mb.FLAG_END_OF_SESSION, WAIT_NS)
-        reply = int(np.frombuffer(self.out.recv_frame(WAIT_NS)[0], "<u4")[0])
-        self.thread.join(30)
-        assert self.errors == [] and not self.thread.is_alive()
-        return reply
+        self.thread.join(30)  # the reply waits in its slot, so the worker can end before it is read
+        assert self.errors == [], self.errors
+        assert not self.thread.is_alive()
+        return int(np.frombuffer(self.out.recv_frame(WAIT_NS)[0], "<u4")[0])
 
     def refusal(self):
         self.thread.join(30)
