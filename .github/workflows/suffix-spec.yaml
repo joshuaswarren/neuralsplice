@@ -1,0 +1,64 @@
+name: suffix speculation
+
+# The MLX worker's drafter (layersplice/suffix_spec.py) with MLX itself, which the gates job does not install. Linux runs
+# the unit tests on mlx.core and replays recorded decodes. macOS runs the worker process on Metal and decodes the same
+# prompts with and without drafts. MLX on an x86 CPU cannot show a gain: there a pass of nine rows takes nine times as
+# long as a pass of one.
+on:
+  pull_request:
+    paths:
+      - layer-splice/layersplice/suffix_spec.py
+      - layer-splice/layersplice/worker_mlx.py
+      - layer-splice/tests/unit/test_suffix_spec.py
+      - layer-splice/tools/suffix_replay.py
+      - layer-splice/tools/bench_suffix_worker.py
+      - .github/workflows/suffix-spec.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash   # with pipefail, so that tee does not hide a failure
+
+jobs:
+  mlx-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LS_REQUIRE_MLX: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q "mlx[cpu]==0.33.0" -e "./layer-splice[test]"
+      - run: python -m pytest -q -rA layer-splice/tests/unit/test_suffix_spec.py
+      - run: python layer-splice/tools/suffix_replay.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+  mlx-metal:
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      LS_REQUIRE_MLX: "1"
+      MODEL: mlx-community/Qwen2.5-0.5B-Instruct-4bit
+      MODEL_REVISION: a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q "mlx==0.33.0" "mlx-lm==0.32.2" -e "./layer-splice[test]"
+      - run: python -c 'import mlx.core as mx; print(mx.default_device(), mx.metal.is_available(), mx.device_info())'
+      - run: python -m pytest -q -rA layer-splice/tests/unit/test_suffix_spec.py
+      - name: the worker with a small model
+        run: |
+          model=$(python -c 'import os; from huggingface_hub import snapshot_download as get; print(get(os.environ["MODEL"], revision=os.environ["MODEL_REVISION"]))')
+          python layer-splice/tools/bench_suffix_worker.py --model "$model" --json out.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: suffix-spec-metal
+          path: out.json
+          if-no-files-found: ignore

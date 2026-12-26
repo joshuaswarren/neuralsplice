@@ -420,7 +420,7 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
           stats: dict | None = None, prefix_spill=None,
           cache_slots: int = PREFIX_CACHE_SLOTS,
           cache_budget: int | None = None,
-          prefix_block: int = PREFIX_BLOCK_TOKENS, cold_store=None) -> tuple[wire.Sequence, float]:
+          prefix_block: int = PREFIX_BLOCK_TOKENS, cold_store=None, pool=None) -> tuple[wire.Sequence, float]:
     """Request a prefill; returns the sequence and the perf_counter time its descriptor arrived.
 
     With a prefix_spill (ssd_kv.PrefixSpill), the kept prefix lives on disk between requests.
@@ -435,8 +435,12 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
     caller that has not asked to admit the offload. With one, an unbound pair
     or a producer clock that does not fit the client wall raises AdmissionError
     and the sequence is not returned.
+
+    `pool` (a pagepool.PagePool) recycles the layer buffers across requests:
+    the kept snapshot's copies and the return's tensors die back into it.
     """
     marks: list[float] = []
+    alloc = pool.acquire if pool is not None else np.empty
     ids = np.ascontiguousarray(tokens, "<u4")
     if ids.ndim != 1 or not 0 < len(ids) <= MAX_TOKENS or not 0 <= prefix_tokens <= len(ids):
         raise ValueError("invalid token or prefix count")
@@ -464,7 +468,7 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.sendall(request + ids.tobytes())
             seq = transport.receive(sock, on_descriptor=lambda d: marks.append(time.perf_counter()),
-                                    prefix_cache=pending, stats=stats)
+                                    prefix_cache=pending, stats=stats, pool=pool)
     except ssd_kv.KVReadError:
         if advertised is not None:  # a snapshot the disk cannot return must not answer the next hit
             _drop(prefix_cache, addr, advertised)
@@ -474,7 +478,7 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
             return fetch(addr, tokens, tokens_per_chunk, prefix_tokens=prefix_tokens, prefix_cache=prefix_cache,
                          proof=proof, decode_weight_hash=decode_weight_hash, stats=stats, prefix_spill=prefix_spill,
                          cache_slots=cache_slots, cache_budget=cache_budget,
-                         prefix_block=prefix_block)
+                         prefix_block=prefix_block, pool=pool)
         raise
     t_done = time.perf_counter()
     if not marks:
@@ -532,7 +536,7 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
             grown_desc = replace(d, tail_offset_tokens=prefix_tokens, n_tokens=prefix_tokens)
             grown = wire._Prefix(
                 wire._prefix_layout(grown_desc), ids[:prefix_tokens].tobytes(),
-                [(wire._copy_prefix(k, prefix_tokens), wire._copy_prefix(v, prefix_tokens))
+                [(wire._copy_prefix(k, prefix_tokens, alloc), wire._copy_prefix(v, prefix_tokens, alloc))
                  for k, v in zip(seq.k, seq.v, strict=True)],
                 grown_desc)
             gkey = (d.model_id, wire.prefix_digest(grown_desc, ids, seq.k, seq.v))
@@ -560,7 +564,8 @@ def _weight_hash(engine) -> str | None:
 
 def run_remote(engine, addr, tokens, n_gen: int, *, prefix_tokens: int = 0, prefix_cache=None,
                proof: dict | None = None, queue_s: float = 0.0, overlap_s: float = 0.0, prefix_spill=None,
-               cache_slots: int = PREFIX_CACHE_SLOTS, cache_budget: int | None = None, cold_store=None) -> dict:
+               cache_slots: int = PREFIX_CACHE_SLOTS, cache_budget: int | None = None, cold_store=None,
+               pool=None) -> dict:
     """Prefill on the node at addr, decode here; times on this host's wall clock from the request.
 
     ttft_s: the descriptor (with the first token) arrives; kv_s: the last KV byte arrives;
@@ -574,7 +579,7 @@ def run_remote(engine, addr, tokens, n_gen: int, *, prefix_tokens: int = 0, pref
         seq, t_desc = fetch(
             addr, tokens, prefix_tokens=prefix_tokens, prefix_cache=prefix_cache,
             proof=proof, decode_weight_hash=_weight_hash(engine), prefix_spill=prefix_spill,
-            cache_slots=cache_slots, cache_budget=cache_budget, cold_store=cold_store,
+            cache_slots=cache_slots, cache_budget=cache_budget, cold_store=cold_store, pool=pool,
         )
     except admit.AdmissionError:
         raise

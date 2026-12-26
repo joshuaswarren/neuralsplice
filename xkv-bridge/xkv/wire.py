@@ -113,20 +113,21 @@ class _Slot:
     covered: int = 0
 
 
-def _slot(fmt: TensorFormat, h: int, n: int, d: int) -> _Slot:
+def _slot(fmt: TensorFormat, h: int, n: int, d: int, alloc=np.empty) -> _Slot:
+    """A slot's final arrays. `alloc(shape, dtype)` lets a pagepool.PagePool supply them."""
     e = fmt.encoding
     out = EncodedTensor(e, (h, n, d), fmt.dim_order, fmt.hadamard)
     if e in _ELEM_DTYPE:
-        out.data["x"] = np.empty((h, n, d), _ELEM_DTYPE[e])
+        out.data["x"] = alloc((h, n, d), _ELEM_DTYPE[e])
         return _Slot(out, [out.data["x"]])
     if e == Q8_0:
-        rec = np.empty((h, n, d // codecs.QK8_0), codecs.Q8_0_BLOCK)
+        rec = alloc((h, n, d // codecs.QK8_0), codecs.Q8_0_BLOCK)
         out.data["d"], out.data["qs"] = rec["d"], rec["qs"]
         return _Slot(out, [rec])
     sdt = np.dtype(_SCALE_DTYPE[fmt.scale_dtype])
-    out.data["wq"] = np.empty((h, n, d * fmt.bits // 32), "<u4")
-    out.data["scales"] = np.empty((h, n, d // fmt.group_size), sdt)
-    out.data["biases"] = np.empty((h, n, d // fmt.group_size), sdt)
+    out.data["wq"] = alloc((h, n, d * fmt.bits // 32), "<u4")
+    out.data["scales"] = alloc((h, n, d // fmt.group_size), sdt)
+    out.data["biases"] = alloc((h, n, d // fmt.group_size), sdt)
     out.params = {"group_size": fmt.group_size, "bits": fmt.bits, "scale_dtype": fmt.scale_dtype}
     return _Slot(out, [out.data[p] for p in ("wq", "scales", "biases")])
 
@@ -303,9 +304,12 @@ def slice_digest(snap: _Prefix, end: int, ids) -> str:
     return prefix_digest(replace(snap.desc, tail_offset_tokens=end), ids, ks, vs)
 
 
-def _copy_prefix(tensor: EncodedTensor, end: int) -> EncodedTensor:
+def _copy_prefix(tensor: EncodedTensor, end: int, alloc=np.empty) -> EncodedTensor:
     part = slice_tokens(tensor, 0, end)
-    return replace(part, data={name: a.copy() for name, a in part.data.items()}, params=part.params.copy())
+    data = {name: alloc(a.shape, a.dtype) for name, a in part.data.items()}
+    for name, b in data.items():
+        np.copyto(b, part.data[name])
+    return replace(part, data=data, params=part.params.copy())
 
 
 def _restore_prefix(tensor: EncodedTensor, cached: EncodedTensor) -> None:
@@ -326,10 +330,11 @@ class Reader:
     16-byte header, ask chunk_targets() where its bytes go, read them there,
     and call commit_chunk(). Both return the index of a layer once its K and V
     tile [0, n_tokens), so a receiver can load layer l while later layers are
-    still in flight.
+    still in flight. `pool` (a pagepool.PagePool) supplies the slot and
+    prefix-snapshot buffers, recycling them across requests.
     """
 
-    def __init__(self, prefix_cache: dict | None = None):
+    def __init__(self, prefix_cache: dict | None = None, pool=None):
         self.seq, self.done = 0, False
         self.desc: Descriptor | None = None
         self._saw_tokens = False
@@ -339,6 +344,7 @@ class Reader:
         self._prefix: _Prefix | None = None
         self._cache_key: tuple[str, str] | None = None
         self.tokens = np.zeros(0, np.uint32)
+        self._alloc = pool.acquire if pool is not None else np.empty
         self._slots: dict[tuple[int, int], _Slot] = {}
         self.layers: dict[int, tuple[EncodedTensor, ...]] = {}  # K, V and, for an indexed layer, its indexer keys
         self.states: dict[int, dict[str, np.ndarray]] = {}
@@ -459,7 +465,7 @@ class Reader:
     def _slot_for(self, desc: Descriptor, layer: int, which: int) -> _Slot:
         if (layer, which) not in self._slots:
             fmt, h, d = _plane(desc, layer, which)
-            self._slots[layer, which] = _slot(fmt, h, desc.n_tokens - desc.first_token(layer), d)
+            self._slots[layer, which] = _slot(fmt, h, desc.n_tokens - desc.first_token(layer), d, self._alloc)
         return self._slots[layer, which]
 
     def chunk_targets(self, header: bytes | memoryview, chunk_head: bytes | memoryview) -> list[memoryview]:
@@ -483,7 +489,7 @@ class Reader:
             raise ValueError(f"corrupt XKV frame {self.seq}")
         self._saw_body = True
         slot = self._slot_for(desc, layer, which)
-        scale = [_byte_view(np.empty(h, "<f4"))] if fmt.encoding == F8E4M3 else []
+        scale = [_byte_view(self._alloc((h,), "<f4"))] if fmt.encoding == F8E4M3 else []
         a -= first
         return scale + [_byte_view(arr[i, a : a + t]) for arr in slot.arrays for i in range(h)]
 
@@ -555,7 +561,7 @@ class Reader:
         tail = desc.tail_offset_tokens
         ids = self.tokens[:tail].tobytes()
         if self._prefix is None:
-            layers = [(_copy_prefix(k, tail), _copy_prefix(v, tail)) for k, v in pairs]
+            layers = [(_copy_prefix(k, tail, self._alloc), _copy_prefix(v, tail, self._alloc)) for k, v in pairs]
             self._prefix_cache[self._cache_key] = _Prefix(_prefix_layout(desc), ids, layers, desc)
         elif self._prefix.tokens != ids:
             raise ValueError("XKV prefix token IDs changed")
@@ -569,14 +575,15 @@ def chunk_crc_ok(header: bytes | memoryview, chunk_head: bytes | memoryview, tar
     return crc == FRAME.unpack(header)[5]
 
 
-def read(buf: bytes, prefix_cache: dict | None = None) -> Sequence:
+def read(buf: bytes, prefix_cache: dict | None = None, pool=None) -> Sequence:
     """Parse one complete stream; verifies magic, order, CRCs, full token coverage, and nothing after END.
 
     `prefix_cache` enables the two-segment handoff: when it holds the
     declared (model_id, prefix_hash), chunks may start at tail_offset_tokens and
     the cached prefix splices in; a fresh full-coverage stream seeds the cache.
+    `pool` (a pagepool.PagePool) recycles the buffers the layers land in.
     """
-    mv, o, r = memoryview(buf), 0, Reader(prefix_cache)
+    mv, o, r = memoryview(buf), 0, Reader(prefix_cache, pool)
     while o + FRAME.size <= len(mv) and not r.done:
         header = mv[o : o + FRAME.size]
         n = r.payload_len(header)
