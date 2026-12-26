@@ -60,8 +60,12 @@ def test_no_cut_separates_the_two_passes(glm, want, cut):
 
 def test_the_second_pass_caches_only_its_window(glm):
     latent, keys = 512 + 64, 21 * 128  # elements per token: one layer, and all full indexers
-    full = 2 * MTOK * (78 * latent + keys)
-    assert gpu_budget.kv_ctx_bytes(glm, MTOK) == full + 2 * 28 * 128 * latent
+    # The launch budget sizes the FIRST loop pass: every KV-bearing layer
+    # holds up to n_ctx tokens before any window eviction (probe-proven: the
+    # steady-state window shape let a 13.4 GiB first pass onto a card with
+    # 1.8 GiB free). The second pass's window is an eviction outcome, not
+    # the launch shape, so the budget no longer returns it.
+    assert gpu_budget.kv_ctx_bytes(glm, MTOK) == 2 * MTOK * (106 * latent + keys)
     # Below the window, every pass holds every token.
     assert gpu_budget.kv_ctx_bytes(glm, 100) == 2 * 100 * (106 * latent + keys)
     # The parked-root budget sizes per-head K and V planes, so it does not apply.
