@@ -17,6 +17,8 @@ row delivery.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from .. import rope, shared_page
@@ -40,9 +42,43 @@ class SharedReader:
         self.fetches[block] = self.fetches.get(block, 0) + 1
         return self.layer[block]
 
+    def _fetch_run(self, first: int, count: int) -> np.ndarray:
+        """Return a basic-sliced view; telemetry still counts each page."""
+        for block in range(first, first + count):
+            self.fetches[block] = self.fetches.get(block, 0) + 1
+        return self.layer[first:first + count]
+
     @property
     def total_fetches(self) -> int:
         return sum(self.fetches.values())
+
+
+@dataclass(frozen=True, slots=True)
+class _Run:
+    column: int
+    block: int
+    count: int
+    readers: frozenset[int]
+
+
+def _compact(spans: list[shared_page.Span]) -> list[_Run]:
+    """Coalesce adjacent physical IDs within a certified reader group.
+
+    This is page-table compaction, not KV repacking: a run only names a
+    view of existing pages. Spans, repeated IDs and slot order are preserved.
+    """
+    runs = []
+    for span in spans:
+        for group in span.groups:
+            start = 0
+            first = group.blocks[0]
+            for i in range(1, len(group.blocks)):
+                block = group.blocks[i]
+                if block != first + i - start:
+                    runs.append(_Run(span.c0 + start, first, i - start, group.readers))
+                    first, start = block, i
+            runs.append(_Run(span.c0 + start, first, len(group.blocks) - start, group.readers))
+    return runs
 
 
 def shared_gather(kv_layer: np.ndarray,
@@ -57,41 +93,66 @@ def shared_gather(kv_layer: np.ndarray,
     span-major so each certified block is fetched once. Bitwise identical
     to running vllm_paged.gather per query over the same layer.
     """
+    shared_page.column_counts(block_tables, kv_layer.shape[2], lengths)
+    return _gather_runs(kv_layer, _compact(spans), lengths, encoding,
+                        k_scale, v_scale, reader)
+
+
+def _gather_runs(kv_layer, runs, lengths, encoding, k_scale, v_scale, reader):
     if reader is None:
         reader = SharedReader(kv_layer)
-    _, h, block_size, two_d = kv_layer.shape
+    n_blocks, h, bs, two_d = kv_layer.shape
     if kv_layer.dtype != vllm_paged._DTYPES[encoding]:
         raise TypeError(f"{encoding} cache must be "
                         f"{np.dtype(vllm_paged._DTYPES[encoding])}, got {kv_layer.dtype}")
     d = two_d // 2
-    shared_page.column_counts(block_tables, block_size, lengths)  # same table checks
-    # Preallocate per-query outputs and write rows in place: a view list +
-    # concatenate re-reads every byte a second time, which makes the shared
-    # path slower than the private scans it is meant to beat.
-    # Contiguous per-query outputs: writing alternating far-apart buffers
-    # per block defeats write-combining; one arena keeps each query's rows
-    # page-local while span-major fetch order is preserved.
-    arena = np.empty((len(lengths), h, max(lengths), two_d), dtype=kv_layer.dtype)
-    outs = [arena[q, :, :n, :] for q, n in enumerate(lengths)]
-    for span in spans:
-        for group in span.groups:
-            for j, block in enumerate(group.blocks):
-                data = reader.fetch(block)
-                c = span.c0 + j
-                for q in group.readers:
-                    n_rows = min(block_size, lengths[q] - c * block_size)
-                    outs[q][:, c * block_size:c * block_size + n_rows, :] = data[:, :n_rows, :]
-    out = []
-    for q, n in enumerate(lengths):
-        rows = outs[q]  # [H, S, 2D], token order
-        pair = []
-        for part, scale in ((rows[..., :d], k_scale), (rows[..., d:], v_scale)):
-            data = {"x": np.ascontiguousarray(part)}
-            if encoding == F8E4M3:
-                data["scale"] = vllm_paged._scales(scale, h)
-            pair.append(EncodedTensor(encoding, (h, n, d), rope.HF, 0, data))
-        out.append((pair[0], pair[1]))
-    return out
+    # Final dense K and V are the only token-sized allocations. Write into
+    # them directly instead of filling an interleaved arena then splitting it.
+    outs = [(np.empty((h, n, d), dtype=kv_layer.dtype),
+             np.empty((h, n, d), dtype=kv_layer.dtype)) for n in lengths]
+    for run in runs:
+        start = run.column * bs
+        # Basic slicing views both HND and NHD pages without repacking.
+        # Custom readers may stage one page at a time; keep their fetch hooks
+        # and consume each tile before the next fetch. Scalar fetch also
+        # retains NumPy's indexing semantics for nonstandard page IDs.
+        if (run.count > 1 and type(reader) is SharedReader
+                and 0 <= run.block <= n_blocks - run.count):
+            pages = reader._fetch_run(run.block, run.count).transpose(1, 0, 2, 3)
+            for q in run.readers:
+                k, v = outs[q]
+                full, tail = divmod(min(lengths[q] - start, run.count * bs), bs)
+                end = start + full * bs
+                if full:
+                    # Only split the destination's token axis; reshape is a
+                    # view, even when other columns follow this run.
+                    k[:, start:end].reshape(h, full, bs, d)[...] = pages[:, :full, :, :d]
+                    v[:, start:end].reshape(h, full, bs, d)[...] = pages[:, :full, :, d:]
+                if tail:
+                    k[:, end:end + tail] = pages[:, full, :tail, :d]
+                    v[:, end:end + tail] = pages[:, full, :tail, d:]
+        else:
+            for j in range(run.count):
+                tile = reader.fetch(run.block + j)
+                pk, pv = tile[..., :d], tile[..., d:]
+                at = start + j * bs
+                for q in run.readers:
+                    k, v = outs[q]
+                    n = min(bs, lengths[q] - at)
+                    k[:, at:at + n] = pk[:, :n]
+                    v[:, at:at + n] = pv[:, :n]
+
+    scales = ((vllm_paged._scales(k_scale, h), vllm_paged._scales(v_scale, h))
+              if encoding == F8E4M3 and lengths else None)
+    result = []
+    for n, (k, v) in zip(lengths, outs, strict=True):
+        kd, vd = {"x": k}, {"x": v}
+        if scales is not None:
+            # Scales, like the output rows, are independent across slots.
+            kd["scale"], vd["scale"] = scales[0].copy(), scales[1].copy()
+        result.append((EncodedTensor(encoding, (h, n, d), rope.HF, 0, kd),
+                       EncodedTensor(encoding, (h, n, d), rope.HF, 0, vd)))
+    return result
 
 
 def _decode_block(rows: np.ndarray, encoding: str, k_scale, v_scale):
@@ -196,13 +257,22 @@ def batch_gather(kv_layer: np.ndarray, block_tables, lengths,
     one (k, v) pair per query — bitwise identical to W private gathers in
     either arm.
     """
-    spans = shared_page.plan_spans(block_tables, kv_layer.shape[2], lengths)
-    if any(s.width >= 2 for s in spans):
-        return shared_gather(kv_layer, spans, block_tables, lengths,
-                             encoding, k_scale, v_scale, reader=reader)
-    return [vllm_paged.gather(kv_layer, block_tables[q], lengths[q],
-                              encoding, k_scale, v_scale)
-            for q in range(len(block_tables))]
+    runs = _plan_batch(block_tables, kv_layer.shape[2], lengths)
+    return _batch_with_plan(kv_layer, runs, block_tables, lengths, encoding,
+                            k_scale, v_scale, reader)
+
+
+def _plan_batch(block_tables, block_size, lengths) -> list[_Run] | None:
+    spans = shared_page.plan_spans(block_tables, block_size, lengths)
+    return _compact(spans) if any(s.width >= 2 for s in spans) else None
+
+
+def _batch_with_plan(kv_layer, runs, block_tables, lengths, encoding,
+                     k_scale, v_scale, reader):
+    if runs is not None:
+        return _gather_runs(kv_layer, runs, lengths, encoding, k_scale, v_scale, reader)
+    return [vllm_paged.gather(kv_layer, table, n, encoding, k_scale, v_scale)
+            for table, n in zip(block_tables, lengths, strict=True)]
 
 
 def attention_rows(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> np.ndarray:

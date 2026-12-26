@@ -127,10 +127,13 @@ class MlxLocalDraft:
         self._ckpt = None
         self._ckpt_len = 0
 
-    def _forward(self, tokens: list[int]) -> "object":
+    def _forward(self, tokens) -> "object":
         import mlx.core as mx  # noqa: PLC0415 - optional engine dep
 
-        return self._model(mx.array([tokens]), cache=self._cache)
+        # A device row (the draft loop's on-GPU token feed) forwards as is;
+        # a host list wraps once. Anything else was never a token row.
+        rows = mx.array([tokens]) if isinstance(tokens, (list, tuple)) else tokens
+        return self._model(rows, cache=self._cache)
 
     def _ensure(self, context: list[int]) -> None:
         want = len(context) - 1  # cache covers context[:-1]; the draft loop
@@ -163,13 +166,18 @@ class MlxLocalDraft:
         if len(self._fed) == len(context) - 1 and self._checkpoint_needed(k):
             self._ckpt = copy.deepcopy(self._cache)
             self._ckpt_len = len(self._fed)
-        tokens: list[int] = []
-        feed = context[-1]
+        # Each drafted token feeds the next forward as a device row, so the
+        # k-step loop runs with zero host syncs: argmax stays on-GPU and only
+        # the emitted ids come back once. One .item() per token was one queue
+        # drain per token — the stall between draft passes this removes.
+        chosen = []
+        feed = context[-1:]  # first row is host data; later rows stay on-device
         for _ in range(k):
-            logits = self._forward([feed])
-            token = int(mx.argmax(logits[0, -1, :]).item())
-            tokens.append(token)
-            feed = token
+            logits = self._forward(feed)
+            nxt = mx.argmax(logits[0, -1, :]).astype(mx.int32)
+            chosen.append(nxt)
+            feed = nxt.reshape(1, 1)
+        tokens = mx.stack(chosen).tolist() if chosen else []
         # the loop forwarded context[-1] then tokens[:-1] — record exactly
         # that so _fed tracks the real KV contents (optimistic; trimmed on
         # divergence)
@@ -622,7 +630,10 @@ class MlxVerifyGreedy:
         rows = mx.array([tokens])
         return self._model(rows, cache=self._cache)
 
-    def verify(self, context: Sequence[int], drafted: Sequence[int]):
+    def verify(self, context: Sequence[int], drafted: Sequence[int], *, diagnostics: bool = True):
+        """diagnostics=False skips the top-2 packet: baseline `step` only
+        needs the argmax stream, and paying the gather+pull there bought
+        nothing."""
         context = list(context)
         drafted = list(drafted)
         if self._max_kv and len(context) + len(drafted) > self._max_kv:
@@ -652,23 +663,36 @@ class MlxVerifyGreedy:
         logits = self._forward(rows)
         import mlx.core as mx  # noqa: PLC0415
 
-        argmax = mx.argmax(logits[0], axis=-1).tolist()
+        argmax = mx.argmax(logits[0], axis=-1)
+        if not diagnostics:
+            mx.eval(argmax)
+            self._fed.extend(rows)
+            return argmax.tolist(), None
+        # One device-side packet, one eval: the old per-row loop pulled
+        # top2_idx[j].tolist() plus three float() reads per row — ~5 queue
+        # drains per row between draft and verify passes. gather + argsort
+        # keep ids and values paired, sorted desc per row, exactly as the
+        # host-side sort did.
         lse = mx.logsumexp(logits[0], axis=-1)
         top2_idx = mx.argpartition(-logits[0], kth=1, axis=-1)[:, :2]
+        vals = mx.take_along_axis(logits[0], top2_idx, axis=-1)
+        order = mx.argsort(-vals, axis=-1)
+        ids_sorted = mx.take_along_axis(top2_idx, order, axis=-1)
+        vals_sorted = mx.take_along_axis(vals, order, axis=-1)
+        mx.eval(argmax, ids_sorted, vals_sorted, lse)
         self._fed.extend(rows)
-        top2 = []
-        for j in range(len(rows)):
-            ids = top2_idx[j].tolist()
-            pair = sorted(ids, key=lambda t: -float(logits[0, j, t]))
-            shift = float(lse[j])
-            top2.append({int(t): float(logits[0, j, t]) - shift for t in pair})
-        return argmax, top2
+        id_rows, val_rows, shifts = ids_sorted.tolist(), vals_sorted.tolist(), lse.tolist()
+        top2 = [
+            {int(t): float(v) - shifts[j] for t, v in zip(ir, vr)}
+            for j, (ir, vr) in enumerate(zip(id_rows, val_rows))
+        ]
+        return argmax.tolist(), top2
 
     def step(self, context: Sequence[int]) -> int:
         """Baseline decode: one token per call — the honest standalone
         arm the composed speedup is measured against."""
 
-        argmax, _ = self.verify(context, [])
+        argmax, _ = self.verify(context, [], diagnostics=False)
         return int(argmax[0])
 
 

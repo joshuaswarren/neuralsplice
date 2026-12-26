@@ -1,0 +1,40 @@
+name: IOSurface KV compile
+
+on:
+  pull_request:
+    paths:
+      - 'layer-splice/tier2-ane/horizon_macos.m'
+      - 'layer-splice/tier2-ane/kv_handoff*'
+      - 'layer-splice/tier2-ane/tier2_ane/kv_handoff.py'
+      - 'layer-splice/tests/unit/test_kv_handoff.py'
+      - 'composer/src/hccomposer/plan*.py'
+      - 'composer/src/hccomposer/router.py'
+      - 'composer/tests/test_unified_kv_plan.py'
+      - '.github/workflows/iosurface-kv.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-compile:
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build IOSurface adapter and type-check Metal probe
+        working-directory: layer-splice/tier2-ane
+        run: |
+          clang -O2 -Wall -Wextra -fobjc-arc -dynamiclib -framework Foundation \
+            -framework IOSurface -framework CoreVideo -framework Metal \
+            horizon_macos.m kv_handoff_macos.m -o "$RUNNER_TEMP/kv_handoff.dylib"
+          xcrun -sdk macosx metal -std=macos-metal2.4 -c kv_handoff.metal -o "$RUNNER_TEMP/kv_handoff.air"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test the offline planner and handoff harness
+        run: |
+          python -m pip install pytest numpy
+          (cd composer && python -m pytest -q tests/test_unified_kv_plan.py)
+          (cd layer-splice && python -m pytest -q tests/unit/test_kv_handoff.py)

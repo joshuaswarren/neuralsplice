@@ -135,3 +135,38 @@ OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 LD_PRELOAD=/usr/lib/libopenblas.so task
 # Run Neural Conductor SHM + parity + lead-time tests (skips hardware leg cleanly when ANE absent):
 (cd .. && python3 -m pytest tests/unit/test_tier2_ane.py)
 ```
+
+## IOSurface KV handoff probe
+
+This opt-in macOS runner joins a retained prefill program and a Metal
+single-query attention consumer in one process. The prefill program writes
+dense FP16 `[layer, K/V, head, token, dim]` directly into an IOSurface; the
+consumer binds the same surface as a read-only texture. No XKV frames,
+KV packing, CPU KV copy, or blit is performed in the shared arm. The producer
+must complete before texture use, and the GPU command must complete before the
+surface can be reused. It does not attach to an external MLX server or serve
+an end-to-end model.
+
+On an arm64 macOS host with a device lease and an Apple toolchain, from this
+directory:
+
+```sh
+clang -O2 -fobjc-arc -dynamiclib -framework Foundation -framework IOSurface \
+  -framework CoreVideo -framework Metal \
+  horizon_macos.m kv_handoff_macos.m -o /tmp/kv_handoff.dylib
+python3 kv_handoff_bench.py --dylib /tmp/kv_handoff.dylib --quartets 5
+```
+
+The harness uses a deterministic hardware projection fixture with changing inputs
+and the same Metal attention in both arms. The copied arm moves the exact
+KV payload to a second surface before attaching it. A same-process ABBA run
+requires bit-identical results and agreement with an independent FP32 reference.
+Its report separates prefill, attach, decode and combined time; warmup, parity
+checks and initial allocation are outside those samples. The payload byte
+counts describe explicit copies, not measured memory-bus traffic.
+
+For offline `splice plan` comparisons, a mode entry is
+`{"type":"unified-kv","prefill":"ane","decode":"metal","attach_s":0.001}`.
+Supply a calibrated attach time and matching engine costs; the number here is
+illustrative. This mode is parity-gated like other splits and is not eligible in
+the HTTP router even for loopback endpoints.

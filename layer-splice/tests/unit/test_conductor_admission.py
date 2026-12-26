@@ -156,7 +156,7 @@ def test_in_worker_managed_arm_must_clear_the_same_admission_margin(monkeypatch,
     calls = []
 
     def probe_managed(arm):
-        assert arm == (spec, path)
+        assert arm == (spec, path, 0)
         calls.append("managed")
         return measured
 
