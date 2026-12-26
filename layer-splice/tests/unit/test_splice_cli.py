@@ -378,7 +378,10 @@ class DoorCmd(unittest.TestCase):
         p = auto_router.ModelProfile("gemma.gguf", "gguf", arch="gemma3",
                                      n_layers=26, n_kv=1, head_dim=256,
                                      head_dim_v=256, rope_theta=1e6)
-        with mock.patch.object(splice_cli.subprocess, "check_output") as hashed:
+        # The spec hash is computed in-process now (parity with xkv.swapgate
+        # is pinned by test_alternate_gguf_families's 0x68887bb7c9754469
+        # golden); mock the digest source to exercise the u64 range guard.
+        with mock.patch.object(splice_cli, "_xkv_spec_hash") as hashed:
             for value in (0, 2**64):
                 hashed.return_value = hex(value)
                 with self.assertRaises(ValueError):

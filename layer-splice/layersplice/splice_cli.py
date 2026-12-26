@@ -39,6 +39,7 @@ dev drop-in; a real supervisor should own restart policy.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -862,6 +863,24 @@ def resolve_meta_weights(args, params_b: float = 0.0) -> str:
     return ""
 
 
+def _xkv_spec_hash(desc: dict) -> str:
+    """The u64 arm-spec hash xkv.swapgate prints for a wire Descriptor, in-process.
+
+    xkv.swapgate.spec_hash digests ``json.dumps`` of the session-static fields
+    (``xkv.swapgate.COMPAT_FIELDS``), sorted keys, default separators, through
+    sha256[:8] as a u64. This mirrors that exactly — verified against the
+    subprocess output for the pinned test vector (0x68887bb7c9754469) — so the
+    per-admission subprocess spawn (~300 ms: interpreter + xkv package import)
+    disappears. Keep the field set in lockstep with xkv.swapgate.COMPAT_FIELDS;
+    the parity test in tests/unit/test_auto_router.py covers both branches.
+    """
+    spec = {k: desc[k] for k in
+            ("n_head_kv", "head_dim", "head_dim_v", "rope_style", "rope_theta",
+             "n_tokens", "pos0")}
+    canon = json.dumps(spec, sort_keys=True).encode()
+    return f"0x{int.from_bytes(hashlib.sha256(canon).digest()[:8], 'big'):016x}"
+
+
 def alternate_env(p: auto_router.ModelProfile, r: auto_router.Route, available: bool) -> dict:
     """Both llama targets load the same GGUF with empty KV at admission."""
     if not available or r.engine not in LLAMA_TARGETS or r.mode == "split" or p.fmt != "gguf":
@@ -885,9 +904,7 @@ def alternate_env(p: auto_router.ModelProfile, r: auto_router.Route, available: 
                 n_head_kv=p.n_kv, head_dim=p.head_dim, head_dim_v=p.head_dim_v,
                 rope_style=style, rope_theta=p.rope_theta, n_tokens=0, pos0=0,
                 k={"encoding": "f16"}, v={"encoding": "f16"})
-    digest = subprocess.check_output(
-        [sys.executable, "-m", "xkv.swapgate", "hash"], cwd=XKV if XKV.is_dir() else None,
-        input=json.dumps(desc, allow_nan=False), text=True).strip()
+    digest = _xkv_spec_hash(desc)
     if not 0 < int(digest, 16) < 2**64:
         raise ValueError("invalid XKV descriptor hash")
     return {"SPLICE_SPECHASH_PRIMARY": digest, "SPLICE_SPECHASH_ALT": digest}
