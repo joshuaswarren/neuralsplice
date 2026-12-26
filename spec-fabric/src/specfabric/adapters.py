@@ -88,27 +88,101 @@ def _cache_needs_snapshot(cache, rows: int) -> bool:
     )
 
 
+def _is_arrays_cache(cache) -> bool:
+    """True for mlx_lm ArraysCache-shaped caches whose slots hold immutable
+    tensor handles replaced on update (`cache[i] = x`)."""
+    slots = getattr(cache, "cache", None)
+    if not isinstance(slots, list):
+        return False
+    if getattr(cache, "is_trimmable", lambda: True)():
+        return False
+    d = getattr(cache, "__dict__", None)
+    if d is not None and not set(d).issubset({"cache", "left_padding", "lengths"}):
+        return False
+    return all(
+        v is None or not isinstance(v, (list, dict, set, bytearray))
+        for v in slots
+    )
+
+
+def _clone_arrays_cache(cache):
+    """O(1) structural clone of an ArraysCache without deep-copying GPU arrays.
+
+    mlx.core.array buffers are immutable and updated only by replacing slots in
+    `cache.cache`. On 30-layer hybrid Qwen4-35B-A3B (`linear_attention`),
+    `copy.deepcopy` copied 60 recurrent state tensors on every speculative
+    draft/verify step; copying the slot list preserves full rollback isolation.
+    """
+    clone = type(cache).__new__(type(cache))
+    clone.cache = list(cache.cache)
+    if hasattr(cache, "left_padding"):
+        lp = cache.left_padding
+        clone.left_padding = list(lp) if isinstance(lp, list) else lp
+    if hasattr(cache, "lengths"):
+        ln = cache.lengths
+        clone.lengths = list(ln) if isinstance(ln, list) else ln
+    return clone
+
+
+def _copy_cache(cache):
+    if _is_arrays_cache(cache):
+        return _clone_arrays_cache(cache)
+    return copy.deepcopy(cache)
+
+
+def _collect_cache_arrays(obj, out: list) -> None:
+    if obj is None:
+        return
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            _collect_cache_arrays(item, out)
+    else:
+        out.append(obj)
+
+
+def _eval_prompt_caches(mx, caches) -> None:
+    """Materialize cache tensors between long-prefill chunks so MLX runs each
+    512-token slice independently instead of building one 32K lazy graph."""
+    leaves: list = []
+    for cache in caches:
+        if hasattr(cache, "state"):
+            _collect_cache_arrays(cache.state, leaves)
+            continue
+        slots = getattr(cache, "cache", None)
+        if isinstance(slots, list):
+            _collect_cache_arrays(slots, leaves)
+            continue
+        keys = getattr(cache, "keys", None)
+        values = getattr(cache, "values", None)
+        if keys is not None:
+            leaves.append(keys)
+        if values is not None:
+            leaves.append(values)
+    if leaves:
+        mx.eval(*leaves)
+
+
 def _snapshot_caches(caches, rows: int):
-    """Compact rollback checkpoint: deepcopy only the caches that cannot
+    """Compact rollback checkpoint: snapshot only the caches that cannot
     rewind in place after the speculative feed — trimmable ones stay live
-    and roll back with a trim, so a mixed KV layout no longer copies every
-    layer's K/V on every draft/verify step."""
+    and roll back with a trim, and ArraysCache entries use O(1) structural
+    cloning instead of deep-copying immutable GPU tensors."""
     return [
-        copy.deepcopy(cache) if _cache_needs_snapshot(cache, rows) else None
+        _copy_cache(cache) if _cache_needs_snapshot(cache, rows) else None
         for cache in caches
     ]
 
 
 def _restore_caches(caches, ckpt, over: int):
     """Rebuild the cache list at the committed boundary: snapshotted
-    entries get a fresh deepcopy, entries left live roll back by trimming
-    the `over` tokens fed since the checkpoint. None when a live entry can
-    no longer rewind — the caller falls back to a full reset rather than
-    eval stale state."""
+    entries get a fresh copy (O(1) list clone for ArraysCache, deepcopy
+    otherwise), entries left live roll back by trimming the `over` tokens
+    fed since the checkpoint. None when a live entry can no longer rewind —
+    the caller falls back to a full reset rather than eval stale state."""
     restored = []
     for snap, cache in zip(ckpt, caches):
         if snap is not None:
-            restored.append(copy.deepcopy(snap))
+            restored.append(_copy_cache(snap))
         elif getattr(cache, "is_trimmable", lambda: True)():
             cache.trim(over)
             restored.append(cache)
@@ -208,9 +282,14 @@ class MlxLocalDraft:
         if keep < len(self._fed):
             self._rewind(keep)
         if len(self._fed) < want:
+            import mlx.core as mx  # noqa: PLC0415 - optional engine dep
+
             gap = context[len(self._fed) : want]
+            chunked = len(gap) > 512
             for off in range(0, len(gap), 512):
                 self._forward(gap[off : off + 512])
+                if chunked:
+                    _eval_prompt_caches(mx, self._cache)
             self._fed.extend(gap)
 
     def propose(self, context: Sequence[int], depth: int, step_id: int) -> DraftStep:
@@ -699,10 +778,16 @@ class MlxVerifyGreedy:
         if keep < len(self._fed):
             self._rewind(keep)
         if len(self._fed) < want:
+            import mlx.core as mx  # noqa: PLC0415 - optional engine dep
+
             gap = context[len(self._fed) : want]
-            # feed in chunks so a long prompt doesn't build one giant graph
+            # feed in chunks and materialize caches per slice so a long prompt
+            # doesn't chain one giant lazy graph across all 32K tokens
+            chunked = len(gap) > 512
             for off in range(0, len(gap), 512):
                 self._forward(gap[off : off + 512])
+                if chunked:
+                    _eval_prompt_caches(mx, self._cache)
             self._fed.extend(gap)
         rows = context[want:] + drafted
         if len(self._fed) == want and self._checkpoint_needed(len(rows)):

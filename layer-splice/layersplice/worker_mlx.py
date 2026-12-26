@@ -30,9 +30,9 @@ import time
 import numpy as np
 
 try:
-    from layersplice import mlx_sushi_ports, suffix_spec
+    from layersplice import mlx_hybrid_runtime, mlx_sushi_ports, suffix_spec
 except ImportError:
-    from . import mlx_sushi_ports, suffix_spec
+    from . import mlx_hybrid_runtime, mlx_sushi_ports, suffix_spec
 
 try:
     import mlx.core as mx
@@ -150,59 +150,7 @@ def _commit_trim(arr, caches):
             c.trim(n_trim)
 
 
-class _UntrimLedger:
-    """Per-position state snapshots for caches that cannot trim.
-
-    Trimmable caches roll back via c.trim() at the call site; this ledger
-    covers the rest (hybrid GDN ArraysCache) by snapshotting
-    (cache, left_padding, lengths) before each forward so a COMMIT can
-    restore the state at pos - n_trim. A worker holding only trimmable
-    caches keeps an empty cache list and every op is a no-op.
-    """
-
-    def __init__(self, caches):
-        self.caches = [c for c in caches
-                       if not getattr(c, "is_trimmable", lambda: False)()]
-        self.pos = 0
-        self.snaps = {}
-
-    def note(self, s_len):
-        """Snapshot the pre-forward position, then advance by s_len."""
-        if not self.caches:
-            return
-        self.snaps[self.pos] = [
-            (list(c.cache), c.left_padding, c.lengths) for c in self.caches]
-        self.pos += s_len
-        if len(self.snaps) > 256:
-            for k in list(self.snaps):
-                if k != 0 and k < self.pos - 128:
-                    del self.snaps[k]
-
-    def rollback(self, n_trim):
-        """Restore the snapshot at pos - n_trim (clamped at 0).
-
-        A target at the live position rolls back nothing — including a
-        pre-first-forward reset and a COMMIT(0). A target behind the
-        position without a snapshot is a sender bug, so it raises.
-        """
-        if not self.caches:
-            return
-        tgt = max(0, self.pos - n_trim)
-        if tgt == self.pos:
-            return
-        if tgt not in self.snaps:
-            # a missing checkpoint is a bug, not a counter to advance past
-            raise KeyError(f"no untrim checkpoint at pos {tgt}")
-        for c, s in zip(self.caches, self.snaps[tgt], strict=True):
-            # the ArraysCache.state setter assigns only `cache`; restore the
-            # other two components explicitly from the isolated checkpoint
-            c.cache = s[0]
-            c.left_padding = s[1]
-            c.lengths = s[2]
-        self.pos = tgt
-        for k in list(self.snaps):
-            if k > tgt and k != 0:
-                del self.snaps[k]
+_UntrimLedger = mlx_hybrid_runtime.BoundedUntrimLedger
 
 
 def _produce(writer, arr, flags=0, end=False):
@@ -259,6 +207,16 @@ def main():
                     help="tokens of earlier answers to draft from (0: this request only)")
     ap.add_argument("--draft-length", default="adaptive", choices=["adaptive", "full"],
                     help="verify as much of a draft as pays on this host, or all of it")
+    ap.add_argument("--prefill-step-size", type=int,
+                    default=mlx_hybrid_runtime.env_int(
+                        "LS_MLX_PREFILL_STEP", mlx_hybrid_runtime.DEFAULT_PREFILL_STEP),
+                    help="chunk width for long monolith prefills (0 disables chunking)")
+    ap.add_argument("--no-prefix-reuse", action="store_true",
+                    help="disable lazy-RESET prefix reuse across requests")
+    ap.add_argument("--untrim-window", type=int,
+                    default=mlx_hybrid_runtime.env_int(
+                        "LS_MLX_UNTRIM_SNAPS", mlx_hybrid_runtime.DEFAULT_RECENT_SNAPS, minimum=1),
+                    help="max recent untrimmable recurrent-state rollback snapshots")
     args = ap.parse_args()
     if args.hop and args.parts not in ("attn", "mlp"):
         ap.error("--hop dispatches only attn|mlp")
@@ -647,6 +605,17 @@ def main():
                 json.dump(stats, f)
         return
 
+    untrim.max_recent_snaps = max(1, int(args.untrim_window))
+    prefix_mgr = mlx_hybrid_runtime.HybridPrefixManager(
+        enabled=(
+            args.first and args.last and args.parts == "all"
+            and kv_in is None
+            and not args.no_prefix_reuse
+            and mlx_hybrid_runtime.env_bool("LS_MLX_PREFIX_REUSE", True)
+        ),
+        prefill_step=args.prefill_step_size,
+    )
+
     while True:
         arr, flags, end = _frame_array(in_ch, in_ch.info.dtype, 600.0)
         comp = None
@@ -658,17 +627,34 @@ def main():
         if flags & (COMMIT | RESET):
             # Hidden channels carry the same raw u32 control word as token channels.
             n_trim = int(arr.view(np.uint32).reshape(-1)[0])
-            for c in caches:
-                if getattr(c, "is_trimmable", lambda: False)():
-                    c.trim(n_trim)
-            untrim.rollback(n_trim)
-            if managed:
-                managed.rewind(n_trim)
+            prefix_mgr.on_reset_or_commit(flags, RESET, n_trim, caches, untrim, managed)
             if not args.last and not args.terminal_hidden:
                 _produce(out_ch, arr, flags=flags, end=end)
             if end:
                 break
             continue
+        if (args.first and args.last and args.parts == "all" and comp is None
+                and not (flags & (MANAGED | DRAFT | VERIFY | EXPORT_KV))):
+            top, extra, ran_rows = mlx_hybrid_runtime.run_monolith_step(
+                mx, embed, normalize, lm_head, fwd,
+                caches, untrim, prefix_mgr, arr,
+                send_logits=bool(flags & SEND_LOGITS),
+                managed=managed,
+            )
+            stats["chunks"].append(
+                {"S": ran_rows, "ms": round((time.perf_counter() - t0) * 1e3, 2)})
+            for index, token in enumerate(top.flat, 1):
+                if int(token) in eog_ids:
+                    flags |= index << 16
+                    break
+            _produce(out_ch, top.reshape(1, 1, 1), flags=flags, end=end)
+            if extra is not None:
+                _produce(out_ch, extra)
+            if end:
+                break
+            continue
+        prefix_mgr.flush_pending_reset(caches, untrim)
+        prefix_mgr.invalidate()
         if flags & MANAGED and managed:
             anchor, k = (int(x) for x in arr.reshape(-1)[:2])
             tokens, counters = managed.round(anchor, k)
@@ -763,10 +749,10 @@ def main():
                 # record carrying the count of speculative KV rows to trim
                 _produce(out_ch, top.reshape(1, -1), flags=flags)
                 if flags & SEND_LOGITS:
-                    # per-position top-2 logit margin (tie-flip probe)
+                    # per-position top-2 logit margin (tie-flip probe; mx.topk is unordered)
                     top2 = mx.topk(logits, k=2, axis=-1)
-                    mx.eval(top2)
-                    gaps = (top2[..., 0] - top2[..., 1]).astype(mx.float16)
+                    gaps = abs(top2[..., 0] - top2[..., 1]).astype(mx.float16)
+                    mx.eval(gaps)
                     _produce(out_ch, np.asarray(gaps).reshape(1, -1))
                 # A routed sampler owns no KV; the next frame may use another arm.
                 if args.parts == "sampler":
@@ -779,6 +765,7 @@ def main():
                     if getattr(c, "is_trimmable", lambda: False)():
                         c.trim(n_trim)
                 untrim.rollback(n_trim)
+                prefix_mgr.on_trim(n_trim)
                 if managed:
                     managed.rewind(n_trim)
                 if tend:
@@ -822,6 +809,7 @@ def main():
             break
 
     if args.report:
+        stats["prefix_cache"] = prefix_mgr.stats()
         with open(args.report, "w") as f:
             json.dump(stats, f)
 
