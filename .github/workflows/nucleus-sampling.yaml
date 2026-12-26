@@ -48,7 +48,7 @@ jobs:
           git show "$BASE_SHA:layer-splice/native/splice-core/src/sampling.zig" > "$RUNNER_TEMP/base_sampling.zig"
           printf 'Base: `%s`\nCandidate: `%s`\nCPU: %s, both built for x86_64_v3\n\n' "$BASE_SHA" "$(git rev-parse HEAD)" \
             "$(sed -n 's/^model name.*: //p;T;q' /proc/cpuinfo)" | tee "$RUNNER_TEMP/nucleus-abba.txt"
-          # Runners differ. Without a fixed target one of them converts fp16 in software, and the base arm takes 3x as long.
+          # The base arm takes up to 3x as long on some hosted CPUs as on others, so compare only runs on the same one.
           zig run -lc -O ReleaseFast -mcpu=x86_64_v3 --dep base_sampling -Mroot=src/bench_nucleus.zig \
             -O ReleaseFast -mcpu=x86_64_v3 -Mbase_sampling="$RUNNER_TEMP/base_sampling.zig" 2>&1 | tee -a "$RUNNER_TEMP/nucleus-abba.txt"
           { echo '```'; cat "$RUNNER_TEMP/nucleus-abba.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
