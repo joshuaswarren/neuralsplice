@@ -243,3 +243,73 @@ def test_a_partial_read_raises_and_leaves_no_bytes_behind(store, monkeypatch):
     with pytest.raises(ssd_kv.KVReadError, match="read failed"):
         store.read(rec)
     assert store.bytes_read == 0 and store.used_pages == 1 and calls == [0]
+
+
+def test_crc32_combine_matches_zlib_across_arbitrary_splits():
+    rng = np.random.default_rng(7)
+    data = rng.integers(0, 256, 4099, dtype=np.uint8).tobytes()
+    full_crc = zlib.crc32(data)
+    for split in (0, 1, 2, 7, 16, 63, 64, 65, 513, 1024, 2047, 4098, 4099):
+        c1 = zlib.crc32(data[:split])
+        c2 = zlib.crc32(data[split:])
+        assert ssd_kv._crc32_combine(c1, c2, len(data) - split) == full_crc
+    # Multi-way sequential combine across uneven window sizes.
+    cuts = (0, 13, 77, 1024, 1025, 2500, len(data))
+    acc = 0
+    for a, b in zip(cuts, cuts[1:], strict=True):
+        seg = data[a:b]
+        w = zlib.crc32(seg)
+        acc = w if a == 0 else ssd_kv._crc32_combine(acc, w, len(seg))
+    assert acc == full_crc
+
+
+def test_crc32_chunks_and_verify_hash_each_window_once(tmp_path, monkeypatch):
+    """Single-pass GF(2) combine hashes each window once on write and once on read
+    instead of hashing every byte twice."""
+    monkeypatch.setattr(ssd_kv, "CRC_CHUNK", 64)
+    real_crc32 = zlib.crc32
+    calls = []
+
+    def counting_crc32(buf, value=0):
+        calls.append((len(buf), value))
+        return real_crc32(buf, value)
+
+    monkeypatch.setattr(ssd_kv.zlib, "crc32", counting_crc32)
+    store = ssd_kv.BlockStore(str(tmp_path), 4 * ssd_kv.ALIGN)
+    try:
+        blob = np.arange(200, dtype=np.uint8)  # 4 windows: 64 + 64 + 64 + 8
+        rec = store.write([blob.tobytes()])
+        assert len(calls) == 4 and all(v == 0 for _, v in calls)
+        assert rec.crc == real_crc32(blob.tobytes())
+        assert list(rec.chunk_crcs) == [real_crc32(blob[at : at + 64].tobytes()) for at in range(0, 200, 64)]
+        calls.clear()
+        got = store.read(rec)
+        assert len(calls) == 4 and all(v == 0 for _, v in calls)
+        assert got.tobytes() == blob.tobytes()
+    finally:
+        store.close()
+
+
+def test_blockstore_reuses_write_stage_and_zeros_alignment_tail(store):
+    """Repeated writes reuse the page-aligned mmap stage without leaking tail bytes."""
+    big = bytes([0xAB]) * (2 * store.page - 37)
+    rec_big = store.write([big])
+    stage_mm = store._stage_mm
+    assert stage_mm is not None
+
+    # Smaller write reuses the exact same staging mapping and zeros its page tail.
+    small = bytes([0x33]) * 123
+    rec_small = store.write([small])
+    assert store._stage_mm is stage_mm
+    raw_page = ssd_kv.aligned(store.page)
+    store._io(lambda fd, mv, off: os.preadv(fd, [mv], off), raw_page, rec_small.pages[0] * store.page)
+    assert raw_page[:123].tobytes() == small
+    assert not raw_page[123:].any(), "stale bytes from previous write leaked into page tail"
+    assert store.read(rec_big).tobytes() == big
+    assert store.read(rec_small).tobytes() == small
+
+    # Larger write grows the staging buffer cleanly.
+    bigger = bytes([0x55]) * (3 * store.page + 11)
+    rec_bigger = store.write([bigger])
+    assert store._stage_mm is not stage_mm
+    assert store.read(rec_bigger).tobytes() == bigger

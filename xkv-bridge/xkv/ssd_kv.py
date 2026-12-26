@@ -78,24 +78,70 @@ class Record:
     chunk_crcs: tuple[int, ...] = ()  # CRC-32 of each CRC_CHUNK window, so a bad window is named
 
 
+def _gf2_matrix_times(mat: tuple[int, ...], vec: int) -> int:
+    s = 0
+    i = 0
+    while vec:
+        if vec & 1:
+            s ^= mat[i]
+        vec >>= 1
+        i += 1
+    return s
+
+
+def _gf2_matrix_square(mat: tuple[int, ...]) -> tuple[int, ...]:
+    return tuple(_gf2_matrix_times(mat, row) for row in mat)
+
+
+def _build_crc32_byte_mats(bits: int = 48) -> tuple[tuple[int, ...], ...]:
+    """Precompute GF(2) zero-extension matrices for 2**k zero bytes (IEEE 802.3 CRC-32)."""
+    odd0 = (0xEDB88320, *(1 << (n - 1) for n in range(1, 32)))  # 1 zero bit
+    mat = _gf2_matrix_square(_gf2_matrix_square(_gf2_matrix_square(odd0)))  # 8 zero bits = 1 byte
+    mats = [mat]
+    for _ in range(1, bits):
+        mat = _gf2_matrix_square(mat)
+        mats.append(mat)
+    return tuple(mats)
+
+
+_CRC32_BYTE_MATS = _build_crc32_byte_mats()
+
+
+def _crc32_combine(crc1: int, crc2: int, len2: int) -> int:
+    """Exact GF(2) CRC-32 combination: crc32(A || B) from crc32(A), crc32(B), len(B)."""
+    if len2 <= 0:
+        return crc1 & 0xFFFFFFFF
+    c = crc1 & 0xFFFFFFFF
+    n = len2
+    bit = 0
+    while n:
+        if n & 1:
+            c = _gf2_matrix_times(_CRC32_BYTE_MATS[bit], c)
+        n >>= 1
+        bit += 1
+    return (c ^ (crc2 & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+
 def _crc32_chunks(data: np.ndarray) -> tuple[int, tuple[int, ...]]:
-    """Whole-record CRC-32 and each CRC_CHUNK (16 MiB) window's own, folded in order."""
+    """Whole-record CRC-32 and each CRC_CHUNK (16 MiB) window's own, in a single pass."""
     crc, windows = 0, []
     for at in range(0, len(data), CRC_CHUNK):
         window = data[at : at + CRC_CHUNK]
-        crc = zlib.crc32(window, crc)
-        windows.append(zlib.crc32(window))
+        w_crc = zlib.crc32(window)
+        windows.append(w_crc)
+        crc = w_crc if at == 0 else _crc32_combine(crc, w_crc, len(window))
     return crc, tuple(windows)
 
 
 def _verify_crc(data: np.ndarray, rec: Record) -> None:
-    """Verify the record in CRC_CHUNK (16 MiB) windows; a differing window is named."""
+    """Verify the record in CRC_CHUNK (16 MiB) windows in a single pass; a differing window is named."""
     crc, expected = 0, rec.chunk_crcs
     for i, at in enumerate(range(0, len(data), CRC_CHUNK)):
         window = data[at : at + CRC_CHUNK]
-        crc = zlib.crc32(window, crc)
-        if i < len(expected) and zlib.crc32(window) != expected[i]:
+        w_crc = zlib.crc32(window)
+        if i < len(expected) and w_crc != expected[i]:
             raise KVReadError(errno.EIO, f"NVMe KV record failed its CRC-32 in window {i} at byte {at}")
+        crc = w_crc if at == 0 else _crc32_combine(crc, w_crc, len(window))
     if crc != rec.crc:
         raise KVReadError(errno.EIO, "NVMe KV record failed its CRC-32")
 
@@ -136,6 +182,30 @@ class BlockStore:
         self.file_pages = 0
         self.bytes_written = self.bytes_read = 0
         self._count = threading.Lock()  # read-ahead threads add to bytes_read
+        self._stage_lock = threading.Lock()
+        self._stage_mm: mmap.mmap | None = None
+        self._stage_buf: np.ndarray | None = None
+
+    def _write_stage(self, nbytes: int) -> np.ndarray:
+        """Reusable page-aligned write staging buffer; avoids per-layer mmap/page-fault storms."""
+        if nbytes == 0:
+            return np.empty(0, dtype=np.uint8)
+        if self._stage_buf is None or len(self._stage_buf) < nbytes:
+            self._release_stage()
+            mm = mmap.mmap(-1, nbytes)
+            self._stage_mm = mm
+            self._stage_buf = np.frombuffer(mm, np.uint8, nbytes)
+        return self._stage_buf[:nbytes]
+
+    def _release_stage(self) -> None:
+        self._stage_buf = None
+        mm, self._stage_mm = self._stage_mm, None
+        if mm is not None:
+            try:
+                mm.close()
+            except BufferError:
+                # A caller's exception traceback still holds a view; Python unmaps on GC.
+                pass
 
     @property
     def used_pages(self) -> int:
@@ -167,20 +237,30 @@ class BlockStore:
                 f"{self.free_floor}-byte floor",
             )
         pages = self._alloc(-(-n // self.page))
-        buf = aligned(len(pages) * self.page)
-        o = 0
-        for v in views:
-            buf[o : o + v.nbytes] = np.frombuffer(v, np.uint8)
-            o += v.nbytes
-        crc, windows = _crc32_chunks(buf[:n])
-        rec = Record(pages, n, crc, windows)
-        try:
-            for i, first, count in _runs(pages):
-                self._io(os.pwrite, buf[i * self.page : (i + count) * self.page], first * self.page)
-        except BaseException:
-            self.free(rec)
-            raise
-        self.bytes_written += len(pages) * self.page
+        aligned_len = len(pages) * self.page
+        with self._stage_lock:
+            buf = self._write_stage(aligned_len)
+            if aligned_len:
+                dst_mv = memoryview(buf)
+                try:
+                    o = 0
+                    for v in views:
+                        if v.nbytes:
+                            dst_mv[o : o + v.nbytes] = v
+                            o += v.nbytes
+                finally:
+                    dst_mv.release()
+                if aligned_len > n:
+                    buf[n:aligned_len] = 0
+            crc, windows = _crc32_chunks(buf[:n])
+            rec = Record(pages, n, crc, windows)
+            try:
+                for i, first, count in _runs(pages):
+                    self._io(os.pwrite, buf[i * self.page : (i + count) * self.page], first * self.page)
+            except BaseException:
+                self.free(rec)
+                raise
+        self.bytes_written += aligned_len
         return rec
 
     def read(self, rec: Record) -> np.ndarray:
@@ -199,14 +279,19 @@ class BlockStore:
         return data
 
     def _io(self, call, buf: np.ndarray, offset: int) -> None:
-        mv, done = memoryview(buf), 0
-        while done < len(mv):
-            n = call(self.fd, mv[done:], offset + done)
-            if n <= 0:
-                raise OSError(errno.EIO, f"KV page I/O stopped at byte {offset + done}")
-            done += n
+        mv = memoryview(buf)
+        try:
+            done = 0
+            while done < len(mv):
+                n = call(self.fd, mv[done:], offset + done)
+                if n <= 0:
+                    raise OSError(errno.EIO, f"KV page I/O stopped at byte {offset + done}")
+                done += n
+        finally:
+            mv.release()
 
     def close(self) -> None:
+        self._release_stage()
         if self.fd >= 0:
             os.close(self.fd)
             self.fd = -1
