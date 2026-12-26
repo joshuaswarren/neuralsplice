@@ -1,0 +1,93 @@
+name: RoPE KV kernels
+
+on:
+  pull_request:
+    paths:
+      - 'layer-splice/native/rope-kv/**'
+      - '.github/workflows/rope-kv-kernels.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: layer-splice/native/rope-kv
+    shell: bash
+
+jobs:
+  planner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -ffp-contract=off test_plan.cpp -o "$RUNNER_TEMP/test-rope-kv-plan"
+          "$RUNNER_TEMP/test-rope-kv-plan"
+
+  cuda:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile CUDA and report register/spill use
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends g++
+          nvcc -std=c++17 -O3 -arch=sm_80 --fmad=false -Xcompiler=-ffp-contract=off -Xptxas=-v \
+            bench_cuda.cu -o "$RUNNER_TEMP/bench-rope-kv-cuda" 2>&1 | tee "$RUNNER_TEMP/rope-kv-ptxas.txt"
+      - name: CUDA parity and paired device timing when available
+        run: |
+          rc=0
+          "$RUNNER_TEMP/bench-rope-kv-cuda" --test || rc=$?
+          if [[ $rc == 77 ]]; then
+            echo 'Compiled CUDA; no device parity or latency samples.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            test "$rc" -eq 0
+            "$RUNNER_TEMP/bench-rope-kv-cuda" --benchmark | tee "$RUNNER_TEMP/rope-kv-cuda.csv"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rope-kv-cuda
+          path: |
+            ${{ runner.temp }}/bench-rope-kv-cuda
+            ${{ runner.temp }}/rope-kv-ptxas.txt
+            ${{ runner.temp }}/rope-kv-cuda.csv
+
+  metal:
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile Metal and Objective-C++ runner
+        run: |
+          xcrun -sdk macosx metal -std=macos-metal2.4 -O3 -fno-fast-math \
+            -c rope_kv.metal -o "$RUNNER_TEMP/rope-kv.air"
+          xcrun -sdk macosx metallib "$RUNNER_TEMP/rope-kv.air" -o "$RUNNER_TEMP/rope-kv.metallib"
+          xcrun clang++ -std=c++17 -O3 -ffp-contract=off -fobjc-arc -framework Foundation -framework Metal \
+            bench_metal.mm -o "$RUNNER_TEMP/bench-rope-kv-metal"
+      - name: Metal parity and paired device timing when available
+        run: |
+          rc=0
+          "$RUNNER_TEMP/bench-rope-kv-metal" "$RUNNER_TEMP/rope-kv.metallib" --test || rc=$?
+          if [[ $rc == 77 ]]; then
+            echo 'Compiled Metal; no device parity or latency samples.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            test "$rc" -eq 0
+            "$RUNNER_TEMP/bench-rope-kv-metal" "$RUNNER_TEMP/rope-kv.metallib" --benchmark \
+              | tee "$RUNNER_TEMP/rope-kv-metal.csv"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rope-kv-metal
+          path: |
+            ${{ runner.temp }}/bench-rope-kv-metal
+            ${{ runner.temp }}/rope-kv.metallib
+            ${{ runner.temp }}/rope-kv-metal.csv

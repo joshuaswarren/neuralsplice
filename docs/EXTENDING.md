@@ -214,6 +214,33 @@ Fail-open TTL rules you must keep (enforced by the Neural Reflex reader):
 odd/zero seqlock -> discard; `current_step > valid_until_step` -> discard;
 the reader never blocks or allocates; torn and stale fallbacks are counted.
 
+## Batched rotary + quantized KV research path
+
+`layer-splice/native/rope-kv/` exposes an in-process CUDA/Metal write planner,
+not a production engine switch. A caller supplies token-major FP16 K and V,
+precomputed per-token FP32 cosine/sine pairs, and one unique cache slot per
+token. All heads of the token use that slot. Rotary applies only to the K
+prefix (interleaved or split-half); V and the K tail are not rotated. Both
+paths round rotated keys to FP16 before producing packed Q8_0 records, or
+E4M3FN bytes with out-of-band per-head reciprocal scale multipliers.
+
+`plan.hpp` selects the existing engine for unsupported geometry, the
+two-dispatch reference for an unqualified compatible tuple, and the fused
+write only for a qualified tuple. The research harness can force either path
+without changing the default. Its `--test` checks raw K and V cache bytes,
+including untouched slots, against an independent CPU oracle. `--baseline`
+times just the two-dispatch control for profiling; `--benchmark` measures
+staged/fused/fused/staged device time with the same resident inputs and cache
+layout. Metal takes the compiled `.metallib` as the first argument. The `RoPE
+KV kernels` workflow contains the compile commands and uploads timing CSVs
+only when a compatible GPU actually runs the comparison.
+
+The fused path removes the FP16 key scratch store and read (four logical
+bytes per K scalar). That is not a DRAM counter or a serving speedup.
+Before a serving integration, capture a Coreglass baseline on the intended
+device/engine, check the engine's own rotary and quantization numerics, and
+require exact parity and a paired win on that tuple.
+
 ## Verification recipe (non-engine seams)
 
 ```sh
