@@ -51,6 +51,28 @@ def _load_mlx_cached(model_path: str):
         return hit
 
 
+_PREFIX_COMPARE_BLOCK = 2048
+
+
+def _matching_fed_prefix(fed: list[int], context: list[int], want: int) -> int:
+    """Locate the committed boundary without a Python walk of the whole prefix.
+
+    List equality compares runs of token IDs in C. Bound the temporary
+    slices and inspect tokens individually only in the first unequal block.
+    The final context token is not part of the reusable cache.
+    """
+    end = min(len(fed), want)
+    for lo in range(0, end, _PREFIX_COMPARE_BLOCK):
+        hi = min(lo + _PREFIX_COMPARE_BLOCK, end)
+        old, new = fed[lo:hi], context[lo:hi]
+        if old == new:
+            continue
+        for pos, (a, b) in enumerate(zip(old, new, strict=True), lo):
+            if a != b:
+                return pos
+    return end
+
+
 def _cache_needs_snapshot(cache, rows: int) -> bool:
     """One cache's rewind hazard: already non-trimmable now, or a bounded
     window the speculative rows cross (RotatingKVCache reports max_size)."""
@@ -182,17 +204,9 @@ class MlxLocalDraft:
     def _ensure(self, context: list[int]) -> None:
         want = len(context) - 1  # cache covers context[:-1]; the draft loop
         # feeds context[-1] itself — pre-feeding it double-counts the token
-        if len(self._fed) > want or self._fed[: min(len(self._fed), want)] != context[: min(len(self._fed), want)]:
-            keep = 0
-            for a, b in zip(self._fed, context):
-                if a != b:
-                    break
-                keep += 1
-            if keep >= want:
-                self._rewind(want)
-            else:
-                self._rewind(keep)
-                self._fed = self._fed[:keep]
+        keep = _matching_fed_prefix(self._fed, context, want)
+        if keep < len(self._fed):
+            self._rewind(keep)
         if len(self._fed) < want:
             gap = context[len(self._fed) : want]
             for off in range(0, len(gap), 512):
@@ -683,17 +697,9 @@ class MlxVerifyGreedy:
         if self._max_kv and len(context) + len(drafted) > self._max_kv:
             raise ProtocolError("context exceeds the verify engine KV cap")
         want = len(context) - 1  # cache must cover context[:-1]
-        if len(self._fed) > want or self._fed[: min(len(self._fed), want)] != context[: min(len(self._fed), want)]:
-            keep = 0
-            for a, b in zip(self._fed, context):
-                if a != b:
-                    break
-                keep += 1
-            if keep >= want:
-                self._rewind(want)
-            else:
-                self._rewind(keep)
-                self._fed = self._fed[:keep]
+        keep = _matching_fed_prefix(self._fed, context, want)
+        if keep < len(self._fed):
+            self._rewind(keep)
         if len(self._fed) < want:
             gap = context[len(self._fed) : want]
             # feed in chunks so a long prompt doesn't build one giant graph
