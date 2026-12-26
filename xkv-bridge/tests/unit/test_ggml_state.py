@@ -44,6 +44,36 @@ def test_cell_ext_records_are_12_bytes_and_roundtrip():
     assert np.array_equal(back.cell_ext, st.cell_ext) and ggml_state.emit(back) == blob
 
 
+@pytest.mark.parametrize("has_ext", [False, True])
+@pytest.mark.parametrize("seq_counts", [(), (1, 1, 1, 1), (2, 1, 1, 1), (1, 2, 0, 3), (1, 1, 1, 2)])
+def test_cell_layout_preserves_positions_and_tensor_boundary(has_ext, seq_counts):
+    positions = [-19, 5, 123456, 7][:len(seq_counts)]
+    ext = np.arange(-3, -3 + 3 * len(positions), dtype=np.int32).reshape(-1, 3)
+    header = struct.pack("<IiII", ggml_state.IO_MAGIC, 17, 1, len(positions))
+    cells = []
+    for i, (pos, count) in enumerate(zip(positions, seq_counts, strict=True)):
+        cells.append(struct.pack("<iI", pos, count))
+        if has_ext:
+            cells.append(struct.pack("<iii", *ext[i]))
+        cells.append(struct.pack(f"<{count}i", *range(count)))
+    values = np.arange(len(positions) * D, dtype="<f2").reshape(len(positions), D)
+    tensor = struct.pack("<iQ", ggml_state.GGML_TYPE_IDS[F16], D * 2) + values.tobytes()
+    blob = b"".join([header, *cells, struct.pack("<IIII", 0, 1, 0, 0), tensor, tensor])
+
+    got = ggml_state.parse(blob, 1, D, has_cell_ext=has_ext)
+    assert got.seq_id == 17 and got.positions.tolist() == positions
+    assert got.positions.flags.writeable and got.positions.flags.c_contiguous
+    if has_ext:
+        assert np.array_equal(got.cell_ext, ext)
+        assert got.cell_ext.flags.writeable and got.cell_ext.flags.c_contiguous
+    else:
+        assert got.cell_ext is None
+    assert np.array_equal(got.k[0].data["x"][0], values)
+    assert np.array_equal(got.v[0].data["x"][0], values)
+    with pytest.raises((ValueError, struct.error)):
+        ggml_state.parse(blob[:len(header) + sum(map(len, cells)) - 1], 1, D, has_cell_ext=has_ext)
+
+
 def test_truncated_or_foreign_state_is_rejected():
     blob = ggml_state.emit(_state(F16, False, 0))
     with pytest.raises(ValueError):
