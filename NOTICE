@@ -14,3 +14,8 @@ layer-splice/layersplice/qwen4_encoding.py and the Qwen4 golden fixture are
 from terminal/tests/data/qwen4 in Niko1221/Strata at commit
 5a08db6123e230a898198923ce5bdb55b9fc3b84, distributed there under
 LICENSE-Apache-2.0.txt. Only line endings have been normalized in the encoder.
+
+layer-splice/native/shared-prefix-metal/shared_prefix.metal ports the prefix,
+merge, and private-tail shaders from Hemant's Heman10x-NGU/llama.blood
+at e1f0a9469ee5d26ac872cab94aac4081ac6d004b. See the adjacent
+LICENSE.llama.blood for the MIT terms.
