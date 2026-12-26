@@ -27,9 +27,9 @@ from specfabric.protocol import (
 )
 from specfabric.sampling import (
     emitted_tokens,
-    sample_from,
     price_two_branch,
     residual_dist,
+    sample_from,
     verify_greedy,
     verify_sampled,
 )
@@ -75,6 +75,33 @@ class TestGreedyParity(unittest.TestCase):
 
 
 class TestSampledExactness(unittest.TestCase):
+    def test_rejection_preserves_residual_cdf_boundaries_and_rng_position(self) -> None:
+        drafted = (10, 20)
+        first = {10: 1.0}
+        for p, q in (
+            ({8: 0.375, 20: 0.125, 2: 0.25, 5: 0.25}, {20: 0.75, 5: 0.25}),
+            ({9: math.ulp(0.0), 7: 3.0, 3: 1.0, 2: 0.0}, {20: 0.75, 21: 0.25}),
+        ):
+            residual = residual_dist(p, q)
+            cutoff = residual[min(residual)]
+            for u in (
+                0.0,
+                math.nextafter(cutoff, 0.0),
+                cutoff,
+                math.nextafter(cutoff, 1.0),
+                math.nextafter(1.0, 0.0),
+            ):
+                with self.subTest(p=p, u=u):
+                    expected = sample_from(residual, u)
+                    draws = iter((0.25, 0.75, u, 0.5))
+                    verdict = verify_sampled(12, VOCAB, (first, p, first), drafted, (first, q), draws.__next__)
+                    self.assertEqual(verdict.n_accept, 1)
+                    self.assertEqual(verdict.bonus_token, NO_TOKEN)
+                    self.assertEqual(verdict.resample_token, expected)
+                    self.assertEqual(verdict.resample_logprob, math.log(max(p[expected], 1e-300)))
+                    self.assertEqual(emitted_tokens(drafted, verdict), (10, expected))
+                    self.assertEqual(next(draws), 0.5)
+
     def test_analytic_accept_and_residual(self) -> None:
         p = {1: 0.5, 2: 0.3, 3: 0.2}
         q = {1: 0.8, 2: 0.2}
