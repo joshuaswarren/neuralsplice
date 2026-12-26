@@ -158,13 +158,15 @@ pub const Sampler = struct {
         const end = self.nucleusEnd(row_facts);
         const r = random.float(f64) * end.mass;
         var acc: f64 = 0;
-        for (row_facts.top..end.rank + 1) |rank| {
+        var bins = Bins.init(self.order, row_facts.top);
+        while (bins.next()) |rank| {
             const bits = patternAt(rank);
             const n = if (rank == end.rank) end.nth + 1 else self.order[bits];
             for (0..n) |nth| {
                 acc += weight[bits];
                 if (r < acc) return nthToken(logits, bits, nth);
             }
+            if (rank == end.rank) break;
         }
         return nthToken(logits, patternAt(end.rank), end.nth);
     }
@@ -186,14 +188,16 @@ pub const Sampler = struct {
         counts[0] += counts[0x8000]; // -0 is the same value as 0
         counts[0x8000] = 0;
 
-        var top: usize = 0;
-        while (counts[patternAt(top)] == 0) top += 1;
+        var bins = Bins.init(counts, 0);
+        const top = bins.next().?; // a validated, nonempty logits row
         if (top == ranks - 1) return error.ProtocolViolation; // nothing but -inf
-        const max = f16Value(patternAt(top));
+        const top_bits = patternAt(top);
+        const max = f16Value(top_bits);
         const inv_t = 1.0 / self.params.temperature;
-        for (top..ranks) |rank| {
+        weight[top_bits] = @exp((f16Value(top_bits) - max) * inv_t);
+        while (bins.next()) |rank| {
             const bits = patternAt(rank);
-            if (counts[bits] != 0) weight[bits] = @exp((f16Value(bits) - max) * inv_t);
+            weight[bits] = @exp((f16Value(bits) - max) * inv_t);
         }
         weight[0x8000] = weight[0];
 
@@ -206,10 +210,10 @@ pub const Sampler = struct {
         const floor = self.massFloor(of.sum);
         const target = self.params.top_p * of.sum;
         var end = Place{ .rank = of.top, .nth = 0, .mass = 0 };
-        for (of.top..ranks) |rank| {
+        var bins = Bins.init(self.order, of.top);
+        while (bins.next()) |rank| {
             const bits = patternAt(rank);
             const n = self.order[bits];
-            if (n == 0) continue;
             const w = self.table[bits];
             if (w < floor) break;
             for (0..n) |nth| {
@@ -230,6 +234,36 @@ const histogram_from = 1 << 14;
 fn patternAt(rank: usize) u16 {
     return @intCast(if (rank < 0x7c00) 0x7bff - rank else rank + 0x401);
 }
+
+/// Nonempty histogram bins in descending rank order, skipping 16 counters at a time.
+const Bins = struct {
+    const lanes = 16;
+    const Block = @Vector(lanes, u32);
+
+    counts: []const u32,
+    end: usize,
+    occupied: u16 = 0,
+
+    // The first rank of interest is the highest logit, or zero before it is known.
+    fn init(counts: []const u32, top: usize) Bins {
+        return .{ .counts = counts, .end = top & ~@as(usize, lanes - 1) };
+    }
+
+    fn next(self: *Bins) ?usize {
+        while (self.occupied == 0) {
+            if (self.end == ranks) return null;
+            const reverse = self.end < 0x7c00;
+            const first = patternAt(self.end + if (reverse) @as(usize, lanes - 1) else 0);
+            const counters: Block = self.counts[first..][0..lanes].*;
+            const mask: u16 = @bitCast(counters != @as(Block, @splat(0)));
+            self.occupied = if (reverse) @bitReverse(mask) else mask;
+            self.end += lanes;
+        }
+        const rank = self.end - lanes + @ctz(self.occupied);
+        self.occupied &= self.occupied - 1;
+        return rank;
+    }
+};
 
 /// The id of token `nth` (from 0) among those with the logit `bits`; -0 counts as 0.
 fn nthToken(logits: []const u16, bits: u16, nth: usize) u32 {
@@ -321,7 +355,7 @@ test "a logits row of the wrong width or with no finite value is refused" {
     try std.testing.expect(!Params.valid(-0.1, 1) and !Params.valid(2.5, 1) and !Params.valid(1, 0) and !Params.valid(1, 1.5));
 }
 
-const TestRow = enum { gaussian, flat, spike, signed_zeros, masked };
+const TestRow = enum { gaussian, flat, spike, signed_zeros, masked, sparse };
 
 /// Rows that differ in what the histogram sees: many values, one value, one token with all the
 /// mass, both zeros with equal weight, and tokens that a mask took out.
@@ -334,6 +368,7 @@ fn fillRow(shape: TestRow, random: std.Random, logits: []u16) void {
             .spike => if (i == logits.len / 3) 30 else @floatCast(g),
             .signed_zeros => ([_]f16{ 0, -0.0, -1, 0.5 })[i * 7 % 4],
             .masked => if (i % 3 != 0) -std.math.inf(f16) else @floatCast(-20 + g),
+            .sparse => @bitCast(([_]u16{ 0x3c00, 0x3bff, 0x0001, 0x0000, 0x8000, 0x8001, 0x8010, 0x8011 })[i % 8]),
         };
         out.* = @bitCast(v);
     }
