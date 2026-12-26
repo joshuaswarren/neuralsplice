@@ -339,7 +339,13 @@ class MarginVeto:
         if not isinstance(w, list) or len(w) != len(cls.FEATS):
             raise ValueError(f"{path}: veto weights do not match the {len(cls.FEATS)} features")
         numbers = [*w, d.get("b"), d.get("thr")]
-        if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in numbers):
+        try:
+            finite = all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                         and math.isfinite(x) for x in numbers)
+        except OverflowError:
+            # A whole number past the float range overflows isfinite itself.
+            finite = False
+        if not finite:
             raise ValueError(f"{path}: veto weights, bias and threshold must be finite numbers")
         return cls(w, d["b"], d["thr"])
 

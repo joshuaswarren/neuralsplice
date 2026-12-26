@@ -82,6 +82,11 @@ def test_weights_from_before_the_version_field_still_load(tmp_path):
     ({"w": [float("nan")] + [0.0] * 7}, "finite"),
     ({"thr": float("inf")}, "finite"),
     ({"b": "0.5"}, "finite"),
+    # A whole number past the float range overflows math.isfinite itself;
+    # the gate must still refuse by name, not traceback.
+    ({"w": [10 ** 400] + [0.0] * 7}, "finite"),
+    ({"b": 10 ** 400}, "finite"),
+    ({"thr": 10 ** 400}, "finite"),
 ])
 def test_weights_this_build_cannot_trust_are_refused_by_name(tmp_path, change, why):
     good = {"version": 1, "type": "margin-veto-logreg", "feats": MarginVeto.FEATS, "w": [0.0] * 8, "b": 0.0, "thr": 0.0}
