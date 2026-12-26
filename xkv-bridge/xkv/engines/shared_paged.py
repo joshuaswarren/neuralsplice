@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .. import rope, shared_page
+from .. import codecs, rope, shared_page
 from ..tensor import F8E4M3, EncodedTensor
 from . import vllm_paged
 
@@ -155,17 +155,23 @@ def _gather_runs(kv_layer, runs, lengths, encoding, k_scale, v_scale, reader):
     return result
 
 
-def _decode_block(rows: np.ndarray, encoding: str, k_scale, v_scale):
+def _decode_block(rows: np.ndarray, encoding: str, fp8_scales):
     """One block's [H, BS, 2D] rows as decoded float32 K and V [H, BS, D]."""
     h, bs, two_d = rows.shape
     d = two_d // 2
-    k_data = {"x": np.ascontiguousarray(rows[..., :d])}
-    v_data = {"x": np.ascontiguousarray(rows[..., d:])}
+    k_rows, v_rows = rows[..., :d], rows[..., d:]
     if encoding == F8E4M3:
-        k_data["scale"] = vllm_paged._scales(k_scale, h)
-        v_data["scale"] = vllm_paged._scales(v_scale, h)
-    k = EncodedTensor(encoding, (h, bs, d), rope.HF, 0, k_data)
-    v = EncodedTensor(encoding, (h, bs, d), rope.HF, 0, v_data)
+        # The lookup owns its result, even when a reader reuses its page buffer.
+        # Keep the same C layout for the attention reduction as EncodedTensor.
+        k = np.ascontiguousarray(codecs.f8e4m3_decode(k_rows))
+        v = np.ascontiguousarray(codecs.f8e4m3_decode(v_rows)).reshape(h, bs, d)
+        k *= fp8_scales[0]
+        v *= fp8_scales[1]
+        return k, v
+    k = EncodedTensor(encoding, (h, bs, d), rope.HF, 0,
+                      {"x": np.ascontiguousarray(k_rows)})
+    v = EncodedTensor(encoding, (h, bs, d), rope.HF, 0,
+                      {"x": np.ascontiguousarray(v_rows)})
     return k.decode(), v.decode()
 
 
@@ -230,13 +236,18 @@ def fused_attention(kv_layer: np.ndarray,
                np.zeros((h, m_q, 1), np.float32),
                np.zeros((h, m_q, d), np.float32)]
               for _ in block_tables]
+    # FP8 scales belong to the layer, not the page.
+    fp8_scales = (
+        (vllm_paged._scales(k_scale, kv_layer.shape[1])[:, None, None],
+         vllm_paged._scales(v_scale, kv_layer.shape[1])[:, None, None])
+        if encoding == F8E4M3 and spans else None
+    )
     for span in spans:
         seen: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         for group in span.groups:
             for j, block in enumerate(group.blocks):
                 if block not in seen:
-                    seen[block] = _decode_block(reader.fetch(block),
-                                                encoding, k_scale, v_scale)
+                    seen[block] = _decode_block(reader.fetch(block), encoding, fp8_scales)
                 k_t, v_t = seen[block]
                 c = span.c0 + j
                 for q in group.readers:
