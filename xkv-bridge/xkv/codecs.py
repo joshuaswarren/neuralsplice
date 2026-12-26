@@ -291,6 +291,31 @@ def q8_0_records(d: np.ndarray, qs: np.ndarray) -> np.ndarray | None:
     return rec if same else None
 
 
+def q8_0_record_span(d: np.ndarray, qs: np.ndarray) -> tuple[np.ndarray, int] | None:
+    """(rec, offset) when d/qs are the fields of one contiguous Q8_0_BLOCK array,
+    sliced only on the token axis — the layout a wire receive or page pool leaves.
+    offset is the first token index into rec. None for split or head-sliced views.
+
+    Unlike q8_0_records this accepts token slices: d = rec["d"][:, a:b] keeps the
+    parent's strides, so each head's rec[i, a:b] is still a contiguous span of
+    packed blocks that can ride the wire un-copied."""
+    rec = d.base
+    if (not isinstance(rec, np.ndarray) or rec is not qs.base or rec.dtype != Q8_0_BLOCK
+            or not rec.flags.c_contiguous or rec.ndim != 3 or d.ndim != 3 or qs.ndim != 4):
+        return None
+    h, s, nb = rec.shape
+    strides = (s * nb * Q8_0_BLOCK_BYTES, nb * Q8_0_BLOCK_BYTES, Q8_0_BLOCK_BYTES)
+    if (d.shape != (h, d.shape[1], nb) or d.strides != strides
+            or qs.shape != (h, d.shape[1], nb, QK8_0) or qs.strides != (*strides, 1)
+            or qs.ctypes.data - d.ctypes.data != 2):
+        return None
+    off = d.ctypes.data - rec.ctypes.data
+    row = nb * Q8_0_BLOCK_BYTES
+    if off < 0 or off % row or off // row + d.shape[1] > s:
+        return None
+    return rec, off // row
+
+
 # ---------------------------------------------------------- MLX affine
 # mx.quantize(w, group_size, bits) -> (wq uint32, scales, biases)
 # w ~= scales * q + biases per group; q packed little-end-first into uint32.

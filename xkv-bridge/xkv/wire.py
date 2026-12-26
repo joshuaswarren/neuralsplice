@@ -47,6 +47,19 @@ def _rows(a: np.ndarray, dtype=None) -> list[np.ndarray]:
     return [np.ascontiguousarray(r, dtype=dtype) for r in a]
 
 
+def _q8_0_parts(d: np.ndarray, qs: np.ndarray) -> list:
+    """Q8_0 chunk bytes. A record-backed tensor rides its packed blocks as views;
+    anything else is packed per chunk."""
+    span = codecs.q8_0_record_span(d, qs)
+    if span is not None:
+        rec, a = span
+        b = a + d.shape[1]
+        if a == 0 and b == rec.shape[1]:
+            return [rec.view(np.uint8)]
+        return [rec[i, a:b].view(np.uint8) for i in range(rec.shape[0])]
+    return [codecs.q8_0_pack(d, qs)]
+
+
 def _tensor_parts(t: EncodedTensor) -> list:
     """The chunk's tensor bytes as contiguous buffers in wire order."""
     e = t.encoding
@@ -54,9 +67,39 @@ def _tensor_parts(t: EncodedTensor) -> list:
         x = _rows(t.data["x"], _ELEM_DTYPE[e])
         return [np.ascontiguousarray(t.data["scale"], dtype="<f4"), *x] if e == F8E4M3 else x
     if e == Q8_0:
-        return [codecs.q8_0_pack(t.data["d"], t.data["qs"])]
+        return _q8_0_parts(t.data["d"], t.data["qs"])
     if e == MLX_AFFINE:
         return [r for p in ("wq", "scales", "biases") for r in _rows(t.data[p])]
+    raise ValueError(e)
+
+
+def _parts_fn(t: EncodedTensor):
+    """(a, b) -> the wire parts of t[:, a:b]. Writer.layer builds one per tensor so a
+    chunked layer pays its slicing and record checks once, not once per chunk."""
+    e = t.encoding
+    if e in _ELEM_DTYPE:
+        x, dt = t.data["x"], _ELEM_DTYPE[e]
+        if e == F8E4M3:
+            scale = np.ascontiguousarray(t.data["scale"], dtype="<f4")
+            return lambda a, b: [scale, *_rows(x[:, a:b], dt)]
+        return lambda a, b: _rows(x[:, a:b], dt)
+    if e == Q8_0:
+        d, qs = t.data["d"], t.data["qs"]
+        span = codecs.q8_0_record_span(d, qs)
+        if span is not None:
+            rec, off = span
+            h, s = rec.shape[0], rec.shape[1]
+
+            def parts(a, b, rec=rec, off=off, h=h, s=s):
+                if off == 0 and a == 0 and b == s:
+                    return [rec.view(np.uint8)]
+                return [rec[i, off + a : off + b].view(np.uint8) for i in range(h)]
+
+            return parts
+        return lambda a, b: [codecs.q8_0_pack(d[:, a:b], qs[:, a:b])]
+    if e == MLX_AFFINE:
+        wq, sc, bi = (t.data[p] for p in ("wq", "scales", "biases"))
+        return lambda a, b: [r for p in (wq, sc, bi) for r in _rows(p[:, a:b])]
     raise ValueError(e)
 
 
@@ -194,13 +237,20 @@ class Writer:
         """One KV layer. A later loop pass passes only the tokens it holds (Descriptor.first_token)."""
         first = self.desc.first_token(layer)
         tensors = (k, v) if index is None else (k, v, index)
-        if len(tensors) != len(_planes(self.desc, layer)) or (
+        planes = _planes(self.desc, layer)
+        if len(tensors) != len(planes) or (
                 (self.desc.loop or self.desc.index) and any(t.shape[1] != self.desc.n_tokens - first for t in tensors)):
             raise ValueError(f"KV layer {layer} does not hold the tensors and tokens the descriptor names")
+        emit = []
+        for which, t in zip(planes, tensors):
+            fmt, _, _ = _plane(self.desc, layer, which)
+            if format_of(t) != fmt:
+                raise ValueError(f"tensor format {format_of(t)} does not match the descriptor {fmt}")
+            emit.append(_parts_fn(t))
         for a in range(self.desc.wire_start, k.shape[1], tokens_per_chunk):
             b = min(a + tokens_per_chunk, k.shape[1])
-            for which, t in enumerate(tensors):
-                self.chunk(layer, which, first + a, slice_tokens(t, a, b))
+            for which, fn in enumerate(emit):
+                self._frame(CHUNK_FRAME, CHUNK.pack(layer, which, 0, 0, first + a, b - a), *fn(a, b))
 
     def end(self) -> None:
         self._frame(END)
@@ -323,11 +373,15 @@ class Reader:
         if ftype == CHUNK_FRAME:
             head = payload[: CHUNK.size]
             targets = self.chunk_targets(header, head)
+            # The payload buffer already concatenates the head and every target's
+            # bytes: one contiguous CRC equals chunk_crc_ok's per-target chain.
+            if zlib.crc32(payload) != crc:
+                raise ValueError(f"corrupt XKV frame {self.seq}")
             o = CHUNK.size
             for tg in targets:
                 tg[:] = payload[o : o + tg.nbytes]
                 o += tg.nbytes
-            return self.commit_chunk(header, head, targets)
+            return self.record_chunk(head, targets)
         if zlib.crc32(payload) != crc:
             raise ValueError(f"corrupt XKV frame {self.seq}")
         self._advance()
