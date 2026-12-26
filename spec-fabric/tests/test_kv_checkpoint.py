@@ -427,5 +427,76 @@ class TestZeroSyncBatching(unittest.TestCase):
             self.assertEqual(state["pulls"], 1)  # one stack().tolist(), zero .item()
 
 
+class _FlipCache(_PlainCache):
+    """Trimmable until flipped — models a cache that reported trimmable at
+    checkpoint time but can no longer rewind when the restore runs."""
+
+    def __init__(self):
+        super().__init__()
+        self.allowed = True
+
+    def is_trimmable(self):
+        return self.allowed
+
+
+class TestCompactCheckpoint(unittest.TestCase):
+    """The rollback checkpoint deep-copies only the caches that cannot
+    rewind in place — trimmable layers stay live and roll back with a
+    trim instead of copying every layer's K/V per step."""
+
+    def test_ckpt_snapshots_only_unrewindable_caches(self):
+        state = {"fed_rows": []}
+        with mock.patch.dict(sys.modules, _fake_mx(state)):
+            plain, rot = _PlainCache(), _RotatingCache(max_size=6)
+            v = _make_verify([plain, rot], state)
+            v.verify([1, 2, 3, 4], [9, 8, 7])  # rows 4 -> rot wraps -> ckpt
+            self.assertIsNotNone(v._ckpt)
+            self.assertIsNone(v._ckpt[0])      # trimmable stays live
+            self.assertIsNotNone(v._ckpt[1])   # unrewindable snapshotted
+            self.assertIsNot(v._ckpt[1], rot)
+
+    def test_restore_trims_live_caches_keeps_identity(self):
+        state = {"fed_rows": []}
+        with mock.patch.dict(sys.modules, _fake_mx(state)):
+            plain, rot = _PlainCache(), _RotatingCache(max_size=6)
+            v = _make_verify([plain, rot], state)
+            v.verify([1, 2, 3, 4], [9, 8, 7])
+            v.verify([1, 2, 3, 4, 9, 42], [5])  # rewind to the ckpt
+            self.assertIs(v._cache[0], plain)   # trimmed, not re-copied
+            self.assertIsNot(v._cache[1], rot)  # rotating restored from snap
+            self.assertEqual(v._fed, [1, 2, 3, 4, 9, 42, 5])
+
+    def test_live_cache_that_can_no_longer_rewind_resets(self):
+        state = {"fed_rows": []}
+        with mock.patch.dict(sys.modules, _fake_mx(state)):
+            flip, rot = _FlipCache(), _RotatingCache(max_size=6)
+            v = _make_verify([flip, rot], state)
+            v.verify([1, 2, 3, 4], [9, 8, 7])
+            flip.allowed = False  # live entry can't trim at restore time
+
+            def fake_reset():
+                v._cache = [_PlainCache(), _RotatingCache(max_size=6)]
+                v._fed = []
+                v._ckpt = None
+                v._ckpt_len = 0
+
+            v._reset_cache = fake_reset
+            v.verify([1, 2, 3, 4, 9, 42], [5])
+            # reset -> the whole committed prefix is re-evaled, not restored
+            self.assertEqual(state["fed_rows"], [[1, 2, 3, 4, 9], [42, 5]])
+            # the stale ckpt (len 3) is gone; the row batch took a fresh one
+            self.assertEqual(v._ckpt_len, 5)
+
+    def test_draft_ckpt_snapshots_only_unrewindable(self):
+        state = {"fed_rows": []}
+        with mock.patch.dict(sys.modules, _fake_mx(state)):
+            plain, rot = _PlainCache(), _RotatingCache(max_size=6)
+            d = _make_draft([plain, rot], state)
+            d.propose([1, 2, 3, 4], 3, step_id=1)
+            self.assertIsNone(d._ckpt[0])
+            self.assertIsNotNone(d._ckpt[1])
+            self.assertIsNot(d._ckpt[1], rot)
+
+
 if __name__ == "__main__":
     unittest.main()
