@@ -510,6 +510,17 @@ prompt is slower with the drafter in both runs. On the held-out set of the
 lookup receipt, 1.304x (Swift) and 1.298x (cos401), where history lookup
 measured 0.996x.
 
+## DSpark drafters on hybrid targets, CPU
+
+[Acceptance and token parity on two 1B hybrids](../receipts/2026-12-26-dspark-hybrid-cpu/README.md):
+the managed worker runs the drafter on its whole trained block and offers the
+first 7 tokens. That gave 4.48 tokens per round on LFM2.5-1.2B (block 9) and
+3.13 on MiniCPM-V-4.7-1B (block 15). A drafter cut to 7 slots gave 4.35 and
+2.66. All 144 drafted answers had the token IDs of plain decode. llama-server
+verifies a draft in one pass and changed 6 to 12 of 24 answers from a draft
+limit of 4 up. No drafted arm was faster than plain decode on this 4-thread
+CPU, and there is no GPU measurement yet. Harness: `tools/dspark_bench.py`.
+
 ## Model draft on dense Qwen3, DGX Spark GB10
 
 [Margin-veto panel on GB10](../receipts/2026-12-16-gb10-margin-veto/README.md):

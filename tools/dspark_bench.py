@@ -11,9 +11,9 @@ and then backwards, so a machine that slows down over time slows every arm.
   tools/dspark_bench.py --server llama-server --model TARGET.gguf --draft DSPARK.gguf --n-max 2,4,7,block --out r.json
 
 Acceptance length is the number of tokens per verification round with the target's own token in it, the figure that
-DSpark model cards report. It hardly depends on the machine; the speed does. An answer that differs from plain decode
+DSpark model cards report. It does not depend on the machine's speed. An answer that differs from plain decode
 is listed with the first token that differs and how close the target's two best tokens were there: verifying a block in
-one pass rounds differently from single-token passes, and that can flip a near tie. Anything else is a defect.
+one pass rounds differently from single-token passes, and that can flip a close call.
 """
 
 from __future__ import annotations
