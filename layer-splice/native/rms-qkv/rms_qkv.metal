@@ -79,7 +79,8 @@ kernel void qkv_quant(device uint *activation [[buffer(4)]], device float *scale
 kernel void qkv_project(device const uint *weights [[buffer(2)]], device const float *ws [[buffer(3)]],
     device const uint *activation [[buffer(4)]], device const float *act_scales [[buffer(5)]],
     device float *out [[buffer(6)]], constant QkvParams &p [[buffer(8)]],
-    uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
+    uint2 tile [[threadgroup_position_in_grid]], uint2 local [[thread_position_in_threadgroup]]) {
+    const uint tid = local.x; // The host dispatches qkv_threads × 1 threads per tile.
     threadgroup uint words[qkv_max_dim / 4];
     threadgroup float scales[qkv_max_dim / qkv_simd];
     uint lane = tid % qkv_simd, groups = p.dim / qkv_simd, columns = p.q + p.k + p.v;
