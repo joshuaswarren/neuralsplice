@@ -140,7 +140,7 @@ def _collect_cache_arrays(obj, out: list) -> None:
         out.append(obj)
 
 
-def _eval_prompt_caches(mx, caches) -> None:
+def _eval_prompt_caches(caches) -> None:
     """Materialize cache tensors between long-prefill chunks so MLX runs each
     512-token slice independently instead of building one 32K lazy graph."""
     leaves: list = []
@@ -159,6 +159,8 @@ def _eval_prompt_caches(mx, caches) -> None:
         if values is not None:
             leaves.append(values)
     if leaves:
+        import mlx.core as mx  # noqa: PLC0415 - optional engine dep
+
         mx.eval(*leaves)
 
 
@@ -282,14 +284,12 @@ class MlxLocalDraft:
         if keep < len(self._fed):
             self._rewind(keep)
         if len(self._fed) < want:
-            import mlx.core as mx  # noqa: PLC0415 - optional engine dep
-
             gap = context[len(self._fed) : want]
             chunked = len(gap) > 512
             for off in range(0, len(gap), 512):
                 self._forward(gap[off : off + 512])
                 if chunked:
-                    _eval_prompt_caches(mx, self._cache)
+                    _eval_prompt_caches(self._cache)
             self._fed.extend(gap)
 
     def propose(self, context: Sequence[int], depth: int, step_id: int) -> DraftStep:
@@ -778,8 +778,6 @@ class MlxVerifyGreedy:
         if keep < len(self._fed):
             self._rewind(keep)
         if len(self._fed) < want:
-            import mlx.core as mx  # noqa: PLC0415 - optional engine dep
-
             gap = context[len(self._fed) : want]
             # feed in chunks and materialize caches per slice so a long prompt
             # doesn't chain one giant lazy graph across all 32K tokens
@@ -787,7 +785,7 @@ class MlxVerifyGreedy:
             for off in range(0, len(gap), 512):
                 self._forward(gap[off : off + 512])
                 if chunked:
-                    _eval_prompt_caches(mx, self._cache)
+                    _eval_prompt_caches(self._cache)
             self._fed.extend(gap)
         rows = context[want:] + drafted
         if len(self._fed) == want and self._checkpoint_needed(len(rows)):
