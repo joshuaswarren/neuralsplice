@@ -52,6 +52,7 @@ struct LsQ4Prefix {
         sync_owner(eng);
         if ((flags & LSP1_ROOT_DROP) && (flags & LSP1_ROOT_RESTORE)) return 2;
         if (flags & LSP1_ROOT_DROP) {
+            eng.snapshots_clear_owner();
             drop();
             return 0;
         }

@@ -1,0 +1,42 @@
+name: XKV prefix cache lookup
+
+on:
+  pull_request:
+    paths:
+      - 'xkv-bridge/xkv/node.py'
+      - 'xkv-bridge/tests/unit/test_prefix_lcp.py'
+      - 'xkv-bridge/tools/bench_prefix_lookup.py'
+      - '.github/workflows/prefix-lookup.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prefix-lookup-abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install 'numpy==2.2.6' 'pytest>=8,<9'
+      - name: Check prefix selection and loopback wire parity
+        working-directory: xkv-bridge
+        run: python -m pytest -q tests/unit/test_prefix_lcp.py
+      - name: Compare exact base and candidate cache lookup
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          git show "$BASE_SHA:xkv-bridge/xkv/node.py" > "$RUNNER_TEMP/base_node.py"
+          python xkv-bridge/tools/bench_prefix_lookup.py \
+            --baseline "$RUNNER_TEMP/base_node.py" --base-sha "$BASE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"

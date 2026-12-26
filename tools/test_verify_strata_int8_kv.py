@@ -23,8 +23,8 @@ arg = dict(zip(sys.argv[1:], sys.argv[2:]))
 kv, pool = arg["--kv"], {pool}
 print("ls-worker-strata-q4: kv_format=%s elastic_kv_full=%.2f GiB reserve=1.00 GiB" % (kv, pool[kv]))
 print("ls-worker-strata-q4: experts 10240 VRAM (8.00 GiB), 0 host (0.00 GiB), bw=1 exact=1")
-print("ls-worker-strata-q4: snap n=8 bytes=9 tier=device rejected=headroom")
-print("ls-worker-strata-q4: snap n=4096 bytes=123456 tier=host saved=1 dev_bytes=0 host_bytes=123456", flush=True)
+print("ls-worker-strata-q4: snap n=8 bytes=9 tier=miss dev_bytes=0 host_bytes=0 disk_bytes=0")
+print("ls-worker-strata-q4: snap n=4096 bytes=123456 tier=host dev_bytes=0 host_bytes=123456 disk_bytes=0", flush=True)
 open(arg["--ready-file"], "w").close()
 os.execv({loop!r}, ["loop", "--serve", arg["--session"], "in", "out", "-1"])
 """
@@ -98,8 +98,8 @@ def test_a_full_run_passes_and_records_what_it_measured(rig):
 def test_the_worker_still_logs_what_the_gate_reads():
     source = (NATIVE / "ls_worker_strata_q4.cpp").read_text() + (NATIVE / "ls_strata_q4_loop.h").read_text()
     for line in ("kv_format=%s elastic_kv_full=%.2f GiB", "experts %d VRAM (%.2f GiB), %d host",
-                 "snap n=%d bytes=%zu tier=%s saved=%d", "snap n=%d bytes=%zu tier=%s rejected=headroom",
-                 "snap n=%d rejected=visit", "prefill pos=%d reused=%d ms=%.3f"):
+                 "snap n=%d bytes=%zu tier=%s dev_bytes=%zu host_bytes=%zu disk_bytes=%zu",
+                 "prefill pos=%d reused=%d ms=%.3f"):
         assert line in source, line
 
 

@@ -50,8 +50,8 @@ WIDTH = 7
 GIB = 1 << 30
 KV_LINE = re.compile(r"kv_format=(\w+) elastic_kv_full=([\d.]+) GiB")
 EXPERTS = re.compile(r"experts (\d+) VRAM \(([\d.]+) GiB\), (\d+) host")
-SNAP = re.compile(r"snap n=(\d+) bytes=(\d+) tier=(\w+) saved=1")
-REFUSED = re.compile(r"snap n=\d+ .*(?:rejected=\w+|saved=0)")
+SNAP = re.compile(r"snap n=(\d+) bytes=(\d+) tier=(device|host|disk)")
+REFUSED = re.compile(r"snap n=\d+ .*(?:rejected=\w+|tier=miss)")
 HEADER = "<|im_start|>user\nReference material:\n"
 QUESTIONS = ("Write a detailed 100-item checklist for testing this material.",
              "Explain, step by step and at length, how the parts of this material work together.")

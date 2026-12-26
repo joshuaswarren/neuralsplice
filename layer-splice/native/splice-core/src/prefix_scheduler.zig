@@ -123,15 +123,6 @@ pub const PrefixScheduler = struct {
         return self.sps[nearest];
     }
 
-    /// Survival for position j of a confidence sequence: prod_{i<=j} c_i.
-    /// Monotone non-increasing in j by construction, so a global descending
-    /// sort of (r, j) candidates respects every request's prefix constraint.
-    fn survival(c: *const [MAX_GAMMA]f32, j: usize) f32 {
-        var a: f32 = 1.0;
-        for (c[0 .. j + 1]) |ci| a *= ci;
-        return a;
-    }
-
     /// Algorithm 1 for one request: evaluate Theta(k) = tau(k)*SPS(1+k) for
     /// k = 0..gamma directly (equivalent to the sorted walk when R == 1).
     /// `conf` overrides the stored positional prior when non-null.
@@ -141,11 +132,17 @@ pub const PrefixScheduler = struct {
         var best_theta = 1.0 * self.spsAt(1);
         var tau: f32 = 1.0; // the guaranteed accepted token
         var k: usize = 0;
+        // Survival is one running product: position k's value is the previous
+        // one times c_k, so the scan is O(gamma) instead of O(gamma^2). Same
+        // left-to-right multiply order as the per-j product, bit-identical.
+        var run: f32 = 1.0;
         while (k < g) : (k += 1) {
-            const a = if (conf) |cp| survival(cp, k) else blk: {
-                var acc: f32 = 1.0;
-                for (self.conf[0 .. k + 1]) |ci| acc *= ci;
-                break :blk acc;
+            const a = if (conf) |cp| c_prior: {
+                run *= cp[k];
+                break :c_prior run;
+            } else c_store: {
+                run *= self.conf[k];
+                break :c_store run;
             };
             tau += a;
             const theta = tau * self.spsAt(2 + k);
@@ -204,6 +201,61 @@ pub const PrefixScheduler = struct {
 
     const Cand = struct { r: u8, j: u8, a: f32 };
 };
+
+// Independent naive O(gamma^2) reference: position k's survival is the full
+// per-j product prod_{i<=k} c_i, recomputed from scratch at every k. Same
+// left-to-right multiply order as the running product, so both must agree
+// exactly; a broken running product (`run = cp[k]` instead of `run *= cp[k]`)
+// diverges and the parity test below fails.
+fn refSchedule1(ps: *const PrefixScheduler, conf: ?*const [MAX_GAMMA]f32, gamma: u8) u8 {
+    const g = @min(gamma, MAX_GAMMA);
+    var best_k: u8 = 0;
+    var best_theta = 1.0 * ps.spsAt(1);
+    var tau: f32 = 1.0;
+    var k: usize = 0;
+    while (k < g) : (k += 1) {
+        var survival: f32 = 1.0;
+        var i: usize = 0;
+        while (i <= k) : (i += 1) {
+            survival *= if (conf) |cp| cp[i] else ps.conf[i];
+        }
+        tau += survival;
+        const theta = tau * ps.spsAt(2 + k);
+        if (theta > best_theta) {
+            best_theta = theta;
+            best_k = @intCast(k + 1);
+        }
+    }
+    return best_k;
+}
+
+test "schedule1 survival is one running product: O(gamma), identical K" {
+    var ps = PrefixScheduler{};
+    var conf: [MAX_GAMMA]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xC0FFEE);
+    const rand = prng.random();
+    // Override path: randomized jagged-SPS fixtures must match the naive
+    // O(gamma^2) per-j product reference K-for-K, bit-identical.
+    for (0..64) |t| {
+        for (&conf) |*c| c.* = rand.float(f32);
+        const gamma: u8 = @intCast(1 + t % MAX_GAMMA);
+        // jagged measured curve: alternating fast/slow buckets
+        var b: usize = 1;
+        while (b <= gamma + 1) : (b += 1) {
+            const v: f32 = if (b % 2 == 0) 80.0 else 120.0;
+            ps.sps[b] = v;
+            ps.sps_seen[b] = 1;
+        }
+        try std.testing.expectEqual(refSchedule1(&ps, &conf, gamma), ps.schedule1(&conf, gamma));
+    }
+    // Stored-prior path after evidence: same parity against the reference.
+    for (0..16) |_| ps.observe(3, 6, 8.0);
+    try std.testing.expectEqual(refSchedule1(&ps, null, 6), ps.schedule1(null, 6));
+    try std.testing.expectEqual(
+        refSchedule1(&ps, &conf, @intCast(MAX_GAMMA)),
+        ps.schedule1(&conf, @intCast(MAX_GAMMA)),
+    );
+}
 
 test "positional prior: geometric decay caps K when evidence is flat" {
     var ps = PrefixScheduler{};

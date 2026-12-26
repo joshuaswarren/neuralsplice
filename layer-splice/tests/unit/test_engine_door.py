@@ -20,6 +20,7 @@ def door(tmp_path_factory):
     if not BINARY.exists():
         pytest.skip('build splice-engine-door first')
     received = threading.Event()
+    priorities = []
 
     class Engine(BaseHTTPRequestHandler):
         def do_GET(self):  # the door's liveness probe: GET /v1/models
@@ -29,6 +30,7 @@ def door(tmp_path_factory):
             self.wfile.write(b'{}')
 
         def do_POST(self):
+            priorities.append(self.headers.get_all('X-Darkhorse-Priority'))
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             mode = body['prompt']
             if mode == 'auth':
@@ -109,7 +111,7 @@ def door(tmp_path_factory):
                             break
                     except ConnectionRefusedError:
                         time.sleep(0.02)
-                yield port, received
+                yield port, received, priorities
             finally:
                 proc.terminate()
                 engine.shutdown()
@@ -239,6 +241,44 @@ def test_authorization_is_per_request(door, stream):
     assert request(door, prompt='auth', stream=stream)[0] == 401
     duplicate = {'Authorization': 'Bearer a', 'authorization': 'Bearer b'}
     assert request(door, prompt='auth', stream=stream, headers=duplicate)[0] == 400
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('priority', ['p0/interactive', 'p1', 'p2', 'background'])
+def test_priority_header_is_forwarded_intact(door, stream, priority):
+    door[2].clear()
+    assert request(door, stream=stream, headers={'x-DarkHorse-Priority': priority}) == (
+        200, b'\r\ndata: second\n\ndata: [DONE]\n\n' if stream else b'{"ok":true}')
+    assert door[2] == [[priority]]
+
+
+def test_missing_priority_header_is_not_invented(door):
+    door[2].clear()
+    assert request(door) == (200, b'{"ok":true}')
+    assert door[2] == [None]
+
+
+def test_priority_is_per_request_under_overlap(door):
+    """A stream blocked mid-flight must not leak its priority into, or take the
+    priority of, a buffered request relayed while it is open."""
+    door[2].clear()
+    door[1].clear()
+    conn = http.client.HTTPConnection('127.0.0.1', door[0], timeout=5)
+    try:
+        conn.request('POST', '/v1/completions',
+                     json.dumps(dict(model='test', prompt='ok', stream=True)),
+                     {'X-Darkhorse-Priority': 'p1'})
+        resp = conn.getresponse()
+        assert resp.status == 200
+        assert resp.readline() == b'data: first\r\n'
+        assert request(door, stream=False,
+                       headers={'x-darkhorse-priority': 'p0/interactive'}) == (200, b'{"ok":true}')
+        door[1].set()
+        assert resp.read() == b'\r\ndata: second\n\ndata: [DONE]\n\n'
+    finally:
+        door[1].set()
+        conn.close()
+    assert door[2] == [['p1'], ['p0/interactive']]
 
 
 def test_stream_before_eof_and_one_terminal(door):

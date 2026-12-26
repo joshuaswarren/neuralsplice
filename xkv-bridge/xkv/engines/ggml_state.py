@@ -83,6 +83,31 @@ class _Reader:
         return out
 
 
+def _read_cells(r: _Reader, count: int, has_ext: bool) -> tuple[np.ndarray, np.ndarray | None]:
+    """Read the fixed-stride prefix, stopping at the first variable-width cell."""
+    pos = np.empty(count, dtype=np.int32)
+    ext = np.empty((count, 3), dtype=np.int32) if has_ext else None
+    words = 6 if has_ext else 3
+    fixed = min(count, (len(r.b) - r.o) // (words * 4))
+    if fixed:
+        cells = np.frombuffer(r.b, dtype="<i4", count=fixed * words, offset=r.o).reshape(fixed, words)
+        variable = cells[:, 1] != 1
+        first = int(variable.argmax())
+        if variable[first]:
+            fixed = first
+        pos[:fixed] = cells[:fixed, 0]
+        if ext is not None:
+            ext[:fixed] = cells[:fixed, 2:5]
+        r.o += fixed * words * 4
+
+    for i in range(fixed, count):
+        pos[i], n_seq = r.take("iI")
+        if ext is not None:
+            ext[i] = r.take("iii")
+        r.raw(4 * n_seq)
+    return pos, ext
+
+
 def _rows_to_tensor(raw, ty: str, s: int, h: int, d: int, dim_order: str, rot: int) -> EncodedTensor:
     if ty == Q8_0:
         dd, qs = codecs.q8_0_unpack(raw, (s, h), d)
@@ -119,13 +144,7 @@ def parse(
     if n_stream != 1:
         raise NotImplementedError("multi-stream (non-unified) KV state")
     s = r.one("I")
-    pos = np.empty(s, dtype=np.int32)
-    ext = np.empty((s, 3), dtype=np.int32) if has_cell_ext else None
-    for i in range(s):
-        pos[i], n_seq = r.take("iI")
-        if ext is not None:
-            ext[i] = r.take("iii")
-        r.raw(4 * n_seq)
+    pos, ext = _read_cells(r, s, has_cell_ext)
     v_trans, n_layer, n_rot_k, n_rot_v = r.take("IIII")
     h, d, dv = n_head_kv, head_dim, head_dim_v
     ks, vs = [], []

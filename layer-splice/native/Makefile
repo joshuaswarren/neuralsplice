@@ -397,3 +397,6 @@ clean:
 	    ls-worker-* ls_engine_stub.o ls_splash.o ls_nano.o ls_tensorfold.o
 
 .PHONY: all test test-nano clean ls-worker-splash ls-worker-nanoattention ls-worker-tensorfold ls-worker-tqllm test_tqllm_driver
+
+ls-worker-strata-q4: ls_q4_tiered_images.h ls_q4_snapshot_cuda.h ls_q4_snapshot_disk.h
+test_strata_q4_worker test_q4_prefix: ls_q4_tiered_images.h
