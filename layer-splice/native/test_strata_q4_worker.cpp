@@ -25,6 +25,7 @@ struct LsQ4Refusal : std::exception {
 
 #define LS_STRATA_Q4_DIE(msg) throw LsQ4Refusal(msg)
 #include "ls_q4_kv.h"
+#include "ls_q4_tiered_images.h"
 #include "ls_strata_q4_loop.h"
 
 #include <atomic>
@@ -62,66 +63,53 @@ struct FakeQ4Engine {
     int restored = 0;
     std::atomic<int> processed{0};
     std::vector<int32_t> history;
-    LsQ4Images<LsQ4HostImage> images, host_images;
+    using Tier = LsQ4Tier;
+    using Image = std::vector<int32_t>;
+    LsQ4TieredImages<Image> images;
 
+    static bool transfer(Image& dst, Tier, const Image& src, Tier, size_t) {
+        dst = src;
+        return true;
+    }
+    FakeQ4Engine() {
+        images.set_limit(Tier::hot, 256u << 20, transfer);
+        images.set_limit(Tier::ram, 256u << 20, transfer);
+    }
     int chunk_size() const { return 4; }
     void snapshots_set_owner(const std::array<uint8_t, 32>& id, uint64_t e) {
-        images.set_owner(id, e);
-        host_images.set_owner(id, e);
+        images.select(id, e, transfer);
     }
-    void snapshots_clear_owner() {
-        images.clear_owner();
-        host_images.clear_owner();
-    }
-    bool snapshot_has_exact(const int32_t* ids, int n) const {
-        return images.has_exact(ids, n) || host_images.has_exact(ids, n);
-    }
+    void snapshots_clear_owner() { images.pause(transfer); }
+    bool snapshot_has_exact(const int32_t* ids, int n) const { return images.has_exact(ids, n); }
     template<class Apply>
     bool snapshot_restore(const int32_t* ids, int n, int ch, int& reused, int& next,
                           Apply&& apply, bool* attempted) {
-        const int dev_len = images.match_len(ids, n, ch);
-        const int host_len = host_images.match_len(ids, n, ch);
-        auto& first_tier = host_len > dev_len ? host_images : images;
-        auto& second_tier = host_len > dev_len ? images : host_images;
-        bool att = false;
-        if (first_tier.restore(ids, n, ch, reused, next, apply, &att)) {
-            if (attempted) *attempted = att;
-            return true;
-        }
-        const bool att_first = att;
-        att = false;
-        const bool ok = second_tier.restore(ids, n, ch, reused, next, apply, &att);
-        if (attempted) *attempted = att_first || att;
-        return ok;
+        return images.restore(ids, n, ch, reused, next, [&](const Image& image, Tier, int len, size_t) {
+            return apply(image, len);
+        }, transfer, attempted) != Tier::miss;
     }
     bool save_prefix(const int32_t* ids, int n, int first, bool boundary) {
         saved_pos = n;
-        const size_t bytes = history.size() * sizeof(int32_t);
-        auto& store = bytes <= images.byte_limit() ? images : host_images;
-        if (!store.reserve(bytes)) return false;
-        return store.save(ids, n, first, boundary, [&](LsQ4HostImage& image, size_t cap) {
-            if (history.size() != static_cast<size_t>(n) || bytes > cap ||
-                !std::equal(history.begin(), history.end(), ids)) return false;
-            image.bytes.resize(bytes);
-            std::memcpy(image.bytes.data(), history.data(), bytes);
-            return true;
-        });
+        return images.save(ids, n, first, boundary, history.size() * sizeof(int32_t),
+            [&](Image& image, Tier, size_t) {
+                if (history.size() != static_cast<size_t>(n) ||
+                    !std::equal(history.begin(), history.end(), ids)) return false;
+                image = history;
+                return true;
+            }, transfer) != Tier::miss;
     }
-    bool restore_prefix(const int32_t* ids, int n, const LsQ4HostImage& image) {
-        if (!ids || image.bytes.size() != static_cast<size_t>(n) * sizeof(int32_t)) return false;
-        history.resize(static_cast<size_t>(n));
-        std::memcpy(history.data(), image.bytes.data(), image.bytes.size());
-        if (!std::equal(history.begin(), history.end(), ids)) return false;
+    bool restore_prefix(const int32_t* ids, int n, const Image& image) {
+        if (image.size() != static_cast<size_t>(n) || !std::equal(image.begin(), image.end(), ids)) return false;
+        history = image;
         cur_pos = n;
-        restored++;
+        ++restored;
         return true;
     }
     bool restore_prefix_exact(const int32_t* ids, int n, int& first) {
-        return images.restore_exact(ids, n, first, [&](const LsQ4HostImage& image, int saved_n) {
-            return restore_prefix(ids, saved_n, image);
-        }) || host_images.restore_exact(ids, n, first, [&](const LsQ4HostImage& image, int saved_n) {
-            return restore_prefix(ids, saved_n, image);
-        });
+        int reused = 0;
+        return snapshot_restore(ids, n, 0, reused, first, [&](const Image& image, int count) {
+            return restore_prefix(ids, count, image);
+        }, nullptr);
     }
     void start_greedy(int) { round_idx = 0; }
     void reset_suffix(const int32_t *, int) {}

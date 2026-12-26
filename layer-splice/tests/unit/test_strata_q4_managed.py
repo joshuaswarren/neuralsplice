@@ -565,7 +565,9 @@ def test_probe_engines_rejects_actual_sdk_free_strata_q4_binary(tmp_path: Path, 
     assert route_linked.verify is True
 
 
-@pytest.mark.parametrize("name", ["test_q4_rejection", "test_q4_prefix"])
+@pytest.mark.parametrize("name", [
+    "test_q4_rejection", "test_q4_prefix", "test_q4_tiered_images", "test_q4_snapshot_disk",
+])
 def test_strata_q4_decode_algorithms(tmp_path: Path, name: str):
     binary = _compile_native_for_test(tmp_path, f"{name}.cpp", name)
     subprocess.run([str(binary)], check=True, timeout=30)

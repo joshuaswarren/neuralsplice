@@ -1,5 +1,6 @@
 #include "ls_q4_kv.h"
 #include "ls_q4_prefix.h"
+#include "ls_q4_tiered_images.h"
 
 #include <cassert>
 #include <cstring>
@@ -8,48 +9,42 @@
 #include <string>
 #include <vector>
 
+using Tier = LsQ4Tier;
+struct HostImage { std::vector<uint8_t> bytes; };
+static bool transfer(HostImage& dst, Tier, const HostImage& src, Tier, size_t) {
+    dst = src;
+    return true;
+}
+
 struct CpuQ4Engine {
-    LsQ4Images<LsQ4HostImage> images, host_images;
+    LsQ4TieredImages<HostImage> images;
     std::vector<int32_t> state;
     int calls = 0;
     int restored = 0;
     int fail_restores = 0;
+    bool reject_saves = false;
     int chunk = 4;
 
+    CpuQ4Engine() {
+        set_limit(Tier::hot, 256u << 20);
+        set_limit(Tier::ram, 256u << 20);
+    }
+    void set_limit(Tier tier, size_t cap) { images.set_limit(tier, cap, transfer); }
     int pos() const { return static_cast<int>(state.size()); }
     int chunk_size() const { return chunk; }
     void reset() { state.clear(); }
     void reset_suffix(const int32_t*, int) {}
     void snapshots_set_owner(const std::array<uint8_t, 32>& id, uint64_t e) {
-        images.set_owner(id, e);
-        host_images.set_owner(id, e);
+        images.select(id, e, transfer);
     }
-    void snapshots_clear_owner() {
-        images.clear_owner();
-        host_images.clear_owner();
-    }
-    bool snapshot_has_exact(const int32_t* ids, int n) const {
-        return images.has_exact(ids, n) || host_images.has_exact(ids, n);
-    }
+    void snapshots_clear_owner() { images.pause(transfer); }
+    bool snapshot_has_exact(const int32_t* ids, int n) const { return images.has_exact(ids, n); }
     template<class Apply>
     bool snapshot_restore(const int32_t* ids, int n, int ch, int& reused, int& next,
                           Apply&& apply, bool* attempted) {
-        // Longest eligible candidate across both tiers wins; device only
-        // on a tie (mirrors the CUDA adapter).
-        const int dev_len = images.match_len(ids, n, ch);
-        const int host_len = host_images.match_len(ids, n, ch);
-        auto& first_tier = host_len > dev_len ? host_images : images;
-        auto& second_tier = host_len > dev_len ? images : host_images;
-        bool att = false;
-        if (first_tier.restore(ids, n, ch, reused, next, apply, &att)) {
-            if (attempted) *attempted = att;
-            return true;
-        }
-        const bool att_first = att;
-        att = false;
-        const bool ok = second_tier.restore(ids, n, ch, reused, next, apply, &att);
-        if (attempted) *attempted = att_first || att;
-        return ok;
+        return images.restore(ids, n, ch, reused, next, [&](const HostImage& image, Tier, int count, size_t) {
+            return apply(image, count);
+        }, transfer, attempted) != Tier::miss;
     }
     bool prefill(const int32_t* ids, int n, std::vector<float>*, int& next, std::string&) {
         ++calls;
@@ -57,26 +52,22 @@ struct CpuQ4Engine {
         next = state.back() * 17 + 3;
         return true;
     }
-    size_t save_peak = 0; // observed byte_count + new bytes inside capture
+    size_t save_peak = 0;
     bool save_prefix(const int32_t* ids, int n, int first, bool boundary) {
-        // Same tier pick as the CUDA adapter: device budget first, host
-        // spill for everything bigger; reserve() evicts before capture
-        // allocates so the peak stays inside the tier budget.
+        if (reject_saves) return false;
         const size_t bytes = state.size() * sizeof(int32_t);
-        auto& store = bytes <= images.byte_limit() ? images : host_images;
-        if (!store.reserve(bytes)) return false;
-        return store.save(ids, n, first, boundary, [&](LsQ4HostImage& image, size_t cap) {
-            save_peak = std::max(save_peak, store.byte_count() + bytes);
-            if (state.size() != static_cast<size_t>(n) || bytes > cap ||
-                !std::equal(state.begin(), state.end(), ids)) return false;
+        return images.save(ids, n, first, boundary, bytes, [&](HostImage& image, Tier tier, size_t cap) {
+            assert(bytes == cap && images.bytes(tier) + bytes <= images.limit(tier));
+            save_peak = std::max(save_peak, images.bytes(tier) + bytes);
+            if (state.size() != static_cast<size_t>(n) || !std::equal(state.begin(), state.end(), ids)) return false;
             image.bytes.resize(bytes);
             std::memcpy(image.bytes.data(), state.data(), bytes);
             return true;
-        });
+        }, transfer) != Tier::miss;
     }
-    bool restore_prefix(const int32_t* ids, int n, const LsQ4HostImage& image) {
+    bool restore_prefix(const int32_t* ids, int n, const HostImage& image) {
         if (fail_restores > 0) { --fail_restores; return false; }
-        if (!ids || image.bytes.size() != static_cast<size_t>(n) * sizeof(int32_t)) return false;
+        if (image.bytes.size() != static_cast<size_t>(n) * sizeof(int32_t)) return false;
         state.resize(static_cast<size_t>(n));
         std::memcpy(state.data(), image.bytes.data(), image.bytes.size());
         if (!std::equal(state.begin(), state.end(), ids)) return false;
@@ -84,11 +75,10 @@ struct CpuQ4Engine {
         return true;
     }
     bool restore_prefix_exact(const int32_t* ids, int n, int& first) {
-        return images.restore_exact(ids, n, first, [&](const LsQ4HostImage& image, int saved_n) {
-            return restore_prefix(ids, saved_n, image);
-        }) || host_images.restore_exact(ids, n, first, [&](const LsQ4HostImage& image, int saved_n) {
-            return restore_prefix(ids, saved_n, image);
-        });
+        int reused = 0;
+        return snapshot_restore(ids, n, 0, reused, first, [&](const HostImage& image, int count) {
+            return restore_prefix(ids, count, image);
+        }, nullptr);
     }
 };
 
@@ -186,63 +176,58 @@ static void test_restore_failure_and_budget() {
     e.reset();
     const std::vector<int32_t> ids{10, 11, 12, 13, 14, 15, 16, 17};
     run_prefix(p, e, ids, next, reused);
-    e.images.set_byte_limit(0);
-    e.host_images.set_byte_limit(0); // every tier full: nothing may cache
+    e.reject_saves = true; // observe invalidation without caching the recompute
     e.reset();
     e.fail_restores = 2; // reject exact and shorter aligned candidates
     const int calls_before = e.calls;
     run_prefix(p, e, ids, next, reused);
-    assert(e.calls == calls_before + 1 && e.state == ids && e.images.size() == 0);
+    assert(e.calls == calls_before + 1 && e.state == ids && e.images.size(Tier::hot) == 0);
 
-    e.images.set_byte_limit(4 * sizeof(int32_t));
-    e.host_images.set_byte_limit(4 * sizeof(int32_t));
+    e.reject_saves = false;
+    e.set_limit(Tier::hot, 4 * sizeof(int32_t));
+    e.set_limit(Tier::ram, 4 * sizeof(int32_t));
     const std::vector<int32_t> tiny{1};
     e.reset();
     run_prefix(p, e, tiny, next, reused);
-    const size_t retained = e.images.byte_count();
+    const size_t retained = e.images.bytes(Tier::hot);
     const std::vector<int32_t> too_big{20,21,22,23,24};
     e.state = too_big; // a live, exact-size engine state; only the cache budget rejects it
     assert(!e.save_prefix(too_big.data(), static_cast<int>(too_big.size()), 1, false));
-    assert(e.images.byte_count() == retained && e.images.has_exact(tiny.data(), 1));
+    assert(e.images.bytes(Tier::hot) == retained && e.images.has_exact(tiny.data(), 1));
 }
 
 static void test_lru_slots_and_byte_budget() {
-    LsQ4Images<LsQ4HostImage> cache;
-    cache.set_byte_limit(1024);
+    LsQ4TieredImages<HostImage, false> cache;
     auto save = [&](int32_t id, size_t bytes) {
-        return cache.save(&id, 1, id + 100, true, [&](LsQ4HostImage& image, size_t limit) {
-            if (bytes > limit) return false;
-            image.bytes.assign(bytes, static_cast<uint8_t>(id));
-            return true;
-        });
+        return cache.save(&id, 1, id + 100, true, bytes,
+            [id](HostImage& image, Tier, size_t size) {
+                image.bytes.assign(size, static_cast<uint8_t>(id));
+                return true;
+            }, transfer) == Tier::hot;
     };
+    auto hit = [&](int32_t id) {
+        int reused = 0, first = 0;
+        return cache.restore(&id, 1, 0, reused, first,
+            [](const HostImage& image, Tier, int, size_t) { return image.bytes.size() == 4; },
+            transfer) == Tier::hot;
+    };
+    cache.set_limit(Tier::hot, 1024, transfer);
     for (int32_t i = 0; i < 16; ++i) assert(save(i, 4));
-    int first = 0;
-    const int32_t oldest = 0;
-    assert(cache.restore_exact(&oldest, 1, first, [](const LsQ4HostImage& image, int) {
-        return image.bytes.size() == 4;
-    })); // touch oldest
+    assert(hit(0));
     assert(save(16, 4));
-    const int32_t second = 1, third = 2;
-    assert(cache.size() == 16 && cache.has_exact(&oldest, 1));
+    const int32_t oldest = 0, second = 1, third = 2;
+    assert(cache.size(Tier::hot) == 16 && cache.has_exact(&oldest, 1));
     assert(!cache.has_exact(&second, 1) && cache.has_exact(&third, 1));
 
-    LsQ4Images<LsQ4HostImage> bytes;
-    bytes.set_byte_limit(8);
-    auto save_bytes = [&](int32_t id, size_t count) {
-        return bytes.save(&id, 1, 0, true, [&](LsQ4HostImage& image, size_t limit) {
-            if (count > limit) return false;
-            image.bytes.assign(count, 0x5a);
-            return true;
-        });
-    };
+    cache.set_limit(Tier::hot, 0, transfer);
+    cache.set_limit(Tier::hot, 8, transfer);
     const int32_t id1 = 1, id2 = 2, id3 = 3;
-    assert(save_bytes(id1, 4) && save_bytes(id2, 4));
-    assert(bytes.restore_exact(&id1, 1, first, [](const LsQ4HostImage&, int) { return true; }));
-    assert(save_bytes(id3, 4));
-    assert(bytes.byte_count() == 8 && bytes.has_exact(&id1, 1) && !bytes.has_exact(&id2, 1) && bytes.has_exact(&id3, 1));
-    assert(!save_bytes(4, 12));
-    assert(bytes.byte_count() == 8 && bytes.has_exact(&id1, 1) && bytes.has_exact(&id3, 1));
+    assert(save(id1, 4) && save(id2, 4));
+    assert(hit(id1));
+    assert(save(id3, 4));
+    assert(cache.bytes(Tier::hot) == 8 && cache.has_exact(&id1, 1) && !cache.has_exact(&id2, 1) && cache.has_exact(&id3, 1));
+    assert(!save(4, 12));
+    assert(cache.bytes(Tier::hot) == 8 && cache.has_exact(&id1, 1) && cache.has_exact(&id3, 1));
 }
 
 static void test_snapshot_spills_to_host_tier() {
@@ -251,11 +236,11 @@ static void test_snapshot_spills_to_host_tier() {
     CpuQ4Engine e;
     LsQ4Prefix p;
     int next = 0, reused = 0;
-    e.images.set_byte_limit(4 * sizeof(int32_t)); // device tier: 16 B
+    e.set_limit(Tier::hot, 4 * sizeof(int32_t)); // device tier: 16 B
     std::vector<int32_t> big;
     for (int i = 0; i < 24; ++i) big.push_back(i + 1); // snapshot = 96 B
     run_prefix(p, e, big, next, reused);
-    assert(reused == 0 && e.images.size() == 0 && e.host_images.size() == 1);
+    assert(reused == 0 && e.images.size(Tier::hot) == 0 && e.images.size(Tier::ram) == 1);
 
     e.reset();
     const int calls_before = e.calls;
@@ -289,14 +274,14 @@ static void test_longest_match_across_tiers() {
     CpuQ4Engine e;
     LsQ4Prefix p;
     int next = 0, reused = 0;
-    e.images.set_byte_limit(4 * sizeof(int32_t)); // device tier: 16 B
+    e.set_limit(Tier::hot, 4 * sizeof(int32_t)); // device tier: 16 B
     std::vector<int32_t> big;
     for (int i = 0; i < 24; ++i) big.push_back(i + 1);
     run_prefix(p, e, big, next, reused);            // 96 B -> host tier
     const std::vector<int32_t> short_ids{1, 2, 3, 4};
     e.reset();
     run_prefix(p, e, short_ids, next, reused);      // 16 B -> device tier
-    assert(e.images.size() == 1 && e.host_images.size() == 1);
+    assert(e.images.size(Tier::hot) == 1 && e.images.size(Tier::ram) == 1);
 
     e.reset();
     const int calls_before = e.calls;
@@ -306,7 +291,7 @@ static void test_longest_match_across_tiers() {
     // A longer host boundary also beats a short device ancestor.
     CpuQ4Engine e2;
     LsQ4Prefix p2;
-    e2.images.set_byte_limit(4 * sizeof(int32_t));
+    e2.set_limit(Tier::hot, 4 * sizeof(int32_t));
     std::vector<int32_t> mid(big.begin(), big.begin() + 20); // 80 B -> host
     run_prefix(p2, e2, mid, next, reused);
     e2.reset();
@@ -324,25 +309,21 @@ static void test_save_peak_stays_in_budget() {
     CpuQ4Engine e;
     LsQ4Prefix p;
     int next = 0, reused = 0;
-    e.images.set_byte_limit(4 * sizeof(int32_t));      // device: 16 B
-    e.host_images.set_byte_limit(40 * sizeof(int32_t)); // host: 160 B
+    e.set_limit(Tier::hot, 4 * sizeof(int32_t));      // device: 16 B
+    e.set_limit(Tier::ram, 40 * sizeof(int32_t)); // host: 160 B
     std::vector<int32_t> a, b;
     for (int i = 0; i < 24; ++i) { a.push_back(i + 1); b.push_back(i + 100); }
     run_prefix(p, e, a, next, reused);  // 96 B -> host
     run_prefix(p, e, b, next, reused);  // 96 B -> host, evicts a first
-    assert(e.save_peak <= e.host_images.byte_limit());
-    assert(e.host_images.size() == 1 && !e.host_images.has_exact(a.data(), 24)
-           && e.host_images.has_exact(b.data(), 24));
+    assert(e.save_peak <= e.images.limit(Tier::ram));
+    assert(e.images.size(Tier::ram) == 1 && !e.images.has_exact(a.data(), 24)
+           && e.images.has_exact(b.data(), 24));
 }
 
 static void test_host_snapshot_budget() {
     const size_t free_bytes = 2470000000ULL;
     std::istringstream vm("MemTotal: 32000000 kB\nMemFree: 2412109 kB\nMemAvailable: 19472656 kB\n");
-    LsQ4Images<> host;
-    host.set_byte_limit(ls_q4_host_snap_limit(vm, free_bytes / 2));
-    assert(host.byte_limit() == 19472656ULL * 512);
-    assert(host.reserve(5400000000ULL));
-    assert(!host.reserve(host.byte_limit() + 1));
+    assert(ls_q4_host_snap_limit(vm, free_bytes / 2) == 19472656ULL * 512);
 
     std::istringstream empty("MemAvailable: 0 kB\n");
     assert(ls_q4_host_snap_limit(empty, free_bytes / 2) == 0);
@@ -367,12 +348,12 @@ static void test_device_kv_headroom_and_mixed_context_eviction() {
 
     // Mixed-context progression 8K -> 64K -> 128K -> 240K (scaled 1:1024):
     // when device budget shrinks ahead of elastic KV growth, trim_to_limit()
-    // proactively evicts oldest device snapshots while host snapshots stay bounded.
+    // proactively demotes device snapshots while host snapshots stay bounded.
     CpuQ4Engine e;
     LsQ4Prefix p;
     int next = 0, reused = 0;
-    e.images.set_byte_limit(24 * sizeof(int32_t));      // fits 8 + 16 initially
-    e.host_images.set_byte_limit(80 * sizeof(int32_t)); // fits one 64-token snap, not two
+    e.set_limit(Tier::hot, 24 * sizeof(int32_t));      // fits 8 + 16 initially
+    e.set_limit(Tier::ram, 80 * sizeof(int32_t)); // fits one 64-token snap, not two
 
     std::vector<int32_t> s8(8), s16(16), s32(32), s64a(64), s64b(64);
     for (int i = 0; i < 8; ++i) s8[i] = 100 + i;
@@ -383,24 +364,24 @@ static void test_device_kv_headroom_and_mixed_context_eviction() {
     run_prefix(p, e, s8, next, reused);
     e.reset();
     run_prefix(p, e, s16, next, reused);
-    assert(e.images.byte_count() == 24 * sizeof(int32_t));
+    assert(e.images.bytes(Tier::hot) == 24 * sizeof(int32_t));
 
     // Elastic KV needs headroom for larger context: shrink device cap to 0 and trim.
-    e.images.set_byte_limit(0);
-    assert(e.images.trim_to_limit() == 2);
-    assert(e.images.byte_count() == 0 && e.images.size() == 0);
+    e.set_limit(Tier::hot, 0);
+    assert(e.images.bytes(Tier::hot) == 0 && e.images.size(Tier::hot) == 0);
+    assert(e.images.bytes(Tier::ram) == 24 * sizeof(int32_t));
 
     // Larger contexts spill cleanly to bounded host tier without leaking RAM.
     e.reset();
     run_prefix(p, e, s32, next, reused);
     e.reset();
     run_prefix(p, e, s64a, next, reused);
-    assert(e.images.byte_count() == 0);
-    assert(e.host_images.byte_count() == 64 * sizeof(int32_t));
+    assert(e.images.bytes(Tier::hot) == 0);
+    assert(e.images.bytes(Tier::ram) == 64 * sizeof(int32_t));
     e.reset();
     run_prefix(p, e, s64b, next, reused);
-    assert(e.host_images.byte_count() == 64 * sizeof(int32_t));
-    assert(e.save_peak <= e.host_images.byte_limit());
+    assert(e.images.bytes(Tier::ram) == 64 * sizeof(int32_t));
+    assert(e.save_peak <= e.images.limit(Tier::ram));
 
     // Live host RAM pressure on a 48 GiB LXC (MemTotal = 48 GiB):
     // effective available 17.69 GiB (= 7.65 GiB MemAvailable + 10.04 GiB held)
