@@ -60,11 +60,11 @@ pub const PrefixScheduler = struct {
     /// opens short and grows K only on evidence.
     conf: [MAX_GAMMA]f32 = @splat(0.5),
     conf_seen: [MAX_GAMMA]u64 = @splat(0),
-    /// Measured steps/second EMA per batch size B (index B), plus the
-    /// minimum-mass anchor used when a bucket is unmeasured.
+    /// Measured steps/second EMA per batch size B (index B).
     sps: [MAX_B + 1]f32 = @splat(0.0),
-    sps_seen: [MAX_B + 1]u64 = @splat(0),
-    /// Largest B with evidence; bounds every spsAt scan.
+    /// For B <= max_seen_b, the nearest measured bucket (lower wins ties).
+    /// A bucket is measured exactly when it anchors itself.
+    sps_anchor: [MAX_B + 1]u16 = @splat(0),
     max_seen_b: usize = 0,
 
     /// Record one finished verify round. `offered_k` draft positions were
@@ -89,38 +89,40 @@ pub const PrefixScheduler = struct {
         if (wall_ms > 1e-4) {
             const b: usize = 1 + @min(offered_k, MAX_B - 1);
             const rate: f32 = 1000.0 / wall_ms;
-            self.sps[b] = if (self.sps_seen[b] == 0)
-                rate
-            else
-                self.sps[b] + SPS_ALPHA * (rate - self.sps[b]);
-            self.sps_seen[b] += 1;
-            if (b > self.max_seen_b) self.max_seen_b = b;
+            if (self.sps_anchor[b] == b) {
+                self.sps[b] += SPS_ALPHA * (rate - self.sps[b]);
+            } else {
+                self.indexSpsBucket(b);
+                self.sps[b] = rate;
+            }
         }
     }
 
-    /// SPS(B) lookup: measured EMA when the bucket has evidence, else the
-    /// convex model anchored at the measured bucket nearest B. Larger
-    /// unmeasured B decays (TAIL_COST per token); smaller unmeasured B reads
-    /// flat from the nearest measured anchor (conservative: never invented
-    /// faster than evidence).
+    // Only first observations change the nearest-anchor intervals. Existing
+    // anchors keep their buckets outside the midpoints to the new one.
+    fn indexSpsBucket(self: *PrefixScheduler, b: usize) void {
+        const hi = self.max_seen_b;
+        var lo = @min(b - 1, hi);
+        while (self.sps_anchor[lo] != lo) lo -= 1;
+        var up = b + 1;
+        while (up <= hi and self.sps_anchor[up] != up) up += 1;
+
+        const start = if (lo == 0) 1 else (lo + b) / 2 + 1;
+        const end = if (up <= hi) (b + up) / 2 else b;
+        if (start > hi + 1) @memset(self.sps_anchor[hi + 1 .. start], @intCast(hi));
+        @memset(self.sps_anchor[start .. end + 1], @intCast(b));
+        self.max_seen_b = @max(hi, b);
+    }
+
+    /// SPS(B) lookup: the nearest measured EMA through the last measured
+    /// bucket, then the same convex tail. With no evidence, sps[0] is zero.
     pub fn spsAt(self: *const PrefixScheduler, batch: usize) f32 {
         const b = @max(1, @min(batch, MAX_B));
-        if (self.sps_seen[b] > 0) return self.sps[b];
+        const anchor = self.sps_anchor[b];
+        if (anchor != 0) return self.sps[anchor];
         const hi = self.max_seen_b;
-        if (hi == 0) return 0;
-        if (b >= hi) {
-            const gap: f32 = @floatFromInt(b - hi);
-            return self.sps[hi] / (1.0 + TAIL_COST * gap);
-        }
-        // b < hi, unmeasured: nearest measured on either side.
-        var lo: usize = b - 1;
-        while (lo >= 1 and self.sps_seen[lo] == 0) lo -= 1;
-        var up = b + 1;
-        while (up <= hi and self.sps_seen[up] == 0) up += 1;
-        const have_lo = lo >= 1;
-        const have_up = up <= hi;
-        const nearest = if (!have_lo) up else if (!have_up) lo else if (b - lo <= up - b) lo else up;
-        return self.sps[nearest];
+        const gap: f32 = @floatFromInt(b - hi);
+        return self.sps[hi] / (1.0 + TAIL_COST * gap);
     }
 
     /// Algorithm 1 for one request: evaluate Theta(k) = tau(k)*SPS(1+k) for
@@ -229,6 +231,56 @@ fn refSchedule1(ps: *const PrefixScheduler, conf: ?*const [MAX_GAMMA]f32, gamma:
     return best_k;
 }
 
+fn setTestSps(ps: *PrefixScheduler, b: usize, rate: f32) void {
+    if (ps.sps_anchor[b] != b) ps.indexSpsBucket(b);
+    ps.sps[b] = rate;
+}
+
+fn referenceSpsAt(rates: *const [MAX_B + 1]f32, batch: usize) f32 {
+    const b = @max(1, @min(batch, MAX_B));
+    var nearest: usize = 0;
+    var distance: usize = MAX_B;
+    var hi: usize = 0;
+    for (1..MAX_B + 1) |i| {
+        if (rates[i] == 0) continue;
+        hi = i;
+        const gap = @max(b, i) - @min(b, i);
+        if (gap < distance) {
+            nearest = i;
+            distance = gap;
+        }
+    }
+    if (hi == 0) return 0;
+    if (b <= hi) return rates[nearest];
+    const gap: f32 = @floatFromInt(b - hi);
+    return rates[hi] / (1.0 + TAIL_COST * gap);
+}
+
+test "indexed SPS is bit-exact across first observations and EMA updates" {
+    var ps = PrefixScheduler{};
+    var rates: [MAX_B + 1]f32 = @splat(0);
+    try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(ps.spsAt(1))));
+
+    // First observations on either side of a gap, a lower-anchor tie at B=6,
+    // then an insertion inside that gap and a growing right edge.
+    var prng = std.Random.DefaultPrng.init(0x535053);
+    const random = prng.random();
+    for (0..256) |step| {
+        const prefix = [_]usize{ 3, 9, 9, 6, 1, 14, MAX_B };
+        const b = if (step < prefix.len) prefix[step] else random.intRangeAtMost(usize, 1, MAX_B);
+        const ms = 1.0 + 50.0 * random.float(f32);
+        ps.observe(0, b - 1, ms);
+        const rate = 1000.0 / ms;
+        rates[b] = if (rates[b] == 0) rate else rates[b] + SPS_ALPHA * (rate - rates[b]);
+        for (0..MAX_B + 2) |batch| {
+            try std.testing.expectEqual(
+                @as(u32, @bitCast(referenceSpsAt(&rates, batch))),
+                @as(u32, @bitCast(ps.spsAt(batch))),
+            );
+        }
+    }
+}
+
 test "schedule1 survival is one running product: O(gamma), identical K" {
     var ps = PrefixScheduler{};
     var conf: [MAX_GAMMA]f32 = undefined;
@@ -243,8 +295,7 @@ test "schedule1 survival is one running product: O(gamma), identical K" {
         var b: usize = 1;
         while (b <= gamma + 1) : (b += 1) {
             const v: f32 = if (b % 2 == 0) 80.0 else 120.0;
-            ps.sps[b] = v;
-            ps.sps_seen[b] = 1;
+            setTestSps(&ps, b, v);
         }
         try std.testing.expectEqual(refSchedule1(&ps, &conf, gamma), ps.schedule1(&conf, gamma));
     }
@@ -260,10 +311,7 @@ test "schedule1 survival is one running product: O(gamma), identical K" {
 test "positional prior: geometric decay caps K when evidence is flat" {
     var ps = PrefixScheduler{};
     // Flat SPS(1..4) = 100 steps/s, then a cliff: K=3 is never worth a 5x-slower step.
-    for (1..5) |b| {
-        ps.sps[b] = 100;
-        ps.sps_seen[b] = 1;
-    }
+    for (1..5) |b| setTestSps(&ps, b, 100);
     // Uniform 0.5 prior: a_j = 0.5^j -> tau(0)=1, tau(1)=1.5, tau(2)=1.75,
     // tau(3)=1.875. Theta(0)=100, Theta(1)=150, Theta(2)=175, Theta(3)=187.5.
     try std.testing.expectEqual(@as(u8, 3), ps.schedule1(null, 4));
@@ -277,21 +325,15 @@ test "decaying SPS curve shrinks K under load" {
     // Positions 1-2 always land; position 3 keeps missing.
     for (0..24) |_| ps.observe(2, 4, 10.0);
     // Engine degrades ~10% per extra token in the batch (loaded box);
-    // sps entries set after observe so the wall-clock side-write cannot clobber them.
-    for (1..8) |b| {
-        ps.sps[b] = 100 * (1.0 - 0.1 * @as(f32, @floatFromInt(b - 1)));
-        ps.sps_seen[b] = 1;
-    }
+    // Set exact rates after observe so wall-clock samples cannot change the curve.
+    for (1..8) |b| setTestSps(&ps, b, 100 * (1.0 - 0.1 * @as(f32, @floatFromInt(b - 1))));
     // theta: k0=100, k1=1.98*90=178, k2=2.97*80=238, k3=2.98*70=209 -> K=2.
     try std.testing.expectEqual(@as(u8, 2), ps.schedule1(null, 4));
 }
 
 test "SPS cliff rejects marginal extensions" {
     var ps = PrefixScheduler{};
-    for (1..6) |b| {
-        ps.sps[b] = 50;
-        ps.sps_seen[b] = 1;
-    }
+    for (1..6) |b| setTestSps(&ps, b, 50);
     ps.sps[1] = 100;
     var conf: [MAX_GAMMA]f32 = @splat(0.5);
     // Theta(0)=100; every extension tops at 1.875*50 ~= 94 -> stay at K=0.
@@ -304,10 +346,7 @@ test "SPS cliff rejects marginal extensions" {
 
 test "multi-request sorted admission respects per-request prefixes" {
     var ps = PrefixScheduler{};
-    for (1..8) |b| {
-        ps.sps[b] = 100;
-        ps.sps_seen[b] = 1;
-    }
+    for (1..8) |b| setTestSps(&ps, b, 100);
     var reqs = [_]RequestConf{
         .{ .gamma = 4 }, // confidences default 0 -> no candidates -> l*_0 = 0
         .{ .c = .{ 0.9, 0.9, 0.9, 0.9 } ++ @as([8]f32, @splat(0.0)), .gamma = 4 },
@@ -327,10 +366,7 @@ test "multi-request sorted admission respects per-request prefixes" {
 
 test "schedule1 stays inside the Tier-1 5us decide budget" {
     var ps = PrefixScheduler{};
-    for (1..8) |b| {
-        ps.sps[b] = 100 * (1.0 - 0.05 * @as(f32, @floatFromInt(b - 1)));
-        ps.sps_seen[b] = 1;
-    }
+    for (1..8) |b| setTestSps(&ps, b, 100 * (1.0 - 0.05 * @as(f32, @floatFromInt(b - 1))));
     for (0..16) |_| ps.observe(3, 6, 8.0);
     var conf: [MAX_GAMMA]f32 = @splat(0.7);
     const t0 = os.nowNs();
@@ -346,10 +382,7 @@ test "schedule1 stays inside the Tier-1 5us decide budget" {
 
 test "schedule() never exceeds a request's own gamma" {
     var ps = PrefixScheduler{};
-    for (1..8) |b| {
-        ps.sps[b] = 100;
-        ps.sps_seen[b] = 1;
-    }
+    for (1..8) |b| setTestSps(&ps, b, 100);
     var reqs = [_]RequestConf{
         .{ .c = @splat(1.0), .gamma = 2 },
         .{ .c = @splat(0.95), .gamma = 4 },
