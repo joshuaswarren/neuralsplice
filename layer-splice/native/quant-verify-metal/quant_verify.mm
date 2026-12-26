@@ -65,4 +65,17 @@ void Materialized::dot(id<MTLCommandBuffer> cmd, Shape s, id<MTLBuffer> scratch,
     dispatch_dot(cmd, dot_[select(format_, s).value().index], @"Batched FP16 dot", s, scratch, x, y);
 }
 
+Fused::Fused(id<MTLDevice> dev, id<MTLLibrary> lib, Format f) : format_(f) {
+    for (unsigned i = 0; i < 4; ++i)
+        dot_[i] = pipeline(dev, lib, [NSString stringWithFormat:@"fused_%@_w%u", suffix(f), widths[i]]);
+}
+
+bool Fused::encode(id<MTLCommandBuffer> cmd, Shape s, id<MTLBuffer> packed,
+                   id<MTLBuffer> x, id<MTLBuffer> y) const {
+    const auto dispatch = select(format_, s);
+    if (!dispatch) return false;
+    dispatch_dot(cmd, dot_[dispatch->index], @"Fused packed weight dot", s, packed, x, y);
+    return true;
+}
+
 }  // namespace ls::quant_verify

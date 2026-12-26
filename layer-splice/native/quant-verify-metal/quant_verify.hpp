@@ -44,6 +44,7 @@ constexpr std::optional<Dispatch> select(Format f, Shape s) {
 // The benchmark's separate packed -> half -> projection path. Scratch has
 // scratch_bytes(shape) bytes. Public projection tensors are row-major
 // weights [N,K] (packed independently per N), FP32 x[B,K], and FP32 y[B,N].
+// This reference encoder assumes its fixture has already passed select().
 class Materialized {
 public:
     Materialized(id<MTLDevice>, id<MTLLibrary>, Format);
@@ -52,6 +53,18 @@ public:
 private:
     Format format_;
     id<MTLComputePipelineState> expand_, dot_[4];
+};
+
+// Opt-in projection; the caller owns the command buffer, packed row-major
+// weights and float32 activations/output. Encode neither allocates scratch
+// nor waits. Returns false without encoding if the shape is ineligible.
+class Fused {
+public:
+    Fused(id<MTLDevice>, id<MTLLibrary>, Format);
+    bool encode(id<MTLCommandBuffer>, Shape, id<MTLBuffer> packed, id<MTLBuffer> x, id<MTLBuffer> y) const;
+private:
+    Format format_;
+    id<MTLComputePipelineState> dot_[4];
 };
 
 }  // namespace ls::quant_verify

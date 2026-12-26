@@ -11,7 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Keep the baseline-only capture from the first commit independently queued.
+  group: ${{ github.workflow }}-fused-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -44,6 +45,20 @@ jobs:
           git -C "$RUNNER_TEMP/coreglass" checkout -q --detach FETCH_HEAD
           PYTHONPATH="$RUNNER_TEMP/coreglass" python3 -m coreglass xray --summary --top 16 \
             "$RUNNER_TEMP/quant-profile/materialized-trace.json" | tee "$RUNNER_TEMP/quant-profile/coreglass-xray.txt"
+      - name: Verify packed goldens and bit parity at widths one through eight
+        run: |
+          "$RUNNER_TEMP/bench_quant_verify" "$RUNNER_TEMP/quant_verify.metallib" --test
+      - name: Measure paired materialized and fused GPU time
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/bench_quant_verify" "$RUNNER_TEMP/quant_verify.metallib" --benchmark |
+            tee "$RUNNER_TEMP/quant-profile/paired-gemv.csv"
+          {
+            echo '### Quantized projection (Metal hosted GPU, not full decode)'
+            echo '```'
+            cat "$RUNNER_TEMP/quant-profile/paired-gemv.csv"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: quant-verify-metal

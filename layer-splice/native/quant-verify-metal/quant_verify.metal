@@ -1,7 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Byte layouts follow GGML's block_q4_K, block_q6_K and block_mxfp4.
+// Byte layouts: ggml-org/llama.cpp@525dba5653262812d0a607e9ef1d81a9c74a2fee,
+// ggml/src/{ggml-common.h,ggml-quants.c}: block_q4_K, block_q6_K, block_mxfp4.
 // Projection contract: round each decoded weight to half, then use float32
 // activation, FMA and a fixed SIMD reduction. No activation quantization.
 struct Shape {
@@ -110,3 +111,42 @@ FP16_DOT(2)
 FP16_DOT(4)
 FP16_DOT(8)
 #undef FP16_DOT
+
+// One wave per output channel. Each lane decodes a weight into a register
+// once and feeds it to up to eight token dots before advancing. The half
+// conversion matches the reference's rounding, but no FP16 buffer is bound.
+template <uint F, uint W>
+kernel void fused_dot(const device uchar *packed [[buffer(0)]],
+                      const device float *x [[buffer(1)]],
+                      device float *y [[buffer(2)]],
+                      constant Shape &s [[buffer(3)]],
+                      uint group [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = group * 4 + sg;
+    if (row >= s.rows) return;
+    constexpr uint QK = block_elements<F>(), Bytes = block_bytes<F>();
+    const uint blocks = s.cols / QK;
+    const device uchar *w = packed + ulong(row) * blocks * Bytes;
+    float sum[W] = {};
+    for (uint block = 0; block < blocks; ++block) {
+        const device uchar *p = w + ulong(block) * Bytes;
+        #pragma unroll
+        for (uint slice = 0; slice < QK; slice += 32) {
+            const uint i = slice + lane;
+            const float decoded = float(dequant<F>(p, i));
+            accumulate<W>(sum, x, block * QK + i, s, decoded);
+        }
+    }
+    store_dot<W>(sum, y, row, lane, s);
+}
+
+#define FUSED(F, NAME, W) \
+    template [[host_name("fused_" #NAME "_w" #W)]] kernel void fused_dot<F, W>( \
+        const device uchar *, const device float *, device float *, constant Shape &, uint, uint, uint);
+#define FUSED_WIDTHS(F, NAME) FUSED(F, NAME, 1) FUSED(F, NAME, 2) FUSED(F, NAME, 4) FUSED(F, NAME, 8)
+FUSED_WIDTHS(Q4K, q4k)
+FUSED_WIDTHS(Q6K, q6k)
+FUSED_WIDTHS(MXFP4, mxfp4)
+#undef FUSED_WIDTHS
+#undef FUSED
