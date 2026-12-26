@@ -173,3 +173,30 @@ class TestGumbelSampler:
             V.inv_temperature(0.0)
         with pytest.raises(ValueError):
             V.inv_temperature(-1.0)
+
+
+class TestPageHashTableBatched:
+    def test_batched_rows_match_scalar_walk(self):
+        rng = np.random.RandomState(5)
+        for _ in range(40):
+            n_rows = int(rng.randint(0, 30))
+            total = int(rng.randint(0, 4096))
+            words = rng.randint(0, 2**32 - 1, size=total, dtype=np.uint32)
+            rows = []
+            for i in range(n_rows):
+                n = int(rng.choice([0, 1, 3, 16, 128, total])) if total else 0
+                n = min(n, total)
+                start = int(rng.randint(0, total - n + 1))
+                rows.append([i % 28, i % 8, i, 4, 5, n & 0xFFFFFFFF, 0, start])
+            table = np.array(rows, dtype=np.uint32).reshape(-1, 8)
+            batched = V.page_hash_table(words, table)
+            scalar = V._page_hash_table_ref(words, table)
+            assert [(int(a), int(b)) for a, b in batched] == \
+                [(int(a), int(b)) for a, b in scalar]
+
+    def test_out_of_bounds_still_raises_in_row_order(self):
+        words = np.zeros(64, dtype=np.uint32)
+        table = np.array([[0, 0, 0, 0, 0, 10, 0, 0],   # fine
+                          [0, 0, 1, 0, 0, 100, 0, 0]], dtype=np.uint32)  # out of bounds
+        with pytest.raises(ValueError, match="outside"):
+            V.page_hash_table(words, table)

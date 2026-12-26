@@ -4,6 +4,7 @@ as a subprocess like desc.py); these tests need no numpy and drive both the
 API and the CLI."""
 
 import json
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -315,3 +316,33 @@ def test_cli_verify_mask_exit_codes():
          json.dumps(HYBRID), '{"sliding_window": 1}'],
         capture_output=True, text=True)
     assert refused.returncode == 2
+
+
+def test_decode_summary_fast_path_matches_the_bit_walk():
+    """The byte-table/unpackbits decode is bit-identical to the original per-page loop
+    across sparse, dense, full and tail-bit boundary shapes."""
+    rng = random.Random(13)
+    for n_pages in (1, 7, 8, 9, 64, 255, 256, 257, 4095, 4096, 65537):
+        for k in {0, 1, n_pages // 2, n_pages, min(n_pages, 40)} - {-1}:
+            sel = tuple(sorted(rng.sample(range(n_pages), min(k, n_pages))))
+            wire = kvqsa.encode_summary(kvqsa.QsaSummary(
+                page_tokens=16, n_pages=n_pages, top_k=n_pages, selected=sel))
+            assert kvqsa.decode_summary(wire) == kvqsa._decode_summary_ref(wire)
+
+
+def test_decode_summary_without_numpy_matches():
+    """The stdlib fallback produces the same summary as the numpy fast path."""
+    rng = random.Random(29)
+    saved = kvqsa._np
+    try:
+        for n_pages in (7, 8, 9, 300, 65537):
+            for k in (0, 3, n_pages):
+                sel = tuple(sorted(rng.sample(range(n_pages), k)))
+                wire = kvqsa.encode_summary(kvqsa.QsaSummary(16, n_pages, n_pages, sel))
+                with_numpy = kvqsa.decode_summary(wire)
+                kvqsa._np = None
+                without_numpy = kvqsa.decode_summary(wire)
+                kvqsa._np = saved
+                assert without_numpy == with_numpy
+    finally:
+        kvqsa._np = saved
