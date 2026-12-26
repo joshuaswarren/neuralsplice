@@ -235,9 +235,9 @@ def test_stochastic_tree_verify_is_exact_lossless_and_maximizes_acceptance() -> 
 
 
 def test_matched_abba_benchmark_harness_measures_speedup_and_parity() -> None:
-    single = bench_single_tree(prefix_len=512, n_heads=4, head_dim=64, max_nodes=18, reps=2)
+    single = bench_single_tree(prefix_len=1024, n_heads=4, head_dim=64, max_nodes=18, reps=5)
     batched = bench_shared_prefix_batch(
-        batch_size=4, prefix_len=512, n_heads=4, head_dim=64, max_nodes=12, reps=2
+        batch_size=4, prefix_len=1024, n_heads=4, head_dim=64, max_nodes=12, reps=5
     )
     for res in (single, batched):
         assert res["parity_ok"] is True

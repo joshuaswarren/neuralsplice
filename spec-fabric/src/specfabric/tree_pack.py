@@ -593,6 +593,36 @@ def serial_chain_attention(
     return out
 
 
+def _split_masked_attention(q, k, v, kp, vp, allow_mask, scale):
+    """Fused split prefix+tree attention avoiding concat, strided slices, and exp(-inf) traps."""
+    import numpy as np
+
+    s_pre = kp.shape[1]
+    allow = allow_mask[None, :, :]
+    s_tree = np.matmul(q, np.swapaxes(k, -1, -2)) * scale
+    m_tree = np.where(allow, s_tree, np.float32(-np.inf)).max(axis=-1, keepdims=True)
+
+    if s_pre > 0:
+        s_prefix = np.matmul(q, np.swapaxes(kp, -1, -2)) * scale
+        m_pre = s_prefix.max(axis=-1, keepdims=True)
+        m = np.maximum(m_pre, m_tree)
+        w_pre = np.exp(s_prefix - m)
+        w_tree = np.where(
+            allow,
+            np.exp(np.where(allow, s_tree - m, np.float32(0.0))),
+            np.float32(0.0),
+        )
+        denom = w_pre.sum(axis=-1, keepdims=True) + w_tree.sum(axis=-1, keepdims=True)
+        return (np.matmul(w_pre, vp) + np.matmul(w_tree, v)) / denom
+
+    w_tree = np.where(
+        allow,
+        np.exp(np.where(allow, s_tree - m_tree, np.float32(0.0))),
+        np.float32(0.0),
+    )
+    return np.matmul(w_tree, v) / w_tree.sum(axis=-1, keepdims=True)
+
+
 def packed_tree_attention(
     q_tree,
     k_tree,
@@ -601,12 +631,15 @@ def packed_tree_attention(
     v_prefix,
     packed: PackedDraftTree,
     *,
+    tree_mask=None,
     read_counter: dict[str, int] | None = None,
 ):
     """Single-forward masked tree attention: reads prefix KV ONCE for the whole tree.
 
     Computes attention for all ``N = packed.packed_rows`` nodes simultaneously
-    using the exact causal tree mask derived from ``packed.ancestor_masks``.
+    using the exact causal tree mask derived from ``packed.ancestor_masks``,
+    splitting prefix and tree softmax so prefix KV is never copied or
+    concatenated and masked slots never hit libm ``exp(-inf)`` slow paths.
     """
     import numpy as np
 
@@ -616,29 +649,15 @@ def packed_tree_attention(
     kp = np.ascontiguousarray(k_prefix, dtype=np.float32)
     vp = np.ascontiguousarray(v_prefix, dtype=np.float32)
 
-    h, n, d = q.shape
-    s_pre = kp.shape[1]
+    _, n, d = q.shape
     scale = np.float32(1.0 / math.sqrt(d))
-    add_mask = build_tree_attention_mask(packed, additive=True)
+    allow = build_tree_attention_mask(packed, additive=False) if tree_mask is None else tree_mask
 
     if read_counter is not None:
         read_counter["prefix_kv_reads"] = read_counter.get("prefix_kv_reads", 0) + 1
         read_counter["query_rows"] = read_counter.get("query_rows", 0) + n
 
-    s_tree = np.matmul(q, np.swapaxes(k, -1, -2)) * scale + add_mask[None, :, :]
-    if s_pre > 0:
-        s_prefix = np.matmul(q, np.swapaxes(kp, -1, -2)) * scale
-        scores = np.concatenate([s_prefix, s_tree], axis=-1)
-    else:
-        scores = s_tree
-
-    scores -= scores.max(axis=-1, keepdims=True)
-    weights = np.exp(scores)
-    weights /= weights.sum(axis=-1, keepdims=True)
-
-    if s_pre > 0:
-        return np.matmul(weights[:, :, :s_pre], vp) + np.matmul(weights[:, :, s_pre:], v)
-    return np.matmul(weights, v)
+    return _split_masked_attention(q, k, v, kp, vp, allow, scale)
 
 
 def bit_exact_tree_attention(
@@ -688,6 +707,7 @@ def packed_batch_tree_attention(
     v_shared_prefix,
     batch: PackedTreeBatch,
     *,
+    batch_mask=None,
     read_counter: dict[str, int] | None = None,
 ):
     """Single-forward attention over ``B`` packed trees sharing one prefix KV cache.
@@ -707,28 +727,14 @@ def packed_batch_tree_attention(
     _, total, d = q.shape
     if total != batch.total_rows:
         raise ValueError(f"q_batch has {total} rows, expected {batch.total_rows}")
-    s_pre = kp.shape[1]
     scale = np.float32(1.0 / math.sqrt(d))
-    add_mask = build_batch_attention_mask(batch, additive=True)
+    allow = build_batch_attention_mask(batch, additive=False) if batch_mask is None else batch_mask
 
     if read_counter is not None:
         read_counter["prefix_kv_reads"] = read_counter.get("prefix_kv_reads", 0) + 1
         read_counter["query_rows"] = read_counter.get("query_rows", 0) + total
 
-    s_tree = np.matmul(q, np.swapaxes(k, -1, -2)) * scale + add_mask[None, :, :]
-    if s_pre > 0:
-        s_prefix = np.matmul(q, np.swapaxes(kp, -1, -2)) * scale
-        scores = np.concatenate([s_prefix, s_tree], axis=-1)
-    else:
-        scores = s_tree
-
-    scores -= scores.max(axis=-1, keepdims=True)
-    weights = np.exp(scores)
-    weights /= weights.sum(axis=-1, keepdims=True)
-
-    if s_pre > 0:
-        return np.matmul(weights[:, :, :s_pre], vp) + np.matmul(weights[:, :, s_pre:], v)
-    return np.matmul(weights, v)
+    return _split_masked_attention(q, k, v, kp, vp, allow, scale)
 
 
 def packed_tree_attention_mlx(

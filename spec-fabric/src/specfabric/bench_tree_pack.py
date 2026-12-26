@@ -31,6 +31,8 @@ import numpy as np
 
 from .spec_tree import TreeCost, build_spec_tree
 from .tree_pack import (
+    build_batch_attention_mask,
+    build_tree_attention_mask,
     pack_draft_tree,
     pack_draft_tree_batch,
     packed_batch_tree_attention,
@@ -95,10 +97,11 @@ def bench_single_tree(
     kp = rng.standard_normal((n_heads, prefix_len, head_dim), dtype=np.float32) * 0.1
     vp = rng.standard_normal((n_heads, prefix_len, head_dim), dtype=np.float32) * 0.1
 
+    tree_mask = build_tree_attention_mask(packed, additive=False)
     before_counts: dict[str, int] = {}
     after_counts: dict[str, int] = {}
     ref_out = serial_chain_attention(q, k, v, kp, vp, packed, read_counter=before_counts)
-    opt_out = packed_tree_attention(q, k, v, kp, vp, packed, read_counter=after_counts)
+    opt_out = packed_tree_attention(q, k, v, kp, vp, packed, tree_mask=tree_mask, read_counter=after_counts)
     max_abs_diff = float(np.max(np.abs(ref_out - opt_out)))
     if max_abs_diff >= 1e-4:
         raise AssertionError(f"packed tree attention parity mismatch: max_abs_diff={max_abs_diff}")
@@ -114,7 +117,7 @@ def bench_single_tree(
                 serial_chain_attention(q, k, v, kp, vp, packed)
                 before_ms.append((time.perf_counter() - t0) * 1e3)
             else:
-                packed_tree_attention(q, k, v, kp, vp, packed)
+                packed_tree_attention(q, k, v, kp, vp, packed, tree_mask=tree_mask)
                 after_ms.append((time.perf_counter() - t0) * 1e3)
 
     med_before = statistics.median(before_ms)
@@ -194,11 +197,12 @@ def bench_shared_prefix_batch(
             )
         return np.concatenate(parts, axis=1)
 
+    batch_mask = build_batch_attention_mask(batch, additive=False)
     before_counts: dict[str, int] = {}
     after_counts: dict[str, int] = {}
     ref_out = _run_serial(before_counts)
     opt_out = packed_batch_tree_attention(
-        q_all, k_all, v_all, kp, vp, batch, read_counter=after_counts
+        q_all, k_all, v_all, kp, vp, batch, batch_mask=batch_mask, read_counter=after_counts
     )
     max_abs_diff = float(np.max(np.abs(ref_out - opt_out)))
     if max_abs_diff >= 1e-4:
@@ -214,7 +218,7 @@ def bench_shared_prefix_batch(
                 _run_serial()
                 before_ms.append((time.perf_counter() - t0) * 1e3)
             else:
-                packed_batch_tree_attention(q_all, k_all, v_all, kp, vp, batch)
+                packed_batch_tree_attention(q_all, k_all, v_all, kp, vp, batch, batch_mask=batch_mask)
                 after_ms.append((time.perf_counter() - t0) * 1e3)
 
     med_before = statistics.median(before_ms)
