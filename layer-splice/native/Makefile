@@ -149,7 +149,7 @@ STRATA_Q4_HAS_SDK := $(if $(and $(wildcard $(STRATA_Q4_BUILD)/libq4lite_gpu.a),$
 STRATA_Q4_DEFINES := $(if $(STRATA_Q4_HAS_SDK),-DQ4LITE_BW_Q4_ENABLED=1)
 STRATA_Q4_LIBS := $(if $(STRATA_Q4_HAS_SDK),-L$(STRATA_Q4_BUILD) -lq4lite_gpu -lq4lite_core -lstrata_zstd_dec $(STRATA_CUDA_LIB) -lcudart -lcublas -lcublasLt -lcuda -lpthread -ldl -Xlinker -rpath -Xlinker $(abspath $(STRATA_Q4_BUILD)))
 
-Q4_HEADERS := ls_strata_q4_loop.h ls_q4_prefix.h ls_q4_images.h ls_q4_rejection.h
+Q4_HEADERS := ls_strata_q4_loop.h ls_q4_prefix.h ls_q4_images.h ls_q4_rejection.h ls_q4_repair.h
 ls-worker-strata-q4: ls_worker_strata_q4.cpp $(Q4_HEADERS) ls_q4_sample_window.h lsp1.o lsp1.h $(if $(STRATA_Q4_HAS_SDK),$(STRATA_Q4_BUILD)/libq4lite_gpu.a)
 	$(CXX) $(CXXFLAGS) $(STRATA_Q4_DEFINES) $(if $(STRATA_Q4_HAS_SDK),$(STRATA_CUDA_INC) $(STRATA_Q4_INC)) -o $@ \
 	    ls_worker_strata_q4.cpp lsp1.o $(STRATA_Q4_LIBS)

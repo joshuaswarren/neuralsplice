@@ -461,16 +461,20 @@ static LsStrataQ4Stats ls_strata_q4_serve(Eng & eng, lsp1_channel * in, lsp1_cha
             const uint32_t emit = static_cast<uint32_t>(n_out);
             for (uint32_t i = 0; i < emit; ++i) out_u32[i] = static_cast<uint32_t>(out_i32[i]);
             const uint32_t offered = static_cast<uint32_t>(n_off);
-            const uint32_t accepted = (offered > 0 && emit > 0) ? (emit - 1u) : 0u;
+            const uint32_t repaired_at = eng.round_repaired_at();
+            const uint32_t accepted = emit - 1u - (repaired_at != 0);
             const uint32_t rows = static_cast<uint32_t>(n_rows);
             st.total_rounds += 1;
             st.total_offered += offered;
             st.total_accepted += accepted;
             const uint32_t reply_flags = (flags & LSP1_WANT_PIECES) | LSP1_MANAGED_DONE | eog_at(out_u32, emit);
             if (!ls_q4_produce_tokens(out, out_u32, emit, reply_flags, false, pt, stop)) return st;
-            const uint32_t stats[LSP1_MANAGED_STATS] = { offered, accepted, rows, draft_us, verify_us, 0u };
-            const uint32_t sshape[3] = { 1, LSP1_MANAGED_STATS, 1 };
-            if (!ls_q4_produce(out, stats, sizeof(stats), sshape, 0, pending_end, stop)) return st;
+            const uint32_t stats[LSP1_MANAGED_STATS + 1] = {
+                offered, accepted, rows, draft_us, verify_us, 0u, repaired_at
+            };
+            const uint32_t words_out = LSP1_MANAGED_STATS + (repaired_at != 0);
+            const uint32_t sshape[3] = { 1, words_out, 1 };
+            if (!ls_q4_produce(out, stats, words_out * sizeof(uint32_t), sshape, 0, pending_end, stop)) return st;
             if (pending_end) break;
             continue;
         }

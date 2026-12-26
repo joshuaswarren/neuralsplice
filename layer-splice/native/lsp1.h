@@ -136,7 +136,10 @@ extern "C" {
  * process, verifies [anchor, proposals] as a VERIFY and trims the rejected
  * rows as a COMMIT. Only MANAGED_DONE on the reply signals support. A u32
  * [1,LSP1_MANAGED_STATS,1] record follows: offered, accepted, verified rows,
- * then draft, verify and commit microseconds. */
+ * then draft, verify and commit microseconds. A repaired DFlash2 round
+ * appends one u32: the one-based index of the interior repair token.
+ * That target token is additional to the ordinary terminal target draw;
+ * neither target token is included in `accepted`. */
 #define LSP1_MANAGED       0x100000u
 #define LSP1_SAMPLE_MANAGED 0x200000u
 #define LSP1_RESET_OWNER    0x400000u

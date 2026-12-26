@@ -168,6 +168,10 @@ struct Q4LiteWorkerAdapter {
     bool use_df2;
     int tree_n;
     float eff_draft_conf;
+    ls_q4::RepairMode repair_mode;
+    const std::vector<int32_t> &stop_ids;
+    uint32_t verify_vocab;
+    uint32_t repaired_at = 0;
     LsQ4SampleScratch sampling{};
     LsQ4Images<LsQ4CudaImage> images;
     // Host tier: snapshots over the device budget are parked in pinned
@@ -181,8 +185,10 @@ struct Q4LiteWorkerAdapter {
 
     Q4LiteWorkerAdapter(strata::q4lite::Q4Engine& e, strata::q4lite::Q4Dflash2& d,
                         strata::q4lite::Q4Dflash2Runner& r, const strata::q4lite::KvElastic* kv,
-                        bool use, int tree, float conf)
-        : eng(e), df2(d), df2_runner(r), kv_el(kv), use_df2(use), tree_n(tree), eff_draft_conf(conf) {
+                        bool use, int tree, float conf, ls_q4::RepairMode mode,
+                        const std::vector<int32_t> &stops, uint32_t vocab)
+        : eng(e), df2(d), df2_runner(r), kv_el(kv), use_df2(use), tree_n(tree), eff_draft_conf(conf),
+          repair_mode(mode), stop_ids(stops), verify_vocab(vocab) {
         refresh_device_snap_budget();
         refresh_host_snap_budget();
     }
@@ -368,6 +374,7 @@ struct Q4LiteWorkerAdapter {
     int pos() const { return eng.pos(); }
     int vocab() const { return eng.vocab(); }
     bool has_df2() const { return use_df2; }
+    uint32_t round_repaired_at() const { return repaired_at; }
 
     void reset() {
         eng.reset();
@@ -379,10 +386,12 @@ struct Q4LiteWorkerAdapter {
     }
 
     void start_greedy(int next_tok) {
-        df2_runner.begin_greedy(eng, next_tok, tree_n, eff_draft_conf);
+        if (repair_mode == ls_q4::RepairMode::legacy)
+            df2_runner.begin_greedy(eng, next_tok, tree_n, eff_draft_conf);
     }
 
     void after_prefill_reply() {
+        if (repair_mode != ls_q4::RepairMode::legacy) return;
         std::string ignore_err;
         (void) df2_runner.prepare_initial_async(eng, df2, ignore_err);
     }
@@ -415,12 +424,17 @@ struct Q4LiteWorkerAdapter {
 
     bool step_sampled(int anchor, int k, const LsQ4Sampling & params, int * out, int & n, int & offered,
                       int & rows, uint32_t & draft_us, uint32_t & verify_us, std::string & err) {
-        return ls_q4_sample_window(*this, anchor, k, params, out, n, offered, rows, draft_us, verify_us, err);
+        return ls_q4_sample_window(*this, anchor, k, &params, out, n, offered, rows,
+                                    draft_us, verify_us, repaired_at, err);
     }
 
     bool step_managed(int32_t anchor, int K, int * out_toks, int & out_n, int & out_off,
                       int & out_rows, uint32_t & draft_us, uint32_t & verify_us, std::string & err) {
+        repaired_at = 0;
         if (use_df2) {
+            if (repair_mode != ls_q4::RepairMode::legacy)
+                return ls_q4_sample_window(*this, anchor, K, nullptr, out_toks, out_n, out_off, out_rows,
+                                            draft_us, verify_us, repaired_at, err);
             return df2_runner.step_greedy(eng, df2, anchor, K, out_toks, out_n, out_off,
                                           out_rows, draft_us, verify_us, err);
         }
@@ -456,6 +470,7 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     bool vram_reserve_set = false;
     bool no_draft = false;
     bool no_warmup = false;
+    auto repair_mode = ls_q4::RepairMode::legacy;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -468,6 +483,12 @@ static bool parse_opts_and_run(int argc, char ** argv) {
         else if (a == "--ple-gguf") ple_path = need("--ple-gguf");
         else if (a == "--draft-model" || a == "--dflash2") draft_path = need("--draft-model");
         else if (a == "--no-draft") no_draft = true;
+        else if (a == "--dflash-repair") {
+            const std::string mode = need("--dflash-repair");
+            if (mode == "off") repair_mode = ls_q4::RepairMode::linear;
+            else if (mode == "on") repair_mode = ls_q4::RepairMode::single;
+            else die("--dflash-repair expects off (matched linear control) or on");
+        }
         else if (a == "--no-warmup") no_warmup = true;
         else if (a == "--tokenizer") tok_path = need("--tokenizer");
         else if (a == "--session") session = need("--session");
@@ -552,6 +573,8 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     if (!f.open(model_path, err)) die(("open model: " + err).c_str());
 
     const bool want_df2 = !no_draft && !draft_path.empty();
+    if (repair_mode != ls_q4::RepairMode::legacy && !want_df2)
+        die("--dflash-repair requires an attached DFlash2 drafter");
     if (!vram_reserve_set) {
         vram_reserve_mb = want_df2 ? 4000 : 2048;
     }
@@ -720,7 +743,11 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     fprintf(stderr, "ls-worker-strata-q4: serving session=%s in=%s out=%s\n",
             session.c_str(), chan_in.c_str(), chan_out.c_str());
 
-    Q4LiteWorkerAdapter adapter{ eng, df2, df2_runner, el_mode ? &kv_el : nullptr, use_df2, tree_n, eff_draft_conf };
+    const size_t padded_vocab = static_cast<size_t>(eng.vocab());
+    const auto verify_vocab = static_cast<uint32_t>(
+        pt.loaded && !pt.pieces.empty() ? std::min(pt.pieces.size(), padded_vocab) : padded_vocab);
+    Q4LiteWorkerAdapter adapter{ eng, df2, df2_runner, el_mode ? &kv_el : nullptr, use_df2, tree_n, eff_draft_conf,
+                                 repair_mode, eog_ids, verify_vocab };
     const LsStrataQ4Stats st = ls_strata_q4_serve(adapter, in, out, pt, eog_ids, &g_stop);
 
     if (!report_path.empty()) {

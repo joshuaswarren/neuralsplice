@@ -129,6 +129,7 @@ struct FakeQ4Engine {
     int pos() const { return cur_pos; }
     int vocab() const { return padded_vocab; }
     bool has_df2() const { return df2_enabled; }
+    uint32_t round_repaired_at() const { return 0; }
 
     static int next_tok(int tok, int mod = 16) {
         return (tok * 5 + 3) % mod;
