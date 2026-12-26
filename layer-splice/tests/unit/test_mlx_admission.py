@@ -21,6 +21,8 @@ LONG = ' x' * 32768
 
 @pytest.fixture
 def serve(tmp_path):
+    if not BINARY.is_file():
+        pytest.skip('build splice-engine-door first')
     seen = Queue()
     gates = {str(i): threading.Event() for i in range(6)}
     lock = threading.Lock()
@@ -127,38 +129,37 @@ def serve(tmp_path):
             worker.join()
 
 
-def test_four_long_chats_finish_without_exceeding_two_live_streams(serve):
+@pytest.mark.parametrize('admission', [
+    pytest.param(False, id='A1'),
+    pytest.param(True, id='B1'),
+    pytest.param(True, id='B2'),
+    pytest.param(False, id='A2'),
+])
+def test_four_long_chats_abba(serve, admission):
+    """Each arm starts a fresh door and the same capacity-limited fake engine."""
     start, seen, release = serve
-    request = start()
+    request = start(admission=admission)
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(request, str(i), model='chat' if i % 2 else 'other') for i in range(4)]
         try:
-            first_wave = {seen.get(timeout=3) for _ in range(2)}
-            with pytest.raises(Empty):
-                seen.get(timeout=.2)
-            for name in first_wave:
-                release(name)
-            second_wave = {seen.get(timeout=3) for _ in range(2)}
-            assert first_wave | second_wave == {'0', '1', '2', '3'}
-        finally:
-            for i in range(4):
-                release(str(i))
-        assert [f.result(timeout=3) for f in futures] == [(200, FIRST + DONE)] * 4
-
-
-def test_without_admission_the_same_engine_rejects_two_of_four_long_chats(serve):
-    start, seen, release = serve
-    request = start(admission=False)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [pool.submit(request, str(i), model='chat' if i % 2 else 'other') for i in range(4)]
-        try:
-            assert {seen.get(timeout=3) for _ in range(4)} == {'0', '1', '2', '3'}
+            if admission:
+                first_wave = {seen.get(timeout=3) for _ in range(2)}
+                with pytest.raises(Empty):
+                    seen.get(timeout=.2)
+                for name in first_wave:
+                    release(name)
+                second_wave = {seen.get(timeout=3) for _ in range(2)}
+                assert first_wave | second_wave == {'0', '1', '2', '3'}
+            else:
+                assert {seen.get(timeout=3) for _ in range(4)} == {'0', '1', '2', '3'}
         finally:
             for i in range(4):
                 release(str(i))
         results = [f.result(timeout=3) for f in futures]
-        assert sorted(status for status, _ in results) == [200, 200, 503, 503]
-        assert all(b'generation_failed' in body for status, body in results if status == 503)
+        assert [body for status, body in results if status == 200] == [FIRST + DONE] * (4 if admission else 2)
+        failures = [(status, body) for status, body in results if status != 200]
+        assert len(failures) == (0 if admission else 2)
+        assert all(status == 503 and b'generation_failed' in body for status, body in failures)
 
 
 def test_interactive_reserves_a_slot_and_overtakes_queued_batch(serve):
