@@ -1,0 +1,57 @@
+name: Splice-core expert heat placement
+
+on:
+  pull_request:
+    paths:
+      - 'layer-splice/native/splice-core/src/expert_heat.zig'
+      - 'layer-splice/native/splice-core/src/bench_expert_heat.zig'
+      - '.github/workflows/expert-heat.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  expert-heat-abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install repository-pinned Zig 0.17.1
+        shell: bash
+        run: |
+          curl -fsSL https://ziglang.org/download/index.json -o "$RUNNER_TEMP/zig-index.json"
+          release=$(jq -ce '."0.17.1"."x86_64-linux" | select(.tarball and .shasum)' "$RUNNER_TEMP/zig-index.json")
+          curl -fsSL "$(jq -r .tarball <<< "$release")" -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "$(jq -r .shasum <<< "$release")  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -C "$RUNNER_TEMP/zig" --strip-components=1 -xf "$RUNNER_TEMP/zig.tar.xz"
+          test "$("$RUNNER_TEMP/zig/zig" version)" = 0.17.1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - name: Check exact expert-heat unit tests (Debug and ReleaseFast)
+        working-directory: layer-splice/native/splice-core
+        run: |
+          zig test src/expert_heat.zig
+          zig test -O ReleaseFast src/expert_heat.zig
+      - name: Measure matched base and candidate expert-heat ABBA
+        working-directory: layer-splice/native/splice-core
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          git show "$BASE_SHA:layer-splice/native/splice-core/src/expert_heat.zig" > "$RUNNER_TEMP/base_expert_heat.zig"
+          printf 'Base: `%s`\nCandidate: `%s`\n\n' "$BASE_SHA" "$(git rev-parse HEAD)" | tee "$RUNNER_TEMP/expert-heat-abba.txt"
+          zig run -lc -O ReleaseFast --dep base_expert_heat -Mroot=src/bench_expert_heat.zig \
+            -O ReleaseFast -Mbase_expert_heat="$RUNNER_TEMP/base_expert_heat.zig" 2>&1 | tee -a "$RUNNER_TEMP/expert-heat-abba.txt"
+          { echo '```'; cat "$RUNNER_TEMP/expert-heat-abba.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: splice-core-expert-heat-abba
+          path: ${{ runner.temp }}/expert-heat-abba.txt
+          if-no-files-found: error

@@ -73,7 +73,14 @@ pub const ExpertHeatProfiler = struct {
         if (layer >= self.n_layers) return;
         const row = self.heat[layer * self.n_experts .. (layer + 1) * self.n_experts];
         const keep = 1.0 - self.alpha;
-        for (row) |*h| h.* *= keep;
+        const V = 8;
+        const keep_v: @Vector(V, f32) = @splat(keep);
+        var i: usize = 0;
+        while (i + V <= row.len) : (i += V) {
+            const chunk: @Vector(V, f32) = row[i..][0..V].*;
+            row[i..][0..V].* = chunk * keep_v;
+        }
+        while (i < row.len) : (i += 1) row[i] *= keep;
         for (expert_ids) |e| {
             if (e < self.n_experts) row[e] += self.alpha;
         }
@@ -96,9 +103,46 @@ pub const ExpertHeatProfiler = struct {
     pub fn topKIndices(self: *const ExpertHeatProfiler, layer: usize, out: []u32) usize {
         const row = self.heatRow(layer);
         const n = @min(out.len, self.n_experts);
+        if (n == 0) return 0;
+        var keys_buf: [512]u64 = undefined;
+        var zeros_buf: [512]u32 = undefined;
+        if (self.n_experts > keys_buf.len) return self.topKHeap(row, out, n);
+
+        // Fast path for non-negative EMA heats: partition positive heats from
+        // zero heats (already in ascending index order) and pack
+        // (~bitCast(h) << 32) | idx into u64 so sorting stays in registers
+        // with zero indirect array gathers.
+        var active: usize = 0;
+        var zcnt: usize = 0;
+        var all_nonneg = true;
+        for (row, 0..) |h, i| {
+            if (h > 0.0) {
+                const inv_bits: u32 = ~@as(u32, @bitCast(h));
+                keys_buf[active] = (@as(u64, inv_bits) << 32) | @as(u64, @intCast(i));
+                active += 1;
+            } else if (h == 0.0) {
+                zeros_buf[zcnt] = @intCast(i);
+                zcnt += 1;
+            } else {
+                all_nonneg = false;
+                break;
+            }
+        }
+        if (all_nonneg) {
+            if (active > 1) {
+                std.mem.sort(u64, keys_buf[0..active], {}, std.sort.asc(u64));
+            }
+            const take_active = @min(n, active);
+            for (0..take_active) |k| out[k] = @truncate(keys_buf[k]);
+            if (take_active < n) {
+                @memcpy(out[take_active..n], zeros_buf[0 .. n - take_active]);
+            }
+            return n;
+        }
+
+        // General fallback (negative/NaN entries).
         var idx_buf: [512]u32 = undefined;
-        if (self.n_experts > idx_buf.len) return self.topKHeap(row, out, n);
-        var idx = idx_buf[0..self.n_experts];
+        const idx = idx_buf[0..self.n_experts];
         for (idx, 0..) |*v, i| v.* = @intCast(i);
         const HeatOrder = struct {
             h: []const f32,
@@ -245,15 +289,14 @@ pub const HotExpertPlanner = struct {
         var fs = try alloc.alloc(u32, prof.n_layers);
         errdefer alloc.free(fs);
 
-        const scratch = try alloc.alloc(u32, prof.n_experts);
-        defer alloc.free(scratch);
-
         var captured: f64 = 0.0;
+        var total_mass: f64 = 0.0;
         for (0..prof.n_layers) |l| {
             const cap = @min(fast_slots[l], @as(u32, @intCast(prof.n_experts)));
             fs[l] = cap;
             const row = prof.heatRow(l);
             const mass = prof.layerMass(l);
+            total_mass += mass;
             const p = perm[l * prof.n_experts .. (l + 1) * prof.n_experts];
             const inv = inverse[l * prof.n_experts .. (l + 1) * prof.n_experts];
             if (mass < self.cfg.heat_floor) {
@@ -261,19 +304,13 @@ pub const HotExpertPlanner = struct {
                 // distributions). Still a valid bijection.
                 for (p, 0..) |*v, i| v.* = @intCast(i);
             } else {
-                const cnt = prof.topKIndices(l, scratch);
+                const cnt = prof.topKIndices(l, p);
                 std.debug.assert(cnt == prof.n_experts);
-                for (p, 0..) |*v, i| v.* = scratch[i];
             }
             for (p, 0..) |e, s| inv[e] = @intCast(s);
             for (p[0..cap]) |e| captured += row[e];
         }
 
-        const total_mass = blk: {
-            var m: f64 = 0.0;
-            for (prof.heat) |h| m += h;
-            break :blk m;
-        };
         self.seq += 1;
         const tp = try alloc.create(TierPlan);
         tp.* = .{
@@ -299,10 +336,9 @@ pub const HotExpertPlanner = struct {
         var total: f64 = 0.0;
         for (0..tp.n_layers) |l| {
             const row = prof.heatRow(l);
-            for (row, 0..) |h, e| {
-                total += h;
-                if (tp.tierOf(l, @intCast(e)) == .fast) captured += h;
-            }
+            for (row) |h| total += h;
+            const p = tp.perm[l * tp.n_experts .. (l + 1) * tp.n_experts];
+            for (p[0..tp.fast_slots[l]]) |e| captured += row[e];
         }
         return if (total > 1e-9) captured / total else 0.0;
     }
@@ -594,10 +630,13 @@ pub const SpillSim = struct {
     alloc: std.mem.Allocator,
     cfg: SimConfig,
     events: []const RouteEvent,
-    /// next_use[l*E+e] = ascending event indices where (l,e) is routed;
-    /// cursor[l*E+e] points at the first entry >= the current event.
-    next_use: []std.ArrayList(u32),
-    cursor: []usize,
+    /// Flat CSR next-use index built only for `.oracle` (zero allocations for
+    /// `.natural`, `.static_freq`, `.ema`): entries for `(l, e)` live in
+    /// `use_data[offsets[k] .. offsets[k + 1]]` with `cursor[k]` pointing at
+    /// the first entry >= the current event.
+    offsets: []u32 = &.{},
+    use_data: []u32 = &.{},
+    cursor: []u32 = &.{},
     /// Measured DMA-idle window EMA (ns) — Ferry's W, estimated online from
     /// gaps between demand bytes, seeded at step_ns. The prefetch gate admits
     /// a transfer only when floor(W/T_e) >= 1 for T_e = fetch_ns.
@@ -610,30 +649,58 @@ pub const SpillSim = struct {
     }
 
     /// Next event index at which (l,e) is routed, or null (never again).
-    fn nextUse(self: *SpillSim, l: u16, e: u32) ?u32 {
+    inline fn nextUse(self: *const SpillSim, l: u16, e: u32) ?u32 {
         const k = self.indexOf(l, e);
-        return if (self.cursor[k] < self.next_use[k].items.len) self.next_use[k].items[self.cursor[k]] else null;
+        const c = self.cursor[k];
+        return if (c < self.offsets[k + 1]) self.use_data[c] else null;
     }
 
-    fn buildUseIndex(alloc: std.mem.Allocator, cfg: SimConfig, events: []const RouteEvent) !SpillSim {
+    fn buildUseIndex(alloc: std.mem.Allocator, cfg: SimConfig, events: []const RouteEvent, need_csr: bool) !SpillSim {
+        if (!need_csr) {
+            return .{ .alloc = alloc, .cfg = cfg, .events = events };
+        }
         const n = @as(usize, cfg.n_layers) * cfg.n_experts;
-        var next_use = try alloc.alloc(std.ArrayList(u32), n);
-        const cursors = try alloc.alloc(usize, n);
-        @memset(cursors, 0);
-        for (next_use) |*l| l.* = .empty;
-        for (events, 0..) |ev, i| {
+        const offsets = try alloc.alloc(u32, n + 1);
+        errdefer alloc.free(offsets);
+        @memset(offsets, 0);
+        for (events) |ev| {
+            const base_off = @as(usize, ev.layer) * cfg.n_experts;
             for (ev.experts) |e| {
-                if (e < cfg.n_experts)
-                    try next_use[@as(usize, ev.layer) * cfg.n_experts + e].append(alloc, @intCast(i));
+                if (e < cfg.n_experts) offsets[base_off + e + 1] += 1;
             }
         }
-        return .{ .alloc = alloc, .cfg = cfg, .events = events, .next_use = next_use, .cursor = cursors };
+        for (1..n + 1) |i| offsets[i] += offsets[i - 1];
+        const total: usize = offsets[n];
+        const use_data = try alloc.alloc(u32, total);
+        errdefer alloc.free(use_data);
+        const cursor = try alloc.alloc(u32, n);
+        errdefer alloc.free(cursor);
+        @memcpy(cursor, offsets[0..n]);
+        for (events, 0..) |ev, i| {
+            const base_off = @as(usize, ev.layer) * cfg.n_experts;
+            for (ev.experts) |e| {
+                if (e < cfg.n_experts) {
+                    const k = base_off + e;
+                    use_data[cursor[k]] = @intCast(i);
+                    cursor[k] += 1;
+                }
+            }
+        }
+        @memcpy(cursor, offsets[0..n]);
+        return .{
+            .alloc = alloc,
+            .cfg = cfg,
+            .events = events,
+            .offsets = offsets,
+            .use_data = use_data,
+            .cursor = cursor,
+        };
     }
 
     fn deinitIndex(self: *SpillSim) void {
-        for (self.next_use) |*l| l.deinit(self.alloc);
-        self.alloc.free(self.next_use);
-        self.alloc.free(self.cursor);
+        if (self.offsets.len > 0) self.alloc.free(self.offsets);
+        if (self.use_data.len > 0) self.alloc.free(self.use_data);
+        if (self.cursor.len > 0) self.alloc.free(self.cursor);
     }
 };
 
@@ -658,7 +725,7 @@ pub fn replay(
     events: []const RouteEvent,
     forced: []const ForcedPrefetch,
 ) !SimStats {
-    var sim = try SpillSim.buildUseIndex(alloc, cfg, events);
+    var sim = try SpillSim.buildUseIndex(alloc, cfg, events, policy == .oracle);
     sim.w_ema = cfg.step_ns; // seed the idle-window estimate at one step
     defer sim.deinitIndex();
     const L: usize = cfg.n_layers;
@@ -690,25 +757,33 @@ pub fn replay(
     // frequency per layer, present from step 0 (the bake is a deployment cost,
     // amortized, so no link time is charged for it).
     if (policy == .static_freq) {
+        const counts = try alloc.alloc(u32, L * E);
+        defer alloc.free(counts);
+        @memset(counts, 0);
+        for (events) |ev| {
+            const base_off = @as(usize, ev.layer) * E;
+            for (ev.experts) |e| {
+                if (e < cfg.n_experts) counts[base_off + e] += 1;
+            }
+        }
+        const ids = try alloc.alloc(u32, E);
+        defer alloc.free(ids);
         for (0..L) |l| {
-            res[l].set.deinit();
-            res[l].set = try std.bit_set.DynamicBitSet.initEmpty(alloc, E);
+            res[l].set.setRangeValue(.{ .start = 0, .end = E }, false);
             res[l].count = 0;
             // order expert ids by use count desc, index asc
             const Order = struct {
-                uses: []std.ArrayList(u32),
+                cnt: []const u32,
                 fn lt(ctx: @This(), a: u32, b: u32) bool {
-                    const la = ctx.uses[a].items.len;
-                    const lb = ctx.uses[b].items.len;
+                    const la = ctx.cnt[a];
+                    const lb = ctx.cnt[b];
                     if (la != lb) return la > lb;
                     return a < b;
                 }
             };
-            var ids = try alloc.alloc(u32, E);
-            defer alloc.free(ids);
             for (ids, 0..) |*v, i| v.* = @intCast(i);
             const off = l * E;
-            std.mem.sort(u32, ids, Order{ .uses = sim.next_use[off .. off + E] }, Order.lt);
+            std.mem.sort(u32, ids, Order{ .cnt = counts[off .. off + E] }, Order.lt);
             for (ids[0..@min(cap, E)]) |e| res[l].set.set(e);
             res[l].count = @min(cap, @as(u32, @intCast(E)));
         }
@@ -723,6 +798,8 @@ pub fn replay(
     var active_plan: ?*TierPlan = null;
     var desired = try alloc.alloc(std.bit_set.DynamicBitSet, L);
     var pending = try alloc.alloc(std.ArrayList(u32), L); // experts awaiting issue
+    const pending_head = try alloc.alloc(usize, L);
+    @memset(pending_head, 0);
     defer {
         if (prof) |*p| p.deinit();
         if (active_plan) |tp| tp.deinit();
@@ -730,6 +807,7 @@ pub fn replay(
         for (pending) |*p| p.deinit(alloc);
         alloc.free(desired);
         alloc.free(pending);
+        alloc.free(pending_head);
     }
     for (0..L) |l| {
         desired[l] = try std.bit_set.DynamicBitSet.initEmpty(alloc, E);
@@ -744,6 +822,8 @@ pub fn replay(
     var stats = SimStats{ .events = events.len };
     var queue: std.ArrayList(Transfer) = .empty;
     defer queue.deinit(alloc);
+    var qidx = try QueueIndex.init(alloc, L, E);
+    defer qidx.deinit(alloc);
     var now: u64 = 0;
     var forced_i: usize = 0;
     const caps_buf = try alloc.alloc(u32, L);
@@ -752,14 +832,14 @@ pub fn replay(
 
     for (events, 0..) |ev, ei| {
         now += cfg.step_ns;
-        const drained = landDue(&queue, res, cap, now, &stats);
+        const drained = landDue(&queue, &qidx, res, cap, now, &stats);
         if (queue.items.len == 0 and drained > 0) sim.idle_since = drained;
 
         // Verbatim replay of a recorded prefetch schedule.
         while (forced_i < forced.len and forced[forced_i].at_event == ei) : (forced_i += 1) {
             const fp = forced[forced_i];
             const v = fp.victim orelse NO_VICTIM;
-            _ = try issuePrefetch(alloc, cfg, &queue, res, fp.layer, fp.expert, v, now, fetch, &stats);
+            _ = try issuePrefetch(alloc, cfg, &queue, &qidx, res, fp.layer, fp.expert, v, now, fetch, &stats);
         }
 
         // Policy-side work for this event (observation, replans, prefetch issue).
@@ -775,17 +855,17 @@ pub fn replay(
                         controlOp(cfg, &stats); // the published-map write
                         for (0..L) |l| {
                             const p = active_plan.?;
-                            var nd = try std.bit_set.DynamicBitSet.initEmpty(alloc, E);
-                            for (p.perm[l * E ..][0..@min(cap, @as(u32, @intCast(E)))]) |e2| nd.set(e2);
-                            desired[l].deinit();
-                            desired[l] = nd;
+                            desired[l].setRangeValue(.{ .start = 0, .end = E }, false);
+                            const top_slice = p.perm[l * E ..][0..@min(cap, @as(u32, @intCast(E)))];
+                            for (top_slice) |e2| desired[l].set(e2);
                             // pending transitions = desired \ (resident ∪ in-flight), in plan order
                             pending[l].clearRetainingCapacity();
-                            for (p.perm[l * E ..][0..@min(cap, @as(u32, @intCast(E)))]) |e2| {
-                                if (!setHas(&res[l].set, e2) and findTransfer(queue.items, @intCast(l), e2) == null)
+                            pending_head[l] = 0;
+                            for (top_slice) |e2| {
+                                if (!setHas(&res[l].set, e2) and !qidx.hasTransfer(@intCast(l), e2))
                                     try pending[l].append(alloc, e2);
                             }
-                            cancelUndesired(&queue, &desired[l], @intCast(l), fetch, &stats);
+                            cancelUndesired(&queue, &qidx, &desired[l], @intCast(l), fetch, &stats);
                         }
                     } else cand.deinit();
                 }
@@ -794,10 +874,12 @@ pub fn replay(
         }
 
         // Advance use cursors past this event so nextUse() sees only the future.
-        for (ev.experts) |e0| {
-            if (e0 >= cfg.n_experts) continue;
-            const k = sim.indexOf(ev.layer, e0);
-            if (sim.cursor[k] < sim.next_use[k].items.len) sim.cursor[k] += 1;
+        if (policy == .oracle) {
+            for (ev.experts) |e0| {
+                if (e0 >= cfg.n_experts) continue;
+                const k = sim.indexOf(ev.layer, e0);
+                if (sim.cursor[k] < sim.offsets[k + 1]) sim.cursor[k] += 1;
+            }
         }
 
         // Service the routed picks in router order — gather order preserved
@@ -826,7 +908,7 @@ pub fn replay(
                 if (r.count < cap) {
                     promote = true;
                 } else {
-                    const v = oracleVictim(&sim, queue.items, r, ev.layer);
+                    const v = oracleVictim(&sim, &qidx, r, ev.layer);
                     const vu = sim.nextUse(ev.layer, v) orelse NEVER;
                     const eu = sim.nextUse(ev.layer, e) orelse NEVER;
                     if (v != NO_VICTIM and vu > eu) {
@@ -843,7 +925,7 @@ pub fn replay(
                     if (r.count < cap) {
                         promote = true;
                     } else {
-                        const v = emaVictim(&prof.?, queue.items, &res[ev.layer], &desired[ev.layer], ev.layer);
+                        const v = emaVictim(&prof.?, &qidx, &res[ev.layer], &desired[ev.layer], ev.layer);
                         if (v != NO_VICTIM) {
                             promote = true;
                             victim = v;
@@ -855,14 +937,7 @@ pub fn replay(
             // byte. A queue holding only prefetches still counts — the window
             // existed and the prefetches rode it (their cost shows up in
             // demand_wait_on_prefetch_ns when the demand arrives mid-flight).
-            var demand_busy = false;
-            for (queue.items) |t| {
-                if (t.kind == .demand) {
-                    demand_busy = true;
-                    break;
-                }
-            }
-            if (demand_busy) {
+            if (qidx.demand_count > 0) {
                 // Link saturated by demand bytes: the window is zero — decay
                 // the estimate toward it (WiSP: prefetch under saturation hurts).
                 sim.w_ema = @intFromFloat(@as(f64, @floatFromInt(sim.w_ema)) * (1.0 - cfg.window_alpha));
@@ -872,11 +947,11 @@ pub fn replay(
                     sim.w_ema = @intFromFloat(@as(f64, @floatFromInt(w)) * cfg.window_alpha +
                         @as(f64, @floatFromInt(sim.w_ema)) * (1.0 - cfg.window_alpha));
             }
-            const wait = try demandFetch(alloc, &queue, ev.layer, e, victim, promote, cfg.expert_bytes, now, fetch, &stats);
+            const wait = try demandFetch(alloc, &queue, &qidx, ev.layer, e, victim, promote, cfg.expert_bytes, now, fetch, &stats);
             if (promote) controlOp(cfg, &stats); // residency promotion mutates the map
             stats.exposed_fetch_ns += wait;
             now += wait + cfg.hit_ns;
-            const drained2 = landDue(&queue, res, cap, now, &stats);
+            const drained2 = landDue(&queue, &qidx, res, cap, now, &stats);
             if (queue.items.len == 0 and drained2 > 0) sim.idle_since = drained2;
         }
 
@@ -887,8 +962,8 @@ pub fn replay(
             .ema => {
                 // issue pending transitions while the double-buffer slot is free
                 for (0..L) |l| {
-                    while (pending[l].items.len > 0 and
-                        inflightResidency(queue.items, @intCast(l)) < cfg.transition_slots and
+                    while (pending_head[l] < pending[l].items.len and
+                        qidx.layer_residency[l] < cfg.transition_slots and
                         queue.items.len < cfg.max_pending_prefetch)
                     {
                         // Ferry gate: the transfer must complete inside the
@@ -899,9 +974,10 @@ pub fn replay(
                             stats.prefetch_window_rejects += 1;
                             break;
                         }
-                        const e2 = pending[l].orderedRemove(0);
-                        const v = emaVictim(&prof.?, queue.items, &res[l], &desired[l], @intCast(l));
-                        if (!try issuePrefetch(alloc, cfg, &queue, res, @intCast(l), e2, v, now, fetch, &stats)) break;
+                        const e2 = pending[l].items[pending_head[l]];
+                        pending_head[l] += 1;
+                        const v = emaVictim(&prof.?, &qidx, &res[l], &desired[l], @intCast(l));
+                        if (!try issuePrefetch(alloc, cfg, &queue, &qidx, res, @intCast(l), e2, v, now, fetch, &stats)) break;
                     }
                 }
             },
@@ -914,12 +990,12 @@ pub fn replay(
                     for (fev.experts) |e| {
                         if (e >= cfg.n_experts) continue;
                         if (setHas(&res[fev.layer].set, e)) continue;
-                        if (findTransfer(queue.items, fev.layer, e) != null) continue;
-                        if (inflightResidency(queue.items, fev.layer) >= cfg.transition_slots) break;
+                        if (qidx.hasTransfer(fev.layer, e)) continue;
+                        if (qidx.layer_residency[fev.layer] >= cfg.transition_slots) break;
                         if (queue.items.len >= cfg.max_pending_prefetch) break;
-                        const v = oracleVictim(&sim, queue.items, &res[fev.layer], fev.layer);
+                        const v = oracleVictim(&sim, &qidx, &res[fev.layer], fev.layer);
                         if (v != NO_VICTIM and (sim.nextUse(fev.layer, v) orelse NEVER) > j)
-                            _ = try issuePrefetch(alloc, cfg, &queue, res, fev.layer, e, v, now, fetch, &stats);
+                            _ = try issuePrefetch(alloc, cfg, &queue, &qidx, res, fev.layer, e, v, now, fetch, &stats);
                     }
                 }
             },
@@ -940,28 +1016,72 @@ pub fn replay(
 
 const NEVER = std.math.maxInt(u32);
 
-fn findTransfer(q: []const Transfer, layer: u16, e: u32) ?usize {
+/// O(1) sidecar index for the serialized DMA transfer queue: replaces
+/// O(Q) transfer membership, per-layer in-flight residency counts,
+/// demand-busy checks, and O(fast_slots * Q) victim commitment scans.
+const QueueIndex = struct {
+    n_experts: usize,
+    inflight: std.bit_set.DynamicBitSet,
+    layer_residency: []u32,
+    victim_refs: []u16,
+    demand_count: u32 = 0,
+
+    fn init(alloc: std.mem.Allocator, n_layers: usize, n_experts: usize) !QueueIndex {
+        const total = n_layers * n_experts;
+        var inflight = try std.bit_set.DynamicBitSet.initEmpty(alloc, total);
+        errdefer inflight.deinit();
+        const layer_residency = try alloc.alloc(u32, n_layers);
+        errdefer alloc.free(layer_residency);
+        @memset(layer_residency, 0);
+        const victim_refs = try alloc.alloc(u16, total);
+        @memset(victim_refs, 0);
+        return .{
+            .n_experts = n_experts,
+            .inflight = inflight,
+            .layer_residency = layer_residency,
+            .victim_refs = victim_refs,
+        };
+    }
+
+    fn deinit(self: *QueueIndex, alloc: std.mem.Allocator) void {
+        self.inflight.deinit();
+        alloc.free(self.layer_residency);
+        alloc.free(self.victim_refs);
+    }
+
+    inline fn key(self: *const QueueIndex, layer: u16, e: u32) usize {
+        return @as(usize, layer) * self.n_experts + e;
+    }
+
+    inline fn hasTransfer(self: *const QueueIndex, layer: u16, e: u32) bool {
+        return self.inflight.isSet(self.key(layer, e));
+    }
+
+    inline fn victimCommitted(self: *const QueueIndex, layer: u16, v: u32) bool {
+        return self.victim_refs[self.key(layer, v)] > 0;
+    }
+
+    inline fn onPush(self: *QueueIndex, t: Transfer) void {
+        self.inflight.set(self.key(t.layer, t.expert));
+        if (t.kind == .prefetch or t.promote) self.layer_residency[t.layer] += 1;
+        if (t.kind == .demand) self.demand_count += 1;
+        if (t.victim != NO_VICTIM) self.victim_refs[self.key(t.layer, t.victim)] += 1;
+    }
+
+    inline fn onRemove(self: *QueueIndex, t: Transfer) void {
+        self.inflight.unset(self.key(t.layer, t.expert));
+        if (t.kind == .prefetch or t.promote) self.layer_residency[t.layer] -= 1;
+        if (t.kind == .demand) self.demand_count -= 1;
+        if (t.victim != NO_VICTIM) self.victim_refs[self.key(t.layer, t.victim)] -= 1;
+    }
+};
+
+fn findTransfer(q: []const Transfer, qidx: *const QueueIndex, layer: u16, e: u32) ?usize {
+    if (!qidx.hasTransfer(layer, e)) return null;
     for (q, 0..) |t, i| {
         if (t.layer == layer and t.expert == e) return i;
     }
     return null;
-}
-
-/// In-flight transfers that change layer residency — the double-buffer slot.
-fn inflightResidency(q: []const Transfer, layer: u16) u32 {
-    var n: u32 = 0;
-    for (q) |t| {
-        if (t.layer == layer and (t.kind == .prefetch or t.promote)) n += 1;
-    }
-    return n;
-}
-
-/// True when `v` is already committed as the victim of an in-flight transfer.
-fn victimCommitted(q: []const Transfer, layer: u16, v: u32) bool {
-    for (q) |t| {
-        if (t.layer == layer and t.victim == v) return true;
-    }
-    return false;
 }
 
 /// Re-project pending done times after a queue reorder; index 0 is in flight
@@ -993,10 +1113,19 @@ fn applySwap(r: *Resident, cap: u32, t: Transfer, stats: *SimStats) void {
 
 /// Land every transfer whose completion time has passed, front of queue
 /// first. Returns the newest landed done time (0 when nothing landed).
-fn landDue(queue: *std.ArrayList(Transfer), res: []Resident, cap: u32, now: u64, stats: *SimStats) u64 {
+fn landDue(
+    queue: *std.ArrayList(Transfer),
+    qidx: *QueueIndex,
+    res: []Resident,
+    cap: u32,
+    now: u64,
+    stats: *SimStats,
+) u64 {
     var last: u64 = 0;
-    while (queue.items.len > 0 and queue.items[0].done_ns <= now) {
-        const t = queue.orderedRemove(0);
+    var landed: usize = 0;
+    while (landed < queue.items.len and queue.items[landed].done_ns <= now) : (landed += 1) {
+        const t = queue.items[landed];
+        qidx.onRemove(t);
         last = t.done_ns;
         const r = &res[t.layer];
         if (t.kind == .prefetch) stats.prefetch_landed += 1;
@@ -1005,6 +1134,9 @@ fn landDue(queue: *std.ArrayList(Transfer), res: []Resident, cap: u32, now: u64,
             if (t.kind == .demand) stats.demand_promotions += 1;
             applySwap(r, cap, t, stats);
         }
+    }
+    if (landed > 0) {
+        queue.replaceRangeAssumeCapacity(0, landed, &.{});
     }
     return last;
 }
@@ -1023,6 +1155,7 @@ fn issuePrefetch(
     alloc: std.mem.Allocator,
     cfg: SimConfig,
     queue: *std.ArrayList(Transfer),
+    qidx: *QueueIndex,
     res: []Resident,
     layer: u16,
     e: u32,
@@ -1034,21 +1167,23 @@ fn issuePrefetch(
     if (e >= cfg.n_experts) return false;
     const r = &res[layer];
     if (setHas(&r.set, e)) return false;
-    if (findTransfer(queue.items, layer, e) != null) return false;
-    if (inflightResidency(queue.items, layer) >= cfg.transition_slots) return false;
+    if (qidx.hasTransfer(layer, e)) return false;
+    if (qidx.layer_residency[layer] >= cfg.transition_slots) return false;
     if (queue.items.len >= cfg.max_pending_prefetch) return false;
     var v = victim;
-    if (v == NO_VICTIM and r.count >= cfg.fast_slots) v = defaultVictim(queue.items, r, layer, e);
+    if (v == NO_VICTIM and r.count >= cfg.fast_slots) v = defaultVictim(qidx, r, layer, e);
     if (v != NO_VICTIM and !setHas(&r.set, v)) v = NO_VICTIM;
     const done = if (queue.items.len == 0) now + fetch else queue.items[queue.items.len - 1].done_ns + fetch;
-    try queue.append(alloc, .{
+    const t = Transfer{
         .layer = layer,
         .expert = e,
         .done_ns = done,
         .kind = .prefetch,
         .promote = true,
         .victim = v,
-    });
+    };
+    try queue.append(alloc, t);
+    qidx.onPush(t);
     stats.prefetch_issued += 1;
     stats.prefetch_bytes += cfg.expert_bytes;
     if (queue.items.len > stats.queue_max_seen) stats.queue_max_seen = @intCast(queue.items.len);
@@ -1061,6 +1196,7 @@ fn issuePrefetch(
 fn demandFetch(
     alloc: std.mem.Allocator,
     queue: *std.ArrayList(Transfer),
+    qidx: *QueueIndex,
     layer: u16,
     e: u32,
     victim: u32,
@@ -1070,7 +1206,7 @@ fn demandFetch(
     fetch: u64,
     stats: *SimStats,
 ) !u64 {
-    if (findTransfer(queue.items, layer, e)) |pos| {
+    if (findTransfer(queue.items, qidx, layer, e)) |pos| {
         if (pos > 1) {
             // MISS-FENCE priority: the demand pulls ahead of queued prefetches.
             const tmp = queue.items[pos];
@@ -1092,14 +1228,16 @@ fn demandFetch(
     while (pos < queue.items.len and queue.items[pos].kind == .demand) pos += 1;
     pos = @min(pos, queue.items.len);
     const start: u64 = if (pos == 0) now else queue.items[pos - 1].done_ns;
-    try queue.insert(alloc, pos, .{
+    const t = Transfer{
         .layer = layer,
         .expert = e,
         .done_ns = start + fetch,
         .kind = .demand,
         .promote = promote,
         .victim = victim,
-    });
+    };
+    try queue.insert(alloc, pos, t);
+    qidx.onPush(t);
     retimeFrom(queue.items, pos + 1, fetch);
     stats.misses += 1;
     stats.demand_bytes += expert_bytes;
@@ -1114,31 +1252,36 @@ fn demandFetch(
 /// the desired residency set; freed queue space is retimed.
 fn cancelUndesired(
     queue: *std.ArrayList(Transfer),
+    qidx: *QueueIndex,
     desired: *const std.bit_set.DynamicBitSet,
     layer: u16,
     fetch: u64,
     stats: *SimStats,
 ) void {
-    var i: usize = 1;
-    while (i < queue.items.len) {
-        const t = queue.items[i];
+    if (queue.items.len <= 1 or qidx.layer_residency[layer] == 0) return;
+    var write_i: usize = 1;
+    for (queue.items[1..]) |t| {
         if (t.kind == .prefetch and t.layer == layer and !desired.isSet(t.expert)) {
-            _ = queue.orderedRemove(i);
+            qidx.onRemove(t);
             stats.prefetch_cancelled += 1;
             continue;
         }
-        i += 1;
+        queue.items[write_i] = t;
+        write_i += 1;
     }
-    retimeFrom(queue.items, 1, fetch);
+    if (write_i < queue.items.len) {
+        queue.items.len = write_i;
+        retimeFrom(queue.items, 1, fetch);
+    }
 }
 
 /// Deterministic fallback victim: first resident (index order) that is not the
 /// incoming expert and not already a committed victim.
-fn defaultVictim(q: []const Transfer, r: *const Resident, layer: u16, e: u32) u32 {
+fn defaultVictim(qidx: *const QueueIndex, r: *const Resident, layer: u16, e: u32) u32 {
     var it = r.set.iterator(.{});
     while (it.next()) |v| {
         const vu: u32 = @intCast(v);
-        if (vu != e and !victimCommitted(q, layer, vu)) return vu;
+        if (vu != e and !qidx.victimCommitted(layer, vu)) return vu;
     }
     return NO_VICTIM;
 }
@@ -1146,7 +1289,7 @@ fn defaultVictim(q: []const Transfer, r: *const Resident, layer: u16, e: u32) u3
 /// EMA victim: lowest-heat resident outside the desired set.
 fn emaVictim(
     prof: *const ExpertHeatProfiler,
-    q: []const Transfer,
+    qidx: *const QueueIndex,
     r: *const Resident,
     desired: *const std.bit_set.DynamicBitSet,
     layer: u16,
@@ -1158,7 +1301,7 @@ fn emaVictim(
     while (it.next()) |v| {
         const vu: u32 = @intCast(v);
         if (desired.isSet(v)) continue;
-        if (victimCommitted(q, layer, vu)) continue;
+        if (qidx.victimCommitted(layer, vu)) continue;
         if (row[v] < bh) {
             bh = row[v];
             best = vu;
@@ -1168,13 +1311,13 @@ fn emaVictim(
 }
 
 /// Belady victim: resident with the farthest next use (never-again is best).
-fn oracleVictim(sim: *SpillSim, q: []const Transfer, r: *const Resident, layer: u16) u32 {
+fn oracleVictim(sim: *SpillSim, qidx: *const QueueIndex, r: *const Resident, layer: u16) u32 {
     var best: u32 = NO_VICTIM;
     var best_use: u32 = 0;
     var it = r.set.iterator(.{});
     while (it.next()) |v| {
         const vu: u32 = @intCast(v);
-        if (victimCommitted(q, layer, vu)) continue;
+        if (qidx.victimCommitted(layer, vu)) continue;
         const nu = sim.nextUse(layer, vu) orelse NEVER;
         if (nu > best_use) {
             best_use = nu;
@@ -1752,3 +1895,41 @@ test "replay: demand wait on an in-flight prefetch is measured (Ferry theft)" {
     try testing.expectEqual(fetchNs(cfg) - cfg.hit_ns, stats.demand_wait_on_prefetch_ns);
     try testing.expectEqual(2 * fetchNs(cfg) - cfg.hit_ns, stats.exposed_fetch_ns);
 }
+
+test "SIMD observeRouting matches scalar decay bit-for-bit across non-multiple width" {
+    const n_experts: usize = 37; // non-multiple of SIMD vector width 8
+    var prof = try ExpertHeatProfiler.init(testing.allocator, 1, n_experts, 0.07);
+    defer prof.deinit();
+    var ref: [n_experts]f32 = @splat(0.0);
+    const keep: f32 = 1.0 - prof.alpha;
+
+    const picks = [_][]const u32{ &.{ 0, 7, 36 }, &.{ 1, 8, 15, 35 }, &.{ 0, 36 } };
+    for (0..40) |step| {
+        const ids = picks[step % picks.len];
+        prof.observeRouting(0, ids);
+        for (&ref) |*h| h.* *= keep;
+        for (ids) |e| ref[e] += prof.alpha;
+    }
+    const row = prof.heatRow(0);
+    for (row, ref) |got, want| {
+        try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+    }
+}
+
+test "topKIndices packed-key sort matches exact tie-break with zero-heat tail and partial output" {
+    var prof = try ExpertHeatProfiler.init(testing.allocator, 1, 256, 0.1);
+    defer prof.deinit();
+    // Experts 200 and 12 tie at highest heat; 77 is second; rest stay 0.0.
+    feedUniform(&prof, 25, 0, &.{ 200, 12 });
+    feedUniform(&prof, 5, 0, &.{77});
+
+    var partial: [5]u32 = undefined;
+    try testing.expectEqual(@as(usize, 5), prof.topKIndices(0, &partial));
+    try testing.expectEqual(@as(u32, 12), partial[0]);
+    try testing.expectEqual(@as(u32, 200), partial[1]);
+    try testing.expectEqual(@as(u32, 77), partial[2]);
+    // Zero-heat tail starts with lowest indices 0, 1
+    try testing.expectEqual(@as(u32, 0), partial[3]);
+    try testing.expectEqual(@as(u32, 1), partial[4]);
+}
+
