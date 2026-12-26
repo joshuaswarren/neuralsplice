@@ -73,16 +73,34 @@ class _Top2:
     def __init__(self, scores):
         self._s = scores
 
+    def tolist(self):  # one row's unordered argpartition ids, sorted by score
+        return [sorted(range(len(r)), key=lambda t: -r[t])[:2] for r in self._s]
+
     def __getitem__(self, idx):
         if isinstance(idx, tuple):  # [:, :2]
             return self
-        pair = sorted(range(len(self._s[idx])), key=lambda t: -self._s[idx][t])[:2]
+        return _Row(self.tolist()[idx])
 
-        class Row:
-            def tolist(self):
-                return pair
 
-        return Row()
+class _Row:
+    def __init__(self, values):
+        self._v = values
+
+    def tolist(self):
+        return self._v
+
+
+class _Packet:
+    """A small 2-D int/float result matrix the packet ops hand back."""
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def __neg__(self):
+        return _Packet([[-v for v in r] for r in self._rows])
+
+    def tolist(self):
+        return self._rows
 
 
 class _Logits:
@@ -104,16 +122,32 @@ class _Logits:
 
 
 def _fake_mx(state):
+    state.setdefault("pulls", 0)
+    state.setdefault("evals", 0)
     core = types.ModuleType("mlx.core")
 
     class ArgmaxOut:
         def __init__(self, ids):
             self._ids = ids
 
+        def reshape(self, *shape):
+            return self  # a (1,1) device row: _forward passes it through untouched
+
+        def astype(self, dtype):
+            return self
+
+        def __len__(self):
+            return len(self._ids)  # a device row holds its tokens
+
+        def __iter__(self):
+            return iter(self._ids)
+
         def tolist(self):
+            state["pulls"] += 1
             return self._ids
 
         def item(self):
+            state["pulls"] += 1
             return self._ids[0]
 
     def argmax(logits, axis=-1):
@@ -122,12 +156,25 @@ def _fake_mx(state):
     def logsumexp(logits, axis=-1):
         import math
 
-        return [
-            max(r) + math.log(sum(math.exp(v - max(r)) for v in r)) for r in logits._s
-        ]
+        return _Row(
+            [max(r) + math.log(sum(math.exp(v - max(r)) for v in r)) for r in logits._s]
+        )
 
     def argpartition(logits, kth=1, axis=-1):
         return _Top2(logits._s)
+
+    def take_along_axis(a, idx, axis=-1):
+        src = a.tolist() if callable(getattr(a, "tolist", None)) else a._s
+        return _Packet([[src[j][t] for t in ir] for j, ir in enumerate(idx.tolist())])
+
+    def argsort(vals, axis=-1):
+        return _Packet([sorted(range(len(r)), key=lambda i: -r[i]) for r in vals.tolist()])
+
+    def stack(seq):
+        return ArgmaxOut([a._ids[0] for a in seq])
+
+    def eval_(*arrs):
+        state["evals"] += 1
 
     def array(rows):
         state["fed_rows"].append(list(rows[0]))
@@ -137,6 +184,11 @@ def _fake_mx(state):
     core.argmax = argmax
     core.logsumexp = logsumexp
     core.argpartition = argpartition
+    core.take_along_axis = take_along_axis
+    core.argsort = argsort
+    core.stack = stack
+    core.eval = eval_
+    core.int32 = "int32"
     mlx = types.ModuleType("mlx")
     mlx.core = core
     return {"mlx": mlx, "mlx.core": core}
@@ -341,6 +393,38 @@ class TestDraftCheckpoint(unittest.TestCase):
             # ckpt covers [1,2,3]; only the new committed token is re-fed
             # before the draft loop
             self.assertEqual(state["fed_rows"][0], [4])
+
+
+class TestZeroSyncBatching(unittest.TestCase):
+    """The packet path drains the device once per verify; the draft loop
+    pulls once per step. Per-row/per-token pulls were the stall."""
+
+    def test_verify_drains_the_device_once(self):
+        state = {"fed_rows": []}
+        with mock.patch.dict(sys.modules, _fake_mx(state)):
+            v = _make_verify([_PlainCache()], state)
+            argmax, top2 = v.verify([1, 2, 3], [9, 8])
+            self.assertEqual(state["evals"], 1)
+            self.assertEqual(argmax, [42, 42, 42])
+            self.assertEqual(len(top2), 3)
+            for table in top2:  # ids sorted desc: 42 scores 1.0, index 0 is the runner-up
+                self.assertEqual(list(table), [42, 0])
+                self.assertAlmostEqual(table[42] - table[0], 1.0, places=9)
+
+    def test_baseline_step_skips_the_top2_packet(self):
+        state = {"fed_rows": []}
+        with mock.patch.dict(sys.modules, _fake_mx(state)):
+            v = _make_verify([_PlainCache()], state)
+            self.assertEqual(v.step([1, 2, 3]), 42)
+            self.assertEqual(state["evals"], 1)
+
+    def test_draft_loop_pulls_once_for_a_k_token_step(self):
+        state = {"fed_rows": []}
+        with mock.patch.dict(sys.modules, _fake_mx(state)):
+            d = _make_draft([_PlainCache()], state)
+            step = d.propose([1, 2, 3], 4, step_id=1)
+            self.assertEqual(step.tokens, (42, 42, 42, 42))
+            self.assertEqual(state["pulls"], 1)  # one stack().tolist(), zero .item()
 
 
 if __name__ == "__main__":
