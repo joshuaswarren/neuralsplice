@@ -1,0 +1,54 @@
+name: XKV prefix digest
+
+on:
+  pull_request:
+    paths:
+      - 'xkv-bridge/xkv/prefix_digest.py'
+      - 'xkv-bridge/xkv/node.py'
+      - 'xkv-bridge/xkv/wire.py'
+      - 'xkv-bridge/tests/unit/test_prefix_digest.py'
+      - 'xkv-bridge/tools/bench_prefix_digest.py'
+      - '.github/workflows/xkv-prefix-digest.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  matched-handoff:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q 'numpy>=1.26' 'pytest>=8'
+      - name: Digest and mixed versions
+        working-directory: xkv-bridge
+        run: python -m pytest -q tests/unit/test_prefix_digest.py tests/unit/test_prefix_lcp.py tests/unit/test_cold_store.py
+      - name: Measure base and head in ABBA order
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PYTHONPATH: xkv-bridge
+        shell: bash
+        run: |
+          set -o pipefail
+          git fetch -q --no-tags --depth=1 origin "$BASE_SHA"
+          git worktree add -q --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          python xkv-bridge/tools/bench_prefix_digest.py --base "$RUNNER_TEMP/base" \
+            --json "$RUNNER_TEMP/prefix-digest.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xkv-prefix-digest-${{ matrix.os }}
+          path: ${{ runner.temp }}/prefix-digest.json

@@ -26,7 +26,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import admit, cold_store, costmodel, ssd_kv, transport, wire
+from . import admit, cold_store, costmodel, prefix_digest, ssd_kv, transport, wire
 from .desc import IndexKeys, LoopCache
 from .engines import ggml_state
 
@@ -244,7 +244,7 @@ def _answer(engine, c: dict, conn) -> None:
     if shared:
         desc = replace(desc, tail_offset_tokens=shared)
         t1 = time.perf_counter()
-        digest = wire.prefix_digest(desc, tokens, st.k, st.v)
+        digest = prefix_digest.compute(desc, tokens, st.k, st.v, like=have.hex())
         hit = digest == have.hex()
         desc = replace(desc, prefix_hash=digest,
                        extra={**extra, "prefix_hit": hit, "digest_ms": (time.perf_counter() - t1) * 1e3})
@@ -341,7 +341,8 @@ def _advertise(entries, ids, claim: int, block: int = PREFIX_BLOCK_TOKENS):
             if old is not None:
                 ssd_kv.release(old)
         return None
-    return (key[0], wire.slice_digest(snap, end, ids)), sliced
+    ks, vs = zip(*sliced.layers, strict=True)
+    return (key[0], prefix_digest.compute(sliced.desc, ids, ks, vs, like=key[1])), sliced
 
 
 def _snapshot_host_bytes(snap) -> int:
@@ -448,7 +449,7 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
         cold_store.settle()  # nothing reads the prefix cache under its own writer
     request = REQUEST.pack(len(ids), tokens_per_chunk)
     pending: dict = {}
-    shared, have, advertised = prefix_tokens, b"", None
+    shared, have, advertised = prefix_tokens, prefix_digest.NOTHING_HELD, None
     seeded: set = set()
     if prefix_tokens:
         if prefix_cache is None:
@@ -512,7 +513,8 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
         d = seq.desc
         if d.extra.get("prefix_hit") is not (have.hex() == d.prefix_hash):
             raise ValueError("inconsistent prefill prefix hit")
-        if d.tail_offset_tokens != shared or d.prefix_hash != wire.prefix_digest(d, ids, seq.k, seq.v):
+        if (d.tail_offset_tokens != shared
+                or d.prefix_hash != prefix_digest.compute(d, ids, seq.k, seq.v, like=d.prefix_hash)):
             raise ValueError("prefill prefix digest mismatch")
         # Single serving thread, one owned snapshot. Never publish a partial or rejected fetch.
         key = (d.model_id, d.prefix_hash)
@@ -539,7 +541,7 @@ def fetch(addr, tokens, tokens_per_chunk: int = CHUNK_TOKENS, *,
                 [(wire._copy_prefix(k, prefix_tokens, alloc), wire._copy_prefix(v, prefix_tokens, alloc))
                  for k, v in zip(seq.k, seq.v, strict=True)],
                 grown_desc)
-            gkey = (d.model_id, wire.prefix_digest(grown_desc, ids, seq.k, seq.v))
+            gkey = (d.model_id, prefix_digest.compute(grown_desc, ids, seq.k, seq.v, like=d.prefix_hash))
             if prefix_spill is not None:
                 try:
                     grown = prefix_spill.spill(grown)
