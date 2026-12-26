@@ -36,6 +36,44 @@ def test_freed_pages_are_reused_lowest_first(store):
     assert store.read(b).tobytes() == bytes(store.page)
 
 
+def test_only_the_final_run_is_trimmed_when_reusing_fragmented_pages(tmp_path, monkeypatch):
+    a = ssd_kv.ALIGN
+    store = ssd_kv.BlockStore(str(tmp_path), 4 * a, direct=False)
+    try:
+        first = store.write([b"\xff" * store.page])
+        middle = store.write([b"\xbb" * store.page])
+        last = store.write([b"\xff" * store.page])
+        store.free(first)
+        store.free(last)
+
+        calls = []
+        io = store._io
+
+        def trace(call, buf, off):
+            calls.append((len(buf), off))
+            io(call, buf, off)
+
+        monkeypatch.setattr(store, "_io", trace)
+        # Fill the first run, then use just over one block of the second.
+        blob = b"\x77" * (store.page + a + 1)
+        before = store.bytes_written
+        rec = store.write([blob])
+        assert rec.pages == (0, 2)
+        assert calls == [(store.page, 0), (2 * a, 2 * store.page)]
+        assert store.bytes_written - before == store.page + 2 * a
+        calls.clear()
+        assert store.read(rec).tobytes() == blob
+        assert calls == [(store.page, 0), (2 * a, 2 * store.page)]
+        assert store.bytes_read == store.page + 2 * a
+        # The last transferred block is zero-padded even on a reused page.
+        # Its untransferred suffix is neither read nor overwritten.
+        raw = os.pread(store.fd, store.page, 2 * store.page)
+        assert raw == b"\x77" * (a + 1) + bytes(a - 1) + b"\xff" * (2 * a)
+        assert store.read(middle).tobytes() == b"\xbb" * store.page
+    finally:
+        store.close()
+
+
 def test_a_changed_page_fails_its_crc(store):
     rec = store.write([b"kv" * 3000])
     bad = ssd_kv.aligned(store.page)
@@ -111,7 +149,7 @@ def test_read_ahead_stays_within_depth_and_release_frees_every_page(store):
     for i in range(5):
         assert _same(on_disk[i][0], x)
         assert len(on_disk._ahead) <= 2 and all(j > i for j in on_disk._ahead)
-    assert store.bytes_read - before == 5 * store.page  # one read per layer, none repeated
+    assert store.bytes_read - before == 5 * ssd_kv.ALIGN  # one read per layer, none repeated
     on_disk.prefetch()
     on_disk.release()
     assert store.used_pages == 0 and on_disk._ahead == {}
@@ -123,7 +161,7 @@ def test_without_read_ahead_nothing_is_read_until_asked(store):
     on_disk = ssd_kv.PrefixSpill(store, depth=0).spill(wire._Prefix((), b"", [(x, x)] * 3)).layers
     assert isinstance(on_disk, ssd_kv.SpilledLayers)
     on_disk.prefetch()
-    assert store.bytes_read == 0 and _same(on_disk[2][1], x) and store.bytes_read == store.page
+    assert store.bytes_read == 0 and _same(on_disk[2][1], x) and store.bytes_read == ssd_kv.ALIGN
 
 
 def test_a_failed_spill_frees_what_it_wrote(store, monkeypatch):
@@ -182,6 +220,21 @@ def test_a_write_refuses_to_cross_the_two_gib_free_disk_floor(tmp_path, monkeypa
         assert store.used_pages == len(rec.pages) and store.read(rec).tobytes() == bytes(n)
     finally:
         store.close()
+
+
+def test_disk_floor_accounts_for_alignment_but_not_unused_page_tail(store, monkeypatch):
+    def budget(n):
+        monkeypatch.setattr(ssd_kv, "_free_disk_bytes", lambda _d: store.free_floor + n)
+
+    budget(ssd_kv.ALIGN - 1)
+    with pytest.raises(ssd_kv.KVWriteError, match="floor"):
+        store.write([b"x"])
+    assert store.file_pages == 0 and store.bytes_written == 0
+    budget(ssd_kv.ALIGN)
+    rec = store.write([b"x"])
+    assert store.bytes_written == ssd_kv.ALIGN
+    assert os.fstat(store.fd).st_size == ssd_kv.ALIGN
+    assert store.read(rec).tobytes() == b"x"
 
 
 def test_a_spill_that_hits_the_disk_floor_frees_its_earlier_layers(store, monkeypatch):
@@ -298,11 +351,11 @@ def test_blockstore_reuses_write_stage_and_zeros_alignment_tail(store):
     stage_mm = store._stage_mm
     assert stage_mm is not None
 
-    # Smaller write reuses the exact same staging mapping and zeros its page tail.
+    # Smaller write reuses the exact same staging mapping and zeros its I/O tail.
     small = bytes([0x33]) * 123
     rec_small = store.write([small])
     assert store._stage_mm is stage_mm
-    raw_page = ssd_kv.aligned(store.page)
+    raw_page = ssd_kv.aligned(ssd_kv.ALIGN)
     store._io(lambda fd, mv, off: os.preadv(fd, [mv], off), raw_page, rec_small.pages[0] * store.page)
     assert raw_page[:123].tobytes() == small
     assert not raw_page[123:].any(), "stale bytes from previous write leaked into page tail"

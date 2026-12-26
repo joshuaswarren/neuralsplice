@@ -110,8 +110,9 @@ def main() -> int:
         on_disk = spill.spill(wire._Prefix((), b"", src))
         write_s = time.perf_counter() - t0
         os.fsync(store.fd)
-        r = runs[name] = {"open_direct": store.direct, "write_s": write_s, "file_bytes": store.file_pages * store.page,
-                          "cached_pages_after_write": cached_pages(store.fd, store.file_pages * store.page)}
+        file_size = os.fstat(store.fd).st_size
+        r = runs[name] = {"open_direct": store.direct, "write_s": write_s, "file_bytes": file_size,
+                          "cached_pages_after_write": cached_pages(store.fd, file_size)}
         layers = on_disk.layers
         assert isinstance(layers, ssd_kv.SpilledLayers)
         for depth, label in ((0, "restore_s"), (2, "readahead_restore_s")):
@@ -122,7 +123,7 @@ def main() -> int:
                 s, got = restore(layers)
                 r[label].append(s)
                 r[label.replace("_s", "_exact")].append(got == want)
-        r["cached_pages_after_reads"] = cached_pages(store.fd, store.file_pages * store.page)
+        r["cached_pages_after_reads"] = cached_pages(store.fd, file_size)
         spill.close()
     for r in runs.values():
         for key in [k for k in r if k.endswith("_s") and isinstance(r[k], list)]:
