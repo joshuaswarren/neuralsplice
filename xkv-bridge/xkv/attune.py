@@ -33,6 +33,7 @@ TERMS = ("transport_s", "splice_s", "probe_s", "score_s", "recompute_s", "compac
 _SAME = ("model_id", "n_layer", "n_head_kv", "head_dim", "head_dim_v", "rope_style", "rope_theta", "k", "v")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _EPS = 1e-6
+_ENTRY_TILE = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,19 +104,34 @@ def relocate(k: np.ndarray, delta: int | np.ndarray, inv_freq: np.ndarray, rope_
     return out
 
 
-def removal_scores(attention: np.ndarray, values: np.ndarray) -> np.ndarray:
-    """||o - o without entry i|| per query head and entry: [H_q, N] for attention [H_q, N], values [H_kv, N, D].
+def removal_scores(attention: np.ndarray, values: np.ndarray,
+                   entries: np.ndarray | None = None) -> np.ndarray:
+    """||o - o without entry i|| per query head and entry: [H_q, E] for attention [H_q, N], values [H_kv, N, D].
 
     Dropping entry i renormalises the softmax by 1 / (1 - a_i), so o moves by a_i / (1 - a_i) * (o - v_i).
+    `entries` restricts the scored columns to those message indices; None scores the whole cache, [H_q, N].
     """
     hq, n = attention.shape
     if values.ndim != 3 or values.shape[1] != n or hq % values.shape[0]:
         raise ValueError("values must be [H_kv, N, D] with H_kv dividing the query heads")
-    out = np.empty((hq, n), dtype=np.float64)
     group = hq // values.shape[0]
-    for h in range(hq):
-        a, v = attention[h].astype(np.float64), values[h // group].astype(np.float64)
-        out[h] = a / np.maximum(1 - a, _EPS) * np.linalg.norm(v - a @ v, axis=1)
+    a64 = attention.astype(np.float64)
+    v64 = values.astype(np.float64)
+    sel = None if entries is None else np.asarray(entries)
+    a_sel = a64 if sel is None else a64[:, sel]
+    inv = a_sel / np.maximum(1 - a_sel, _EPS)
+    out = np.empty((hq, a_sel.shape[1]), dtype=np.float64)
+    # Entry tiles keep the [group, tile, D] temporaries cache-resident when
+    # the message spans the whole cache; the math per element is unchanged.
+    tile = _ENTRY_TILE
+    for g in range(values.shape[0]):
+        sl = slice(g * group, (g + 1) * group)
+        o = a64[sl] @ v64[g]                        # [group, D]: one GEMM per KV head, not per query head
+        v_sel = v64[g] if sel is None else v64[g][sel]
+        for c0 in range(0, v_sel.shape[0], tile):
+            c1 = min(c0 + tile, v_sel.shape[0])
+            diff = v_sel[None, c0:c1, :] - o[:, None, :]    # [group, tile, D]
+            out[sl, c0:c1] = inv[sl, c0:c1] * np.linalg.norm(diff, axis=-1)
     return out
 
 
@@ -135,7 +151,7 @@ def score(layers: Iterable[tuple[np.ndarray, np.ndarray]], message: np.ndarray) 
         if not np.allclose(attention.sum(axis=1, dtype=np.float64), 1, atol=1e-2):
             raise ValueError("attention rows must sum to 1: pass the probe's whole visible cache")
         recompute += attention[:, idx].sum(axis=0, dtype=np.float64)
-        retention += removal_scores(attention, values)[:, idx].sum(axis=0)
+        retention += removal_scores(attention, values, idx).sum(axis=0)
         heads += attention.shape[0]
     if not heads or not (np.isfinite(recompute).all() and np.isfinite(retention).all()):
         raise ValueError("scores must cover at least one layer and be finite")

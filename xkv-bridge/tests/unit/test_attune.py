@@ -247,3 +247,82 @@ def test_dropping_entries_raises_the_peak_and_lowers_what_stays():
     full = 2 * 2 * 40 * 8 * 2 * 2  # layers x heads x tokens x head_dim x (K, V) x bf16 bytes
     assert attune.message_bytes(desc, 40, 40) == (full, full)
     assert attune.message_bytes(desc, 40, 20) == (full * 3 // 2, full // 2)
+
+
+class TestRemovalScoresBatched:
+    """The grouped-GEMM score path keeps the per-head result within ~1e-13
+    (dgemv vs grouped dgemm reduction order) and plan() decisions identical."""
+
+    @staticmethod
+    def oracle(attention, values, entries=None):
+        """The retired per-head loop, verbatim."""
+        hq, n = attention.shape
+        group = hq // values.shape[0]
+        cols = np.arange(n) if entries is None else np.asarray(entries)
+        out = np.empty((hq, cols.size), dtype=np.float64)
+        for h in range(hq):
+            a, v = attention[h].astype(np.float64), values[h // group].astype(np.float64)
+            row = a / np.maximum(1 - a, 1e-6) * np.linalg.norm(v - a @ v, axis=1)
+            out[h] = row if entries is None else row[cols]
+        return out
+
+    def layers(self, rng, n_layer, hq, hkv, n, d):
+        for _ in range(n_layer):
+            logits = rng.normal(size=(hq, n)) * 3
+            attention = np.exp(logits) / np.exp(logits).sum(axis=1, keepdims=True)
+            yield attention, rng.normal(size=(hkv, n, d))
+
+    @pytest.mark.parametrize("hq,hkv,n,d", [(8, 2, 37, 16), (40, 8, 129, 8), (4, 4, 11, 32)])
+    def test_matches_oracle_within_reduction_tolerance(self, hq, hkv, n, d):
+        rng = np.random.default_rng(7)
+        for attention, values in self.layers(rng, 3, hq, hkv, n, d):
+            got = attune.removal_scores(attention, values)
+            np.testing.assert_allclose(got, self.oracle(attention, values), rtol=1e-13, atol=1e-15)
+
+    def test_entries_restriction_equals_column_slice(self):
+        rng = np.random.default_rng(11)
+        attention, values = next(self.layers(rng, 1, 16, 4, 53, 16))
+        idx = np.array([3, 5, 20, 21, 52])
+        np.testing.assert_allclose(
+            attune.removal_scores(attention, values, idx),
+            attune.removal_scores(attention, values)[:, idx],
+            rtol=0, atol=0,
+        )
+
+    def test_score_and_plan_match_oracle(self):
+        rng = np.random.default_rng(13)
+        n, m = 61, 24
+        idx = np.sort(rng.choice(n, m, replace=False))
+        layers = list(self.layers(rng, 4, 16, 4, n, 16))
+
+        def oracle_score(ls):
+            recompute, retention, heads = np.zeros(m), np.zeros(m), 0
+            for attention, values in ls:
+                recompute += attention[:, idx].sum(axis=0, dtype=np.float64)
+                retention += self.oracle(attention, values, idx).sum(axis=0)
+                heads += attention.shape[0]
+            return recompute / heads, retention / heads
+
+        rec_new, ret_new = attune.score(layers, idx)
+        rec_old, ret_old = oracle_score(layers)
+        np.testing.assert_allclose(rec_new, rec_old, rtol=1e-13, atol=1e-15)
+        np.testing.assert_allclose(ret_new, ret_old, rtol=1e-13, atol=1e-15)
+        import math
+        for share in (0.05, 0.25, 0.5, 1.0):
+            plan_new = attune.plan(rec_new, ret_new, recompute=share, retain=0.8)
+            plan_old = attune.plan(rec_old, ret_old, recompute=share, retain=0.8)
+            assert plan_new.recompute == plan_old.recompute
+            # retain top-k may swap entries tied with the cut within reduction noise
+            k = math.ceil(0.8 * m)
+            cut_old = np.partition(ret_old, m - k)[m - k]
+            cut_new = np.partition(ret_new, m - k)[m - k]
+            band = 1e-11 * max(abs(cut_old), abs(cut_new), 1e-300)
+            for i in set(plan_old.retain) ^ set(plan_new.retain):
+                assert abs(ret_old[i] - cut_old) <= band
+                assert abs(ret_new[i] - cut_new) <= band
+
+    def test_empty_entries_scores_nothing(self):
+        rng = np.random.default_rng(17)
+        attention, values = next(self.layers(rng, 1, 8, 2, 9, 8))
+        got = attune.removal_scores(attention, values, np.array([], dtype=np.int64))
+        assert got.shape == (8, 0) and got.dtype == np.float64
