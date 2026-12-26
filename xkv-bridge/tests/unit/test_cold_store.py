@@ -534,3 +534,47 @@ def test_a_same_length_corrupted_partial_hit_degrades_to_a_full_fetch(tmp_path):
             _same(again, full)  # the evicted damaged copy cannot fail a second fetch
         finally:
             store.close()
+
+
+def test_remember_returns_false_without_blocking_or_hanging_settle_when_queue_is_full(tmp_path, monkeypatch, capsys):
+    """When the writer is busy and the queue holds _QUEUE entries, remember() must drop
+    non-blockingly instead of waiting on disk I/O, must not leak an unqueued Event into
+    settle(), and must allow the dropped prefix to be remembered once the queue drains."""
+    a, b, c, d = "a" * 64, "b" * 64, "c" * 64, "d" * 64
+    store = cold_store.ColdStore(str(tmp_path / "cold"))
+    entered, release, real = threading.Event(), threading.Event(), cold_store._layout
+
+    def slow(pair):
+        entered.set()
+        assert release.wait(10)
+        return real(pair)
+
+    monkeypatch.setattr(cold_store, "_layout", slow)
+    try:
+        assert store.remember(("model", a), _prefix(64, 1.0), PEER)
+        assert entered.wait(10)  # writer dequeued `a` and is blocked mid-write
+        assert store.remember(("model", b), _prefix(64, 1.0), PEER)
+        assert store.remember(("model", c), _prefix(64, 1.0), PEER)  # queue now full (_QUEUE == 2)
+
+        result: list[bool] = []
+        t = threading.Thread(target=lambda: result.append(store.remember(("model", d), _prefix(64, 1.0), PEER)))
+        t.start()
+        t.join(5.0)
+        assert not t.is_alive(), "remember() blocked instead of dropping when the writer queue was full"
+        assert result == [False]
+        assert "cold store busy" in capsys.readouterr().err
+
+        release.set()
+        settled = threading.Event()
+        st = threading.Thread(target=lambda: (store.settle(), settled.set()))
+        st.start()
+        assert settled.wait(10.0), "settle() hung on an unqueued job after queue.Full"
+        st.join(5.0)
+        assert set(store.scan()) == {a, b, c}
+
+        assert store.remember(("model", d), _prefix(64, 1.0), PEER)
+        store.settle()
+        assert set(store.scan()) == {a, b, c, d}
+    finally:
+        release.set()
+        store.close()
