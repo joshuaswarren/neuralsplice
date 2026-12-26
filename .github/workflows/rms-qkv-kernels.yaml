@@ -1,0 +1,94 @@
+name: RMS QKV kernels
+
+on:
+  pull_request:
+    paths:
+      - 'layer-splice/native/rms-qkv/**'
+      - '.github/workflows/rms-qkv-kernels.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: layer-splice/native/rms-qkv
+    shell: bash
+
+jobs:
+  rms-plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Planner and independent packing tests
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -ffp-contract=off test_plan.cpp -o "$RUNNER_TEMP/test-rms-qkv"
+          "$RUNNER_TEMP/test-rms-qkv"
+
+  rms-cuda:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build CUDA probe with forward-compatible PTX
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends g++
+          nvcc -std=c++17 -O3 -arch=sm_80 --fmad=false -Xcompiler=-ffp-contract=off -Xptxas=-v \
+            bench_cuda.cu -o "$RUNNER_TEMP/bench-rms-qkv-cuda" 2>&1 | tee "$RUNNER_TEMP/rms-qkv-ptxas.txt"
+      - name: CUDA bit parity and ABBA on a device
+        run: |
+          rc=0
+          "$RUNNER_TEMP/bench-rms-qkv-cuda" --test || rc=$?
+          if [[ $rc == 77 ]]; then
+            echo 'CUDA compiled; no device parity or timing samples.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            test "$rc" -eq 0
+            "$RUNNER_TEMP/bench-rms-qkv-cuda" --benchmark | tee "$RUNNER_TEMP/rms-qkv-cuda.csv"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rms-qkv-cuda
+          path: |
+            ${{ runner.temp }}/bench-rms-qkv-cuda
+            ${{ runner.temp }}/rms-qkv-ptxas.txt
+            ${{ runner.temp }}/rms-qkv-cuda.csv
+
+  rms-metal:
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Metal compute kernels and runner
+        run: |
+          xcrun -sdk macosx metal -std=macos-metal2.4 -O3 -fno-fast-math \
+            -c rms_qkv.metal -o "$RUNNER_TEMP/rms-qkv.air"
+          xcrun -sdk macosx metallib "$RUNNER_TEMP/rms-qkv.air" -o "$RUNNER_TEMP/rms-qkv.metallib"
+          xcrun clang++ -std=c++17 -O3 -ffp-contract=off -fobjc-arc -framework Foundation -framework Metal \
+            bench_metal.mm -o "$RUNNER_TEMP/bench-rms-qkv-metal"
+      - name: Metal bit parity and ABBA on a device
+        run: |
+          rc=0
+          "$RUNNER_TEMP/bench-rms-qkv-metal" "$RUNNER_TEMP/rms-qkv.metallib" --test || rc=$?
+          if [[ $rc == 77 ]]; then
+            echo 'Metal compiled; no device parity or timing samples.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            test "$rc" -eq 0
+            "$RUNNER_TEMP/bench-rms-qkv-metal" "$RUNNER_TEMP/rms-qkv.metallib" --benchmark \
+              | tee "$RUNNER_TEMP/rms-qkv-metal.csv"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rms-qkv-metal
+          path: |
+            ${{ runner.temp }}/bench-rms-qkv-metal
+            ${{ runner.temp }}/rms-qkv.metallib
+            ${{ runner.temp }}/rms-qkv-metal.csv
