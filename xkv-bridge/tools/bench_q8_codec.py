@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time and peak extra memory of the INT8 KV codec paths, one layer's K at long context.
+"""Time and peak extra memory of the 8-bit KV codec paths, one layer's K at long context.
 
 Peak is what numpy allocated above the inputs (tracemalloc), so it includes the
 result. Prints a SHA-256 of each result so two checkouts can be compared bit for bit.
@@ -77,6 +77,7 @@ def main() -> None:
     rotated = tensor.EncodedTensor(tensor.Q8_0, x.shape, hadamard=a.rot, data={"d": d, "qs": qs})
 
     cases = {
+        "f8e4m3_encode": lambda: codecs.f8e4m3_encode(x),
         "q8_0_quantize": lambda: codecs.q8_0_quantize(x),
         "q8_0_dequantize": lambda: codecs.q8_0_dequantize(d, qs),
         "decode q8_0 rotated": rotated.decode,
