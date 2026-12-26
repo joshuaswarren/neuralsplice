@@ -73,8 +73,8 @@ class _Top2:
     def __init__(self, scores):
         self._s = scores
 
-    def tolist(self):  # one row's unordered argpartition ids, sorted by score
-        return [sorted(range(len(r)), key=lambda t: -r[t])[:2] for r in self._s]
+    def tolist(self):  # model argpartition(..., kth=1)[:, :2] via the two smallest
+        return [sorted(range(len(r)), key=r.__getitem__)[:2] for r in self._s]
 
     def __getitem__(self, idx):
         if isinstance(idx, tuple):  # [:, :2]
@@ -168,7 +168,7 @@ def _fake_mx(state):
         return _Packet([[src[j][t] for t in ir] for j, ir in enumerate(idx.tolist())])
 
     def argsort(vals, axis=-1):
-        return _Packet([sorted(range(len(r)), key=lambda i: -r[i]) for r in vals.tolist()])
+        return _Packet([sorted(range(len(r)), key=r.__getitem__) for r in vals.tolist()])
 
     def stack(seq):
         return ArgmaxOut([a._ids[0] for a in seq])
