@@ -14,6 +14,7 @@ const telemetry = @import("telemetry.zig");
 const metacontroller = @import("metacontroller.zig");
 const component_router = @import("component_router.zig");
 const sampling = @import("sampling.zig");
+const suffix_lookup = @import("suffix_lookup.zig");
 const Channel = mailbox.Channel;
 const FLAG = mailbox;
 
@@ -1187,55 +1188,6 @@ fn sampleStep(ch: *Channel, sampler: *sampling.Sampler, hooks: *const Hooks, can
     return sampler.sample(@as([*]const u16, @ptrCast(@alignCast(lg.payload.ptr)))[0..n]);
 }
 
-/// ngram_draft port: longest prior occurrence of the tail pattern.
-fn ngramDraft(alloc: std.mem.Allocator, history: []const u32, k: usize, max_n: usize) ![]u32 {
-    const n0 = @min(max_n, if (history.len >= 2) history.len - 2 else 0);
-    var n = n0;
-    while (n > 0) : (n -= 1) {
-        const pat = history[history.len - n ..];
-        var j: isize = @intCast(history.len - n - 1);
-        while (j >= 0) : (j -= 1) {
-            const jj: usize = @intCast(j);
-            if (std.mem.eql(u32, history[jj .. jj + n], pat)) {
-                const end = @min(jj + n + k, history.len);
-                const out = try alloc.dupe(u32, history[jj + n .. end]);
-                return out;
-            }
-        }
-    }
-    return try alloc.dupe(u32, &.{});
-}
-
-/// Borrow a known continuation until the next target commit; never match the suffix itself.
-fn historyContinuation(history: []const u32, n: usize) []const u32 {
-    if (history.len <= n) return &.{};
-    const tail = history[history.len -| 8192 ..];
-    const idx = std.mem.findLast(u32, tail[0 .. tail.len - 1], tail[tail.len - n ..]) orelse return &.{};
-    return tail[idx + n ..];
-}
-
-test "online suffix lookup skips the current suffix and ignores one-token coincidences" {
-    try std.testing.expectEqual(0, historyContinuation(&.{ 1, 2, 1, 2 }, 3).len);
-    try std.testing.expectEqualSlices(u32, &.{ 4, 1, 2, 3 }, historyContinuation(&.{ 1, 2, 3, 4, 1, 2, 3 }, 3));
-}
-
-// Search only immutable prompt tokens. The target still verifies every proposed row.
-fn promptContinuation(prompt: []const u32, generated: []const u32) []const u32 {
-    const n = 8;
-    if (generated.len < n or prompt.len <= n) return &.{};
-    const tail = prompt[prompt.len -| 8192 ..];
-    const idx = std.mem.findLast(u32, tail, generated[generated.len - n ..]) orelse return &.{};
-    return tail[idx + n ..];
-}
-
-test "prompt lookup requires an exact long suffix and a known continuation" {
-    const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
-    try std.testing.expectEqualSlices(u32, prompt[8..], promptContinuation(&prompt, prompt[0..8]));
-    try std.testing.expectEqual(0, promptContinuation(&prompt, prompt[0..7]).len);
-    try std.testing.expectEqual(0, promptContinuation(&prompt, &.{ 1, 2, 3, 0, 5, 6, 7, 8 }).len);
-    try std.testing.expectEqual(0, promptContinuation(&prompt, prompt[3..]).len);
-}
-
 /// ModelDrafter port: a second channel pair driving a small model worker.
 /// Ingests are plain u32 records; COMMIT-flagged records carry KV trims.
 pub const Drafter = struct {
@@ -1401,7 +1353,7 @@ pub fn runSpecPipeline(alloc: std.mem.Allocator, drv_in: *Channel, stage_out: *C
         const rem = n_decode - tokens.items.len;
         const k = if (lose_streak >= losing_abort_streak) 0 else @min(n_draft, rem - 1);
         const anchor = last;
-        var draft: []u32 = undefined;
+        var draft: []const u32 = undefined;
         if (k == 0) {
             draft = &.{};
         } else if (pending != null and pending_anchor == tokens.items[tokens.items.len - 1]) {
@@ -1413,7 +1365,7 @@ pub fn runSpecPipeline(alloc: std.mem.Allocator, drv_in: *Channel, stage_out: *C
             prior = null;
         } else {
             pending = null;
-            draft = try ngramDraft(alloc, history.items, k, 3);
+            draft = suffix_lookup.ngramDraft(history.items, k, 3);
         }
         const s = 1 + draft.len;
         try sendVerify(alloc, &scratch, drv_in, last, draft, hooks.pieceFlag() | FLAG.FLAG_VERIFY | (if (want_gaps) FLAG.FLAG_SEND_LOGITS else 0));
@@ -1434,6 +1386,7 @@ pub fn runSpecPipeline(alloc: std.mem.Allocator, drv_in: *Channel, stage_out: *C
         const emit = st.toks[0 .. m + 1];
         stats.offered += draft.len;
         const rewind = try emitBatch(alloc, &hooks, &stats, &tokens, n_decode, st, emit.len, draft.len);
+        // n-gram slices borrow history; only model-owned drafts are used below.
         try history.appendSlice(alloc, emit);
         last = emit[emit.len - 1];
         const done = stats.stopped or tokens.items.len >= n_decode;
@@ -1680,15 +1633,13 @@ pub fn runSteeredSpecPipeline(
         const copy: []const u32 = if (!mc.pairedPolicy() and !learned)
             &.{}
         else if (mc.pairedPolicy())
-            historyContinuation(history.items, 3)
+            suffix_lookup.historyContinuation(history.items, 3)
         else if (drafter == null)
-            historyContinuation(history.items, 5)
+            suffix_lookup.historyContinuation(history.items, 5)
         else if (mc.cfg.shared_gpu) blk: {
-            const prompt = promptContinuation(prompt_ids, tokens.items);
-            break :blk if (prompt.len > 0) prompt else historyContinuation(tokens.items, 4);
-        }
-        else
-            &.{};
+            const prompt = suffix_lookup.promptContinuation(prompt_ids, tokens.items);
+            break :blk if (prompt.len > 0) prompt else suffix_lookup.historyContinuation(tokens.items, 4);
+        } else &.{};
         mc.remaining_tokens = n_decode - tokens.items.len;
         mc.copy_len = copy.len;
         const dec = mc.decideWithCopy(copy.len > 0);
@@ -1856,7 +1807,7 @@ pub fn runSteeredSpecPipeline(
             draft = if (mono) &.{} else if (copy.len > 0)
                 copy[0..@min(copy.len, target_k)]
             else
-                try ngramDraft(alloc, history.items, target_k, 3);
+                suffix_lookup.ngramDraft(history.items, target_k, 3);
         }
 
         // If n-gram found no match, fall back cleanly to 1-token verify (or direct decode).
@@ -1908,8 +1859,11 @@ pub fn runSteeredSpecPipeline(
         const acc_before = stats.accepted;
         stats.offered += draft.len;
         stats.arm_offered[arm_i] += @intCast(draft.len);
-        const rewind = try emitBatch(alloc, &hooks, &stats, &tokens, n_decode, step_out, emit.len, draft.len);
-        const retained = emit[0 .. tokens.items.len -| before];
+        const draft_len = draft.len;
+        // Only used_model_drafter may read draft storage after emitBatch:
+        // local proposals can alias tokens or history, which are now mutated.
+        const rewind = try emitBatch(alloc, &hooks, &stats, &tokens, n_decode, step_out, emit.len, draft_len);
+        const retained = emit[0..tokens.items.len -| before];
         stats.arm_toks[arm_i] += @intCast(retained.len);
         stats.arm_accepted[arm_i] += @intCast(stats.accepted - acc_before);
         const prior = before -| tokens.items.len;
@@ -2001,7 +1955,7 @@ pub fn runSteeredSpecPipeline(
         const round_ms = @as(f32, @floatFromInt(round_us_net)) / 1000.0;
         mc.recordOutcome(
             retained,
-            draft.len,
+            draft_len,
             @min(m, retained.len),
             if (mono) .monolith_direct else if (used_model_drafter) .spec_model_draft else .spec_ngram_draft,
             pref != null,
