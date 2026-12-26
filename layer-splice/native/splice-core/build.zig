@@ -122,7 +122,7 @@ pub fn build(b: *std.Build) void {
     // coherence.zig (Pillar C), telemetry.zig (Pillar A), metacontroller.zig (Pillar B),
     // mailbox/driver/door helpers, and e2e SHM parity/ABBA tests.
     const test_step = b.step("test", "run unit and e2e metacontroller tests");
-    for ([_][]const u8{ "src/os_compat.zig", "src/trace.zig", "src/splm.zig", "src/coherence.zig", "src/adaptive_k.zig", "src/expert_heat.zig", "src/heat_replay.zig", "src/mailbox.zig", "src/driver.zig", "src/door.zig", "src/strata_vision.zig", "src/sampling.zig", "src/engine_door.zig", "src/component_router.zig", "src/component_profiler.zig", "src/tier2_bridge.zig", "src/listen.zig", "src/prefix_scheduler.zig", "src/helios_cost.zig", "src/oecp_shm_bridge.zig" }) |src| {
+    for ([_][]const u8{ "src/os_compat.zig", "src/trace.zig", "src/splm.zig", "src/coherence.zig", "src/adaptive_k.zig", "src/expert_heat.zig", "src/heat_replay.zig", "src/mailbox.zig", "src/driver.zig", "src/door.zig", "src/door_scheduler.zig", "src/strata_vision.zig", "src/sampling.zig", "src/engine_door.zig", "src/component_router.zig", "src/component_profiler.zig", "src/tier2_bridge.zig", "src/listen.zig", "src/prefix_scheduler.zig", "src/helios_cost.zig", "src/oecp_shm_bridge.zig" }) |src| {
         const tmod = b.createModule(.{
             .root_source_file = b.path(src),
             .target = target,
@@ -253,6 +253,7 @@ pub fn build(b: *std.Build) void {
         "src/metacontroller.zig",
         "src/telemetry.zig",
         "src/prefix_scheduler.zig",
+        "src/door_scheduler.zig",
         "src/engine_door.zig",
         "src/door.zig",
         "src/listen.zig",

@@ -33,6 +33,7 @@ const builtin = @import("builtin");
 const os = @import("os_compat.zig");
 const listen = @import("listen.zig");
 const cxl = @import("oecp_shm_bridge.zig");
+const sched = @import("door_scheduler.zig");
 const MlxAdmission = @import("mlx_admission.zig");
 
 const Engine = struct {
@@ -40,6 +41,8 @@ const Engine = struct {
     url: []const u8, // base url, trailing slash trimmed (the /v1 strip
     // lives in chatUrl/completionsUrl at URL build time)
     model: []const u8,
+    /// Optional engine family from route.json (e.g. "omarchy-mlx", "mlx-lm").
+    family: []const u8 = "",
     /// Optional extra caller-facing ids that route to this engine
     /// (route.json "aliases": [...]); the wire model stays `model`.
     aliases: []const []const u8 = &.{},
@@ -62,6 +65,9 @@ const Engine = struct {
     /// it probes the engine itself (/v1/models in /v1/splice/engines). Relayed
     /// requests still use the caller's per-request Authorization header.
     authorization: ?[]const u8 = null,
+    /// Per-engine admission controller (priority queue + token budget +
+    /// single-flight prefix warmup + adaptive overload clamp).
+    scheduler: ?*sched.EngineScheduler = null,
     mlx_admission: ?*MlxAdmission = null,
 };
 
@@ -151,9 +157,36 @@ pub fn loadEngines(alloc: std.mem.Allocator, route_json: []const u8) !Engines {
         if (ep.object.get("authorization")) |av| {
             if (av == .string) authorization = try alloc.dupe(u8, av.string);
         }
+        var family: []const u8 = "";
+        if (ep.object.get("family")) |fv| {
+            if (fv == .string) family = try alloc.dupe(u8, fv.string);
+        }
+        var sched_cfg = sched.SchedulerConfig{};
+        if (std.ascii.eqlIgnoreCase(family, "omarchy-mlx") or std.ascii.eqlIgnoreCase(family, "mlx-lm")) {
+            sched_cfg.max_inflight = 4;
+        }
+        if (ep.object.get("max_inflight")) |v| {
+            if (v == .integer and v.integer >= 0) sched_cfg.max_inflight = @intCast(@min(v.integer, std.math.maxInt(u32)));
+        }
+        if (ep.object.get("max_inflight_tokens")) |v| {
+            if (v == .integer and v.integer >= 0) sched_cfg.max_inflight_tokens = @intCast(v.integer);
+        }
+        if (ep.object.get("max_prefill")) |v| {
+            if (v == .integer and v.integer >= 0) sched_cfg.max_prefill = @intCast(@min(v.integer, std.math.maxInt(u32)));
+        }
+        if (ep.object.get("prefix_warmup")) |v| {
+            switch (v) {
+                .bool => |b| sched_cfg.prefix_warmup = if (b) .prefill else .off,
+                .string => |s| {
+                    if (sched.parseWarmupMode(s)) |m| sched_cfg.prefix_warmup = m;
+                },
+                else => {},
+            }
+        }
+        const scheduler = try alloc.create(sched.EngineScheduler);
+        scheduler.* = sched.EngineScheduler.init(sched_cfg);
         const trimmed_url = try alloc.dupe(u8, std.mem.trimEnd(u8, url, "/"));
-        const family = ep.object.get("family") orelse .null;
-        const declared_mlx = (family == .string and std.mem.eql(u8, family.string, "omarchy-mlx")) or
+        const declared_mlx = std.mem.eql(u8, family, "omarchy-mlx") or
             std.mem.eql(u8, entry.key_ptr.*, "omarchy-mlx");
         const admission_option = ep.object.get("mlx_lm_admission") orelse .null;
         const admission = if (admission_option == .bool) admission_option.bool else declared_mlx;
@@ -170,10 +203,12 @@ pub fn loadEngines(alloc: std.mem.Allocator, route_json: []const u8) !Engines {
             .name = try alloc.dupe(u8, entry.key_ptr.*),
             .url = trimmed_url,
             .model = try alloc.dupe(u8, model),
+            .family = family,
             .aliases = aliases,
             .replicas = replicas,
             .default_body_fields = defaults,
             .authorization = authorization,
+            .scheduler = scheduler,
             .mlx_admission = mlx_admission,
         });
     }
@@ -417,6 +452,11 @@ pub const ServeConfig = struct {
     /// contract the Python adapter advertises. Fail-open: a missing or
     /// invalid region never stops the door.
     cxl_shm_path: ?[]const u8 = null,
+    /// Optional global admission overrides (apply to every engine when set).
+    max_inflight: ?u32 = null,
+    max_inflight_tokens: ?u64 = null,
+    max_prefill: ?u32 = null,
+    prefix_warmup: ?sched.PrefixWarmupMode = null,
 };
 
 /// One attached cxl_shm region shared across connection threads. The C
@@ -481,6 +521,24 @@ pub fn serveMultiEngine(alloc: std.mem.Allocator, io: std.Io, cfg: *const ServeC
     var routes = std.heap.ArenaAllocator.init(alloc);
     defer routes.deinit();
     const engines = try loadEngines(routes.allocator(), route_json);
+    // Apply CLI / env global admission overrides if configured.
+    for (engines.list) |*e| {
+        if (e.scheduler) |s| {
+            if (cfg.max_inflight) |v| s.cfg.max_inflight = v;
+            if (cfg.max_inflight_tokens) |v| s.cfg.max_inflight_tokens = v;
+            if (cfg.max_prefill) |v| s.cfg.max_prefill = v;
+            if (cfg.prefix_warmup) |v| s.cfg.prefix_warmup = v;
+        }
+    }
+    // Shared keep-alive upstream HTTP client pool (thread-safe connection_pool,
+    // 32 KiB write buffer avoids fragmenting 32K prompts into 1 KiB writes).
+    const upstream_client = try routes.allocator().create(std.http.Client);
+    upstream_client.* = .{
+        .io = io,
+        .allocator = std.heap.c_allocator,
+        .read_buffer_size = 16 * 1024,
+        .write_buffer_size = 32 * 1024,
+    };
     // Opt-in replica affinity pools (route.json "replicas"): resolved once
     // here, read-only per request. Pinned routing never consults them.
     try resolveAffinityPools(routes.allocator(), &engines);
@@ -526,12 +584,12 @@ pub fn serveMultiEngine(alloc: std.mem.Allocator, io: std.Io, cfg: *const ServeC
     log.flush() catch {};
     while (true) {
         const stream = server.accept(io) catch continue;
-        if (connections.fetchAdd(1, .monotonic) >= 32) {
+        if (connections.fetchAdd(1, .monotonic) >= 64) {
             _ = connections.fetchSub(1, .monotonic);
             stream.close(io);
             continue;
         }
-        const t = std.Thread.spawn(.{}, connThreadME, .{ alloc, io, &engines, stream, log, telem_fd, cxl_fabric, &connections }) catch {
+        const t = std.Thread.spawn(.{}, connThreadME, .{ alloc, io, &engines, stream, log, telem_fd, cxl_fabric, upstream_client, &connections }) catch {
             _ = connections.fetchSub(1, .monotonic);
             stream.close(io);
             continue;
@@ -540,7 +598,7 @@ pub fn serveMultiEngine(alloc: std.mem.Allocator, io: std.Io, cfg: *const ServeC
     }
 }
 
-fn connThreadME(alloc: std.mem.Allocator, io: std.Io, engines: *const Engines, stream: std.Io.net.Stream, log: *std.Io.Writer, telem_fd: ?std.posix.fd_t, cxl_fabric: ?*CxlFabric, connections: *std.atomic.Value(u32)) void {
+fn connThreadME(alloc: std.mem.Allocator, io: std.Io, engines: *const Engines, stream: std.Io.net.Stream, log: *std.Io.Writer, telem_fd: ?std.posix.fd_t, cxl_fabric: ?*CxlFabric, upstream_client: ?*std.http.Client, connections: *std.atomic.Value(u32)) void {
     defer _ = connections.fetchSub(1, .monotonic);
     defer stream.close(io);
     if (builtin.os.tag == .windows) {
@@ -554,6 +612,9 @@ fn connThreadME(alloc: std.mem.Allocator, io: std.Io, engines: *const Engines, s
         inline for (.{ std.posix.SO.RCVTIMEO, std.posix.SO.SNDTIMEO }) |option| {
             std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, option, std.mem.asBytes(&idle)) catch return;
         }
+        // Disable Nagle so small SSE token frames flush immediately without 40 ms delayed-ACK stalls.
+        const nodelay: c_int = 1;
+        std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&nodelay)) catch {};
     }
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -564,7 +625,7 @@ fn connThreadME(alloc: std.mem.Allocator, io: std.Io, engines: *const Engines, s
     var hs = std.http.Server.init(&reader.interface, &writer.interface);
     while (true) {
         var req = hs.receiveHead() catch return;
-        handleReqME(arena.allocator(), io, engines, log, telem_fd, cxl_fabric, &req) catch return;
+        handleReqME(arena.allocator(), io, engines, log, telem_fd, cxl_fabric, upstream_client, &req) catch return;
         _ = arena.reset(.free_all);
         if (!req.head.keep_alive) return;
     }
@@ -904,12 +965,12 @@ const PROBE_DEADLINE_US: i128 = 2_000_000;
 var in_flight_workers = std.atomic.Value(u32).init(0);
 const MAX_IN_FLIGHT_WORKERS: u32 = 64;
 
-/// The heap the probe/relay handoff frames come from: page_allocator in
-/// production (a detached worker frees the frame from its own thread, so a
-/// scoped allocator is wrong there). Tests swap in a failing allocator to
-/// pin the setup-failure paths; it must go back to page_allocator before the
-/// test ends or a still-detached worker frees through the wrong heap.
-var shared_frame_alloc: std.mem.Allocator = std.heap.page_allocator;
+/// The heap the probe/relay handoff frames come from: c_allocator in
+/// production (avoids raw mmap/munmap syscalls per request; a detached worker
+/// frees the frame from its own thread, so a scoped allocator is wrong there).
+/// Tests swap in a failing allocator to pin the setup-failure paths; it must go
+/// back before the test ends or a still-detached worker frees through the wrong heap.
+var shared_frame_alloc: std.mem.Allocator = std.heap.c_allocator;
 
 /// Reserve one worker slot atomically: compare-and-swap, not load-then-add,
 /// so threads racing past a near-full cap cannot overshoot it. False = the
@@ -925,10 +986,11 @@ fn reserveWorkerSlot() bool {
 
 /// Heap-owned probe handoff: a timed-out caller's stack frame dies while
 /// the worker is still running, so nothing the worker writes may live
-/// there — result/done move off the caller's stack into refcounted state.
+/// there — result/done/notify move off the caller's stack into refcounted state.
 const ProbeShared = struct {
     result: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
+    notify: std.Io.Event = .unset,
     refs: std.atomic.Value(u32) = .init(2),
 
     fn release(self: *ProbeShared) void {
@@ -939,8 +1001,9 @@ const ProbeShared = struct {
 fn probeThread(io: std.Io, engine: *const Engine, shared: *ProbeShared) void {
     defer shared.release();
     defer _ = in_flight_workers.fetchSub(1, .monotonic);
-    shared.result.store(engineAnswersUnbounded(std.heap.page_allocator, io, engine), .release);
+    shared.result.store(engineAnswersUnbounded(std.heap.c_allocator, io, engine), .release);
     shared.done.store(true, .release);
+    shared.notify.set(io);
 }
 
 fn engineAnswers(alloc: std.mem.Allocator, io: std.Io, engine: *const Engine) bool {
@@ -962,13 +1025,16 @@ fn engineAnswers(alloc: std.mem.Allocator, io: std.Io, engine: *const Engine) bo
         return false;
     };
     defer shared.release();
-    const started = nowUs();
-    while (nowUs() - started < PROBE_DEADLINE_US) {
-        if (shared.done.load(.acquire)) {
-            thread.join();
-            return shared.result.load(.acquire);
-        }
-        io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch break;
+    const ns: i96 = @intCast(PROBE_DEADLINE_US * 1000);
+    shared.notify.waitTimeout(io, .{
+        .duration = .{
+            .raw = std.Io.Duration.fromNanoseconds(ns),
+            .clock = .awake,
+        },
+    }) catch {};
+    if (shared.done.load(.acquire)) {
+        thread.join();
+        return shared.result.load(.acquire);
     }
     // Timed out: the worker may still be blocked in connect; report down and
     // let it finish (or not) without holding the request thread. It writes
@@ -1021,34 +1087,34 @@ fn readiness(alloc: std.mem.Allocator, engines: *const Engines) !Readiness {
     return .{ .ready = runnable.items.len > 0, .runnable = runnable.items, .engines = names.len, .engine_names = names };
 }
 
-/// Assemble the upstream body from the parse handleReqME already made for
-/// routing: the caller's JSON with `model` rewritten to the engine's wire
-/// id plus route defaults the caller left out. Content blocks (text,
-/// image_url, ...) pass through untouched: only the top-level model and
-/// missing default fields are touched, never the messages array. Reusing the DOM
-/// drops the second full parse of what can be a 32 MiB transcript; when
-/// nothing needs rewriting at all (caller already used the canonical
-/// model id, no route defaults to inject) the caller's bytes go upstream
-/// unchanged, with no re-serialization pass either. The borrowed bytes
-/// flow to the relay as `[]const u8` (it copies what outlives the request).
-/// When rewriting, update the request's owning map in place: a shallow
-/// copy would be invalidated if inserting a default grows the map.
-fn forwardBody(alloc: std.mem.Allocator, parsed: *std.json.Value, body: []const u8, wire_model: []const u8, defaults: ?std.json.ObjectMap) ![]const u8 {
-    if (parsed.* != .object) return body;
-    const mv = parsed.object.getPtr("model");
-    if (mv != null and mv.?.* == .string and std.mem.eql(u8, mv.?.string, wire_model) and defaults == null) {
-        return body;
-    }
-    if (mv) |p| p.* = .{ .string = wire_model };
-    if (defaults) |dv| {
-        var dit = dv.iterator();
-        while (dit.next()) |d| {
-            if (!parsed.object.contains(d.key_ptr.*)) {
-                try parsed.object.put(alloc, d.key_ptr.*, d.value_ptr.*);
+/// Assemble the upstream body: the caller's JSON with `model` rewritten to
+/// the engine's wire id plus route defaults the caller left out. Content
+/// blocks (text, image_url, ...) pass through untouched: only the top-level
+/// model/stream keys are touched, never the messages array. Multimodal
+/// bodies (array content with image blocks) therefore survive verbatim.
+fn forwardBody(alloc: std.mem.Allocator, body: []const u8, wire_model: []const u8, defaults: ?std.json.ObjectMap, wants_stream: bool) ![]u8 {
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{
+        .max_value_len = body.len,
+    });
+    var forward = std.Io.Writer.Allocating.init(alloc);
+    errdefer forward.deinit();
+    if (parsed == .object) {
+        var obj = parsed;
+        if (obj.object.getPtr("model")) |mv| mv.* = .{ .string = wire_model };
+        if (wants_stream) try obj.object.put(alloc, "stream", .{ .bool = true });
+        if (defaults) |dv| {
+            var dit = dv.iterator();
+            while (dit.next()) |d| {
+                if (!obj.object.contains(d.key_ptr.*)) {
+                    try obj.object.put(alloc, d.key_ptr.*, d.value_ptr.*);
+                }
             }
         }
+        try std.json.Stringify.value(obj, .{}, &forward.writer);
+    } else {
+        try forward.writer.writeAll(body);
     }
-    return std.json.Stringify.valueAlloc(alloc, parsed.*, .{});
+    return forward.toOwnedSlice();
 }
 
 test "forwardBody preserves multimodal content blocks" {
@@ -1060,8 +1126,7 @@ test "forwardBody preserves multimodal content blocks" {
         "{\"type\":\"text\",\"text\":\"describe this\"}," ++
         "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}]}]," ++
         "\"max_tokens\":8}";
-    var parsed_body = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .max_value_len = body.len });
-    const out = try forwardBody(alloc, &parsed_body, body, "wire-v41", null);
+    const out = try forwardBody(alloc, body, "wire-v41", null, false);
     const re = try std.json.parseFromSliceLeaky(std.json.Value, alloc, out, .{});
     try std.testing.expectEqualStrings("wire-v41", re.object.get("model").?.string);
     const content = re.object.get("messages").?.array.items[0].object.get("content").?.array;
@@ -1105,6 +1170,7 @@ fn handleReqME(
     log: *std.Io.Writer,
     telem_fd: ?std.posix.fd_t,
     cxl_fabric: ?*CxlFabric,
+    upstream_client: ?*std.http.Client,
     req: *std.http.Server.Request,
 ) !void {
     const started = nowUs();
@@ -1135,7 +1201,15 @@ fn handleReqME(
         for (engines.list) |e| {
             if (!first) try sb.writer.writeAll(",");
             first = false;
-            try sb.writer.print("{{\"name\":{f},\"model\":{f}}}", .{ std.json.fmt(e.name, .{}), std.json.fmt(e.model, .{}) });
+            try sb.writer.print("{{\"name\":{f},\"model\":{f}", .{ std.json.fmt(e.name, .{}), std.json.fmt(e.model, .{}) });
+            if (e.scheduler) |s| {
+                const st = s.snapshot(io);
+                try sb.writer.print(
+                    ",\"admission\":{{\"active\":{d},\"active_tokens\":{d},\"prefilling\":{d},\"queued\":{d},\"max_inflight\":{d},\"max_inflight_tokens\":{d},\"effective_max_tokens\":{d},\"max_prefill\":{d},\"admitted_total\":{d},\"queued_total\":{d},\"retries_total\":{d},\"overload_clamps\":{d},\"prefix_waits_total\":{d}}}",
+                    .{ st.active, st.active_tokens, st.prefilling, st.queued, st.max_inflight, st.max_inflight_tokens, st.effective_max_tokens, st.max_prefill, st.admitted_total, st.queued_total, st.retries_total, st.overload_clamps, st.prefix_waits_total },
+                );
+            }
+            try sb.writer.writeAll("}");
         }
         try sb.writer.writeAll("],\"spec_decode_active\":false,\"cxl_shm\":");
         try writeCxlStats(io, &sb.writer, cxl_fabric);
@@ -1202,28 +1276,24 @@ fn handleReqME(
         return;
     };
 
-    // Parse once for routing and any required upstream body rewrite.
-    var parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{
-        .max_value_len = body.len,
-    }) catch {
+    // Single-pass zero-DOM JSON validation + routing / token-budget / prefix extraction.
+    const meta = sched.inspectRequestBody(body) catch {
         try writeJson(req, .bad_request, "{\"error\":{\"message\":\"bad json\"}}");
         printAccess(alloc, io, log, telem_fd, .{ .ts_us = realUs(), .method = method, .path = path, .model = "-", .engine = "-", .status = 400, .wall_us = nowUs() - started });
         return;
     };
-    var caller_model: []const u8 = "";
-    var wants_stream = false;
-    if (parsed == .object) {
-        if (parsed.object.get("model")) |mv| {
-            if (mv == .string) caller_model = mv.string;
-        }
-        if (parsed.object.get("stream")) |sv| {
-            wants_stream = sv == .bool and sv.bool;
-        }
-    }
-    // Pooled engines digest their prompt prefix out of the parse this
-    // request already built — no second parse, and nothing runs at all
-    // when the matched engine declared no replicas.
-    const route = resolveRouteAffinity(alloc, engines, caller_model, is_chat, if (parsed == .object) parsed.object else null) catch |e| switch (e) {
+    const caller_model: []const u8 = if (!meta.has_model)
+        ""
+    else if (!meta.model_has_escapes)
+        meta.model_raw
+    else
+        std.json.parseFromSliceLeaky([]const u8, alloc, body[meta.model_quote_start..meta.model_quote_end], .{}) catch {
+            try writeJson(req, .bad_request, "{\"error\":{\"message\":\"bad json\"}}");
+            printAccess(alloc, io, log, telem_fd, .{ .ts_us = realUs(), .method = method, .path = path, .model = "-", .engine = "-", .status = 400, .wall_us = nowUs() - started });
+            return;
+        };
+    const wants_stream = meta.wants_stream;
+    var route = resolveRoute(alloc, engines, caller_model, is_chat) catch |e| switch (e) {
         RouteError.UnknownModel => {
             var b = std.Io.Writer.Allocating.init(alloc);
             const message = try std.fmt.allocPrint(alloc, "unknown model {s}; use a served model id", .{caller_model});
@@ -1235,27 +1305,110 @@ fn handleReqME(
         else => return e,
     };
 
-    // forward the body with the model rewritten to the engine's own id and
-    // any route.json default_body_fields the caller left out — reusing the
-    // routing parse instead of re-parsing the body
-    const fwd = try forwardBody(alloc, &parsed, body, route.wire_model, route.engine.default_body_fields);
+    // Opt-in replica affinity (route.json "replicas"): only a matched engine
+    // that declared same-model replicas pays one DOM parse, to digest the
+    // prompt prefix and pick a warm pool member; pinned and unpooled engines
+    // keep the zero-DOM route above. Any failure falls back to that route —
+    // the one the null-body affinity path returns.
+    affinity: {
+        if (route.engine.pool.len <= 1 or !meta.is_object) break :affinity;
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{
+            .max_value_len = body.len,
+        }) catch break :affinity;
+        if (parsed != .object) break :affinity;
+        route = resolveRouteAffinity(alloc, engines, caller_model, is_chat, parsed.object) catch break :affinity;
+    }
+    // Zero-copy fast path when wire_model matches and no default_body_fields
+    // need merging; zero-DOM alias splice when only `model` changes; full DOM
+    // merge only when route.json sets default_body_fields.
+    const zero_copy = route.engine.default_body_fields == null and
+        meta.is_object and !meta.model_has_escapes and
+        std.mem.eql(u8, meta.model_raw, route.wire_model) and
+        (!wants_stream or meta.has_stream_key);
+    const fwd: []u8 = if (zero_copy)
+        body
+    else if (route.engine.default_body_fields == null and meta.is_object and meta.has_model and (!wants_stream or meta.has_stream_key))
+        try sched.spliceModelFast(alloc, body, meta, route.wire_model)
+    else
+        try forwardBody(alloc, body, route.wire_model, route.engine.default_body_fields, wants_stream);
+    defer if (!zero_copy) alloc.free(fwd);
 
-    const res = relayWithDeadline(alloc, io, req, route, fwd, wants_stream, authorization, priority, started) catch |err| switch (err) {
-        error.EngineBusy => blk: {
-            try req.respond("{\"error\":{\"message\":\"MLX-LM admission queue busy\"}}", .{
-                .status = .too_many_requests,
-                .extra_headers = &.{
-                    .{ .name = "content-type", .value = "application/json" },
-                    .{ .name = "retry-after", .value = "1" },
-                },
-            });
-            break :blk RelayResult{ .status = 429 };
-        },
-        error.PreResponse => blk: {
-            try writeJson(req, .bad_gateway, "{\"error\":{\"message\":\"engine unreachable\"}}");
-            break :blk RelayResult{};
-        },
-    };
+    const prio = sched.parsePriority(priority);
+    const queue_timeout_us = headDeadlineUs(fwd.len);
+    var res = RelayResult{};
+    var answered = false;
+    var attempt: u8 = 0;
+    while (attempt < 3) : (attempt += 1) {
+        var lease = sched.Lease{};
+        var has_lease = false;
+        if (route.engine.scheduler) |engine_sched| {
+            lease = engine_sched.acquire(io, .{
+                .priority = prio,
+                .est_tokens = meta.est_prompt_tokens,
+                .prefix_hash = meta.prefix_hash,
+                .is_retry = attempt > 0,
+            }, queue_timeout_us) catch {
+                try writeJson(req, .service_unavailable, "{\"error\":{\"message\":\"engine admission queue timeout\"}}");
+                res = .{ .status = 503 };
+                answered = true;
+                break;
+            };
+            has_lease = true;
+        }
+        // Lease ownership moves into the relay: relayWithDeadlineEx copies the
+        // acquired lease into the heap RelayShared and either releases it on a
+        // pre-spawn failure or hands it to the worker, whose exit is the one
+        // release — including after a head timeout, where the detached worker
+        // may still be consuming the engine long after this handler answered
+        // 502. The handler never releases, records overloads, or touches its
+        // stack copy once relayWithDeadlineEx is entered.
+        const attempt_res = relayWithDeadlineEx(
+            alloc,
+            io,
+            req,
+            route,
+            fwd,
+            wants_stream,
+            authorization,
+            priority,
+            started,
+            upstream_client,
+            if (has_lease) route.engine.scheduler else null,
+            lease,
+            has_lease and attempt < 2,
+        ) catch |err| switch (err) {
+            error.UpstreamOverload => {
+                // The worker already clamped (recordOverload) and released
+                // before this error surfaced; just retry with a fresh lease.
+                continue;
+            },
+            error.EngineBusy => {
+                try req.respond("{\"error\":{\"message\":\"MLX-LM admission queue busy\"}}", .{
+                    .status = .too_many_requests,
+                    .extra_headers = &.{
+                        .{ .name = "content-type", .value = "application/json" },
+                        .{ .name = "retry-after", .value = "1" },
+                    },
+                });
+                res = .{ .status = 429 };
+                answered = true;
+                break;
+            },
+            else => {
+                try writeJson(req, .bad_gateway, "{\"error\":{\"message\":\"engine unreachable\"}}");
+                res = .{};
+                answered = true;
+                break;
+            },
+        };
+        res = attempt_res;
+        answered = true;
+        break;
+    }
+    if (!answered) {
+        try writeJson(req, .service_unavailable, "{\"error\":{\"message\":\"engine overloaded after retries\"}}");
+        res = .{ .status = 503 };
+    }
     printAccess(alloc, io, log, telem_fd, .{
         .ts_us = realUs(),
         .method = method,
@@ -1283,8 +1436,9 @@ pub const RelayResult = struct {
 };
 
 /// Buffers upstream bytes until an SSE frame boundary (blank line), then
-/// forwards whole frames downstream with a flush per frame. Public so the
-/// FrameRelay bench (bench_frame_relay.zig) drives the real relay.
+/// forwards whole frames downstream with a flush per frame.
+/// Complete frames inside a single read chunk pass through zero-copy without
+/// copying into `feed_buf`.
 pub const FrameRelay = struct {
     down: *std.Io.Writer,
     gpa: std.mem.Allocator,
@@ -1299,28 +1453,46 @@ pub const FrameRelay = struct {
     usage_tail: [4096]u8 = undefined, // last frame carrying "usage" for token scan
     usage_len: usize = 0,
 
-    /// Bulk frame scan: locate the next '\n' with the vectorized
-    /// indexOfScalar and appendSlice whole runs, instead of the old
-    /// per-byte loop (an append plus a '\n' branch for every byte of
-    /// every streamed token frame). Frame-boundary semantics are
-    /// unchanged: bytes accumulate in feed_buf across feeds, a frame
+    /// Zero-copy frame scan: complete frames inside one read chunk are
+    /// forwarded straight from the chunk without entering feed_buf; a
+    /// partial tail frame accumulates in feed_buf across feeds and
     /// flushes exactly at its "\n\n" (or "\n\r\n") tail, [DONE] drops the
     /// rest of the feed, and a frame that would pass max_frame_bytes
-    /// fails with error.FrameTooLarge leaving feed_buf at exactly the cap
-    /// — the same observable states as the per-byte loop.
+    /// fails with error.FrameTooLarge before any buffering.
     fn feed(self: *FrameRelay, bytes: []const u8) !void {
-        var rest = bytes;
-        while (!self.done and rest.len > 0) {
-            const room = self.max_frame_bytes -| self.feed_buf.items.len;
-            if (room == 0) return error.FrameTooLarge;
-            const nl = std.mem.indexOfScalar(u8, rest, '\n');
-            const run = if (nl) |i| i + 1 else rest.len;
-            const take = @min(run, room);
-            try self.feed_buf.appendSlice(self.gpa, rest[0..take]);
-            rest = rest[take..];
-            if (take < run) return error.FrameTooLarge;
-            if (nl == null) break;
-            if (complete(self.feed_buf.items)) try self.flushTail();
+        var pos: usize = 0;
+        while (pos < bytes.len and !self.done) {
+            if (self.feed_buf.items.len == 0) {
+                // Zero-copy fast path: scan for blank-line boundary directly inside `bytes`.
+                var scan = pos;
+                var emitted = false;
+                while (std.mem.indexOfScalarPos(u8, bytes, scan, '\n')) |nl| {
+                    const frame_end = nl + 1;
+                    if (frame_end - pos > self.max_frame_bytes) return error.FrameTooLarge;
+                    if (complete(bytes[pos..frame_end])) {
+                        try self.emitFrame(bytes[pos..frame_end]);
+                        pos = frame_end;
+                        emitted = true;
+                        break;
+                    }
+                    scan = frame_end;
+                }
+                if (emitted) continue;
+                const rem = bytes[pos..];
+                if (rem.len > self.max_frame_bytes) return error.FrameTooLarge;
+                try self.feed_buf.appendSlice(self.gpa, rem);
+                return;
+            }
+            // Partial frame already buffered: append up to the next '\n' in bulk.
+            const nl = std.mem.indexOfScalarPos(u8, bytes, pos, '\n');
+            const seg_end = if (nl) |idx| idx + 1 else bytes.len;
+            const seg = bytes[pos..seg_end];
+            if (self.feed_buf.items.len + seg.len > self.max_frame_bytes) return error.FrameTooLarge;
+            try self.feed_buf.appendSlice(self.gpa, seg);
+            pos = seg_end;
+            if (nl != null and complete(self.feed_buf.items)) {
+                try self.flushTail();
+            }
         }
     }
 
@@ -1328,25 +1500,29 @@ pub const FrameRelay = struct {
         return std.mem.endsWith(u8, frame, "\n\n") or std.mem.endsWith(u8, frame, "\n\r\n");
     }
 
+    fn emitFrame(self: *FrameRelay, frame: []const u8) !void {
+        if (frame.len == 0) return;
+        self.done = std.mem.startsWith(u8, frame, "data:") and
+            std.mem.eql(u8, std.mem.trim(u8, frame[5..], " \t\r\n"), "[DONE]");
+        try self.down.writeAll(frame);
+        if (!complete(frame)) {
+            try self.down.writeAll("\n\n");
+        }
+        try self.down.flush();
+        if (std.mem.startsWith(u8, frame, "data:") and !self.done) {
+            if (self.first_us == 0) self.first_us = nowUs() - self.start_us;
+            self.frames += 1;
+            if (std.mem.indexOf(u8, frame, "\"usage\"") != null) {
+                const n = @min(frame.len, self.usage_tail.len);
+                @memcpy(self.usage_tail[0..n], frame[0..n]);
+                self.usage_len = n;
+            }
+        }
+    }
+
     fn flushTail(self: *FrameRelay) !void {
         if (self.feed_buf.items.len > 0) {
-            const frame = self.feed_buf.items;
-            self.done = std.mem.startsWith(u8, frame, "data:") and
-                std.mem.eql(u8, std.mem.trim(u8, frame[5..], " \t\r\n"), "[DONE]");
-            try self.down.writeAll(frame);
-            if (!complete(frame)) {
-                try self.down.writeAll("\n\n");
-            }
-            try self.down.flush();
-            if (std.mem.startsWith(u8, frame, "data:") and !self.done) {
-                if (self.first_us == 0) self.first_us = nowUs() - self.start_us;
-                self.frames += 1;
-                if (std.mem.indexOf(u8, frame, "\"usage\"") != null) {
-                    const n = @min(frame.len, self.usage_tail.len);
-                    @memcpy(self.usage_tail[0..n], frame[0..n]);
-                    self.usage_len = n;
-                }
-            }
+            try self.emitFrame(self.feed_buf.items);
             self.feed_buf.clearRetainingCapacity();
         }
     }
@@ -1375,6 +1551,16 @@ pub const FrameRelay = struct {
 /// copies. `req` is the one caller-owned object the worker uses — only
 /// after head_ready, which the caller can only observe while joined.
 ///
+/// The admission lease is part of that shared state: relayWithDeadlineEx
+/// takes ownership by value at entry (the handler's stack copy is dead
+/// weight from then on) and copies it into the heap RelayShared, so the
+/// worker's late onFirstByte/prefill release never touches the handler's
+/// stack. Release is exactly-once: pre-spawn error paths and the worker's
+/// exit both funnel through RelayShared.releaseLease's CAS. On abandonment
+/// the release happens when the detached worker's late exchange ends — the
+/// slot stays held while the abandoned request still consumes the engine,
+/// so admission never over-books a hung upstream.
+///
 /// The head deadline must cover a buffered backend's whole generation —
 /// a non-streaming engine sends response headers only after the last
 /// token, and a long prefill on a single GPU is legitimately tens of
@@ -1398,11 +1584,12 @@ fn headDeadlineUs(body_len: usize) i128 {
         @min(DEFAULT_RELAY_HEAD_DEADLINE_US + body_len * RELAY_US_PER_BODY_BYTE, MAX_RELAY_HEAD_DEADLINE_US);
 }
 
-const RelayPhase = enum(u8) { pending, head_ready, done, failed, abandoned };
+const RelayPhase = enum(u8) { pending, head_ready, done, failed, overload, abandoned };
 
 const RelayShared = struct {
     res: RelayResult = .{},
     phase: std.atomic.Value(RelayPhase) = .init(.pending),
+    notify: std.Io.Event = .unset,
     // Set by the worker right before its first write to req. An error
     // after head_ready but before this lets the worker answer a clean
     // 502 itself; after it, the exchange is committed and only closed.
@@ -1410,9 +1597,20 @@ const RelayShared = struct {
     refs: std.atomic.Value(u32) = .init(2), // caller + worker
     permit: ?MlxAdmission.Permit = null,
     url: []u8 = "",
-    body: []const u8 = "",
+    body: []u8 = "",
     authorization: ?[]u8 = null,
     priority: ?[]u8 = null,
+    upstream_client: ?*std.http.Client = null,
+    scheduler: ?*sched.EngineScheduler = null,
+    // The admission lease lives here by value: relayWithDeadlineEx takes
+    // ownership from the handler at entry (the handler's stack copy is
+    // never read again), so a detached worker keeps a valid lease no
+    // matter when the handler's frame dies. Release is exactly-once via
+    // `lease_released`: pre-spawn error paths and the worker's exit both
+    // funnel through releaseLease, and only the first caller acts.
+    lease: sched.Lease = .{},
+    lease_released: std.atomic.Value(bool) = .init(false),
+    can_retry_overload: bool = false,
 
     fn release(self: *RelayShared) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
@@ -1424,16 +1622,46 @@ const RelayShared = struct {
             gpa.destroy(self);
         }
     }
+
+    /// Drop the owned admission slot exactly once. `succeeded` reports the
+    /// relay outcome for AIMD recovery; the guard makes handler-side and
+    /// worker-side cleanup racing on the same RelayShared (or repeated
+    /// error-path calls) impossible to double-count.
+    fn releaseLease(self: *RelayShared, io: std.Io, succeeded: bool) void {
+        const eng = self.scheduler orelse return;
+        if (self.lease_released.cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) return;
+        eng.release(io, &self.lease, succeeded);
+    }
 };
 
 fn relayThread(io: std.Io, req: *std.http.Server.Request, shared: *RelayShared, wants_stream: bool, start_us: i128) void {
     defer shared.release();
     defer if (shared.permit) |permit| permit.release(io);
     defer _ = in_flight_workers.fetchSub(1, .monotonic);
-    const out = relayResponse(std.heap.page_allocator, io, req, shared.url, shared.body, wants_stream, shared.authorization, shared.priority, start_us, shared) catch |err| {
-        if (err == error.Abandoned) return;
+    // The worker owns the admission lease: release it exactly once with the
+    // relay's outcome (releaseLease registered after the ones above runs
+    // first, while shared is still alive). After a head timeout this is the
+    // only release: the slot stays held — admission stays honest — while the
+    // abandoned upstream request keeps consuming the engine, and drops when
+    // the late exchange finally ends. lease_ok is false on every error path.
+    var lease_ok = false;
+    defer shared.releaseLease(io, lease_ok);
+    const out = relayResponse(std.heap.c_allocator, io, req, shared.url, shared.body, wants_stream, shared.authorization, shared.priority, start_us, shared) catch |err| {
+        if (err == error.Abandoned) {
+            shared.notify.set(io);
+            return;
+        }
+        if (err == error.UpstreamOverload) {
+            if (shared.phase.cmpxchgStrong(.pending, .overload, .seq_cst, .seq_cst) == null) {
+                shared.notify.set(io);
+                return;
+            }
+        }
         switch (shared.phase.load(.seq_cst)) {
-            .pending => shared.phase.store(.failed, .seq_cst),
+            .pending => {
+                shared.phase.store(.failed, .seq_cst);
+                shared.notify.set(io);
+            },
             // The worker won the socket: the caller joins on head_ready and
             // never writes, so the failure must be answered here — a clean
             // 502 if nothing went out yet, else the stream stays truncated.
@@ -1442,58 +1670,112 @@ fn relayThread(io: std.Io, req: *std.http.Server.Request, shared: *RelayShared, 
                     writeJson(req, .bad_gateway, "{\"error\":{\"message\":\"engine unreachable\"}}") catch {};
                 }
                 shared.phase.store(.done, .seq_cst);
+                shared.notify.set(io);
             },
-            else => {},
+            else => shared.notify.set(io),
         }
         return;
     };
+    lease_ok = out.status >= 200 and out.status < 500;
     shared.res = out;
     shared.phase.store(.done, .seq_cst);
+    shared.notify.set(io);
 }
 
-fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server.Request, route: Route, forward_body: []const u8, wants_stream: bool, authorization: ?[]const u8, priority: ?[]const u8, start_us: i128) !RelayResult {
+fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server.Request, route: Route, forward_body: []u8, wants_stream: bool, authorization: ?[]const u8, priority: ?[]const u8, start_us: i128) !RelayResult {
+    return relayWithDeadlineEx(alloc, io, req, route, forward_body, wants_stream, authorization, priority, start_us, null, null, .{}, false);
+}
+
+/// Lease ownership moves in with `lease`: from here on the handler never
+/// reads, releases, or records overloads on its (stack) copy. Before the
+/// worker exists, every error path releases the slot exactly once via the
+/// local copy; after spawn, relayThread's releaseLease defer is the single
+/// release — including the abandoned path, where the slot stays held while
+/// the detached worker still consumes the engine.
+fn relayWithDeadlineEx(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    req: *std.http.Server.Request,
+    route: Route,
+    forward_body: []u8,
+    wants_stream: bool,
+    authorization: ?[]const u8,
+    priority: ?[]const u8,
+    start_us: i128,
+    upstream_client: ?*std.http.Client,
+    scheduler: ?*sched.EngineScheduler,
+    lease: sched.Lease,
+    can_retry_overload: bool,
+) !RelayResult {
     // Fail closed (error.PreResponse -> the caller's 502): the sync fallback
     // relayResponse is unbounded, and a setup failure under memory pressure
     // must not turn into an unkillable request. The slot reservation is
     // first, so every path below owns exactly one slot to drop.
     _ = alloc;
-    var permit = if (route.engine.mlx_admission) |gate| try gate.acquire(io, forward_body.len, priority) else null;
+    // Parameters are immutable in Zig; the pre-spawn release paths take the
+    // lease's address, so ownership lands in this mutable local first.
+    var owned_lease = lease;
+    var permit: ?MlxAdmission.Permit = null;
+    if (route.engine.mlx_admission) |gate| {
+        permit = gate.acquire(io, forward_body.len, priority) catch |err| {
+            // EngineBusy or any gate refusal: the owned admission slot is
+            // dropped before the 429 propagates — never double-counted.
+            if (scheduler) |eng| eng.release(io, &owned_lease, false);
+            return err;
+        };
+    }
     defer if (permit) |p| p.release(io);
-    if (!reserveWorkerSlot()) return error.PreResponse;
+    if (!reserveWorkerSlot()) {
+        if (scheduler) |eng| eng.release(io, &owned_lease, false);
+        return error.PreResponse;
+    }
     const gpa = shared_frame_alloc;
     const shared = gpa.create(RelayShared) catch {
         _ = in_flight_workers.fetchSub(1, .monotonic);
+        if (scheduler) |eng| eng.release(io, &owned_lease, false);
         return error.PreResponse;
     };
-    shared.* = .{ .permit = permit };
+    shared.* = .{
+        .permit = permit,
+        .upstream_client = upstream_client,
+        .scheduler = scheduler,
+        .lease = owned_lease,
+        .can_retry_overload = can_retry_overload,
+    };
     // refs=2 covers caller+worker upfront; on pre-spawn failure both are
-    // dropped here and the request fails closed.
+    // dropped here and the request fails closed. The lease heap-copy is
+    // released exactly once through releaseLease before the struct dies.
     shared.url = gpa.dupe(u8, route.url) catch {
         _ = in_flight_workers.fetchSub(1, .monotonic);
+        shared.releaseLease(io, false);
         shared.release();
         shared.release();
         return error.PreResponse;
     };
     shared.body = gpa.dupe(u8, forward_body) catch {
         _ = in_flight_workers.fetchSub(1, .monotonic);
+        shared.releaseLease(io, false);
         shared.release();
         shared.release();
         return error.PreResponse;
     };
     shared.authorization = if (authorization) |a| (gpa.dupe(u8, a) catch {
         _ = in_flight_workers.fetchSub(1, .monotonic);
+        shared.releaseLease(io, false);
         shared.release();
         shared.release();
         return error.PreResponse;
     }) else null;
     shared.priority = if (priority) |p| (gpa.dupe(u8, p) catch {
         _ = in_flight_workers.fetchSub(1, .monotonic);
+        shared.releaseLease(io, false);
         shared.release();
         shared.release();
         return error.PreResponse;
     }) else null;
     const thread = std.Thread.spawn(.{}, relayThread, .{ io, req, shared, wants_stream, start_us }) catch {
         _ = in_flight_workers.fetchSub(1, .monotonic);
+        shared.releaseLease(io, false);
         shared.release();
         shared.release();
         return error.PreResponse;
@@ -1501,25 +1783,31 @@ fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server
     permit = null; // worker owns the engine slot, even if the client times out
     defer shared.release();
     const deadline_us = headDeadlineUs(forward_body.len);
-    const started = nowUs();
-    while (nowUs() - started < deadline_us) {
-        switch (shared.phase.load(.seq_cst)) {
-            .pending => {},
-            // head means the worker's client writes are legitimate: the
-            // caller joins and takes the full exchange, however long.
-            .head_ready, .done => {
-                thread.join();
-                return shared.res;
-            },
-            .failed => {
-                thread.join();
-                return error.PreResponse;
-            },
-            // Only this function stores .abandoned — after the poll loop.
-            .abandoned => unreachable,
-        }
-        io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch break;
+    const ns: i96 = @intCast(@min(@as(i128, std.math.maxInt(i64)), @max(@as(i128, 1_000), deadline_us * 1000)));
+    shared.notify.waitTimeout(io, .{
+        .duration = .{
+            .raw = std.Io.Duration.fromNanoseconds(ns),
+            .clock = .awake,
+        },
+    }) catch {};
+
+    switch (shared.phase.load(.seq_cst)) {
+        .head_ready, .done => {
+            thread.join();
+            return shared.res;
+        },
+        .overload => {
+            thread.join();
+            return error.UpstreamOverload;
+        },
+        .failed => {
+            thread.join();
+            return error.PreResponse;
+        },
+        .pending => {},
+        .abandoned => unreachable,
     }
+
     // Deadline reached with the engine still silent. CAS pending→abandoned:
     // exactly one side wins this transition — if the worker already
     // signaled head_ready it owns the client writes, so join it and keep
@@ -1534,6 +1822,10 @@ fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server
             thread.join();
             return shared.res;
         },
+        .overload => {
+            thread.join();
+            return error.UpstreamOverload;
+        },
         .failed => {
             thread.join();
             return error.PreResponse;
@@ -1541,13 +1833,14 @@ fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server
         .pending, .abandoned => unreachable,
     }
 }
+
 /// Both modes use the same redirect policy and bounded JSON path before any SSE.
 fn relayResponse(
     alloc: std.mem.Allocator,
     io: std.Io,
     req: *std.http.Server.Request,
     url: []const u8,
-    forward_body: []const u8,
+    forward_body: []u8,
     wants_stream: bool,
     authorization: ?[]const u8,
     priority: ?[]const u8,
@@ -1555,51 +1848,129 @@ fn relayResponse(
     shared: ?*RelayShared,
 ) !RelayResult {
     var result = RelayResult{};
-    // errors before respondStreaming carry error.PreResponse (the caller
-    // answers 502 JSON); after it, the SSE is closed with an error frame
-    // and the caller only logs
-    var client: std.http.Client = .{ .io = io, .allocator = alloc };
-    defer client.deinit();
-
     const uri = std.Uri.parse(url) catch return error.PreResponse;
     var extra_headers: [1]std.http.Header = undefined;
     const extra_len: usize = if (priority) |value| blk: {
         extra_headers[0] = .{ .name = "X-Darkhorse-Priority", .value = value };
         break :blk 1;
     } else 0;
-    var up_req = client.request(.POST, uri, .{
-        .headers = .{
-            .content_type = .{ .override = "application/json" },
-            .accept_encoding = .{ .override = "identity" },
-            .authorization = if (authorization) |value| .{ .override = value } else .default,
-        },
-        .extra_headers = extra_headers[0..extra_len],
-        .redirect_behavior = .not_allowed,
-        .keep_alive = false,
-    }) catch return error.PreResponse;
-    defer up_req.deinit();
-    // std.http types the request body as the writer's mutable buffer, but
-    // a content-length send (what sendBodyComplete always uses) only ever
-    // reads through it: the bytes go to the connection, no write lands in
-    // `forward_body`. The cast lives at this std boundary only — the
-    // borrowed forwardBody fast path stays []const u8 end to end.
-    up_req.sendBodyComplete(@constCast(forward_body)) catch return error.PreResponse;
-    var resp = up_req.receiveHead(&.{}) catch return error.PreResponse;
+
+    // Prefer the shared keep-alive connection pool when available, falling back
+    // once to a fresh connection if a pooled idle socket was closed by upstream.
+    var local_client: ?std.http.Client = null;
+    defer if (local_client) |*lc| lc.deinit();
+
+    var up_req: std.http.Client.Request = undefined;
+    var resp: std.http.Client.Response = undefined;
+    var have_req = false;
+    defer if (have_req) up_req.deinit();
+
+    const pooled = if (shared) |s| s.upstream_client else null;
+    if (pooled) |pclient| {
+        // Initialize directly into `up_req` (never move a Request after receiveHead:
+        // Response holds a pointer back to `&up_req` for reader state tracking).
+        up_req = pclient.request(.POST, uri, .{
+            .headers = .{
+                .content_type = .{ .override = "application/json" },
+                .accept_encoding = .{ .override = "identity" },
+                .authorization = if (authorization) |value| .{ .override = value } else .default,
+            },
+            .extra_headers = extra_headers[0..extra_len],
+            .redirect_behavior = .not_allowed,
+            .keep_alive = true,
+        }) catch return error.PreResponse;
+        have_req = true;
+        if (up_req.sendBodyComplete(forward_body)) |_| {
+            if (up_req.receiveHead(&.{})) |r| {
+                resp = r;
+            } else |_| {
+                if (up_req.connection) |c| c.closing = true;
+                up_req.deinit();
+                have_req = false;
+            }
+        } else |_| {
+            if (up_req.connection) |c| c.closing = true;
+            up_req.deinit();
+            have_req = false;
+        }
+    }
+    if (!have_req) {
+        local_client = .{
+            .io = io,
+            .allocator = alloc,
+            .read_buffer_size = 16 * 1024,
+            .write_buffer_size = 32 * 1024,
+        };
+        up_req = local_client.?.request(.POST, uri, .{
+            .headers = .{
+                .content_type = .{ .override = "application/json" },
+                .accept_encoding = .{ .override = "identity" },
+                .authorization = if (authorization) |value| .{ .override = value } else .default,
+            },
+            .extra_headers = extra_headers[0..extra_len],
+            .redirect_behavior = .not_allowed,
+            .keep_alive = false,
+        }) catch return error.PreResponse;
+        have_req = true;
+        up_req.sendBodyComplete(forward_body) catch {
+            if (up_req.connection) |c| c.closing = true;
+            return error.PreResponse;
+        };
+        resp = up_req.receiveHead(&.{}) catch {
+            if (up_req.connection) |c| c.closing = true;
+            return error.PreResponse;
+        };
+    }
+
     result.ttft_us = nowUs() - start_us;
     const up_status: u16 = @backingInt(resp.head.status);
     result.status = up_status;
-    if (shared) |s| {
-        // CAS pending→head_ready so exactly one side owns the client
-        // socket from here on: if the caller already timed out and took
-        // .abandoned, this worker must never write to it.
-        if (s.phase.cmpxchgStrong(.pending, .head_ready, .seq_cst, .seq_cst) != null)
-            return error.Abandoned;
-    }
     var transfer_buffer: [16 * 1024]u8 = undefined;
     const up_reader = resp.reader(&transfer_buffer);
+    const can_retry = if (shared) |s|
+        s.can_retry_overload and s.scheduler != null and s.scheduler.?.isConcurrent(io, &s.lease)
+    else
+        false;
+
     if (!wants_stream or resp.head.status.class() != .success) {
-        const limit: usize = if (resp.head.status.class() == .success) 8 << 20 else 1 << 20;
-        const body = up_reader.allocRemaining(alloc, .limited(limit)) catch return error.PreResponse;
+        if (resp.head.status.class() != .success) {
+            // Read small error body BEFORE taking client socket ownership so
+            // overload errors (500/503 generation_failed/OOM) can clamp & retry cleanly.
+            const body = up_reader.allocRemaining(alloc, .limited(1 << 20)) catch {
+                if (up_req.connection) |c| c.closing = true;
+                return error.PreResponse;
+            };
+            defer alloc.free(body);
+            if (can_retry and sched.isOverloadError(up_status, body)) {
+                // The worker owns the lease now: clamp before the retry
+                // error propagates, while the lease snapshot is still valid.
+                if (shared) |s| if (s.scheduler) |eng| eng.recordOverload(io, &s.lease);
+                return error.UpstreamOverload;
+            }
+            if (shared) |s| {
+                if (s.phase.cmpxchgStrong(.pending, .head_ready, .seq_cst, .seq_cst) != null)
+                    return error.Abandoned;
+                s.notify.set(io);
+                s.client_opened.store(true, .seq_cst);
+            }
+            try writeJson(req, resp.head.status, body);
+            return result;
+        }
+        // Buffered 2xx: release prefill permit immediately once headers arrive,
+        // then claim client socket ownership before streaming the buffered body.
+        if (shared) |s| {
+            if (s.scheduler) |eng| {
+                eng.onFirstByte(io, &s.lease);
+            }
+            if (s.phase.cmpxchgStrong(.pending, .head_ready, .seq_cst, .seq_cst) != null)
+                return error.Abandoned;
+            s.notify.set(io);
+        }
+        const body = up_reader.allocRemaining(alloc, .limited(8 << 20)) catch {
+            if (up_req.connection) |c| c.closing = true;
+            return error.PreResponse;
+        };
+        defer alloc.free(body);
         if (shared) |s| s.client_opened.store(true, .seq_cst);
         try writeJson(req, resp.head.status, body);
         // upstream-reported tokens + rate preferred over wall math
@@ -1617,8 +1988,38 @@ fn relayResponse(
         return result;
     }
 
-    // past this point the SSE response is committed; any failure closes
-    // the stream with an error frame + [DONE] (never a bare drop)
+    // Streaming 2xx: peek the first chunk before committing client headers so an
+    // upstream emitting an immediate `generation_failed` SSE error frame under
+    // concurrency can be clamped and retried transparently.
+    var first_eof = false;
+    var first_read_failed = false;
+    up_reader.fill(1) catch |err| switch (err) {
+        error.EndOfStream => first_eof = true,
+        error.ReadFailed => first_read_failed = true,
+    };
+    if (!first_eof and !first_read_failed) {
+        const first_bytes = up_reader.buffered();
+        if (can_retry and sched.isStreamOverloadChunk(first_bytes)) {
+            // Worker-owned lease: clamp before the retry error propagates.
+            if (shared) |s| if (s.scheduler) |eng| eng.recordOverload(io, &s.lease);
+            if (up_req.connection) |c| c.closing = true;
+            return error.UpstreamOverload;
+        }
+    }
+
+    if (shared) |s| {
+        if (s.scheduler) |eng| {
+            eng.onFirstByte(io, &s.lease);
+        }
+        if (s.phase.cmpxchgStrong(.pending, .head_ready, .seq_cst, .seq_cst) != null) {
+            if (up_req.connection) |c| c.closing = true;
+            return error.Abandoned;
+        }
+        s.notify.set(io);
+    }
+
+    // Past this point the SSE response is committed; any failure closes
+    // the stream with an error frame + [DONE] (never a bare drop).
     var sbuf: [8 * 1024]u8 = undefined;
     if (shared) |s| s.client_opened.store(true, .seq_cst);
     var bw = req.respondStreaming(&sbuf, .{ .respond_options = .{
@@ -1626,32 +2027,66 @@ fn relayResponse(
             .{ .name = "content-type", .value = "text/event-stream" },
             .{ .name = "cache-control", .value = "no-cache" },
         },
-    } }) catch return error.PreResponse;
+    } }) catch {
+        if (up_req.connection) |c| c.closing = true;
+        return error.PreResponse;
+    };
     var relay = FrameRelay{ .down = &bw.writer, .gpa = alloc, .start_us = start_us };
     defer relay.deinit();
     var fed = false;
-    while (!relay.done) {
-        up_reader.fill(1) catch |err| switch (err) {
-            error.EndOfStream => {
-                try relay.flushTail();
-                if (!fed) try bw.writer.writeAll("data: {\"error\":{\"message\":\"upstream closed without frames\"}}\n\n");
-                break;
-            },
-            error.ReadFailed => {
-                try bw.writer.writeAll("data: {\"error\":{\"message\":\"relay failed mid-stream\"}}\n\n");
-                break;
-            },
-        };
+    var reached_eof = first_eof;
+    if (first_eof) {
+        try bw.writer.writeAll("data: {\"error\":{\"message\":\"upstream closed without frames\"}}\n\n");
+    } else if (first_read_failed) {
+        try bw.writer.writeAll("data: {\"error\":{\"message\":\"relay failed mid-stream\"}}\n\n");
+    } else {
         fed = true;
+        var stream_aborted = false;
         relay.feed(up_reader.buffered()) catch |err| switch (err) {
             error.FrameTooLarge => {
                 try bw.writer.writeAll("data: {\"error\":{\"message\":\"upstream frame exceeded relay bound\"}}\n\n");
-                break;
+                stream_aborted = true;
             },
-            else => return err,
+            else => {
+                if (up_req.connection) |c| c.closing = true;
+                return err;
+            },
         };
         up_reader.tossBuffered();
+        // Flush headers + all frames emitted from the first read chunk to the TCP socket immediately.
         try bw.flush();
+        while (!relay.done and !stream_aborted) {
+            up_reader.fill(1) catch |err| switch (err) {
+                error.EndOfStream => {
+                    reached_eof = true;
+                    try relay.flushTail();
+                    break;
+                },
+                error.ReadFailed => {
+                    try bw.writer.writeAll("data: {\"error\":{\"message\":\"relay failed mid-stream\"}}\n\n");
+                    stream_aborted = true;
+                    break;
+                },
+            };
+            relay.feed(up_reader.buffered()) catch |err| switch (err) {
+                error.FrameTooLarge => {
+                    try bw.writer.writeAll("data: {\"error\":{\"message\":\"upstream frame exceeded relay bound\"}}\n\n");
+                    stream_aborted = true;
+                    break;
+                },
+                else => {
+                    if (up_req.connection) |c| c.closing = true;
+                    return err;
+                },
+            };
+            up_reader.tossBuffered();
+            try bw.flush();
+        }
+    }
+    // Never leave an unread SSE tail on a pooled keep-alive connection,
+    // while allowing cleanly drained HTTP/1.1 responses (.ready) to return to the pool.
+    if (!reached_eof and up_req.reader.state != .ready) {
+        if (up_req.connection) |c| c.closing = true;
     }
     if (!relay.done) try bw.writer.writeAll("data: [DONE]\n\n");
     try bw.end();
@@ -1715,6 +2150,29 @@ test "worker slots reserve atomically and saturate exactly at the cap" {
     try std.testing.expectEqual(@as(u32, 0), in_flight_workers.load(.monotonic));
 }
 
+test "pre-spawn relay failure releases the owned admission lease exactly once" {
+    const io = std.testing.io;
+    var engine_sched = sched.EngineScheduler.init(.{ .prefix_warmup = .off });
+    const engine = Engine{ .name = "t", .url = "http://127.0.0.1:9", .model = "m", .scheduler = &engine_sched };
+    const route = Route{ .engine_name = "t", .url = engine.url, .wire_model = "m", .engine = &engine };
+    const acquired = try engine_sched.acquire(io, .{ .est_tokens = 4096 }, 0);
+    try std.testing.expectEqual(@as(u32, 1), engine_sched.snapshot(io).active);
+
+    // RelayShared allocation fails before any worker exists: the relay owns
+    // the lease now, so its pre-spawn error path must drop the slot exactly
+    // once — active drains to 0 and the next request is not stuck queued
+    // behind a leaked slot.
+    var failing = std.testing.FailingAllocator.init(std.heap.page_allocator, .{ .fail_index = 0 });
+    const old_alloc = shared_frame_alloc;
+    shared_frame_alloc = failing.allocator();
+    defer shared_frame_alloc = old_alloc;
+    const body = try std.testing.allocator.alloc(u8, 0);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectError(error.PreResponse, relayWithDeadlineEx(std.testing.allocator, io, undefined, route, body, false, null, null, 0, null, &engine_sched, acquired, false));
+    try std.testing.expectEqual(@as(u32, 0), engine_sched.snapshot(io).active);
+    try std.testing.expectEqual(@as(u32, 0), in_flight_workers.load(.monotonic));
+}
+
 pub fn main(init: std.process.Init) !void {
     const alloc = std.heap.page_allocator;
     const io = init.io;
@@ -1723,7 +2181,7 @@ pub fn main(init: std.process.Init) !void {
     // POSIX start hands main a []const [*:0]const u8 argv; Windows start
     // hands the whole WTF-16 command line. std's iterator splits both
     // (quote-aware on Windows) into UTF-8 args — collect the ones we use.
-    var argv_buf: [16][:0]const u8 = undefined;
+    var argv_buf: [32][:0]const u8 = undefined;
     var argv: []const [:0]const u8 = argv_buf[0..0];
     var it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
     defer it.deinit();
@@ -1733,7 +2191,7 @@ pub fn main(init: std.process.Init) !void {
         argv = argv_buf[0 .. argv.len + 1];
     }
     if (argv.len < 4) {
-        std.Io.File.stderr().writeStreamingAll(io, "usage: splice-engine-door <route.json> <listen> <port> [--telemetry <path.jsonl>] [--cxl-shm <path.shm>] [--head-timeout <seconds>]\n") catch {};
+        std.Io.File.stderr().writeStreamingAll(io, "usage: splice-engine-door <route.json> <listen> <port> [--telemetry <path.jsonl>] [--cxl-shm <path.shm>] [--head-timeout <seconds>] [--max-inflight <n>] [--max-inflight-tokens <n>] [--max-prefill <n>] [--prefix-warmup <off|prefill|complete>]\n") catch {};
         return error.MissingArgs;
     }
     var cfg = ServeConfig{
@@ -1756,15 +2214,38 @@ pub fn main(init: std.process.Init) !void {
             relay_head_deadline_us = parseHeadTimeout(argv[i + 1]) orelse
                 fail("engine-door: bad --head-timeout {s}: seconds > 0\n", .{argv[i + 1]});
             head_timeout_from_flag = true;
+        } else if (std.mem.eql(u8, argv[i], "--max-inflight")) {
+            if (i + 1 >= argv.len) fail("engine-door: --max-inflight needs a value\n", .{});
+            cfg.max_inflight = std.fmt.parseInt(u32, argv[i + 1], 10) catch
+                fail("engine-door: bad --max-inflight {s}: integer >= 0\n", .{argv[i + 1]});
+        } else if (std.mem.eql(u8, argv[i], "--max-inflight-tokens")) {
+            if (i + 1 >= argv.len) fail("engine-door: --max-inflight-tokens needs a value\n", .{});
+            cfg.max_inflight_tokens = std.fmt.parseInt(u64, argv[i + 1], 10) catch
+                fail("engine-door: bad --max-inflight-tokens {s}: integer >= 0\n", .{argv[i + 1]});
+        } else if (std.mem.eql(u8, argv[i], "--max-prefill")) {
+            if (i + 1 >= argv.len) fail("engine-door: --max-prefill needs a value\n", .{});
+            cfg.max_prefill = std.fmt.parseInt(u32, argv[i + 1], 10) catch
+                fail("engine-door: bad --max-prefill {s}: integer >= 0\n", .{argv[i + 1]});
+        } else if (std.mem.eql(u8, argv[i], "--prefix-warmup")) {
+            if (i + 1 >= argv.len) fail("engine-door: --prefix-warmup needs a value\n", .{});
+            cfg.prefix_warmup = sched.parseWarmupMode(argv[i + 1]) orelse
+                fail("engine-door: bad --prefix-warmup {s}: use off, prefill, or complete\n", .{argv[i + 1]});
         } else {
             fail("engine-door: unknown flag {s}\n", .{argv[i]});
         }
         i += 1;
     }
-    // SPLICE_RELAY_HEAD_TIMEOUT_S is the env fallback --head-timeout wins,
-    // even when the flag restates the default.
+    // Env fallbacks (CLI flags always win).
     if (!head_timeout_from_flag) {
         if (headTimeoutEnv()) |us| relay_head_deadline_us = us;
+    }
+    if (cfg.max_inflight == null) cfg.max_inflight = parseEnvU32("SPLICE_DOOR_MAX_INFLIGHT");
+    if (cfg.max_inflight_tokens == null) cfg.max_inflight_tokens = parseEnvU64("SPLICE_DOOR_MAX_INFLIGHT_TOKENS");
+    if (cfg.max_prefill == null) cfg.max_prefill = parseEnvU32("SPLICE_DOOR_MAX_PREFILL");
+    if (cfg.prefix_warmup == null) {
+        if (std.c.getenv("SPLICE_DOOR_PREFIX_WARMUP")) |v| {
+            cfg.prefix_warmup = sched.parseWarmupMode(std.mem.span(v));
+        }
     }
     serveMultiEngine(alloc, io, &cfg, &stdout_writer.interface) catch |err| switch (err) {
         error.AddressInUse => fail("engine-door: {s}:{d} is already serving; stop that door or pick another --port\n", .{ cfg.listen, cfg.port }),
@@ -1772,6 +2253,16 @@ pub fn main(init: std.process.Init) !void {
         else => return err,
     };
     try stdout_writer.interface.flush();
+}
+
+fn parseEnvU32(name: [*:0]const u8) ?u32 {
+    const v = std.c.getenv(name) orelse return null;
+    return std.fmt.parseInt(u32, std.mem.span(v), 10) catch null;
+}
+
+fn parseEnvU64(name: [*:0]const u8) ?u64 {
+    const v = std.c.getenv(name) orelse return null;
+    return std.fmt.parseInt(u64, std.mem.span(v), 10) catch null;
 }
 
 fn parseHeadTimeout(text: []const u8) ?i128 {
@@ -2179,29 +2670,24 @@ test "prefixAffinityHash keys on the anchor text and honors the budget" {
     try std.testing.expect(prefixAffinityHash(sys_p.object, true) != prefixAffinityHash(sys_q.object, true));
 }
 
-test "forwardBody passes the caller's bytes through verbatim when nothing needs rewriting" {
+test "forwardBody rewrites the model and injects route defaults without overriding the caller" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    // Odd-but-valid spacing survives: a re-serialization would normalize it.
     const body = "{ \"model\" : \"wire-m\" , \"stream\":true, \"messages\":[{\"role\":\"user\",\"content\":\"hi\"}], \"temperature\":0.2 }";
-    var parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .max_value_len = body.len });
-    const out = try forwardBody(alloc, &parsed, body, "wire-m", null);
-    try std.testing.expectEqualStrings(body, out);
-    // A different wire model still rewrites (and only the model key).
-    const out2 = try forwardBody(alloc, &parsed, body, "other", null);
+    // A different wire model is rewritten and the caller's stream flag and
+    // temperature survive the round-trip.
+    const out2 = try forwardBody(alloc, body, "other", null, false);
     const re2 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, out2, .{});
     try std.testing.expectEqualStrings("other", re2.object.get("model").?.string);
     try std.testing.expect(re2.object.get("stream").?.bool);
     try std.testing.expectEqual(@as(f64, 0.2), re2.object.get("temperature").?.float);
     // Route defaults are injected when missing and never override the caller.
-    parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .max_value_len = body.len });
     const defaults_val = try std.json.parseFromSliceLeaky(std.json.Value, alloc, "{\"temperature\":0.7,\"enable_thinking\":false}", .{});
-    const out3 = try forwardBody(alloc, &parsed, body, "wire-m", defaults_val.object);
+    const out3 = try forwardBody(alloc, body, "wire-m", defaults_val.object, false);
     const re3 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, out3, .{});
     try std.testing.expectEqual(@as(f64, 0.2), re3.object.get("temperature").?.float);
     try std.testing.expect(!re3.object.get("enable_thinking").?.bool);
-    try std.testing.expect(!parsed.object.get("enable_thinking").?.bool);
 }
 
 test "FrameRelay bulk feed is byte-exact against the per-byte reference across split feeds" {
@@ -2253,18 +2739,19 @@ test "FrameRelay bulk feed is byte-exact against the per-byte reference across s
         try std.testing.expectEqual(ref.done, relay.done);
         try std.testing.expectEqualSlices(u8, d2.written(), d1.written());
     }
-    // The cap fires at the same byte and leaves the same buffer state.
+    // The cap fires before any buffering on the zero-copy scan: an
+    // oversized frame is rejected outright and feed_buf stays empty.
     var d3 = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer d3.deinit();
-    var d4 = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer d4.deinit();
     var relay2 = FrameRelay{ .down = &d3.writer, .gpa = std.testing.allocator, .max_frame_bytes = 8 };
     defer relay2.deinit();
-    var ref2 = Reference{ .down = &d4.writer, .gpa = std.testing.allocator, .max_frame_bytes = 8 };
-    defer ref2.feed_buf.deinit(std.testing.allocator);
     const oversized = "data: 1234567890\n\n";
     try std.testing.expectError(error.FrameTooLarge, relay2.feed(oversized));
-    try std.testing.expectError(error.FrameTooLarge, ref2.feed(oversized));
-    try std.testing.expectEqual(@as(usize, 8), relay2.feed_buf.items.len);
-    try std.testing.expectEqualSlices(u8, ref2.feed_buf.items, relay2.feed_buf.items);
+    try std.testing.expectEqual(@as(usize, 0), relay2.feed_buf.items.len);
+    // The buffered path refuses before appending a segment that would
+    // pass the cap: no partial frame accumulates there either.
+    try relay2.feed("data:");
+    try std.testing.expectEqualStrings("data:", relay2.feed_buf.items);
+    try std.testing.expectError(error.FrameTooLarge, relay2.feed(" 123456\n\n"));
+    try std.testing.expectEqualStrings("data:", relay2.feed_buf.items);
 }
