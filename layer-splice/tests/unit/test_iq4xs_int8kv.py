@@ -118,6 +118,12 @@ def test_serve_dry_run_iq4_xs_wires_worker_managed_arm_and_native_reference(
     monkeypatch.setattr(splice_cli, "find_splice_core", lambda: str(fake_core))
     monkeypatch.setattr(splice_cli, "find_llama_server", lambda: str(fake_llama_srv))
     monkeypatch.setattr(splice_cli, "find_tokenizer", lambda: ("", ""))
+    real_which = splice_cli.shutil.which
+    monkeypatch.setattr(
+        splice_cli.shutil,
+        "which",
+        lambda name, *a, **k: None if name == "llama-server" else real_which(name, *a, **k),
+    )
     monkeypatch.setattr(
         auto_router,
         "probe_engines",
@@ -412,6 +418,12 @@ def test_serve_dry_run_arbitrary_gguf_quant_wires_int8_kv_for_parked_roots(
     monkeypatch.setattr(splice_cli, "find_splice_core", lambda: str(fake_core))
     monkeypatch.setattr(splice_cli, "find_llama_server", lambda: str(fake_llama_srv))
     monkeypatch.setattr(splice_cli, "find_tokenizer", lambda: ("", ""))
+    real_which = splice_cli.shutil.which
+    monkeypatch.setattr(
+        splice_cli.shutil,
+        "which",
+        lambda name, *a, **k: None if name == "llama-server" else real_which(name, *a, **k),
+    )
     monkeypatch.setattr(
         auto_router,
         "probe_engines",
@@ -630,6 +642,12 @@ def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates
     monkeypatch.setattr(splice_cli, "find_llama_server", lambda: str(tool))
     monkeypatch.setattr(splice_cli, "find_tokenizer", lambda: ("", ""))
     monkeypatch.setattr(splice_cli, "collect_draft_candidates", lambda *a: list(candidates))
+    real_which = splice_cli.shutil.which
+    monkeypatch.setattr(
+        splice_cli.shutil,
+        "which",
+        lambda name, *a, **k: None if name == "llama-server" else real_which(name, *a, **k),
+    )
     monkeypatch.setattr(auto_router, "probe_engines", lambda: {"llamacpp": {
         "spawnable": True, "kind": "bin", "verify": True, "kv_precisions": ("fp16", "int8")}})
     monkeypatch.setattr(splice_cli.gpu_budget, "probe_vram_bytes", lambda: free_gib and vram)
