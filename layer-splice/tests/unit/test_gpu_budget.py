@@ -358,3 +358,33 @@ def test_sysfs_free_vram_is_the_roomiest_cards_own(tmp_path):
         (dev / "mem_info_vram_used").write_text(str(used))
     assert gpu_budget._sysfs_vram_bytes(tmp_path, free=True) == 4 << 30
     assert gpu_budget._sysfs_vram_bytes(tmp_path) == 24 << 30
+
+
+def test_kv_ctx_bytes_latent_budgets_the_first_loop_pass():
+    # A looped MLA trunk evicts to loop_window only on LATER passes; the
+    # first pass holds every layer at full depth. Sizing the launch on the
+    # steady-state window let a first pass needing 13.4 GiB onto a card with
+    # 1.8 GiB free (probe-proven before the fix).
+    # physical_layers is a derived property (loop_start/loop_end/loop_count):
+    # n_layers=200, span 20, count 10 -> 20 physical layers
+    p = _prof(n_layers=200, loop_start=80, loop_end=100, loop_count=10,
+              latent_kv=8192, indexer_kv=0, loop_window=1)
+    n_ctx = 4096
+    assert gpu_budget.kv_ctx_bytes(p, n_ctx) == 200 * n_ctx * 8192 * 2
+    # indexer keys stay priced per token of the full context
+    pi = _prof(n_layers=200, loop_start=80, loop_end=100, loop_count=10,
+               latent_kv=8192, indexer_kv=64, loop_window=1)
+    # indexer keys are priced at the K element size, once per token
+    assert gpu_budget.kv_ctx_bytes(pi, n_ctx) == (200 * n_ctx * 8192 + n_ctx * 64) * 2
+
+
+def test_context_for_looped_trunk_never_exceeds_first_pass_budget():
+    p = _prof(n_layers=200, loop_start=80, loop_end=100, loop_count=10,
+              latent_kv=8192, indexer_kv=0, loop_window=1,
+              context_length=262144, size_bytes=1 << 30)
+    free = 20 << 30
+    ctx = gpu_budget.context_for(p, free_bytes=free, floor=4096, cap=262144)
+    # whatever context comes back, the FIRST pass must fit with headroom
+    assert gpu_budget.gpu_bytes_for(p, p.n_layers + 1, ctx) + gpu_budget.HEADROOM_BYTES <= free
+    # and the old window-shaped answer (8192 at this budget) must be refused
+    assert gpu_budget.gpu_bytes_for(p, p.n_layers + 1, 8192) + gpu_budget.HEADROOM_BYTES > free

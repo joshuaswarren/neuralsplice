@@ -195,9 +195,15 @@ def kv_ctx_bytes(p, n_ctx: int, kv_k: str = "f16", kv_v: str = "f16") -> int:
     An MLA latent cache (GLM-5.4) is one plane at the K type. Its later loop passes keep only
     `loop_window` tokens each, and its indexer keys are cached next to it."""
     if latent := getattr(p, "latent_kv", 0):
-        later = p.n_layers - p.physical_layers
-        cells = (p.physical_layers * n_ctx + later * min(n_ctx, p.loop_window or n_ctx)) * latent
-        return int((cells + n_ctx * p.indexer_kv) * _kv_elem(kv_k))
+        # Budget the FIRST loop pass: every KV-bearing layer holds up to
+        # n_ctx tokens before any window eviction. The steady-state window
+        # shape (physical * n_ctx + later * loop_window) is smaller and is
+        # only reached after the first pass; sizing the launch on it lets a
+        # first pass that needs 13.4 GiB onto a card with 1.8 GiB free
+        # (probe-proven). The window shape undercounts by n_layers-n_phys
+        # full-depth planes.
+        cells = (getattr(p, "n_layers", 0) or 0) * n_ctx * latent
+        return int((cells + n_ctx * getattr(p, "indexer_kv", 0)) * _kv_elem(kv_k))
     per_token_layer = _kv_per_token_layer(p, kv_k, kv_v)
     if per_token_layer <= 0:
         return 0
