@@ -1,0 +1,36 @@
+name: Planner activation parity
+
+on:
+  pull_request:
+    paths:
+      - 'layer-splice/layersplice/parity_fast.py'
+      - 'layer-splice/layersplice/planner.py'
+      - 'layer-splice/pyproject.toml'
+      - 'layer-splice/scripts/bench_parity_fast.py'
+      - 'tests/test_parity_fast.py'
+      - '.github/workflows/planner-parity.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  parity-and-abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install vector backend
+        run: python -m pip install 'numpy>=1.26'
+      - name: Run scalar-oracle and planner-dispatch regressions
+        run: python -m unittest discover -s tests -p test_parity_fast.py -v
+      - name: Measure scalar vs public planner at CLI width
+        shell: bash
+        run: python layer-splice/scripts/bench_parity_fast.py | tee -a "$GITHUB_STEP_SUMMARY"

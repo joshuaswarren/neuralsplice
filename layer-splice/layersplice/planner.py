@@ -12,10 +12,13 @@ and emits the argmin assignment only when it beats the best single-engine total.
 
 from __future__ import annotations
 
+import array
 import json
 import math
 import struct
-from dataclasses import dataclass, field
+import sys
+from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 COS_TOL = {1: 1e-3, 2: 1e-2, 3: 1e-6}  # fp16, bf16, fp32
@@ -42,14 +45,12 @@ class PlanResult:
     switched: bool
 
 
-def _decode_f32(a: memoryview, dtype: int) -> "array.array":
+def _decode_f32(a: memoryview, dtype: int) -> array.array:
     """Decode raw activation bytes to fp32 values for the parity gate.
 
     array.array has no 'e' (fp16) or bf16 typecode; fp16 decodes via struct
     'e' format, bf16 expands to fp32 by zero-padding the low 16 bits.
     """
-    import array
-
     raw = bytes(a)
     if dtype == 3:
         return array.array("f", raw)
@@ -92,6 +93,21 @@ def _ulp_diff(a: memoryview, b: memoryview, dtype: int) -> int:
     return _ulp_diff_v(_decode_f32(a, dtype), _decode_f32(b, dtype))
 
 
+@cache
+def _numpy_parity_backend():
+    # Plan-only installs can stay dependency-free. Import NumPy lazily so
+    # the rest of the planner does not pay its startup cost.
+    if sys.byteorder != "little":
+        return None
+    try:
+        from .parity_fast import parity_ok_fast
+    except ModuleNotFoundError as exc:
+        if exc.name != "numpy":
+            raise
+        return None
+    return parity_ok_fast
+
+
 def parity_ok(reference: memoryview, got: memoryview, dtype: int) -> bool:
     """Cosine + norm gate for fp16/bf16, cosine + ULP gate for fp32.
 
@@ -101,8 +117,16 @@ def parity_ok(reference: memoryview, got: memoryview, dtype: int) -> bool:
     which must agree within the same per-dtype tolerance.
     NaN/Inf activations never pass: non-finite inputs are rejected outright,
     and the cosine comparison is written so a NaN result fails the gate
-    (NaN >= t is False).
+    (NaN >= t is False). NumPy, when installed, accelerates the same gate.
     """
+    backend = _numpy_parity_backend()
+    if backend is not None:
+        return backend(reference, got, dtype)
+    return _parity_ok_scalar(reference, got, dtype)
+
+
+def _parity_ok_scalar(reference: memoryview, got: memoryview, dtype: int) -> bool:
+    """Reference implementation and fallback for the NumPy gate."""
     if len(reference) != len(got):
         return False
     va, vb = _decode_f32(reference, dtype), _decode_f32(got, dtype)
