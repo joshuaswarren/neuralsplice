@@ -103,6 +103,42 @@ pub const State = struct {
 };
 pub const STATE_KIND = "adaptive-k";
 
+/// Reuse binary powers across one acceptance curve. The general f32 pow
+/// computes these same factors (scaled by powers of two) separately for
+/// each depth. Above 2^-9 all powers through a^(MAX_K+1) are normal, so
+/// removing the exact binary scaling preserves every multiply's rounding.
+/// The other inputs still use the original formula.
+const DepthYield = struct {
+    comptime {
+        // 2^(-9*14) is the smallest normal f32; the ladder has four bits.
+        std.debug.assert(MAX_K + 1 <= 14);
+    }
+
+    a: f32,
+    den: f32,
+    powers: [4]f32,
+    direct: bool,
+
+    fn init(a: f32) DepthYield {
+        const direct = a >= 0x1p-9 and a < 0.9999;
+        if (!direct) return .{ .a = a, .den = undefined, .powers = undefined, .direct = false };
+        const a2 = a * a;
+        const a4 = a2 * a2;
+        return .{ .a = a, .den = 1 - a, .powers = .{ a, a2, a4, a4 * a4 }, .direct = true };
+    }
+
+    fn tokens(self: DepthYield, k: usize) f32 {
+        if (!self.direct) return AdaptiveK.expectedTokens(self.a, k);
+        const n = k + 1;
+        var power: f32 = 1;
+        // Least significant bit first: the pinned std.math.pow order.
+        inline for (0..4) |bit| {
+            if (n & (1 << bit) != 0) power *= self.powers[bit];
+        }
+        return (1 - power) / self.den;
+    }
+};
+
 pub const AdaptiveK = struct {
     // Learned on this box, persisted.
     rounds: u64 = 0,
@@ -178,17 +214,17 @@ pub const AdaptiveK = struct {
     /// Tokens per ms at depth k from its measured cost; 0 while unmeasured. Cost does not grow
     /// smoothly with depth (a VERIFY past the target's batch width runs in chunks), so an
     /// unmeasured depth is priced by running it, never by extrapolation.
-    fn rate(self: *const AdaptiveK, a: f32, k: usize) f32 {
+    fn rate(self: *const AdaptiveK, curve: DepthYield, k: usize) f32 {
         const c = self.cost_ms[k];
-        return if (c > 0) expectedTokens(a, k) / c else 0;
+        return if (c > 0) curve.tokens(k) / c else 0;
     }
 
-    /// Best measured depth and its rate at acceptance a.
-    fn bestDepth(self: *const AdaptiveK, a: f32, max_k: usize) struct { k: usize, rate: f32 } {
+    /// Best measured depth and its rate under this acceptance curve.
+    fn bestDepth(self: *const AdaptiveK, curve: DepthYield, max_k: usize) struct { k: usize, rate: f32 } {
         var best: usize = 0;
         var best_rate: f32 = 0;
         for (1..max_k + 1) |k| {
-            const r = self.rate(a, k);
+            const r = self.rate(curve, k);
             if (r > best_rate) {
                 best_rate = r;
                 best = k;
@@ -216,7 +252,7 @@ pub const AdaptiveK = struct {
         // neighbour is unpriced (the state file keeps the prices): a cold box pays two or three
         // rounds, not one per depth, and re-pricing reaches the far depths later. A depth the
         // reply has no room for is priced on a later request.
-        const upper = self.bestDepth(self.alphaUpper(), max_k);
+        const upper = self.bestDepth(DepthYield.init(self.alphaUpper()), max_k);
         const lim = @min(max_k, in.max_drafts);
         for ([_]usize{ upper.k + 1, upper.k -| 1 }) |k| {
             if (k >= 1 and k <= lim and self.cost_ms[k] <= 0) return self.choose(.{ .k = @intCast(k), .route = .model });
@@ -228,11 +264,12 @@ pub const AdaptiveK = struct {
             // depth is priced on its own table, each depth once, at a single-step guess until then.
             // Only depths the continuation can fill are offered, so a guessed depth gets priced.
             const ac = std.math.clamp(self.copy_hits / self.copy_trials, 0, MAX_ALPHA);
+            const curve = DepthYield.init(ac);
             var ck: usize = 0;
             var copy_rate: f32 = 0;
             for (1..@min(max_k, in.max_drafts, in.copy_len) + 1) |k| {
                 const measured = self.copy_cost_ms[k] > 0;
-                const r = expectedTokens(ac, k) / if (measured) self.copy_cost_ms[k] else mono_ms * 1.15;
+                const r = curve.tokens(k) / if (measured) self.copy_cost_ms[k] else mono_ms * 1.15;
                 if (!measured or r > copy_rate) {
                     ck = k;
                     copy_rate = r;
@@ -255,9 +292,10 @@ pub const AdaptiveK = struct {
                 }
             }
             const a = self.alpha();
-            const depth = self.bestDepth(a, max_k);
+            const curve = DepthYield.init(a);
+            const depth = self.bestDepth(curve, max_k);
             if (in.budget) |b| return self.choose(self.planned(a, depth.k, depth.rate, max_k, b));
-            const keep = self.cur_k > 0 and self.rate(a, self.cur_k) >= depth.rate * (1 - DEPTH_MARGIN);
+            const keep = self.cur_k > 0 and self.rate(curve, self.cur_k) >= depth.rate * (1 - DEPTH_MARGIN);
             const k = if (keep) self.cur_k else depth.k;
             return self.choose(.{ .k = @intCast(k), .route = .model });
         }
@@ -270,7 +308,7 @@ pub const AdaptiveK = struct {
             self.parked = 0;
             self.probe_left = 2;
             self.probe_hits = 0;
-            self.probe_k = @intCast(self.bestDepth(self.pooledAlpha(), max_k).k);
+            self.probe_k = @intCast(self.bestDepth(DepthYield.init(self.pooledAlpha()), max_k).k);
             if (self.since_reprice >= REPRICE_EVERY) {
                 if (stalestDepth(self, lim)) |k| {
                     self.since_reprice = 0;
@@ -427,6 +465,29 @@ pub const AdaptiveK = struct {
     }
 };
 
+test "depth yields preserve the exact original f32 power formula at every supported depth" {
+    const boundary = [_]f32{ 0, 0x1p-10, 0x1p-9, 0x1.000002p-9, 0.249, 0.5, 0.9, MAX_ALPHA, 0.9999, 1 };
+    for (boundary) |a| {
+        const curve = DepthYield.init(a);
+        for (0..MAX_K + 1) |k| {
+            try std.testing.expectEqual(@as(u32, @bitCast(AdaptiveK.expectedTokens(a, k))), @as(u32, @bitCast(curve.tokens(k))));
+        }
+    }
+
+    var rng = std.Random.DefaultPrng.init(388);
+    const rnd = rng.random();
+    for (0..12_000) |i| {
+        // Include representable values on every exponent between the lower
+        // fast-path bound and one, not just uniformly distributed alphas.
+        const bits = 0x3b000000 + rnd.uintLessThan(u32, 0x3f800000 - 0x3b000000);
+        const a: f32 = if (i % 2 == 0) @bitCast(bits) else rnd.float(f32);
+        const curve = DepthYield.init(a);
+        for (0..MAX_K + 1) |k| {
+            try std.testing.expectEqual(@as(u32, @bitCast(AdaptiveK.expectedTokens(a, k))), @as(u32, @bitCast(curve.tokens(k))));
+        }
+    }
+}
+
 // The RTX 5060 Ti pair (Qwen3-4B Q4_K_M target, Qwen3-0.6B draft) as measured on the
 // calibration panel: a 7.3 ms single-row step against a 20.9 ms three-draft round, so
 // speculation pays there only above ~0.8 acceptance.
@@ -510,7 +571,7 @@ test "a look-ahead is worth the time it saves only as often as it hits" {
         for ([_]f32{ 7.3, 9, 10 }, 0..) |ms, k| ak.cost_ms[k] = ms;
         ak.ahead_ms = .{ .ms = adds_ms, .pairs = draft_budget.Marginal.WARMUP };
         ak.resume_ms = .{ .ms = -6, .pairs = draft_budget.Marginal.WARMUP };
-        const depth = ak.bestDepth(0.8, 2);
+        const depth = ak.bestDepth(DepthYield.init(0.8), 2);
         const c = ak.planned(0.8, depth.k, depth.rate, 2, .{ .lookahead = true });
         try std.testing.expectEqual(@as(u8, 2), c.k);
         try std.testing.expectEqual(pays, c.lookahead);
