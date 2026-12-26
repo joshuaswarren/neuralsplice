@@ -1,0 +1,48 @@
+name: spec-fabric SF1 codec
+
+on:
+  pull_request:
+    paths:
+      - 'spec-fabric/src/specfabric/protocol.py'
+      - 'spec-fabric/tests/test_protocol_codec.py'
+      - 'spec-fabric/src/specfabric/bench_sf1_codec.py'
+      - '.github/workflows/spec-fabric-sf1-codec.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sf1-codec-abba:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install spec-fabric and pytest
+        run: python -m pip install ./spec-fabric 'pytest>=8,<9'
+      - name: Test SF1 codec parity
+        run: python -m pytest -q spec-fabric/tests/test_protocol_codec.py spec-fabric/tests/test_protocol.py spec-fabric/tests/test_transport.py
+      - name: Measure base vs candidate in ABBA order
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$BASE_SHA:spec-fabric/src/specfabric/protocol.py" > "$RUNNER_TEMP/protocol_base.py"
+          python spec-fabric/src/specfabric/bench_sf1_codec.py \
+            --base-file "$RUNNER_TEMP/protocol_base.py" \
+            --json "$RUNNER_TEMP/sf1-codec-abba.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sf1-codec-abba
+          path: ${{ runner.temp }}/sf1-codec-abba.json
+          if-no-files-found: error
