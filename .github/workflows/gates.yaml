@@ -354,7 +354,7 @@ jobs:
           zig build test --summary all
           zig build -Doptimize=ReleaseFast
           test -x zig-out/bin/splice-engine-door
-          python3 -m pytest -q ../../tests/unit/test_engine_door.py
+          python3 -m pytest -q ../../tests/unit/test_engine_door.py ../../tests/unit/test_engine_door_affinity.py
           zig build test -Doptimize=ReleaseFast --summary all
           # cross artifacts go to a separate prefix — the shared zig-out/bin
           # would otherwise end up holding Mach-O binaries the next step

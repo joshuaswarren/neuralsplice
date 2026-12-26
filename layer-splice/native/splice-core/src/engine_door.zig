@@ -998,41 +998,31 @@ fn readiness(alloc: std.mem.Allocator, engines: *const Engines) !Readiness {
 /// Assemble the upstream body from the parse handleReqME already made for
 /// routing: the caller's JSON with `model` rewritten to the engine's wire
 /// id plus route defaults the caller left out. Content blocks (text,
-/// image_url, ...) pass through untouched: only the top-level model/stream
-/// keys are touched, never the messages array. Multimodal bodies (array
-/// content with image blocks) therefore survive verbatim. Reusing the DOM
+/// image_url, ...) pass through untouched: only the top-level model and
+/// missing default fields are touched, never the messages array. Reusing the DOM
 /// drops the second full parse of what can be a 32 MiB transcript; when
 /// nothing needs rewriting at all (caller already used the canonical
 /// model id, no route defaults to inject) the caller's bytes go upstream
 /// unchanged, with no re-serialization pass either. The borrowed bytes
-/// flow to the relay as `[]const u8` (it dupe-copies what outlives the
-/// request), so the fast path is a plain pointer pass-through.
-fn forwardBody(alloc: std.mem.Allocator, parsed: std.json.Value, body: []const u8, wire_model: []const u8, defaults: ?std.json.ObjectMap, wants_stream: bool) ![]const u8 {
-    if (parsed == .object) {
-        const mv = parsed.object.get("model");
-        if (mv != null and mv.? == .string and std.mem.eql(u8, mv.?.string, wire_model) and defaults == null) {
-            return body;
-        }
-        var forward = std.Io.Writer.Allocating.init(alloc);
-        errdefer forward.deinit();
-        var obj = parsed;
-        if (obj.object.getPtr("model")) |p| p.* = .{ .string = wire_model };
-        if (wants_stream) try obj.object.put(alloc, "stream", .{ .bool = true });
-        if (defaults) |dv| {
-            var dit = dv.iterator();
-            while (dit.next()) |d| {
-                if (!obj.object.contains(d.key_ptr.*)) {
-                    try obj.object.put(alloc, d.key_ptr.*, d.value_ptr.*);
-                }
+/// flow to the relay as `[]const u8` (it copies what outlives the request).
+/// When rewriting, update the request's owning map in place: a shallow
+/// copy would be invalidated if inserting a default grows the map.
+fn forwardBody(alloc: std.mem.Allocator, parsed: *std.json.Value, body: []const u8, wire_model: []const u8, defaults: ?std.json.ObjectMap) ![]const u8 {
+    if (parsed.* != .object) return body;
+    const mv = parsed.object.getPtr("model");
+    if (mv != null and mv.?.* == .string and std.mem.eql(u8, mv.?.string, wire_model) and defaults == null) {
+        return body;
+    }
+    if (mv) |p| p.* = .{ .string = wire_model };
+    if (defaults) |dv| {
+        var dit = dv.iterator();
+        while (dit.next()) |d| {
+            if (!parsed.object.contains(d.key_ptr.*)) {
+                try parsed.object.put(alloc, d.key_ptr.*, d.value_ptr.*);
             }
         }
-        try std.json.Stringify.value(obj, .{}, &forward.writer);
-        return forward.toOwnedSlice();
     }
-    var forward = std.Io.Writer.Allocating.init(alloc);
-    errdefer forward.deinit();
-    try forward.writer.writeAll(body);
-    return forward.toOwnedSlice();
+    return std.json.Stringify.valueAlloc(alloc, parsed.*, .{});
 }
 
 test "forwardBody preserves multimodal content blocks" {
@@ -1044,8 +1034,8 @@ test "forwardBody preserves multimodal content blocks" {
         "{\"type\":\"text\",\"text\":\"describe this\"}," ++
         "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}]}]," ++
         "\"max_tokens\":8}";
-    const parsed_body = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .max_value_len = body.len });
-    const out = try forwardBody(alloc, parsed_body, body, "wire-v41", null, false);
+    var parsed_body = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .max_value_len = body.len });
+    const out = try forwardBody(alloc, &parsed_body, body, "wire-v41", null);
     const re = try std.json.parseFromSliceLeaky(std.json.Value, alloc, out, .{});
     try std.testing.expectEqualStrings("wire-v41", re.object.get("model").?.string);
     const content = re.object.get("messages").?.array.items[0].object.get("content").?.array;
@@ -1186,8 +1176,8 @@ fn handleReqME(
         return;
     };
 
-    // the wire model: parse just the model field from the raw body
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{
+    // Parse once for routing and any required upstream body rewrite.
+    var parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{
         .max_value_len = body.len,
     }) catch {
         try writeJson(req, .bad_request, "{\"error\":{\"message\":\"bad json\"}}");
@@ -1222,8 +1212,7 @@ fn handleReqME(
     // forward the body with the model rewritten to the engine's own id and
     // any route.json default_body_fields the caller left out — reusing the
     // routing parse instead of re-parsing the body
-    const fwd = try forwardBody(alloc, parsed, body, route.wire_model, route.engine.default_body_fields, wants_stream);
-    defer alloc.free(fwd);
+    const fwd = try forwardBody(alloc, &parsed, body, route.wire_model, route.engine.default_body_fields);
 
     // Fail-closed narrowed the error set to error.PreResponse alone, so a
     // switch with an else prong would not compile.
@@ -2132,22 +2121,24 @@ test "forwardBody passes the caller's bytes through verbatim when nothing needs 
     defer arena.deinit();
     const alloc = arena.allocator();
     // Odd-but-valid spacing survives: a re-serialization would normalize it.
-    const body = "{ \"model\" : \"wire-m\" , \"messages\":[{\"role\":\"user\",\"content\":\"hi\"}], \"temperature\":0.2 }";
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .max_value_len = body.len });
-    const out = try forwardBody(alloc, parsed, body, "wire-m", null, true);
+    const body = "{ \"model\" : \"wire-m\" , \"stream\":true, \"messages\":[{\"role\":\"user\",\"content\":\"hi\"}], \"temperature\":0.2 }";
+    var parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .max_value_len = body.len });
+    const out = try forwardBody(alloc, &parsed, body, "wire-m", null);
     try std.testing.expectEqualStrings(body, out);
     // A different wire model still rewrites (and only the model key).
-    const out2 = try forwardBody(alloc, parsed, body, "other", null, true);
+    const out2 = try forwardBody(alloc, &parsed, body, "other", null);
     const re2 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, out2, .{});
     try std.testing.expectEqualStrings("other", re2.object.get("model").?.string);
+    try std.testing.expect(re2.object.get("stream").?.bool);
     try std.testing.expectEqual(@as(f64, 0.2), re2.object.get("temperature").?.float);
     // Route defaults are injected when missing and never override the caller.
+    parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .max_value_len = body.len });
     const defaults_val = try std.json.parseFromSliceLeaky(std.json.Value, alloc, "{\"temperature\":0.7,\"enable_thinking\":false}", .{});
-    const defaults = defaults_val.object;
-    const out3 = try forwardBody(alloc, parsed, body, "wire-m", defaults, true);
+    const out3 = try forwardBody(alloc, &parsed, body, "wire-m", defaults_val.object);
     const re3 = try std.json.parseFromSliceLeaky(std.json.Value, alloc, out3, .{});
-    try std.testing.expectEqual(@as(f64, 0.2), re3.object.get("temperature").?.float); // caller wins
-    try std.testing.expect(re3.object.get("enable_thinking").?.bool == false); // default injected
+    try std.testing.expectEqual(@as(f64, 0.2), re3.object.get("temperature").?.float);
+    try std.testing.expect(!re3.object.get("enable_thinking").?.bool);
+    try std.testing.expect(!parsed.object.get("enable_thinking").?.bool);
 }
 
 test "FrameRelay bulk feed is byte-exact against the per-byte reference across split feeds" {
