@@ -48,7 +48,8 @@ static IOSurfaceRef makeSurface(size_t size) {
     return IOSurfaceCreate((__bridge CFDictionaryRef)props);
 }
 
-void *horizon_open_sized(const char *milPath, const char *weightPath, size_t inBytes, size_t outBytes) {
+static void *openModel(const char *milPath, const char *weightPath, size_t inBytes, size_t outBytes,
+    IOSurfaceRef output) {
     @autoreleasepool {
         if (!dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_NOW))
             return NULL;
@@ -78,7 +79,7 @@ void *horizon_open_sized(const char *milPath, const char *weightPath, size_t inB
         }
         h->loaded = YES;
         h->input = makeSurface(inBytes);
-        h->output = makeSurface(outBytes);
+        h->output = output ? (IOSurfaceRef)CFRetain(output) : makeSurface(outBytes);
         if (!h->input || !h->output) return NULL;
         Class wrapper = NSClassFromString(@"_ANEIOSurfaceObject");
         id src = [wrapper objectWithIOSurface:h->input], dst = [wrapper objectWithIOSurface:h->output];
@@ -87,6 +88,15 @@ void *horizon_open_sized(const char *milPath, const char *weightPath, size_t inB
             outputs:@[dst] outputIndices:@[@0] weightsBuffer:nil perfStats:nil procedureIndex:@0];
         return h->request ? (__bridge_retained void *)h : NULL;
     }
+}
+
+void *horizon_open_sized(const char *milPath, const char *weightPath, size_t inBytes, size_t outBytes) {
+    return openModel(milPath, weightPath, inBytes, outBytes, NULL);
+}
+
+void *horizon_open_shared_output(const char *milPath, const char *weightPath, size_t inBytes,
+    IOSurfaceRef output) {
+    return output ? openModel(milPath, weightPath, inBytes, 0, output) : NULL;
 }
 
 void *horizon_open(const char *milPath, const char *weightPath) {
