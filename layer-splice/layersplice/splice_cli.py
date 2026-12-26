@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -998,7 +999,8 @@ def alternate_env(p: auto_router.ModelProfile, r: auto_router.Route, available: 
         style = "split_half"
     else:
         raise ValueError(f"unknown alternate GGUF architecture: {p.arch}")
-    if min(p.n_layers, p.n_kv, p.head_dim, p.head_dim_v, p.rope_theta) <= 0:
+    if min(p.n_layers, p.n_kv, p.head_dim, p.head_dim_v) <= 0 or not (
+            math.isfinite(p.rope_theta) and p.rope_theta > 0):
         raise ValueError("cannot verify alternate KV descriptor for this GGUF")
     desc = dict(version=1, model_id=Path(p.path).stem, n_layer=p.n_layers,
                 n_head_kv=p.n_kv, head_dim=p.head_dim, head_dim_v=p.head_dim_v,

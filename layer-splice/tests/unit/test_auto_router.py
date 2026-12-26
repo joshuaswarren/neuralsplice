@@ -521,6 +521,23 @@ def test_alternate_gguf_families(tmp_path, monkeypatch, capsys):
         assert (int(env['SPLICE_SPECHASH_ALT'], 16) == 0) == (arch in {'qwen35moe', 'glm4moe', 'kimi-linear'})
 
 
+def test_alternate_env_rejects_nonfinite_rope_theta(tmp_path):
+    """A NaN or +inf rope.freq_base must not reach the descriptor hash — the
+    subprocess path refused to serialize it."""
+    from layersplice import splice_cli
+    model = tmp_path / 'nonfinite.gguf'
+    _mk_gguf(model, arch='qwen3')
+    for bad in (float('nan'), float('inf')):
+        p = ar.profile_model(str(model))
+        p.rope_theta = bad
+        try:
+            splice_cli.alternate_env(p, ar.decide(p, _engines()), True)
+        except ValueError as exc:
+            assert 'cannot verify' in str(exc)
+        else:
+            raise AssertionError(f'alternate_env accepted rope_theta={bad}')
+
+
 def test_inprocess_spec_hash_matches_xkv_swapgate(tmp_path):
     """The in-process spec hash is byte-equal to the xkv.swapgate subprocess
     output (the call it replaced) for every RoPE style, and matches the
