@@ -88,9 +88,22 @@ static uint64_t align_up(uint64_t v, uint64_t align) {
     return (v + (align - 1u)) & ~(align - 1u);
 }
 
+static uint64_t host_page_bytes(void) {
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps > (long)OECP_CXL_PAGE_BYTES) {
+        uint64_t ups = (uint64_t)ps;
+        if ((ups & (ups - 1u)) == 0u) {
+            return ups;
+        }
+    }
+    return (uint64_t)OECP_CXL_PAGE_BYTES;
+}
+
 /* Portable C99 + POSIX visibility barrier: flush modified range to backing
- * mapping via msync(MS_SYNC) on page-aligned boundaries. */
+ * mapping via msync(MS_SYNC) on host OS page-aligned boundaries (supports
+ * 16 KiB pages on Apple Silicon Linux/macOS while keeping 4 KiB wire layout). */
 static oecp_status_t visibility_flush(oecp_cxl_region_t *r, uint64_t offset, uint64_t len) {
+    uint64_t os_page;
     uint64_t page_start;
     uint64_t page_end;
     size_t sync_len;
@@ -104,8 +117,9 @@ static oecp_status_t visibility_flush(oecp_cxl_region_t *r, uint64_t offset, uin
     if (offset > r->region_size || len > r->region_size - offset) {
         return OECP_ERR_INTEGRITY;
     }
-    page_start = offset & ~((uint64_t)OECP_CXL_PAGE_BYTES - 1u);
-    page_end   = align_up(offset + len, OECP_CXL_PAGE_BYTES);
+    os_page    = host_page_bytes();
+    page_start = offset & ~(os_page - 1u);
+    page_end   = align_up(offset + len, os_page);
     if (page_end > r->region_size) {
         page_end = r->region_size;
     }
@@ -313,11 +327,17 @@ oecp_status_t oecp_cxl_shm_create(const char *path,
     hcrc = oecp_crc32(0u, mm, OFF_HEADER_CRC32);
     wr_le32(mm + OFF_HEADER_CRC32, hcrc);
 
-    if (msync(mm, (size_t)data_offset, MS_SYNC) != 0) {
-        munmap(mm, (size_t)region_size);
-        close(fd);
-        unlink(path);
-        return OECP_ERR_INTERNAL;
+    {
+        uint64_t init_sync = align_up(data_offset, host_page_bytes());
+        if (init_sync > region_size) {
+            init_sync = region_size;
+        }
+        if (msync(mm, (size_t)init_sync, MS_SYNC) != 0) {
+            munmap(mm, (size_t)region_size);
+            close(fd);
+            unlink(path);
+            return OECP_ERR_INTERNAL;
+        }
     }
 
     reg = (oecp_cxl_region_t *)calloc(1u, sizeof(oecp_cxl_region_t));

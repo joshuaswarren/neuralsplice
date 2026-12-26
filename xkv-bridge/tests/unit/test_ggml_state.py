@@ -121,3 +121,74 @@ def test_hybrid_state_parses_into_mlx_layout_with_v_heads_regrouped():
         assert np.array_equal(got[layer, "conv"], conv[layer]) and np.array_equal(got[layer, "delta"], delta[layer])
     with pytest.raises(ValueError, match="trailing"):
         ggml_state.parse(blob + b"\0", H, D, k_dim_order=rope.GGML_LLAMA_PERMUTED, delta=DN)
+
+
+def test_sandrune_policy_fp_ple_conv_and_trailing_indexer():
+    """SandRunes appends a 32-byte state_policy_fp after n_rot_v, inline Qwen4
+    p_l (PLE conv1d) rows after r_l[il], and a trailing mem_idx KV section."""
+    rng = np.random.default_rng(11)
+    st = _state(F16, False, 0)
+    st.policy_fp = bytes(range(32))
+    kv_blob = ggml_state.emit(st)
+
+    # Stock parser rejects policy_fp unless opted in.
+    with pytest.raises((ValueError, KeyError)):
+        ggml_state.parse(kv_blob, H, D, k_dim_order=rope.GGML_LLAMA_PERMUTED)
+
+    back = ggml_state.parse(kv_blob, H, D, k_dim_order=rope.GGML_LLAMA_PERMUTED, has_policy_fp=True)
+    assert back.policy_fp == st.policy_fp
+    assert ggml_state.emit(back) == kv_blob
+
+    # Qwen4 hybrid: inline p_l after layer 0 conv + trailing mem_idx (n_stream=1, cell_count=S)
+    dn_ple = ggml_state.DeltaNet((0, 2), hk=2, hv=6, dk=8, dv=4, kernel=4, ple_layers=(0,))
+    conv = {layer: rng.standard_normal(dn_ple.shapes["conv"]).astype(np.float32) for layer in dn_ple.layers}
+    delta = {layer: rng.standard_normal(dn_ple.shapes["delta"]).astype(np.float32) for layer in dn_ple.layers}
+    ple_payload = b"\x01\x02\x03\x04" * 16
+
+    r, kv = dn_ple.hv // dn_ple.hk, 2 * dn_ple.hk * dn_ple.dk
+    recr = [struct.pack("<IiIi", 1, S, 1, 0), struct.pack("<II", 0, 4)]
+    for kind, src in (("conv", conv), ("delta", delta)):
+        for layer in dn_ple.layers:
+            x = src[layer]
+            if kind == "conv":
+                ll = np.empty((x.shape[1], x.shape[0]), np.float32)
+                ll[:kv] = x[:, :kv].T
+                for g in range(dn_ple.hk):
+                    for j in range(r):
+                        hf, tiled = kv + (g * r + j) * dn_ple.dv, kv + (j * dn_ple.hk + g) * dn_ple.dv
+                        ll[tiled : tiled + dn_ple.dv] = x[:, hf : hf + dn_ple.dv].T
+                recr += [struct.pack("<iQ", 0, ll.nbytes), ll.astype("<f4").tobytes()]
+                if layer in dn_ple.ple_layers:
+                    recr += [struct.pack("<Q", len(ple_payload)), ple_payload]
+            else:
+                ll = np.empty_like(x)
+                for g in range(dn_ple.hk):
+                    for j in range(r):
+                        ll[j * dn_ple.hk + g] = x[g * r + j]
+                recr += [struct.pack("<iQ", 0, ll.nbytes), ll.astype("<f4").tobytes()]
+
+    mem_idx_suffix = struct.pack("<II", 1, S) + b"IDX_PAYLOAD_BYTES"
+    full_blob = kv_blob + b"".join(recr) + mem_idx_suffix
+
+    # Trailing indexer fails closed by default.
+    with pytest.raises(ValueError, match="trailing"):
+        ggml_state.parse(
+            full_blob, H, D, k_dim_order=rope.GGML_LLAMA_PERMUTED, delta=dn_ple, has_policy_fp=True
+        )
+
+    parsed = ggml_state.parse(
+        full_blob,
+        H,
+        D,
+        k_dim_order=rope.GGML_LLAMA_PERMUTED,
+        delta=dn_ple,
+        has_policy_fp=True,
+        allow_trailing_indexer=True,
+    )
+    assert parsed.policy_fp == st.policy_fp
+    assert parsed.ple_states == [(0, ple_payload)]
+    assert parsed.trailing_indexer == mem_idx_suffix
+    got = {(layer, kind): x for layer, kind, x in parsed.states}
+    for layer in dn_ple.layers:
+        assert np.array_equal(got[layer, "conv"], conv[layer])
+        assert np.array_equal(got[layer, "delta"], delta[layer])

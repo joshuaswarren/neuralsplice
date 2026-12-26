@@ -146,13 +146,27 @@ def t0_2(endpoint: str, caps: dict[str, Any], res: Result, timeout: float, model
         vocab = tok.get("vocab_size")
         eos = tok.get("eos_token_ids")
         probe = tok.get("probe_token_ids")
-        if not (fp and vocab and isinstance(eos, list) and isinstance(probe, list)):
-            failures.append(f"{m.get('model_id')}: fingerprint fields incomplete")
+        missing = []
+        if not fp:
+            missing.append("vocab_fingerprint")
+        if not vocab:
+            missing.append("vocab_size")
+        if not isinstance(eos, list):
+            missing.append("eos_token_ids")
+        if not isinstance(probe, list):
+            missing.append("probe_token_ids")
+        if missing:
+            failures.append(f"{m.get('model_id')}: fingerprint fields incomplete (missing {', '.join(missing)})")
             continue
         recomputed = compute_vocab_fingerprint(int(vocab), eos, probe)
         checked += 1
         if recomputed != fp:
-            failures.append(f"{m.get('model_id')}: advertised {fp} != recomputed {recomputed}")
+            if isinstance(fp, str) and not fp.startswith("0x") and recomputed == f"0x{fp.lower()}":
+                failures.append(
+                    f"{m.get('model_id')}: advertised {fp!r} missing '0x' prefix (SPEC §3.2 requires {recomputed!r})"
+                )
+            else:
+                failures.append(f"{m.get('model_id')}: advertised {fp} != recomputed {recomputed}")
             continue
         live = _engine_tokenize(endpoint, OECP_VOCAB_PROBE_V1, timeout)
         if live is not None and live != [int(t) for t in probe]:

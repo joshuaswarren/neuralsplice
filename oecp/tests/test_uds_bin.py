@@ -313,3 +313,17 @@ def test_discover_reflects_real_uds_bin_availability(tmp_path: Path, monkeypatch
         assert caps_live["transports"]["uds_bin"]["supported"] is True
         assert caps_live["transports"]["uds_bin"]["path"] == str(sock_path)
         assert caps_live["transports"]["uds_bin"]["live"] is True
+
+
+def test_probe_uds_bin_accepts_sandrune_empty_ping_ack_and_rejects_mismatch(tmp_path: Path):
+    """SandRunes native llama_oecp_uds_serve replies OECP_OK with empty payload
+    to OP_PING; probe_uds_bin must accept empty ack while rejecting bad echoes."""
+    sock_empty = tmp_path / "sandrune-ping.sock"
+    with UdsBinServer(sock_empty) as srv:
+        srv.register(UdsOpcode.OP_PING, lambda _frame: b"")
+        assert probe_uds_bin(sock_empty) is True
+
+    sock_bad = tmp_path / "bad-ping.sock"
+    with UdsBinServer(sock_bad) as srv:
+        srv.register(UdsOpcode.OP_PING, lambda _frame: b"corrupted")
+        assert probe_uds_bin(sock_bad) is False
