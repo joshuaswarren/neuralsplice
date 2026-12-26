@@ -1,0 +1,50 @@
+name: MLX speculative prefix reconciliation
+
+on:
+  pull_request:
+    paths:
+      - 'spec-fabric/src/specfabric/adapters.py'
+      - 'spec-fabric/tests/test_prefix_sync.py'
+      - 'spec-fabric/tests/test_kv_checkpoint.py'
+      - 'spec-fabric/tools/bench_prefix_sync.py'
+      - '.github/workflows/mlx-prefix-sync.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mlx-prefix-abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test exact prefix matching and KV rollback
+        working-directory: spec-fabric
+        run: |
+          python -m pip install 'pytest>=8,<9'
+          PYTHONPATH=src python -m pytest -q tests/test_prefix_sync.py tests/test_kv_checkpoint.py tests/test_mlx_local_draft.py
+      - name: Measure matched base vs candidate prefix work
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          git show "$BASE_SHA:spec-fabric/src/specfabric/adapters.py" > "$RUNNER_TEMP/base_adapters.py"
+          python spec-fabric/tools/bench_prefix_sync.py \
+            --baseline "$RUNNER_TEMP/base_adapters.py" --base-sha "$BASE_SHA" \
+            --candidate-sha "$(git rev-parse HEAD)" --output "$RUNNER_TEMP/mlx-prefix-abba.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mlx-prefix-abba
+          path: ${{ runner.temp }}/mlx-prefix-abba.json
+          if-no-files-found: error
