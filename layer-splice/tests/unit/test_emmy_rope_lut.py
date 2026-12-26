@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -33,37 +36,33 @@ class _FakePositions(list):
         return (1, len(self))
 
 
-class _FakeLUT:
-    """Track which position rows a tensor-like slice selects."""
-
-    def __init__(self, rows: int, half: int, first: int = 0):
-        self.positions = range(first, first + rows)
-        self.shape = (rows, 1, half)
-
-    def __getitem__(self, idx):
-        rows, axis, columns = idx
-        assert axis is None and columns == slice(None)
-        selected = self.positions[rows]
-        return _FakeLUT(len(selected), self.shape[-1], selected.start)
+class _FakeTensor(np.ndarray):
+    """Use real slicing and broadcasting with the few torch methods we need."""
 
     def to(self, dtype):
         return self
 
+    def transpose(self, dim0, dim1):
+        return self.swapaxes(dim0, dim1)
+
 
 class _FakeRope:
-    """Records calls; returns row tensors keyed by the positions asked."""
+    """Records calls; returns [batch, sequence, rotary dim] tensors."""
 
-    def __init__(self, half: int = 8):
-        self.half = half
+    width = 16
+
+    def tables(self, positions):
+        cos = np.repeat(np.asarray(positions)[:, None], self.width, axis=1)
+        return cos.view(_FakeTensor), (cos + 100).view(_FakeTensor)
+
+    def __init__(self):
         self.calls: list[tuple[int, int]] = []  # (start, length)
 
     def __call__(self, dummy, pos):
         row = pos[0]
-        start = int(row[0])
-        length = len(row)
-        self.calls.append((start, length))
-        rows = _FakeLUT(max(length, 1), self.half, first=start)
-        return rows, rows
+        self.calls.append((int(row[0]), len(row)))
+        cos, sin = self.tables(row)
+        return cos[None, :, :], sin[None, :, :]
 
 
 def _install_stage(monkeypatch, n_ctx=64, n_owned=4, rope_type=None):
@@ -147,8 +146,9 @@ def _install_stage(monkeypatch, n_ctx=64, n_owned=4, rope_type=None):
     stage.hf_config = tf_mod.AutoConfig.from_pretrained("fake")
     stage._rope_dynamic = bool(
         getattr(rope, "rope_type", None) not in (None, "none"))
-    stage._rope_lut_cos = None if stage._rope_dynamic else _FakeLUT(n_ctx, 8)
-    stage._rope_lut_sin = None if stage._rope_dynamic else _FakeLUT(n_ctx, 8)
+    stage._rope_lut_cos, stage._rope_lut_sin = (
+        (None, None) if stage._rope_dynamic else rope.tables(range(n_ctx))
+    )
     stage._rope_cache_key = None
     stage._rope_cache = None
     return stage, rope
@@ -170,8 +170,37 @@ def test_lut_slice_uses_only_the_requested_position_rows(monkeypatch):
     assert stage._rope_lut_cos.shape[0] == 64
     stage.pos = 7
     cos, sin = stage._rope_cos_sin(4, stage.h_dtype)
-    assert cos.shape == sin.shape == (4, 1, 8)
-    assert cos.positions == sin.positions == range(7, 11)
+    assert cos.shape == sin.shape == (1, 4, stage.head_dim)
+    np.testing.assert_array_equal(cos[0, :, 0], [7, 8, 9, 10])
+    np.testing.assert_array_equal(sin[0, :, 0], [107, 108, 109, 110])
+    assert rope.calls == []
+
+
+def test_multi_token_prefill_preserves_batch_axis_in_attention(monkeypatch):
+    stage, rope = _install_stage(monkeypatch)
+    stage.kv_reset()
+    seq = 3
+    width = stage.n_heads * stage.head_dim
+    qkv = np.ones((seq, width), dtype=np.float32).view(_FakeTensor)
+
+    def apply_rope(q, k, cos, sin):
+        # Qwen3 inserts the head axis before broadcasting over Q/K.
+        return q * cos[:, None] + sin[:, None], k * cos[:, None] + sin[:, None]
+
+    def sdpa(q, k, v, *, is_causal, attn_mask):
+        expected_shape = (1, stage.n_heads, seq, stage.head_dim)
+        assert q.shape == k.shape == v.shape == expected_shape
+        assert is_causal and attn_mask is None
+        return q
+
+    stage._apply_rope = apply_rope
+    stage._torch.nn = SimpleNamespace(
+        functional=SimpleNamespace(scaled_dot_product_attention=sdpa)
+    )
+    out = stage._attend(0, qkv, qkv, qkv, [])
+    assert out.shape == (seq, width)
+    np.testing.assert_array_equal(out[:, 0], [100, 102, 104])
+    assert stage._kc[0].shape == (1, stage.n_kv, seq, stage.head_dim)
     assert rope.calls == []
 
 

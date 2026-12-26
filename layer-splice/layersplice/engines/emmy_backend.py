@@ -87,8 +87,8 @@ class _Stage:
         # (same inv_freq buffer, same fp32 matmul, same device): during decode
         # every owned layer sees the SAME position, and the old path re-ran
         # the trig + an arange launch PER LAYER PER STEP — n_owned redundant
-        # rope rounds per token, growing with depth. The table is [T, 1, half]
-        # fp32, cast to the carrier dtype at slice time like the module does.
+        # rope rounds per token, growing with depth. Each table is [T, D] fp32,
+        # cast to the carrier dtype at slice time like the module does.
         # A dynamic-NTK/YaRN rope (scaling != none) keeps the per-call path:
         # its frequencies depend on the SEQUENCE LENGTH seen so far, so a
         # position-indexed table would be wrong. Qwen3 default has none.
@@ -104,8 +104,7 @@ class _Stage:
                 dummy = torch.zeros(1, n_ctx, 1, self.head_dim,
                                     device=device, dtype=torch.float32)
                 lut_cos, lut_sin = self._rope_mod(dummy, lut_pos)
-            # squeeze the batch head: [1, T, half] fp32 masters; _attend
-            # slices rows and casts to the live dtype per call.
+            # Store [T, D] without the batch axis; restore it when slicing.
             self._rope_lut_cos = lut_cos[0]
             self._rope_lut_sin = lut_sin[0]
         else:
@@ -196,8 +195,9 @@ class _Stage:
                     raise RuntimeError(
                         f"position {self.pos}+{s} exceeds the rope table "
                         f"({lut_len} positions)")
-                cos = self._rope_lut_cos[self.pos:end, None, :].to(dtype)
-                sin = self._rope_lut_sin[self.pos:end, None, :].to(dtype)
+                # Qwen3 expects [batch, sequence, rotary dim], even on prefill.
+                cos = self._rope_lut_cos[None, self.pos:end, :].to(dtype)
+                sin = self._rope_lut_sin[None, self.pos:end, :].to(dtype)
             else:
                 pos = torch.arange(self.pos, self.pos + s,
                                    dtype=torch.int64, device=self.device)
