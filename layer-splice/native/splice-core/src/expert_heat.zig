@@ -290,13 +290,11 @@ pub const HotExpertPlanner = struct {
         errdefer alloc.free(fs);
 
         var captured: f64 = 0.0;
-        var total_mass: f64 = 0.0;
         for (0..prof.n_layers) |l| {
             const cap = @min(fast_slots[l], @as(u32, @intCast(prof.n_experts)));
             fs[l] = cap;
             const row = prof.heatRow(l);
             const mass = prof.layerMass(l);
-            total_mass += mass;
             const p = perm[l * prof.n_experts .. (l + 1) * prof.n_experts];
             const inv = inverse[l * prof.n_experts .. (l + 1) * prof.n_experts];
             if (mass < self.cfg.heat_floor) {
@@ -311,6 +309,11 @@ pub const HotExpertPlanner = struct {
             for (p[0..cap]) |e| captured += row[e];
         }
 
+        const total_mass = blk: {
+            var m: f64 = 0.0;
+            for (prof.heat) |h| m += h;
+            break :blk m;
+        };
         self.seq += 1;
         const tp = try alloc.create(TierPlan);
         tp.* = .{
@@ -336,9 +339,10 @@ pub const HotExpertPlanner = struct {
         var total: f64 = 0.0;
         for (0..tp.n_layers) |l| {
             const row = prof.heatRow(l);
-            for (row) |h| total += h;
-            const p = tp.perm[l * tp.n_experts .. (l + 1) * tp.n_experts];
-            for (p[0..tp.fast_slots[l]]) |e| captured += row[e];
+            for (row, 0..) |h, e| {
+                total += h;
+                if (tp.slotOf(l, @intCast(e)) < tp.fast_slots[l]) captured += h;
+            }
         }
         return if (total > 1e-9) captured / total else 0.0;
     }
