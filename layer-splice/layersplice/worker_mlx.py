@@ -80,6 +80,29 @@ def _frame_array(reader, dtype_code, timeout_s):
     return np.frombuffer(buf, dtype=_NP_DTYPE[dtype_code]).reshape(shape), flags, end
 
 
+def _imported_layers(records, caches):
+    """(K, V) of each owned layer from the records of a --chan-kv-in stream; ValueError when it is not one whole prefix.
+
+    The upstream stage sends K then V of every layer, [heads, tokens, dim], once per forward. A cache holds no arrays
+    before its first forward, so there is no shape in it to compare with: the records are checked against each other."""
+    for j, c in enumerate(caches):
+        if type(c).__name__ != "KVCache":
+            raise ValueError(f"kv import: layer {j} has a {type(c).__name__}, not a plain KVCache")
+    n = 2 * len(caches)
+    if not records or len(records) % n:
+        raise ValueError(f"kv import: {len(records)} records are not K and V of {len(caches)} layers")
+    parts = [records[i::n] for i in range(n)]
+    if any(r.ndim != 3 or r.shape[::2] != p[0].shape[::2] for p in parts for r in p):
+        raise ValueError("kv import: the records of one tensor differ in heads or width")
+    joined = [np.concatenate(p, axis=1) for p in parts]
+    heads, tokens = joined[0].shape[:2]
+    for i, a in enumerate(joined):
+        if a.shape[:2] != (heads, tokens):
+            raise ValueError(f"kv import: layer {i // 2} {'KV'[i % 2]} holds {a.shape[:2]} heads and tokens, "
+                             f"layer 0 K holds {(heads, tokens)}")
+    return list(zip(joined[::2], joined[1::2]))
+
+
 def _commit_trim(arr, caches):
     n_trim = int(np.asarray(arr).reshape(-1)[0])
     for c in caches:
@@ -393,36 +416,14 @@ def main():
         # [n_kv,s_i,hd] u16 records carrying bf16 bits). An EOS sentinel ends
         # the stream; per-layer parts concat along the S axis.
         t_kv = time.perf_counter()
-        k_parts = [[] for _ in caches]
-        v_parts = [[] for _ in caches]
-        i = 0
+        records = []
         while True:
             rec, _flags, end = _frame_array(kv_in, kv_in.info.dtype, 600.0)
             if end:
                 break
-            if i % 2 == 0:
-                k_parts[(i // 2) % len(caches)].append(rec)
-            else:
-                v_parts[(i // 2) % len(caches)].append(rec)
-            i += 1
-        # validate every frame before any install: shape rank/dims must match
-        # the cache contract, and rotating or quantized storage is refused
-        # unless it carries the exact cursor, scales and ring state.
-        for j, c in enumerate(caches):
-            if not k_parts[j] or not v_parts[j]:
-                raise ValueError(f"kv import: layer {j} stream short or empty")
-            kk = np.concatenate(k_parts[j], axis=1)
-            if kk.ndim != 3 or kk.shape[0] != c.keys.shape[0] or kk.shape[2] != c.keys.shape[2]:
-                raise ValueError(f"kv import: layer {j} shape {kk.shape} != cache contract")
-            if getattr(c, "is_rotating", False) or getattr(c, "is_quantized", False):
-                # rotating/quantized storage is refused unless the stream
-                # carries the exact cursor, scales and ring state
-                raise ValueError(
-                    f"kv import: layer {j} storage is rotating/quantized; "
-                    "refusing without exact cursor/scales/ring state")
-        for j, c in enumerate(caches):
-            kk = np.concatenate(k_parts[j], axis=1)
-            vv = np.concatenate(v_parts[j], axis=1)
+            records.append(rec)
+        # every record is checked before the first cache changes
+        for c, (kk, vv) in zip(caches, _imported_layers(records, caches)):
             c.keys = mx.array(kk).view(h_dtype).reshape(1, *kk.shape)
             c.values = mx.array(vv).view(h_dtype).reshape(1, *vv.shape)
             c.offset = int(kk.shape[1])
