@@ -108,6 +108,13 @@ def test_over_budget_buffers_are_freed_not_retained():
     assert pool.acquire((4, 4), np.uint8) is not None and pool.misses == 2
 
 
+def _assert_same_tensors(ref, seq):
+    for rk, pk, rv, pv in zip(ref.k, seq.k, ref.v, seq.v, strict=True):
+        for name in rk.data:
+            np.testing.assert_array_equal(pk.data[name], rk.data[name])
+            np.testing.assert_array_equal(pv.data[name], rv.data[name])
+
+
 @pytest.mark.parametrize("fmt,make", [
     (wire.TensorFormat(F16), lambda: _layers(F16)),
     (wire.TensorFormat(Q8_0), lambda: _layers(Q8_0)),
@@ -118,18 +125,14 @@ def test_pooled_read_returns_identical_tensors_and_recycles_them(fmt, make):
     pool = pagepool.PagePool()
     seq = wire.read(buf, pool=pool)
     assert pool.hits == 0 and pool.misses == 2 * L
-    for rk, pk, rv, pv in zip(ref.k, seq.k, ref.v, seq.v, strict=True):
-        for name in rk.data:
-            np.testing.assert_array_equal(pk.data[name], rk.data[name])
-            np.testing.assert_array_equal(pv.data[name], rv.data[name])
+    # The comparison's loop variables would keep the last K,V tensors alive past
+    # `del seq`, so it runs in a helper whose locals die on return.
+    _assert_same_tensors(ref, seq)
     del seq
     assert pool.retained == 2 * L  # every K,V buffer back in the pool
     seq = wire.read(buf, pool=pool)
     assert pool.hits == 2 * L and pool.misses == 2 * L  # all reissued, none allocated
-    for rk, pk, rv, pv in zip(ref.k, seq.k, ref.v, seq.v, strict=True):
-        for name in rk.data:
-            np.testing.assert_array_equal(pk.data[name], rk.data[name])
-            np.testing.assert_array_equal(pv.data[name], rv.data[name])
+    _assert_same_tensors(ref, seq)
 
 
 def test_cached_prefix_copies_recycle_into_the_pool():
