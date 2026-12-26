@@ -181,7 +181,7 @@ struct FakeQ4Engine {
         n = ls_q4::sample_rows(proposals, k, out, rng, target, [&](int j) {
             int argmax;
             fill_logits(j ? proposals[j - 1] : anchor, logits, argmax);
-            std::transform(logits.begin(), logits.begin() + params.vocab, bits.begin(), ls_q4_f32_to_f16);
+            ls_q4_f16_row(logits.data(), bits.data(), params.vocab);
             return ls_q4::distribution(bits.data(), params, target);
         });
         cur_pos += n;
@@ -491,6 +491,41 @@ static void t_f16_wire_bits() {
           "f16(NaN) %04x", ls_q4_f32_to_f16(std::numeric_limits<float>::quiet_NaN()));
 }
 
+static void t_f16_rows() {
+    std::vector<float> logits;
+    auto add = [&](uint32_t bits) {
+        logits.emplace_back();
+        std::memcpy(&logits.back(), &bits, sizeof(bits));
+    };
+    for (const uint32_t sign : {0u, 0x80000000u})
+        for (uint32_t exp = 0; exp < 256; ++exp)
+            for (const uint32_t mant : {0u, 1u, 0xfffu, 0x1000u, 0x1001u, 0x3000u,
+                                        0x3fffffu, 0x400000u, 0x400001u, 0x7fffffu})
+                add(sign | (exp << 23) | mant);
+    uint32_t bits = 0x4358769a;
+    for (int i = 0; i < 32768; ++i) {
+        bits ^= bits << 13;
+        bits ^= bits >> 17;
+        bits ^= bits << 5;
+        add(bits);
+    }
+
+    auto compare = [&](size_t n, size_t offset) {
+        constexpr uint16_t sentinel = 0xa55a;
+        std::vector<uint16_t> out(n + 2, sentinel);
+        ls_q4_f16_row(logits.data() + offset, out.data() + 1, n);
+        CHECK(out.front() == sentinel && out.back() == sentinel, "conversion wrote beyond %zu logits", n);
+        for (size_t i = 0; i < n; ++i) {
+            const auto expected = ls_q4_f32_to_f16(logits[i + offset]);
+            CHECK(out[i + 1] == expected, "row length=%zu lane=%zu got %04x expected %04x",
+                  n, i, out[i + 1], expected);
+        }
+    };
+    for (size_t n = 0; n <= 17; ++n) compare(n, 1);
+    compare(logits.size(), 0);
+    compare(logits.size() - 1, 1);
+}
+
 static void t_stop_interrupts_output_wait_without_ack() {
     Pipe pipe("stop-output");
     FakeQ4Engine eng;
@@ -554,6 +589,7 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--serve") == 0)
         return serve_mode(argc, argv);
     t_f16_wire_bits();
+    t_f16_rows();
     t_managed_and_send_logits();
     t_prefix();
     t_refusals();

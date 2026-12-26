@@ -21,6 +21,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
+
 #ifndef LS_STRATA_Q4_DIE
 #define LS_STRATA_Q4_DIE(msg)                                      \
     do {                                                           \
@@ -57,6 +61,52 @@ static inline uint16_t ls_q4_f32_to_f16(float x) {
     if (e >= 31) return static_cast<uint16_t>(sign | 0x7c00u);  // overflow -> Inf
     return static_cast<uint16_t>(
         sign | ((static_cast<uint32_t>(e) << 10) + ((m + 0xfffu + ((m >> 13) & 1u)) >> 13)));
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+static inline void ls_q4_f16_blocks(const float* src, uint16_t* dst, size_t n) {
+    const auto one = _mm256_set1_epi32(1);
+    for (size_t i = 0; i < n; i += 8) {
+        __m256i bits;
+        std::memcpy(&bits, src + i, sizeof(bits));
+        const auto mag = _mm256_and_si256(bits, _mm256_set1_epi32(0x7fffffff));
+        const auto sign = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(0x8000));
+        const auto e = _mm256_srli_epi32(mag, 23);
+
+        const auto odd = _mm256_and_si256(_mm256_srli_epi32(mag, 13), one);
+        const auto rebased = _mm256_sub_epi32(mag, _mm256_set1_epi32(0x38000000));
+        const auto rounded = _mm256_add_epi32(rebased, _mm256_add_epi32(_mm256_set1_epi32(0xfff), odd));
+        const auto normal = _mm256_min_epu32(_mm256_srli_epi32(rounded, 13), _mm256_set1_epi32(0x7c00));
+
+        const auto sig = _mm256_or_si256(_mm256_and_si256(mag, _mm256_set1_epi32(0x7fffff)),
+                                        _mm256_set1_epi32(0x800000));
+        const auto shift = _mm256_sub_epi32(_mm256_set1_epi32(126), e);
+        const auto half = _mm256_sllv_epi32(one, _mm256_sub_epi32(shift, one));
+        const auto low_odd = _mm256_and_si256(_mm256_srlv_epi32(sig, shift), one);
+        const auto bias = _mm256_sub_epi32(_mm256_add_epi32(half, low_odd), one);
+        const auto subnormal = _mm256_srlv_epi32(_mm256_add_epi32(sig, bias), shift);
+
+        const auto is_normal = _mm256_cmpgt_epi32(e, _mm256_set1_epi32(112));
+        const auto is_nan = _mm256_cmpgt_epi32(mag, _mm256_set1_epi32(0x7f800000));
+        const auto finite_or_inf = _mm256_blendv_epi8(subnormal, normal, is_normal);
+        const auto result = _mm256_or_si256(sign, _mm256_blendv_epi8(finite_or_inf, _mm256_set1_epi32(0x7e00), is_nan));
+        const auto packed = _mm_packus_epi32(_mm256_castsi256_si128(result), _mm256_extracti128_si256(result, 1));
+        std::memcpy(dst + i, &packed, sizeof(packed));
+    }
+}
+#endif
+
+// Integer rounding keeps the wire bits independent of the floating-point environment.
+static inline void ls_q4_f16_row(const float* src, uint16_t* dst, size_t n) {
+    size_t i = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (n >= 8 && __builtin_cpu_supports("avx2")) {
+        i = n - n % 8;
+        ls_q4_f16_blocks(src, dst, i);
+    }
+#endif
+    for (; i < n; ++i) dst[i] = ls_q4_f32_to_f16(src[i]);
 }
 
 // ------------------------------------------------------------------ PieceTable
@@ -525,8 +575,7 @@ static LsStrataQ4Stats ls_strata_q4_serve(Eng & eng, lsp1_channel * in, lsp1_cha
             if (pt.loaded && !pt.pieces.empty() && pt.pieces.size() < n_emit)
                 n_emit = pt.pieces.size();
             logits_f16.resize(n_emit);
-            for (size_t i = 0; i < n_emit; ++i)
-                logits_f16[i] = ls_q4_f32_to_f16(logits_f32[i]);
+            ls_q4_f16_row(logits_f32.data(), logits_f16.data(), n_emit);
             const uint32_t lshape[3] = { 1, 1, static_cast<uint32_t>(n_emit) };
             if (!ls_q4_produce(out, logits_f16.data(), static_cast<uint64_t>(n_emit) * 2, lshape, 0, pending_end, stop)) return st;
         } else if (just_prefilled && eng.has_df2()) {

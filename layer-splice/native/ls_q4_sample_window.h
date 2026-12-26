@@ -58,7 +58,7 @@ bool ls_q4_sample_window(Eng &a, int anchor, int k, const LsQ4Sampling &params,
     scratch.fp16.resize(params.vocab);
     n = ls_q4::sample_rows(win + 1, offered, out, rng, scratch.target, [&](int j) {
         const float *src = scratch.logits.data() + static_cast<size_t>(j) * engine_vocab;
-        std::transform(src, src + params.vocab, scratch.fp16.begin(), ls_q4_f32_to_f16);
+        ls_q4_f16_row(src, scratch.fp16.data(), params.vocab);
         return ls_q4::distribution(scratch.fp16.data(), params, scratch.target);
     });
     if (!n) { err = "invalid sampled target logits"; return false; }
