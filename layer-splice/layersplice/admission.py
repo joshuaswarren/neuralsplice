@@ -39,7 +39,7 @@ VERSION = 3
 REGRESSION_TOLERANCE = 0.10
 HISTORY = 8
 CHOICES = ("native", "door", "managed")
-MANAGED_SPECS = frozenset({"draft-dflash2", "draft-eagle3"})
+MANAGED_SPECS = frozenset({"draft-dflash2", "draft-dspark", "draft-eagle3"})
 
 
 def identity(paths) -> dict:
@@ -104,6 +104,7 @@ def _record_ok(data: dict) -> bool:
     if choice == "managed" and not (
         isinstance(managed, dict) and isinstance(managed.get("spec"), str)
         and managed["spec"] in MANAGED_SPECS and isinstance(managed.get("path"), str) and managed["path"]
+        and type(managed.get("k", 0)) is int
     ):
         return False
     return (choice in CHOICES and has_holdout(data.get("native")) and has_holdout(data.get("winner"))

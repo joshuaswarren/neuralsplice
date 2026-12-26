@@ -1,0 +1,80 @@
+name: Shared-prefix Metal
+
+on:
+  pull_request:
+    paths:
+      - 'layer-splice/native/shared-prefix-metal/**'
+      - '.github/workflows/shared-prefix-metal.yaml'
+  push:
+    branches: [main]
+    paths:
+      - 'layer-splice/native/shared-prefix-metal/**'
+      - '.github/workflows/shared-prefix-metal.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: layer-splice/native/shared-prefix-metal
+
+jobs:
+  scheduler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          c++ -std=c++20 -O2 -Wall -Wextra -Werror test_schedule.cpp -o "$RUNNER_TEMP/test_schedule"
+          "$RUNNER_TEMP/test_schedule"
+
+  metal:
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile Metal and host harness
+        run: |
+          xcrun -sdk macosx metal -std=macos-metal2.4 -O3 -c shared_prefix.metal -o "$RUNNER_TEMP/shared_prefix.air"
+          xcrun -sdk macosx metallib "$RUNNER_TEMP/shared_prefix.air" -o "$RUNNER_TEMP/shared_prefix.metallib"
+          xcrun clang++ -std=c++20 -O3 -fobjc-arc -framework Foundation -framework Metal \
+            shared_prefix.mm bench_shared_prefix.mm -o "$RUNNER_TEMP/bench_shared_prefix"
+      - name: Parity against independent CPU reference
+        id: parity
+        run: |
+          rc=0
+          "$RUNNER_TEMP/bench_shared_prefix" "$RUNNER_TEMP/shared_prefix.metallib" --test || rc=$?
+          if [ "$rc" -eq 77 ]; then
+            echo '::warning::No Metal device; GPU parity and speedup are unmeasured.'
+            echo 'No Metal device; GPU parity and speedup are unmeasured.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'gpu=false' >> "$GITHUB_OUTPUT"
+          else
+            test "$rc" -eq 0
+            echo 'gpu=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Paired baseline and shared-prefix benchmark
+        if: steps.parity.outputs.gpu == 'true'
+        run: |
+          "$RUNNER_TEMP/bench_shared_prefix" "$RUNNER_TEMP/shared_prefix.metallib" --benchmark \
+            2> >(tee "$RUNNER_TEMP/shared-prefix-device.txt" >&2) | tee "$RUNNER_TEMP/shared-prefix.csv"
+          {
+            echo '### Shared-prefix attention (hosted runner, not end-to-end decode)'
+            echo '```'
+            cat "$RUNNER_TEMP/shared-prefix-device.txt" "$RUNNER_TEMP/shared-prefix.csv"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: steps.parity.outputs.gpu == 'true'
+        with:
+          name: shared-prefix-metal-measurement
+          path: |
+            ${{ runner.temp }}/shared-prefix-device.txt
+            ${{ runner.temp }}/shared-prefix.csv

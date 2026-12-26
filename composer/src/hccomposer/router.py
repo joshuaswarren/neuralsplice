@@ -60,7 +60,7 @@ from hccomposer.handoff import (
 )
 from hccomposer.parity import ParityLedger
 from hccomposer.planfile import load_plan
-from hccomposer.planner import Estimate, Mode, Request, Single, SpecFabric, XKVBridge, choose, estimate
+from hccomposer.planner import Estimate, Mode, Request, Single, SpecFabric, UnifiedMemoryKV, XKVBridge, choose, estimate
 
 from .http_limits import LimitedHandler, LimitedServer
 
@@ -327,7 +327,7 @@ def needs(mode: Mode) -> tuple[tuple[str, str], ...]:
     match mode:
         case Single(engine):
             return ((engine.name, "prefill"), (engine.name, "decode"))
-        case XKVBridge():
+        case XKVBridge() | UnifiedMemoryKV():
             return ((mode.prefill.name, "prefill"), (mode.decode.name, "decode"))
         case SpecFabric():
             return ((mode.draft.name, "decode"), (mode.target.name, "prefill"), (mode.target.name, "decode"))
@@ -575,6 +575,8 @@ class Router:
                 if self.endpoints[engine.name].xkv and self._xkv_pair(engine.name) is None:
                     return "no paired tokenizer for the xkv service"
                 return None
+            case UnifiedMemoryKV():
+                return "only the in-process KV runner can attach IOSurface"
             case XKVBridge():
                 prefill, decode = self.endpoints[mode.prefill.name], self.endpoints[mode.decode.name]
                 if decode.xkv:
@@ -636,7 +638,7 @@ class Router:
                 return serves(self.endpoints[engine.name])
             case SpecFabric():
                 return serves(self.endpoints[mode.target.name])
-            case XKVBridge():
+            case XKVBridge() | UnifiedMemoryKV():
                 return serves(self.endpoints[mode.decode.name])
             case _:
                 assert_never(mode)
@@ -1342,6 +1344,8 @@ class Router:
                     return self._xkv_handoff(pair, body, stages, local=True)
                 with self._holding(engine.name):
                     return self._timed(stages, "complete", lambda: self._complete(self.endpoints[engine.name], body, **overrides))
+            case UnifiedMemoryKV():
+                raise RouteError(503, "only the in-process KV runner can attach IOSurface")
             case XKVBridge():
                 return self._handoff(mode, body, stages)
             case SpecFabric():

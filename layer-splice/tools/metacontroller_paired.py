@@ -21,9 +21,18 @@ def lookup(history, k):
 
 
 def check_step(ep, position):
-    f, ms = ep['f'], ep['step_ms']
-    if (len(f) != 8 or not np.isfinite(f).all() or round(f[0]*8192) != position
-            or not np.isfinite(ms) or ms <= 0 or ep.get('dropped') or ep['parity_ok'] != 1):
+    # A malformed step refuses by name: a missing field (KeyError), a
+    # non-numeric feature or ms (TypeError from len/np.isfinite), or a
+    # finite-but-out-of-range f[0] that makes round() overflow all die as
+    # the named ValueError, not a traceback.
+    try:
+        f, ms = ep['f'], ep['step_ms']
+        ok = (len(f) == 8 and np.isfinite(f).all() and round(f[0]*8192) == position
+              and np.isfinite(ms) and ms > 0
+              and not ep.get('dropped') and ep['parity_ok'] == 1)
+    except (KeyError, TypeError, OverflowError):
+        ok = False
+    if not ok:
         raise ValueError('invalid or misaligned trace')
 
 
@@ -40,24 +49,26 @@ def checked_ids(row):
 
 
 def examples(row):
-    k = row['arm']
+    k = row.get('arm')
     prompt, ids = checked_ids(row)
-    if len({ep.get('request') for ep in row['episodes']}) != 1:
+    episodes = row.get('episodes')
+    if (not isinstance(episodes, list) or any(not isinstance(ep, dict) for ep in episodes)
+            or len({ep.get('request') for ep in episodes}) != 1):
         raise ValueError('missing or crossed request episodes')
     t = 1  # prefill already emitted the first token
-    for ep in row['episodes']:
+    for ep in episodes:
         check_step(ep, len(prompt)+t-1)
         history = prompt + ids[:t]
-        action = ep['action_id']
+        action = ep.get('action_id')
         if action not in (0, k) or t >= len(ids):
             raise ValueError('unexpected action or extra episode')
         draft = lookup(history, min(action, len(ids)-t-1)) if action else []
         matched = next((i for i, x in enumerate(draft) if ids[t+i] != x), len(draft))
-        if (ep['offered'], ep['matched'], ep['accepted']) != (len(draft), matched, matched+1):
+        if (ep.get('offered'), ep.get('matched'), ep.get('accepted')) != (len(draft), matched, matched+1):
             raise ValueError('not a lossless lookup trajectory')
         tail = history[-8192:]
         hit = any(tail[i:i+3] == tail[-3:] for i in range(len(tail)-3))
-        yield t, matched+1, [*ep['f'], int(hit)], ep['step_ms'], action == k and ep['coherence_ok'] == 1
+        yield t, matched+1, [*ep['f'], int(hit)], ep['step_ms'], action == k and ep.get('coherence_ok') == 1
         t += matched+1
     if t != len(ids):
         raise ValueError('truncated trajectory')
@@ -66,8 +77,8 @@ def examples(row):
 def panels(rows):
     groups = defaultdict(dict)
     for row in rows:
-        key, k = row['request_id'], row['arm']
-        if row['split'] != 'dev' or not key or type(k) is not int or k not in DEPTHS or k in groups[key]:
+        key, k = row.get('request_id'), row.get('arm')
+        if row.get('split') != 'dev' or not key or type(k) is not int or k not in DEPTHS or k in groups[key]:
             raise ValueError('expected unique development arms K0..8')
         groups[key][k] = row
     for key, panel in groups.items():
@@ -83,7 +94,7 @@ def train(rows, path):
         baseline = list(examples(ref))
         for k in DEPTHS[1:]:
             row = panel[k]
-            if any(row[field] != ref[field] for field in ('input_ids', 'token_ids')):
+            if any(row.get(field) != ref.get(field) for field in ('input_ids', 'token_ids')):
                 raise ValueError(f"{row['request_id']}: token mismatch")
             for t, n, x, ms, valid in examples(row):
                 # Charge K0 for exactly the tokens this decision retained, not one round.

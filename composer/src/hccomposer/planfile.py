@@ -11,9 +11,14 @@ from typing import Any
 
 from hccomposer import apple_gpu, hardware
 from hccomposer.parity import fingerprint
-from hccomposer.planner import EngineCost, LinkCost, Mode, ModelShape, Single, SpecFabric, XKVBridge, mode_label
+from hccomposer.planner import (
+    EngineCost, LinkCost, Mode, ModelShape, Single, SpecFabric, UnifiedMemoryKV, XKVBridge, mode_label,
+)
 
-_ENGINE_KEYS = {"single": ("engine",), "specfabric": ("draft", "target"), "xkv": ("prefill", "decode")}
+_ENGINE_KEYS = {
+    "single": ("engine",), "specfabric": ("draft", "target"),
+    "xkv": ("prefill", "decode"), "unified-kv": ("prefill", "decode"),
+}
 
 
 def identity_fingerprint(path: Path) -> str:
@@ -97,9 +102,15 @@ def load_plan(config_path: Path, *, local_engines: Collection[str] | None = None
         for name in names:
             if name not in engines:
                 raise KeyError(name)
-        link_name = spec["link"] if kind != "single" else None
-        if kind != "single" and link_name not in links:
+        link_name = spec["link"] if kind in ("xkv", "specfabric") else None
+        if kind in ("xkv", "specfabric") and link_name not in links:
             raise KeyError(link_name)
+        if kind == "unified-kv":
+            link_name = "iosurface"
+            if local_engines is not None:
+                # A loopback HTTP peer is not an in-process IOSurface consumer.
+                blocked_modes[mode_label(kind, names, link_name)] = "only the in-process KV runner can attach IOSurface"
+                continue
         reasons = [f"{name}: {blocked_engines[name]}" for name in dict.fromkeys(names) if name in blocked_engines]
         if reasons:
             blocked_modes[mode_label(kind, names, link_name)] = "; ".join(reasons)
@@ -110,6 +121,8 @@ def load_plan(config_path: Path, *, local_engines: Collection[str] | None = None
         mode: Mode
         if kind == "single":
             mode = Single(engine_cost(names[0]))
+        elif kind == "unified-kv":
+            mode = UnifiedMemoryKV(engine_cost(names[0]), engine_cost(names[1]), spec["attach_s"])
         else:
             first, second = (engine_cost(name) for name in names)
             link = link_cost(spec["link"])

@@ -1,6 +1,9 @@
+import multiprocessing
+import queue
 import socket
 import threading
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -309,6 +312,65 @@ class _CountingSocket:
         self.requests.append(len(data))
         self.wire += data
         return len(data)
+
+
+def _send_with_staging_failure(where):
+    # Run in a child so a regression cannot strand pytest in send()'s joins.
+    final_flush = where == "final-flush"
+    ring_size = 8 if final_flush else 1
+    ready = threading.Event()
+    failure = MemoryError(f"injected {where} failure")
+    frame = wire.frame
+
+    class ObservedQueue(queue.Queue):
+        def put(self, item, *args, **kwargs):
+            super().put(item, *args, **kwargs)
+            if self.maxsize == ring_size:
+                self.count = getattr(self, "count", 0) + 1
+                if (final_flush and item is transport._END) or (not final_flush and self.count == 2):
+                    ready.set()
+
+    def frame_after_queueing(ftype, seq, parts):
+        if ftype == wire.DESCRIPTOR:
+            # While the stager waits for this future, either TOKENS fills the
+            # one-slot ring or the framer queues the entire one-layer stream
+            # and its terminal marker.
+            assert ready.wait(WAIT_S), "framer did not reach the intended queue state"
+            if not final_flush:
+                raise failure
+        return frame(ftype, seq, parts)
+
+    def fail_flush(self):
+        raise failure
+
+    fmt, make = CASES["bf16"]
+    sock = _CountingSocket()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(transport, "FRAMED_RING", ring_size)
+        mp.setattr(transport, "queue", SimpleNamespace(Queue=ObservedQueue, Empty=queue.Empty))
+        mp.setattr(wire, "frame", frame_after_queueing)
+        if final_flush:
+            mp.setattr(transport._StagedPacker, "flush", fail_flush)
+        with pytest.raises(MemoryError) as caught:
+            transport.send(sock, replace(_desc(fmt), n_layer=1), [], make()[:1], tokens_per_chunk=S)
+        assert caught.value is failure
+    assert not sock.wire  # the failed batch, including any END frame, was never sent
+    assert not [t for t in threading.enumerate() if t.name.startswith("xkv-")]
+
+
+@pytest.mark.parametrize("where", ["crc-future", "final-flush"])
+def test_staging_failure_does_not_deadlock_sender(where):
+    proc = multiprocessing.get_context("spawn").Process(target=_send_with_staging_failure, args=(where,))
+    proc.start()
+    try:
+        proc.join(WAIT_S)
+        assert proc.exitcode is not None, f"XKV send deadlocked after {where} failure"
+        assert proc.exitcode == 0
+    finally:
+        if proc.is_alive():
+            proc.kill()
+            proc.join(WAIT_S)
+        proc.close()
 
 
 def test_staged_sending_costs_one_call_per_batch_with_identical_bytes(monkeypatch):

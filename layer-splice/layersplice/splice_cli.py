@@ -58,7 +58,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import adapters, admission, auto_router, gpu_budget, llama_kv, persist_state, release_models
+from . import adapters, admission, auto_router, dspark, gpu_budget, llama_kv, persist_state, release_models
 from .checkout import LS_ROOT
 
 XKV = LS_ROOT.parent / "xkv-bridge"
@@ -1168,6 +1168,32 @@ def resolve_kv_cache(p: auto_router.ModelProfile, r: auto_router.Route, args,
     return worker_flags, native_flags, {"k": tk, "v": tv, "auto": auto}
 
 
+def dspark_block(spec: str, path: str) -> int:
+    """The block a DSpark drafter was trained to propose; 0 for other methods and for a header that does not say.
+
+    llama.cpp runs the drafter on as many slots as its draft limit, so a lower limit changes the drafter's input and
+    costs acceptance. The worker gets the whole block, and the door asks for the first --spec-k tokens of it."""
+    if spec != "draft-dspark" or not path:
+        return 0
+    try:
+        return dspark.draft_len(auto_router.read_gguf_meta(path))
+    except (OSError, ValueError, struct.error):
+        return 0  # the worker names the problem when it loads the file
+
+
+def managed_depths(args, spec: str, path: str) -> tuple[int, ...]:
+    """The draft depths to measure for one candidate; 0 leaves the depth to the door.
+
+    How many DSpark tokens pay depends on the drafter and on what a verified row costs on this card. On an RTX 3090
+    three rows beat four (receipts/2026-12-16-rtx3090-qwen4-dflash2-managed). One managed VERIFY holds eight rows."""
+    block = dspark_block(spec, path)
+    if not block:
+        return (0,)
+    if pinned := getattr(args, "spec_k", 0):
+        return (pinned,)
+    return tuple(sorted({min(k, block) for k in (2, 4, 7)}))
+
+
 def managed_flags(args) -> list:
     """Worker flags for an in-process drafter (native/ls_managed.h). Empty
     unless --draft-spec or --draft-model asked for managed decode."""
@@ -1175,6 +1201,8 @@ def managed_flags(args) -> list:
     for name in ("draft_spec", "draft_model"):
         if value := getattr(args, name, ""):
             flags += ["--" + name.replace("_", "-"), value]
+    if block := dspark_block(getattr(args, "draft_spec", ""), getattr(args, "draft_model", "")):
+        flags += ["--draft-n-max", str(block)]
     if (mib := getattr(args, "chonk_cache_mib", None)) is not None:
         flags += ["--chonk-cache-mib", str(mib)]
     return flags
@@ -1457,8 +1485,8 @@ def native_commands(args, draft="", *, embedded_mtp=False, candidates=(), kv_fla
                 commands.append([*plain, "--spec-type", "draft-simple", "--model-draft", draft])
             for spec, gguf in candidates:
                 arm = [*plain, "--spec-type", spec, "--model-draft", gguf]
-                if spec == "draft-dflash2":
-                    arm += ["--spec-draft-n-max", "4"]
+                if n_max := 4 if spec == "draft-dflash2" else dspark_block(spec, gguf):
+                    arm += ["--spec-draft-n-max", str(n_max)]
                 commands.append(arm)
         return commands
     mlx = shutil.which("mlx_lm.server")
@@ -1609,11 +1637,12 @@ def splice_wins(native, candidate, *, min_gain_pct=0):
     return total(candidate) < total(native)
 
 
-def managed_arm(args, r, plan, spec: str, path: str):
+def managed_arm(args, r, plan, spec: str, path: str, k: int = 0):
     """(args, plan) for in-worker managed decode with one admitted drafter, or None."""
     if r.mode != "monolith" or r.engine not in (*LLAMA_TARGETS, "prismml") or not r.verify:
         return None
     arm = argparse.Namespace(**{**vars(args), "draft_spec": spec, "draft_model": path,
+                                "spec_k": k or getattr(args, "spec_k", 0),
                                 "metacontroller": "off", "mc_state": "", "router_state": "",
                                 "component_profile": "", "meta_trace": "", "meta_max_k": None})
     arm_plan = json.loads(json.dumps(plan))
@@ -1634,9 +1663,9 @@ class Launch:
     tok: tuple
     draft_candidates: list[tuple[str, str]]
 
-    def managed(self, spec: str, path: str):
+    def managed(self, spec: str, path: str, k: int = 0):
         """(args, plan, door command) of one managed arm, or None."""
-        arm = managed_arm(self.args, self.r, self.plan, spec, path)
+        arm = managed_arm(self.args, self.r, self.plan, spec, path, k)
         if not arm:
             return None
         arm_args, arm_plan = arm
@@ -1671,7 +1700,7 @@ class Launch:
         pace = ["--native-us-per-token", str(native["us_per_token"])] if native else []
         if choice == "managed":
             managed = decision["managed"]
-            arm_args, arm_plan, arm_cmd = self.managed(managed["spec"], managed["path"])
+            arm_args, arm_plan, arm_cmd = self.managed(managed["spec"], managed["path"], managed.get("k", 0))
             rc = run_plan(arm_args, self.p, self.r, arm_plan, arm_cmd + pace, self.door_env, *self.tok)
         else:
             self.door_cmd += pace
@@ -1695,28 +1724,32 @@ def admit(launch, commands):
         failed.append(cmd)
     decided = {"native": baseline, "native_cmd": cmd}
     best_managed = None
-    for spec, path in launch.draft_candidates:
-        arm = launch.managed(spec, path)
+    arms = [(spec, path, k) for spec, path in launch.draft_candidates
+            for k in managed_depths(launch.args, spec, path)]
+    for spec, path, k in arms:
+        arm = launch.managed(spec, path, k)
         if arm is None:
             continue
+        depth = f" k={k}" if k else ""
         measured = launch.probe_managed(arm)
         if not admission.has_holdout(measured):
-            failed.append(f"managed {spec}")
+            failed.append(f"managed {spec}{depth}")
             continue
         if splice_wins(baseline, measured, min_gain_pct=DOOR_MIN_GAIN_PCT):
             if not best_managed or measured["us_per_token"] < best_managed[0]["us_per_token"]:
-                best_managed = (measured, spec, path)
+                best_managed = (measured, spec, path, k)
         else:
-            print(f"[splice] managed decode ({spec} {os.path.basename(path)}): "
+            print(f"[splice] managed decode ({spec} {os.path.basename(path)}{depth}): "
                   f"requires token parity and at least {DOOR_MIN_GAIN_PCT}% lower p50 decode latency; not used",
                   file=sys.stderr)
     if best_managed:
-        measured, spec, path = best_managed
-        print(f"[splice] managed decode (in-worker {spec} {os.path.basename(path)}): "
+        measured, spec, path, k = best_managed
+        depth = f" k={k}" if k else ""
+        print(f"[splice] managed decode (in-worker {spec} {os.path.basename(path)}{depth}): "
               f"{measured['us_per_token']} vs native {baseline['us_per_token']} us/token, "
               "token-identical", file=sys.stderr)
         return {**decided, "choice": "managed", "winner": measured, "complete": not failed,
-                "managed": {"spec": spec, "path": path}}
+                "managed": {"spec": spec, "path": path, **({"k": k} if k else {})}}
     measured = launch.probe_door()
     if not admission.has_holdout(measured):
         failed.append("the door")
@@ -1747,8 +1780,9 @@ def replay(launch, record, commands):
     if choice == "native":
         measured = native
     elif choice == "managed":
-        spec, path = record["managed"]["spec"], record["managed"]["path"]
-        arm = launch.managed(spec, path) if (spec, path) in launch.draft_candidates else None
+        spec, path, k = record["managed"]["spec"], record["managed"]["path"], record["managed"].get("k", 0)
+        offered = (spec, path) in launch.draft_candidates and k in managed_depths(launch.args, spec, path)
+        arm = launch.managed(spec, path, k) if offered else None
         if arm is None:
             return None, "its managed arm is no longer offered"
         measured = launch.probe_managed(arm)
@@ -1837,7 +1871,8 @@ def report_decision(decision, record_file) -> int:
         return 1
     print(f"  serves:       {decision['choice']} arm")
     if decision["choice"] == "managed":
-        print(f"  drafter:      {decision['managed']['spec']} {decision['managed']['path']}")
+        depth = f" k={decision['managed']['k']}" if decision["managed"].get("k") else ""
+        print(f"  drafter:      {decision['managed']['spec']} {decision['managed']['path']}{depth}")
     print(f"  native:       {native['us_per_token']} us/token ({shlex.join(decision['native_cmd'])})")
     print(f"  chosen:       {winner['us_per_token']} us/token, "
           f"{native['us_per_token'] / winner['us_per_token']:.2f}x native, token-identical")
@@ -2324,7 +2359,7 @@ def main(argv=None) -> int:
     sv.add_argument("--draft-spec", default="",
                     help="managed decode: suffix on an MLX target (drafts from the request and earlier answers, "
                          "no draft model), else llama.cpp speculator types the target worker hosts in-process "
-                         "(draft-mtp, draft-dflash2, draft-simple, ngram-simple, ...)")
+                         "(draft-mtp, draft-dflash2, draft-dspark, draft-simple, ngram-simple, ...)")
     sv.add_argument("--draft-model", default="", help="managed decode: draft GGUF for --draft-spec types that need one")
     sv.add_argument("--chonk-cache-mib", type=int, help="NemoChonk GPU expert cache in MiB; implies draft-mtp, K=2")
     sv.add_argument("--splice-only", action="store_true",
@@ -2380,7 +2415,7 @@ def main(argv=None) -> int:
                     help="also measure every serving arm for this model and record the fastest lossless one")
     for parser in (sv, tn):
         parser.add_argument("--draft-candidate", action="append", nargs=2, metavar=("METHOD", "PATH"), default=[],
-                            help="local drafter to probe (draft-dflash2 or draft-eagle3)")
+                            help="local drafter to probe (draft-dflash2, draft-dspark or draft-eagle3)")
     args = ap.parse_args(argv)
     if args.cmd == "serve":
         if args.chonk_cache_mib is not None:

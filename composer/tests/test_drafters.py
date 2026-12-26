@@ -87,7 +87,8 @@ def test_live_list_shape_requires_relation_and_exact_base(tmp_path, monkeypatch)
         {"id": DRAFT, "cardData": {**good, "tags": ["dflash2"]}},
         {"id": "a/lookalike", "cardData": {"base_model": BASE}, "tags": ["dflash2"]},
         {"id": "a/other", "cardData": {**good, "base_model": BASE + "-other"}},
-        {"id": "a/unknown", "cardData": {**good, "tags": ["dspark"]}},
+        {"id": "a/spark", "cardData": {**good, "tags": ["speculative-decoding", "dspark"]}},
+        {"id": "a/unknown", "cardData": {**good, "tags": ["medusa"]}},
         {"id": "../bad", "cardData": good}, {"cardData": good}, {"id": "a/b", "cardData": None}, 17,
     ]
 
@@ -102,7 +103,7 @@ def test_live_list_shape_requires_relation_and_exact_base(tmp_path, monkeypatch)
     path.touch()
     _snapshot(tmp_path, "a/eagle", "", "old").joinpath("stale.gguf").touch()
     assert [(r["repo"], r["spec"], r["gguf"]) for r in drafters.discover(BASE)] == [
-        ("a/eagle", "draft-eagle3", str(path)), (DRAFT, "draft-dflash2", ""),
+        ("a/eagle", "draft-eagle3", str(path)), (DRAFT, "draft-dflash2", ""), ("a/spark", "draft-dspark", ""),
     ]
 
 
