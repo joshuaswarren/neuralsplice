@@ -1,0 +1,58 @@
+name: GGUF startup profile
+
+on:
+  pull_request:
+    paths:
+      - 'layer-splice/layersplice/auto_router.py'
+      - 'layer-splice/tests/unit/test_gguf_facts.py'
+      - 'layer-splice/tools/bench_gguf_startup.py'
+      - '.github/workflows/gguf-startup.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  metadata-abba:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, ns]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies in an isolated environment
+        shell: bash
+        run: |
+          venv=$(mktemp -d "$RUNNER_TEMP/gguf-startup-venv.XXXXXX")
+          python -m venv "$venv"
+          "$venv/bin/python" -m pip install 'pytest>=8,<9' 'numpy>=1.26'
+          echo "GGUF_BENCH_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
+      - name: Check exact tokenizer and routing outputs
+        working-directory: layer-splice
+        run: |
+          "$GGUF_BENCH_PYTHON" -m pytest -q tests/unit/test_gguf_facts.py \
+            tests/unit/test_auto_router.py tests/unit/test_release_models.py
+      - name: Profile matched metadata startup
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PYTHONPATH: layer-splice
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git show "$BASE_SHA:layer-splice/layersplice/auto_router.py" > "$RUNNER_TEMP/gguf_startup_base.py"
+          "$GGUF_BENCH_PYTHON" layer-splice/tools/bench_gguf_startup.py \
+            --baseline "$RUNNER_TEMP/gguf_startup_base.py" --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" --output "$RUNNER_TEMP/gguf-startup-abba.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gguf-startup-abba
+          path: ${{ runner.temp }}/gguf-startup-abba.json
+          if-no-files-found: error
