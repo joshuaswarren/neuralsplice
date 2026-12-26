@@ -19,16 +19,65 @@ CHUNK_VALUES = 1 << 16
 
 def f32_to_bf16_bits(x: np.ndarray) -> np.ndarray:
     """Round float32 to bfloat16 (nearest, ties to even); returns uint16 bits."""
-    bits = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
-    nan = np.isnan(x)
-    rounding = ((bits >> 16) & 1) + np.uint32(0x7FFF)
-    out = ((bits + rounding) >> 16).astype(np.uint16)
-    out[nan] = 0x7FC0
-    return out
+    x_arr = np.asarray(x, dtype=np.float32)
+    if x_arr.size == 0:
+        return np.empty(x_arr.shape, dtype=np.uint16)
+    bits = np.ascontiguousarray(x_arr).reshape(-1).view(np.uint32)
+    n = len(bits)
+    out = np.empty(n, dtype=np.uint16)
+    chunk = min(n, CHUNK_VALUES)
+    scratch = np.empty(chunk, dtype=np.uint32)
+    nan_buf = np.empty(chunk, dtype=np.bool_)
+    for i in range(0, n, chunk):
+        b = bits[i : i + chunk]
+        m = len(b)
+        s = scratch[:m]
+        nan = nan_buf[:m]
+        # IEEE-754 float32 NaN: exponent == 0xFF and mantissa != 0
+        np.bitwise_and(b, np.uint32(0x7FFFFFFF), out=s)
+        np.greater(s, np.uint32(0x7F800000), out=nan)
+        np.right_shift(b, np.uint32(16), out=s)
+        s &= np.uint32(1)
+        s += np.uint32(0x7FFF)
+        with np.errstate(over="ignore"):
+            s += b
+        s >>= np.uint32(16)
+        out_chunk = out[i : i + m]
+        np.copyto(out_chunk, s, casting="unsafe")
+        if nan.any():
+            out_chunk[nan] = np.uint16(0x7FC0)
+    return out.reshape(x_arr.shape)
 
 
 def bf16_bits_to_f32(b: np.ndarray) -> np.ndarray:
-    return (np.asarray(b, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+    src = np.asarray(b, dtype=np.uint16)
+    out_u32 = np.empty(src.shape, dtype=np.uint32)
+    if src.size:
+        flat_src = np.ascontiguousarray(src).reshape(-1)
+        flat_dst = out_u32.reshape(-1)
+        for i in range(0, len(flat_src), CHUNK_VALUES):
+            chunk = flat_dst[i : i + CHUNK_VALUES]
+            np.copyto(chunk, flat_src[i : i + CHUNK_VALUES], casting="safe")
+            chunk <<= np.uint32(16)
+    return out_u32.view(np.float32)
+
+
+def _round_bf16_inplace(dst_f32: np.ndarray, scratch_u32: np.ndarray, nan_buf: np.ndarray) -> None:
+    """Round a contiguous float32 buffer in place to bfloat16 precision (ties to even)."""
+    b = dst_f32.reshape(-1).view(np.uint32)
+    m = len(b)
+    s = scratch_u32[:m]
+    nan = nan_buf[:m]
+    np.bitwise_and(b, np.uint32(0x7FFFFFFF), out=s)
+    np.greater(s, np.uint32(0x7F800000), out=nan)
+    np.right_shift(b, np.uint32(16), out=s)
+    s &= np.uint32(1)
+    s += np.uint32(0x7FFF)
+    with np.errstate(over="ignore"):
+        b += s
+    b &= np.uint32(0xFFFF0000)
+    if nan.any():
+        b[nan] = np.uint32(0x7FC00000)
 
 
 # ------------------------------------------------------- float8 e4m3fn
@@ -135,23 +184,83 @@ def q8_0_quantize(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     lead = (*x.shape[:-1], x.shape[-1] // QK8_0)
     d = np.empty(lead, np.float16)
     qs = np.empty((*lead, QK8_0), np.int8)
+    if x.size == 0:
+        return d, qs
     blocks, flat_d, flat_qs = x.reshape(-1, QK8_0), d.reshape(-1), qs.reshape(-1, QK8_0)
-    step = CHUNK_VALUES // QK8_0
-    for i in range(0, len(blocks), step):
-        v = blocks[i : i + step]
-        dd = np.max(np.abs(v), axis=-1) / np.float32(127.0)
+    n_blocks = len(blocks)
+    step = max(1, CHUNK_VALUES // QK8_0)
+    chunk_blocks = min(n_blocks, step)
+    buf_a = np.empty((chunk_blocks, QK8_0), dtype=np.float32)
+    buf_r = np.empty((chunk_blocks, QK8_0), dtype=np.float32)
+    buf_ge = np.empty((chunk_blocks, QK8_0), dtype=np.bool_)
+    buf_dd = np.empty(chunk_blocks, dtype=np.float32)
+    buf_idv = np.empty(chunk_blocks, dtype=np.float32)
+    inv_127 = np.float32(127.0)
+    one = np.float32(1.0)
+    half = np.float32(0.5)
+    zero = np.float32(0.0)
+    for i in range(0, n_blocks, step):
+        end = min(i + step, n_blocks)
+        m = end - i
+        v = blocks[i:end]
+        a = buf_a[:m]
+        r = buf_r[:m]
+        ge = buf_ge[:m]
+        dd = buf_dd[:m]
+        idv = buf_idv[:m]
+        np.abs(v, out=a)
+        np.max(a, axis=-1, out=dd)
+        dd /= inv_127
+        flat_d[i:end] = dd
+        idv.fill(zero)
         with np.errstate(divide="ignore"):
-            idv = np.where(dd != 0, np.float32(1.0) / dd, np.float32(0.0))
-        flat_d[i : i + step] = dd
-        flat_qs[i : i + step] = _roundf(v * idv[:, None])
+            np.divide(one, dd, out=idv, where=dd != zero)
+        # Since idv >= 0, |v * idv| == |v| * idv bit-for-bit in IEEE-754.
+        a *= idv[:, None]
+        np.floor(a, out=r)
+        a -= r
+        np.greater_equal(a, half, out=ge)
+        r += ge
+        np.copysign(r, v, out=r)
+        np.copyto(flat_qs[i:end], r, casting="unsafe")
     return d, qs
 
 
 def q8_0_dequantize(d: np.ndarray, qs: np.ndarray) -> np.ndarray:
     """ggml dequantize_row_q8_0: y = GGML_FP16_TO_FP32(d) * qs (float32)."""
-    out = np.asarray(qs).astype(np.float32, order="C")  # the result buffer, scaled in place
-    out *= np.asarray(d, np.float16).astype(np.float32)[..., None]
-    return out.reshape(*out.shape[:-2], out.shape[-2] * QK8_0)
+    d_arr = np.asarray(d, dtype=np.float16)
+    qs_arr = np.asarray(qs, dtype=np.int8)
+    out = np.empty((*qs_arr.shape[:-2], qs_arr.shape[-2] * QK8_0), dtype=np.float32)
+    if out.size == 0:
+        return out
+    flat_out = out.reshape(-1, QK8_0)
+    n_blocks = len(flat_out)
+    step = max(1, CHUNK_VALUES // QK8_0)
+    buf_d = np.empty(min(n_blocks, step), dtype=np.float32)
+    try:
+        flat_qs = qs_arr.view()
+        flat_qs.shape = (n_blocks, QK8_0)
+        flat_d = d_arr.view()
+        flat_d.shape = (n_blocks,)
+    except AttributeError:
+        nb_last = qs_arr.shape[-2]
+        out_blocks = out.reshape(*qs_arr.shape[:-1], QK8_0)
+        buf_row_d = np.empty(nb_last, dtype=np.float32)
+        for idx in np.ndindex(qs_arr.shape[:-2]):
+            dst = out_blocks[idx]
+            np.copyto(dst, qs_arr[idx], casting="safe")
+            np.copyto(buf_row_d, d_arr[idx], casting="safe")
+            dst *= buf_row_d[:, None]
+        return out
+    for i in range(0, n_blocks, step):
+        end = min(i + step, n_blocks)
+        m = end - i
+        dst = flat_out[i:end]
+        np.copyto(dst, flat_qs[i:end], casting="safe")
+        d_chunk = buf_d[:m]
+        np.copyto(d_chunk, flat_d[i:end], casting="safe")
+        dst *= d_chunk[:, None]
+    return out
 
 
 def q8_0_pack(d: np.ndarray, qs: np.ndarray) -> bytes:
@@ -187,6 +296,22 @@ def q8_0_records(d: np.ndarray, qs: np.ndarray) -> np.ndarray | None:
 # w ~= scales * q + biases per group; q packed little-end-first into uint32.
 
 
+# L1-resident byte LUTs for little-endian 4-bit (2 codes/byte) and 2-bit (4 codes/byte) packing.
+_BYTE_VALS = np.arange(256, dtype=np.uint8)
+_U8_TO_4BIT_U8 = np.stack((_BYTE_VALS & np.uint8(0x0F), _BYTE_VALS >> np.uint8(4)), axis=-1)
+_U8_TO_4BIT_F32 = _U8_TO_4BIT_U8.astype(np.float32)
+_U8_TO_2BIT_U8 = np.stack(
+    (
+        _BYTE_VALS & np.uint8(0x03),
+        (_BYTE_VALS >> np.uint8(2)) & np.uint8(0x03),
+        (_BYTE_VALS >> np.uint8(4)) & np.uint8(0x03),
+        (_BYTE_VALS >> np.uint8(6)) & np.uint8(0x03),
+    ),
+    axis=-1,
+)
+_U8_TO_2BIT_F32 = _U8_TO_2BIT_U8.astype(np.float32)
+
+
 def _u8_codes(wq: np.ndarray) -> np.ndarray:
     """8-bit affine codes as a byte view of the words (element 0 is bits 0..7).
 
@@ -198,6 +323,22 @@ def _u8_codes(wq: np.ndarray) -> np.ndarray:
 def mlx_affine_pack(q: np.ndarray, bits: int) -> np.ndarray:
     if bits == 8:  # the words are the code bytes
         return np.ascontiguousarray(q, dtype=np.uint8).view("<u4").astype(np.uint32, copy=False)
+    if bits == 4:
+        q8 = np.asarray(q, dtype=np.uint8)
+        pairs = q8.reshape(*q8.shape[:-1], q8.shape[-1] // 2, 2)
+        packed = np.empty(pairs.shape[:-1], dtype=np.uint8)
+        np.left_shift(pairs[..., 1], np.uint8(4), out=packed)
+        packed |= pairs[..., 0]
+        return np.ascontiguousarray(packed).view("<u4").astype(np.uint32, copy=False)
+    if bits == 2:
+        q8 = np.asarray(q, dtype=np.uint8)
+        quads = q8.reshape(*q8.shape[:-1], q8.shape[-1] // 4, 4)
+        packed = np.empty(quads.shape[:-1], dtype=np.uint8)
+        np.left_shift(quads[..., 3], np.uint8(6), out=packed)
+        packed |= quads[..., 2] << np.uint8(4)
+        packed |= quads[..., 1] << np.uint8(2)
+        packed |= quads[..., 0]
+        return np.ascontiguousarray(packed).view("<u4").astype(np.uint32, copy=False)
     per = 32 // bits
     q = np.asarray(q, dtype=np.uint32)
     q = q.reshape(*q.shape[:-1], q.shape[-1] // per, per)
@@ -208,6 +349,12 @@ def mlx_affine_pack(q: np.ndarray, bits: int) -> np.ndarray:
 def mlx_affine_unpack(wq: np.ndarray, bits: int) -> np.ndarray:
     if bits == 8:
         return _u8_codes(wq).astype(np.uint32)
+    if bits == 4:
+        b = _u8_codes(wq)
+        return _U8_TO_4BIT_U8[b].reshape(*b.shape[:-1], b.shape[-1] * 2).astype(np.uint32)
+    if bits == 2:
+        b = _u8_codes(wq)
+        return _U8_TO_2BIT_U8[b].reshape(*b.shape[:-1], b.shape[-1] * 4).astype(np.uint32)
     per = 32 // bits
     shifts = np.arange(per, dtype=np.uint32) * bits
     q = (np.asarray(wq, dtype=np.uint32)[..., None] >> shifts) & np.uint32((1 << bits) - 1)
@@ -229,19 +376,64 @@ def round_to(x: np.ndarray, scale_dtype: str) -> np.ndarray:
 
 def mlx_affine_dequantize(wq, scales, biases, group_size: int, bits: int, scale_dtype: str) -> np.ndarray:
     """mx.dequantize arithmetic: round(round(s * q) + b), each step rounded to the scale dtype."""
-    q = _u8_codes(wq) if bits == 8 else mlx_affine_unpack(wq, bits)
-    q = q.reshape(*q.shape[:-1], q.shape[-1] // group_size, group_size)
-    s, b = (
-        np.broadcast_to(scales_to_f32(a, scale_dtype), q.shape[:-1]).reshape(-1, 1) for a in (scales, biases)
-    )
-    out = np.empty(q.shape, np.float32)
-    flat_q, flat_out = q.reshape(-1, group_size), out.reshape(-1, group_size)
+    wq_arr = np.asarray(wq, dtype=np.uint32)
+    per = 32 // bits
+    dim = wq_arr.shape[-1] * per
+    lead = wq_arr.shape[:-1]
+    group_shape = (*lead, dim // group_size)
+    out = np.empty((*lead, dim), dtype=np.float32)
+    if out.size == 0:
+        return out
+
+    s = np.broadcast_to(scales_to_f32(scales, scale_dtype), group_shape).reshape(-1, 1)
+    b = np.broadcast_to(scales_to_f32(biases, scale_dtype), group_shape).reshape(-1, 1)
+    flat_out = out.reshape(-1, group_size)
+    n_groups = len(flat_out)
     step = max(1, CHUNK_VALUES // group_size)
-    for i in range(0, len(flat_out), step):
+    chunk_groups = min(n_groups, step)
+
+    codes_per_byte = 8 // bits if bits in (2, 4, 8) else 0
+    if codes_per_byte and group_size % codes_per_byte == 0:
+        bytes_per_group = group_size // codes_per_byte
+        packed_bytes = _u8_codes(wq_arr).reshape(n_groups, bytes_per_group)
+        lut = _U8_TO_4BIT_F32 if bits == 4 else (_U8_TO_2BIT_F32 if bits == 2 else None)
+        buf_f16 = np.empty((chunk_groups, group_size), dtype=np.float16) if scale_dtype == "f16" else None
+        buf_u32 = np.empty(chunk_groups * group_size, dtype=np.uint32) if scale_dtype == "bf16" else None
+        buf_nan = np.empty(chunk_groups * group_size, dtype=np.bool_) if scale_dtype == "bf16" else None
+        for i in range(0, n_groups, step):
+            end = min(i + step, n_groups)
+            m = end - i
+            dst = flat_out[i:end]
+            pb = packed_bytes[i:end]
+            if bits == 8:
+                np.copyto(dst, pb, casting="safe")
+            else:
+                assert lut is not None
+                lut.take(pb.reshape(-1), axis=0, out=dst.reshape(-1, codes_per_byte), mode="clip")
+            dst *= s[i:end]
+            if scale_dtype == "f16":
+                assert buf_f16 is not None
+                f16_c = buf_f16[:m]
+                np.copyto(f16_c, dst, casting="unsafe")
+                np.copyto(dst, f16_c, casting="safe")
+                dst += b[i:end]
+                np.copyto(f16_c, dst, casting="unsafe")
+                np.copyto(dst, f16_c, casting="safe")
+            elif scale_dtype == "bf16":
+                assert buf_u32 is not None and buf_nan is not None
+                _round_bf16_inplace(dst, buf_u32, buf_nan)
+                dst += b[i:end]
+                _round_bf16_inplace(dst, buf_u32, buf_nan)
+            else:
+                dst += b[i:end]
+        return out
+
+    q = mlx_affine_unpack(wq_arr, bits).reshape(n_groups, group_size)
+    for i in range(0, n_groups, step):
         c = slice(i, i + step)
-        product = round_to(s[c] * flat_q[c].astype(np.float32), scale_dtype)
+        product = round_to(s[c] * q[c].astype(np.float32), scale_dtype)
         flat_out[c] = round_to(product + b[c], scale_dtype)
-    return out.reshape(*out.shape[:-2], out.shape[-2] * group_size)
+    return out
 
 
 def q8_0_to_mlx_affine8(d: np.ndarray, qs: np.ndarray, scale_dtype: str):
