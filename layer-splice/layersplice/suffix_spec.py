@@ -27,7 +27,6 @@ number of the answer, and here the distance to the write position gives the age.
 
 from __future__ import annotations
 
-import statistics
 import time
 from collections import Counter
 from typing import NamedTuple
@@ -295,7 +294,8 @@ class VerifyLength:
             expected += alive
             if expected / self._cost(i + 2) > rate:
                 best, rate = i + 1, expected / self._cost(i + 2)
-        self.passed = self.passed + 1 if limit and not best else 0
+        if limit:        # a round without a draft, or one the driver wants plain, says nothing
+            self.passed = 0 if best else self.passed + 1
         if self.passed > self.TRY_AFTER:
             self.passed, best = 0, 1
         return best

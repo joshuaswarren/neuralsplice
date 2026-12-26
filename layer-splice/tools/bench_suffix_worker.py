@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Decode the same prompts through worker_mlx.py with and without `--draft-spec suffix`, over the real mailbox.
 
+The arms marked "served" get their K from the on/off rule that the Zig driver of `serve` applies to a managed worker.
+
 Every run is one worker process that answers all prompts in turn, as it would behind the door. Plain decode is a worker
-without the drafter, one record per token. Each arm runs twice, in the order A B C D D C B A, so that drift of the
-machine falls on all of them. No prompt comes twice in one run: an answer the worker has given before would be drafted
+without the drafter, one record per token. Each arm runs twice, once in each half of a mirrored order, so that
+drift of the machine falls on all of them. No prompt comes twice in one run: an answer the worker has given before would be drafted
 from memory.
 
 An answer may leave plain decode only at a near-tie: at the first token that differs, plain decode has to have the arm's
@@ -29,6 +31,7 @@ sys.path.insert(0, str(ROOT))
 from layersplice import mailbox as mb  # noqa: E402
 from layersplice import suffix_spec  # noqa: E402
 from layersplice import worker_mlx as wire  # noqa: E402
+from suffix_replay import Reflex  # noqa: E402
 
 CODE = '''def load_config(path):
     with open(path) as handle:
@@ -61,12 +64,14 @@ PROMPTS = {
              "What is the difference between a process and a thread?", "Write a short story about a lighthouse."],
 }
 SUFFIX = ["--draft-spec", "suffix"]
-ARMS = {"plain": [], "whole draft": [*SUFFIX, "--draft-length", "full"], "adaptive": SUFFIX,
-        "adaptive, this request only": [*SUFFIX, "--draft-corpus-tokens", "0"]}
+WHOLE = [*SUFFIX, "--draft-length", "full"]
+ARMS = {"plain": [], "whole draft": WHOLE, "adaptive": SUFFIX, "whole draft, served": WHOLE,
+        "adaptive, served": SUFFIX, "adaptive, this request only, served": [*SUFFIX, "--draft-corpus-tokens", "0"]}
 
 
 class Worker:
-    def __init__(self, model, device, extra):
+    def __init__(self, model, device, extra, served=False):
+        self.reflex = Reflex() if served else None
         layers = json.loads((Path(model) / "config.json").read_text())["num_hidden_layers"]
         self.session = f"suffixbench{os.getpid()}"
         self.to = mb.ChannelWriter.create(self.session, "in", (1, 4096), "u32")
@@ -97,16 +102,22 @@ class Worker:
         """(tokens, seconds after the first token, rounds, counters summed over the rounds)"""
         self.send(prompt)
         tokens, flags = self.receive()
+        if self.reflex:
+            self.reflex.begin()
         counters, rounds, began = np.zeros(6, dtype=np.int64), 0, time.perf_counter()
         while not flags >> 16 and len(tokens) < limit:
             if managed:
-                self.send([tokens[-1], min(suffix_spec.MAX_DRAFT, limit - len(tokens) - 1)], wire.MANAGED)
+                k = min(suffix_spec.MAX_DRAFT, limit - len(tokens) - 1)
+                self.send([tokens[-1], self.reflex.pick(k) if self.reflex else k], wire.MANAGED)
             else:
                 self.send([tokens[-1]])
             new, flags = self.receive()
             if managed:
                 assert flags & wire.MANAGED_DONE == wire.MANAGED_DONE
-                counters += self.receive()[0]
+                spent = self.receive()[0]
+                counters += spent
+                if self.reflex:
+                    self.reflex.observe(spent)
             tokens += new[:flags >> 16] if flags >> 16 else new
             rounds += 1
         seconds = time.perf_counter() - began
@@ -171,7 +182,7 @@ def main():
         for kind, texts in PROMPTS.items() for text in texts]
     runs = {arm: [] for arm in ARMS}
     for arm in [*ARMS, *reversed(ARMS)]:
-        worker = Worker(args.model, args.device, ARMS[arm])
+        worker = Worker(args.model, args.device, ARMS[arm], served="served" in arm)
         runs[arm].append([(kind, *worker.decode(ids, args.tokens, bool(ARMS[arm]))) for kind, ids in prompts])
         worker.close()
     answers = [r[1] for r in runs["plain"][0]]

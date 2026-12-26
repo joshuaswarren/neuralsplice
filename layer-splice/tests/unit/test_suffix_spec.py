@@ -263,6 +263,7 @@ def test_a_draft_that_never_pays_is_tried_again_now_and_then():
     length, draft = VerifyLength([10, 14, 18]), Draft([1, 2], False, 3)
     offered = []
     for _ in range(200):
+        assert length.pick(Draft([], False, 0), 8) == length.pick(draft, 0) == 0     # rounds in between do not matter
         offered.append(length.pick(draft, 8))
         length.observe(draft, 0, min(1, offered[-1]))
     assert 0 < sum(offered[20:]) < 10
@@ -282,10 +283,11 @@ def test_recorded_decodes_need_fewer_passes_and_adaptive_length_does_not_lose():
             arms = suffix_replay.arms(answers, suffix_replay.pass_us(table))
             for name, r in arms.items():
                 print(what, table, name, round(r["tokens_per_round"], 2), round(r["speedup"], 3))
-            ngram, _, own, whole, adaptive = arms.values()
+            ngram, _, own, whole, adaptive, whole_served, adaptive_served = arms.values()
             assert whole["tokens_per_round"] > ngram["tokens_per_round"]
             assert whole["tokens_per_round"] >= own["tokens_per_round"]
             assert adaptive["speedup"] > max(ngram["speedup"], whole["speedup"], 1)
+            assert adaptive_served["speedup"] > whole_served["speedup"]
 
 
 # --- serve ------------------------------------------------------------------------
@@ -296,5 +298,8 @@ def test_serve_offers_the_drafter_on_the_engines_that_run_its_worker():
     assert set(splice_cli.SUFFIX_TARGETS) == mlx
     args = splice_cli.argparse.Namespace(draft_spec="suffix", draft_model="")
     assert splice_cli.managed_flags(args) == ["--draft-spec", "suffix"]
+    args = splice_cli.argparse.Namespace(draft_spec="suffix", draft_corpus_tokens=0, draft_length="full")
+    assert splice_cli.managed_flags(args) == ["--draft-spec", "suffix", "--draft-corpus-tokens", "0",
+                                              "--draft-length", "full"]
     with pytest.raises(SystemExit):
         splice_cli.main(["serve", "--model", "m", "--draft-spec", "suffix", "--draft-model", "d.gguf"])

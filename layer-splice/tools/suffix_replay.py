@@ -62,9 +62,50 @@ class Recorded:
         self.rows = max(0, self.rows - n)
 
 
-def replay(answers, cost, *, corpus=True, adaptive=True) -> dict:
-    """Decode every answer in turn with the suffix drafter, as one worker would."""
+class Reflex:
+    """``ManagedReflex`` of splice-core/src/driver.zig: `serve` asks for no draft for a while after drafts lost time."""
+
+    def __init__(self):
+        self.plain_us = self.shortfall = self.debt = 0.0
+        self.seen, self.cool, self.cool_len, self.price = 0, 0, 4, False
+
+    def begin(self):
+        self.seen, self.cool = 0, min(self.cool, 4)
+
+    def pick(self, ceiling):
+        if ceiling == 0 or self.price:
+            return 0
+        if self.cool:
+            self.cool -= 1
+            return 0
+        return ceiling
+
+    def observe(self, counters):
+        offered, accepted, _, draft_us, verify_us, commit_us = counters
+        self.seen += 1
+        verify = verify_us + commit_us
+        if not offered:
+            if self.seen > 1:
+                self.plain_us += (0.25 if self.plain_us else 1) * (verify - self.plain_us)
+                if self.price:
+                    self.price, self.debt = False, 2.5
+            return
+        if not self.plain_us:
+            self.shortfall = max(0, self.shortfall + 1 - accepted)
+            self.price |= self.shortfall > 3
+            return
+        loss = (draft_us + verify) / self.plain_us - (accepted + 1)
+        if loss < 0:
+            self.cool_len = 4
+        self.debt = max(0, self.debt + loss)
+        if self.debt > 5:
+            self.cool, self.cool_len, self.debt = self.cool_len, min(2 * self.cool_len, 32), 5
+
+
+def replay(answers, cost, *, corpus=True, adaptive=True, served=False) -> dict:
+    """Decode every answer in turn with the suffix drafter, as one worker would. ``served`` puts Reflex before it."""
     now = [0.0]
+    reflex = Reflex() if served else None
     target = Recorded()
     managed = suffix_spec.ManagedSuffix(np, target.forward, target.trim,
                                         corpus_tokens=1 << 16 if corpus else 0, clock=lambda: now[0])
@@ -80,8 +121,13 @@ def replay(answers, cost, *, corpus=True, adaptive=True) -> dict:
         target.ids = ids
         managed.feed([])
         done, began = 1, now[0]
+        if reflex:
+            reflex.begin()
         while done < len(ids):
-            got, counters = managed.round(ids[done - 1], min(WIDEST, len(ids) - done - 1))
+            k = min(WIDEST, len(ids) - done - 1)
+            got, counters = managed.round(ids[done - 1], reflex.pick(k) if reflex else k)
+            if reflex:
+                reflex.observe(counters)
             assert got == ids[done:done + len(got)], "a round must emit the recording"
             done += len(got)
             rounds, offered = rounds + 1, offered + counters[0]
@@ -118,7 +164,9 @@ def arms(answers, cost) -> dict[str, dict]:
             f"n-gram, K={WIDEST}": replay_ngram(answers, cost, WIDEST),
             "suffix, this request, whole draft": replay(answers, cost, corpus=False, adaptive=False),
             "suffix, all answers, whole draft": replay(answers, cost, adaptive=False),
-            "suffix, all answers, adaptive": replay(answers, cost)}
+            "suffix, all answers, adaptive": replay(answers, cost),
+            "suffix, all answers, whole draft, served": replay(answers, cost, adaptive=False, served=True),
+            "suffix, all answers, adaptive, served": replay(answers, cost, served=True)}
 
 
 def sequences() -> dict[str, list[list[int]]]:

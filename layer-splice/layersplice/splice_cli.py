@@ -1201,6 +1201,10 @@ def managed_flags(args) -> list:
     for name in ("draft_spec", "draft_model"):
         if value := getattr(args, name, ""):
             flags += ["--" + name.replace("_", "-"), value]
+    if getattr(args, "draft_spec", "") == "suffix":
+        for name in ("draft_corpus_tokens", "draft_length"):
+            if (value := getattr(args, name, None)) is not None:
+                flags += ["--" + name.replace("_", "-"), str(value)]
     if block := dspark_block(getattr(args, "draft_spec", ""), getattr(args, "draft_model", "")):
         flags += ["--draft-n-max", str(block)]
     if (mib := getattr(args, "chonk_cache_mib", None)) is not None:
@@ -2361,6 +2365,10 @@ def main(argv=None) -> int:
                          "no draft model), else llama.cpp speculator types the target worker hosts in-process "
                          "(draft-mtp, draft-dflash2, draft-dspark, draft-simple, ngram-simple, ...)")
     sv.add_argument("--draft-model", default="", help="managed decode: draft GGUF for --draft-spec types that need one")
+    sv.add_argument("--draft-corpus-tokens", type=int,
+                    help="suffix: tokens of earlier answers to draft from (default 1M in 20 MiB, 0: this request only)")
+    sv.add_argument("--draft-length", choices=["adaptive", "full"],
+                    help="suffix: verify as much of a draft as pays on this host (default), or all of it")
     sv.add_argument("--chonk-cache-mib", type=int, help="NemoChonk GPU expert cache in MiB; implies draft-mtp, K=2")
     sv.add_argument("--splice-only", action="store_true",
                     help="require NeuralSplice-specific endpoints/response fields; skip native handoff")
@@ -2430,6 +2438,8 @@ def main(argv=None) -> int:
         managed = bool(managed_flags(args))
         if args.draft_spec == "suffix" and args.draft_model:
             ap.error("--draft-spec suffix drafts from text it has seen and takes no --draft-model")
+        if args.draft_spec != "suffix" and (args.draft_length or args.draft_corpus_tokens is not None):
+            ap.error("--draft-length and --draft-corpus-tokens need --draft-spec suffix")
         if managed:
             # splice-core refuses --managed-decode beside these; say so before
             # anything loads. Managed decode already adapts K itself every
