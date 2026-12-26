@@ -37,6 +37,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
+          git fetch --depth=1 origin "$BASE_SHA"
           git show "$BASE_SHA:xkv-bridge/xkv/attune.py" > "$RUNNER_TEMP/base_attune.py"
           python xkv-bridge/tools/bench_attune_scores.py \
             --baseline "$RUNNER_TEMP/base_attune.py" --base-sha "$BASE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
