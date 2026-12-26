@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "ls_q4_repair.h"
+
 #if LS_STRATA_Q4_ENGINE
 struct LsQ4SampleScratch {
     std::vector<float> logits;
@@ -14,13 +16,15 @@ struct LsQ4SampleScratch {
 };
 
 template <class Eng>
-bool ls_q4_sample_window(Eng &a, int anchor, int k, const LsQ4Sampling &params,
+bool ls_q4_sample_window(Eng &a, int anchor, int k, const LsQ4Sampling *params,
                          int *out, int &n, int &offered, int &rows,
-                         uint32_t &draft_us, uint32_t &verify_us, std::string &err) {
+                         uint32_t &draft_us, uint32_t &verify_us, uint32_t &repaired_at, std::string &err) {
     n = offered = rows = 0;
-    draft_us = verify_us = 0;
+    draft_us = verify_us = repaired_at = 0;
     const int engine_vocab = a.eng.vocab();
-    if (!ls_q4::valid(params) || params.vocab > static_cast<uint32_t>(engine_vocab) || !out || k < 0) {
+    const uint32_t vocab = params ? params->vocab : a.verify_vocab;
+    if ((params && !ls_q4::valid(*params)) || vocab == 0 || vocab > static_cast<uint32_t>(engine_vocab) ||
+        !out || k < 0) {
         err = "invalid Q4 sampling parameters";
         return false;
     }
@@ -40,33 +44,57 @@ bool ls_q4_sample_window(Eng &a, int anchor, int k, const LsQ4Sampling &params,
             err = "Q4 DFlash2 proposal copy failed";
             return false;
         }
-        while (offered < count && static_cast<uint32_t>(win[offered + 1]) < params.vocab) ++offered;
+        while (offered < count && static_cast<uint32_t>(win[offered + 1]) < vocab) ++offered;
         while (offered && !a.eng.window_ok(offered + 1)) --offered;
         draft_us = elapsed(d0, std::chrono::steady_clock::now());
     }
-    rows = offered + 1;
-
     const auto v0 = std::chrono::steady_clock::now();
     auto &scratch = a.sampling;
-    scratch.logits.resize(static_cast<size_t>(rows) * engine_vocab);
-    if (offered) {
-        if (!a.eng.spec_launch(win, rows, err, true) || !a.eng.spec_logits(scratch.logits.data(), rows, err))
-            return false;
-    } else if (!a.eng.forward(&anchor, 1, 1, &scratch.logits, err)) return false;
-
-    std::mt19937_64 rng(params.seed);
-    scratch.fp16.resize(params.vocab);
-    n = ls_q4::sample_rows(win + 1, offered, out, rng, scratch.target, [&](int j) {
+    if (params) scratch.fp16.resize(vocab);
+    std::mt19937_64 rng(params ? params->seed : 0);
+    ls_q4::RepairRound r;
+    int start = pos0;
+    bool speculative = false;
+    const auto launch = [&](const int *inputs, int count) {
+        start = a.eng.pos();
+        speculative = count > 1;
+        scratch.logits.resize(static_cast<size_t>(count) * engine_vocab);
+        if (!speculative) return a.eng.forward(inputs, 1, 1, &scratch.logits, err);
+        return a.eng.spec_launch(inputs, count, err, true) &&
+               a.eng.spec_logits(scratch.logits.data(), count, err);
+    };
+    const auto pick = [&](int j, int &token) {
         const float *src = scratch.logits.data() + static_cast<size_t>(j) * engine_vocab;
-        std::transform(src, src + params.vocab, scratch.fp16.begin(), ls_q4_f32_to_f16);
-        return ls_q4::distribution(scratch.fp16.data(), params, scratch.target);
-    });
-    if (!n) { err = "invalid sampled target logits"; return false; }
-    if (offered) {
-        if (!a.eng.spec_commit_keep(n, out[n - 1], err)) return false;
-        a.eng.spec_finish(n);
-    }
-    if (!a.df2.ingest_taps(a.eng.taps_dev(), n, pos0, a.eng.stream(), err)) return false;
+        if (!params) {
+            token = static_cast<int>(std::max_element(src, src + vocab) - src);
+            return true;
+        }
+        std::transform(src, src + vocab, scratch.fp16.begin(), ls_q4_f32_to_f16);
+        if (!ls_q4::distribution(scratch.fp16.data(), *params, scratch.target)) {
+            err = "invalid sampled target logits";
+            return false;
+        }
+        token = static_cast<int>(ls_q4::draw(scratch.target, rng));
+        return true;
+    };
+    const auto keep = [&](int count, int next) {
+        if (speculative) {
+            if (!a.eng.spec_commit_keep(count, next, err)) return false;
+            a.eng.spec_finish(count);
+        }
+        return a.df2.ingest_taps(a.eng.taps_dev(), count, start, a.eng.stream(), err);
+    };
+    const auto fits = [&](int count) { return a.eng.window_ok(count); };
+    const auto stop = [&](int token) {
+        return a.repair_mode != ls_q4::RepairMode::legacy &&
+               std::find(a.stop_ids.begin(), a.stop_ids.end(), token) != a.stop_ids.end();
+    };
+    if (!ls_q4::verify_linear(win, offered + 1, out, a.repair_mode == ls_q4::RepairMode::single,
+                              r, launch, pick, keep, fits, stop))
+        return false;
+    n = r.emitted;
+    rows = r.rows;
+    repaired_at = r.repaired_at;
     verify_us = elapsed(v0, std::chrono::steady_clock::now());
     return true;
 }

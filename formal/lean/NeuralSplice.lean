@@ -1,6 +1,7 @@
 import NeuralSplice.Rollback
 import NeuralSplice.Ring
 import NeuralSplice.Boundary
+import NeuralSplice.Proofs.Repair.repair_serial
 import NeuralSplice.Chunks
 import NeuralSplice.Seqlock
 import NeuralSplice.Bandit

@@ -1,5 +1,5 @@
 //! ABBA of the steered verifier's local proposal lookup, not model inference.
-//! `base_suffix` contains the exact three lookup functions from base driver.zig.
+//! `base_suffix` is the base module (or the legacy functions from base driver.zig).
 const std = @import("std");
 const base = @import("base_suffix");
 const candidate = @import("suffix_lookup.zig");
@@ -43,8 +43,12 @@ fn lookup(comptime before: bool, alloc: std.mem.Allocator, history: []const u32)
     const copy = if (before) base.historyContinuation(history, 5) else candidate.historyContinuation(history, 5);
     if (copy.len > 0) return .{ .tokens = copy[0..@min(copy.len, budget)] };
     if (before) {
-        const owned = try base.ngramDraft(alloc, history, budget, 3);
-        return .{ .tokens = owned, .owned = owned };
+        if (comptime @typeInfo(@TypeOf(base.ngramDraft)).@"fn".params.len == 3) {
+            return .{ .tokens = base.ngramDraft(history, budget, 3) };
+        } else {
+            const owned = try base.ngramDraft(alloc, history, budget, 3);
+            return .{ .tokens = owned, .owned = owned };
+        }
     }
     return .{ .tokens = candidate.ngramDraft(history, budget, 3) };
 }

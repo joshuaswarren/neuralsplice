@@ -42,11 +42,20 @@ pub const ManagedStats = extern struct {
         if (self.offered > k or self.accepted > self.offered or emitted != self.accepted + 1 or
             self.rows < emitted or self.rows > self.offered + 1) return error.ProtocolViolation;
     }
+
+    fn checkRepair(self: ManagedStats, k: usize, emitted: usize, at: usize) !void {
+        const offered: usize = self.offered;
+        const accepted: usize = self.accepted;
+        if (offered > @min(k, 7) or accepted >= offered or at <= 1 or at >= emitted or at >= offered or
+            emitted != accepted + 2 or self.rows != 2 * (offered + 1) - at)
+            return error.ProtocolViolation;
+    }
 };
 
 pub const ManagedTotals = struct {
     rounds: u64 = 0,
     drafted: u64 = 0, // rounds in which the drafter offered something
+    repairs: u64 = 0,
     rows: u64 = 0,
     draft_us: u64 = 0,
     verify_us: u64 = 0,
@@ -55,6 +64,7 @@ pub const ManagedTotals = struct {
     pub fn add(self: *ManagedTotals, o: ManagedTotals) void {
         self.rounds += o.rounds;
         self.drafted += o.drafted;
+        self.repairs += o.repairs;
         self.rows += o.rows;
         self.draft_us += o.draft_us;
         self.verify_us += o.verify_us;
@@ -179,11 +189,11 @@ pub const Stats = struct {
         return if (self.stopped) "stop" else "length";
     }
 
-    /// Committed IDs per microsecond of decode: accepted drafts plus the
-    /// one target token every round commits.
+    /// Committed IDs per microsecond of decode: accepted drafts, repairs,
+    /// and the terminal target token every round commits.
     pub fn committedPerUs(self: Stats) f64 {
         if (self.t_decode_s <= 0) return 0;
-        return @as(f64, @floatFromInt(self.accepted + self.spec_rounds)) / (self.t_decode_s * 1e6);
+        return @as(f64, @floatFromInt(self.accepted + self.spec_rounds + self.managed.repairs)) / (self.t_decode_s * 1e6);
     }
 };
 
@@ -331,6 +341,7 @@ const Step = struct {
     toks: []const u32,
     pieces: []const u32 = &.{},
     eog: usize = 0,
+    repaired_at: usize = 0, // optional one-based index in a managed reply
     verify_gaps: [16]u16 = @splat(0),
     verify_gaps_len: usize = 0,
     has_experts: bool = false,
@@ -545,11 +556,12 @@ fn emitBatch(alloc: std.mem.Allocator, hooks: *const Hooks, stats: *Stats, token
             break;
         }
         try tokens.append(alloc, tok);
-        if (i + 1 < count) stats.accepted += 1;
+        const draft_accepted = i + 1 < count and i + 1 != step.repaired_at;
+        if (draft_accepted) stats.accepted += 1;
         if (hooks.watch) |w| {
             const action = w.observe(alloc, .{
                 .token = tok,
-                .draft_accepted = if (i < offered) i + 1 < count else null,
+                .draft_accepted = if (i < offered) draft_accepted else null,
             });
             stats.watch_events = w.events.items.len;
             switch (action) {
@@ -1129,6 +1141,7 @@ pub fn runSampledPipeline(alloc: std.mem.Allocator, drv_in: *Channel, stage_out:
     const t1 = nowUs();
     const managed = can_sample and req.managed_k > 0 and drv_in.capacity >= 9 * 4;
     var batch: []const u32 = (&tok)[0..1];
+    var repaired_at: usize = 0;
     decode: while (true) {
         for (batch, 0..) |id, i| {
             if (id >= req.sampler.weights.len) return error.ProtocolViolation;
@@ -1138,7 +1151,7 @@ pub fn runSampledPipeline(alloc: std.mem.Allocator, drv_in: *Channel, stage_out:
                 break :decode;
             }
             try tokens.append(alloc, id);
-            if (i + 1 < batch.len) stats.accepted += 1;
+            if (i + 1 < batch.len and i + 1 != repaired_at) stats.accepted += 1;
             if (hooks.sink) |sink| {
                 if (!try sink.emit(sink.ctx, id, null)) {
                     stats.stopped = true;
@@ -1158,8 +1171,9 @@ pub fn runSampledPipeline(alloc: std.mem.Allocator, drv_in: *Channel, stage_out:
                 @as([2]u32, @bitCast(seed)) ++ [_]u32{@intCast(req.sampler.weights.len)};
             try feed(drv_in, &words, mailbox.lsp1.LSP1_MANAGED | mailbox.lsp1.LSP1_SAMPLE_MANAGED, false);
             const got = try consumeManaged(alloc, &scratch, stage_out, k, &hooks);
-            recordManaged(&stats, got.stats);
+            recordManaged(&stats, got.stats, got.step.repaired_at != 0);
             batch = got.step.toks;
+            repaired_at = got.step.repaired_at;
         } else {
             try feed(drv_in, &.{tok}, FLAG.FLAG_SEND_LOGITS, false);
             tok = try sampleStep(stage_out, req.sampler, &hooks, &can_sample);
@@ -1442,23 +1456,31 @@ fn consumeManaged(alloc: std.mem.Allocator, scratch: *std.ArrayList(u32), out: *
     // A worker without the op answers its two-token payload with a plain argmax.
     const done = mailbox.lsp1.LSP1_MANAGED_DONE;
     if (flags & done != done) return error.ProtocolViolation;
-    const step = try Step.fromRecord(scratch.items, shape, flags);
+    var step = try Step.fromRecord(scratch.items, shape, flags);
     try waitFor(out, hooks);
     const tail = out.peek();
     defer out.ack();
     const n = mailbox.lsp1.LSP1_MANAGED_STATS;
-    if (tail.shape[1] < n or tail.nbytes < n * 4) return error.ProtocolViolation;
+    if (tail.shape[0] != 1 or tail.shape[2] > 1 or tail.nbytes != @as(u64, tail.shape[1]) * 4)
+        return error.ProtocolViolation;
+    if (tail.shape[1] != n and tail.shape[1] != n + 1) return error.ProtocolViolation;
     const stats = std.mem.bytesToValue(ManagedStats, tail.payload[0 .. n * 4]);
-    try stats.check(k, step.toks.len);
+    if (tail.shape[1] == n + 1) {
+        step.repaired_at = std.mem.bytesToValue(u32, tail.payload[n * 4 ..][0..4]);
+        try stats.checkRepair(k, step.toks.len, step.repaired_at);
+    } else {
+        try stats.check(k, step.toks.len);
+    }
     return .{ .step = step, .stats = stats };
 }
 
-fn recordManaged(stats: *Stats, round: ManagedStats) void {
+fn recordManaged(stats: *Stats, round: ManagedStats, repaired: bool) void {
     observeSpecRound(stats, round.offered, round.accepted);
     stats.offered += round.offered;
     stats.managed.add(.{
         .rounds = 1,
         .drafted = @intFromBool(round.offered > 0),
+        .repairs = @intFromBool(repaired),
         .rows = round.rows,
         .draft_us = round.draft_us,
         .verify_us = round.verify_us,
@@ -1499,7 +1521,7 @@ pub fn runManagedPipeline(alloc: std.mem.Allocator, drv_in: *Channel, stage_out:
         try feed(drv_in, &.{ tokens.items[tokens.items.len - 1], @intCast(k) }, hooks.pieceFlag() | mailbox.lsp1.LSP1_MANAGED, false);
         const got = try consumeManaged(alloc, &scratch, stage_out, k, &hooks);
         reflex.observe(got.stats);
-        recordManaged(&stats, got.stats);
+        recordManaged(&stats, got.stats, got.step.repaired_at != 0);
         try trimKv(drv_in, try emitBatch(alloc, &hooks, &stats, &tokens, n_decode, got.step, got.step.toks.len, got.stats.offered));
     }
     // The last round is not known in advance: END rides an empty COMMIT.
@@ -3167,4 +3189,11 @@ test "a managed reply without the ack or with counts that contradict its tokens 
     try std.testing.expectError(error.ProtocolViolation, bad.check(3, 3));
     bad.rows = 5;
     try std.testing.expectError(error.ProtocolViolation, bad.check(3, 3));
+
+    var repaired = ok;
+    repaired.rows = 6; // four first-pass rows, two after the repair
+    try repaired.checkRepair(3, 4, 2);
+    try std.testing.expectError(error.ProtocolViolation, repaired.checkRepair(3, 4, 1));
+    try std.testing.expectError(error.ProtocolViolation, repaired.checkRepair(3, 3, 2));
+    try std.testing.expectError(error.ProtocolViolation, repaired.checkRepair(3, 4, 3));
 }
