@@ -32,6 +32,8 @@ class PagedBatch:
         self._lengths: dict[int, int] = {}
         self._next_seq = 0
         self._reader = shared_paged.SharedReader(kv_layer)
+        self._plan_key: tuple[int, ...] | None = None
+        self._runs: list[shared_paged._Run] | None = None
 
     @property
     def fetches(self) -> dict[int, int]:
@@ -49,6 +51,7 @@ class PagedBatch:
         self._next_seq += 1
         self._tables[seq] = list(block_table)
         self._lengths[seq] = n_tokens
+        self._plan_key = None
         return seq
 
     def append(self, seq: int, n_tokens: int) -> None:
@@ -66,12 +69,21 @@ class PagedBatch:
         if seq not in self._lengths:
             raise KeyError(f"unknown seq {seq}")
         del self._tables[seq], self._lengths[seq]
+        self._plan_key = None
+        self._runs = None
 
     def gather(self, k_scale=1.0, v_scale=1.0):
         """One serving round: {seq: (k, v)} through certified dispatch."""
-        seqs = sorted(self._tables)
-        pairs = shared_paged.batch_gather(
-            self.layer, [self._tables[s] for s in seqs],
-            [self._lengths[s] for s in seqs], self.encoding,
-            k_scale, v_scale, reader=self._reader)
+        seqs = list(self._tables)
+        tables = [self._tables[s] for s in seqs]
+        lengths = [self._lengths[s] for s in seqs]
+        # A token append within the same page changes only the read extent.
+        # Replan when slot membership or the number of live pages changes.
+        key = tuple(-(-n // self.block_size) if n >= 0 else n for n in lengths)
+        if self._plan_key != key:
+            self._runs = shared_paged._plan_batch(tables, self.block_size, lengths)
+            self._plan_key = key
+        pairs = shared_paged._batch_with_plan(
+            self.layer, self._runs, tables, lengths, self.encoding,
+            k_scale, v_scale, self._reader)
         return dict(zip(seqs, pairs, strict=True))
