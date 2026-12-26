@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 HUB = "https://huggingface.co/api/models"
-METHODS = {"dflash2": "draft-dflash2", "eagle3": "draft-eagle3"}
+METHODS = {"dflash2": "draft-dflash2", "dspark": "draft-dspark", "eagle3": "draft-eagle3"}
 PENDING_PROBE = "pending probe"
 _REPO = re.compile(r"[\w][\w.-]*/[\w][\w.-]*", re.ASCII)
 

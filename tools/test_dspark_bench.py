@@ -30,3 +30,16 @@ def test_parity_is_against_the_first_plain_leg_and_names_the_first_difference():
     assert got["n4"]["same_tokens"] == 1 and got["n4"]["answers"] == 2
     assert got["n4"]["differs"] == [{"prompt": "b", "leg": 1, "at": 1}]
     assert got["plain"]["differs"] == [{"prompt": "a", "leg": 2, "at": 2}]
+
+
+def test_managed_arms_are_scored_on_their_rounds_and_against_the_workers_own_plain_answers():
+    def row(arm, prompt, ids, rounds, offered=0, accepted=0, draft_us=0):
+        return {"arm": arm, "prompt": prompt, "ids": ids, "rounds": rounds, "offered": offered,
+                "accepted": accepted, "draft_us": draft_us}
+
+    got = dspark_bench.summarize_managed([
+        row("plain", "a", [1, 2, 3, 4, 5, 6, 7], 6), row("plain", "b", [1, 2, 3], 2),
+        row("offer 4 of 9", "a", [1, 2, 3, 4, 5, 6, 7], 2, 8, 4, 3000),
+        row("offer 4 of 9", "b", [1, 2, 9], 2, 4, 0, 1000)])
+    assert got == {"offer 4 of 9": {"acceptance_length": 2.0, "acceptance_rate": 0.333, "draft_ms_per_round": 1.0,
+                                    "answers": 2, "differs": ["b"]}}

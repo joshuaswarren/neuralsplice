@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """A DSpark drafter against plain decode: acceptance length, token parity and decode speed on one machine.
 
+Two hosts run the drafter. llama-server verifies a draft in one pass and gives the speed. With --worker, the managed
+worker of this repo then answers the same prompts. It must give the tokens of plain decode, so all its arms draft for
+the same text, and it can draft a whole block and offer only the first K tokens of it.
+
 Every leg starts one llama-server, sends each prompt once (greedy, no prompt cache) and stops it. The legs run forwards
 and then backwards, so a machine that slows down over time slows every arm.
 
@@ -26,7 +30,8 @@ import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "layer-splice"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "layer-splice"))
 from layersplice import dspark
 from layersplice.auto_router import read_gguf_meta
 
@@ -72,6 +77,22 @@ def summarize(rows: list[dict]) -> dict:
         }
     for arm in out.values():
         arm["speedup"] = round(arm["tokens_per_second"] / out["plain"]["tokens_per_second"], 3)
+    return out
+
+
+def summarize_managed(rows: list[dict]) -> dict:
+    """Per arm of the managed worker: acceptance, and which answers are not those of its plain arm."""
+    plain = {r["prompt"]: r["ids"] for r in rows if r["arm"] == "plain"}
+    out = {}
+    for arm in dict.fromkeys(r["arm"] for r in rows if r["arm"] != "plain"):
+        mine = [r for r in rows if r["arm"] == arm]
+        rounds, offered, accepted = (sum(r[key] for r in mine) for key in ("rounds", "offered", "accepted"))
+        out[arm] = {
+            "acceptance_length": round(sum(len(r["ids"]) - 1 for r in mine) / rounds, 3),
+            "acceptance_rate": round(accepted / offered, 3) if offered else None,
+            "draft_ms_per_round": round(sum(r["draft_us"] for r in mine) / rounds / 1000, 2),
+            "answers": len(mine), "differs": [r["prompt"] for r in mine if r["ids"] != plain[r["prompt"]]],
+        }
     return out
 
 
@@ -127,12 +148,43 @@ def margin(base: str, ids: list[int]) -> float | None:
     return round(top[0]["logprob"] - top[1]["logprob"], 4) if len(top) > 1 else None
 
 
+def managed_rows(args, block: int, prompts: dict, reference: dict) -> list[dict]:
+    """Every prompt through ls-worker-llamacpp: plain, then K offered tokens from a block cut to K and a whole one."""
+    sys.path.insert(0, str(ROOT / "layer-splice/native"))
+    from test_managed_live import Worker
+
+    os.environ["LS_ECON_OFF"] = "1"  # keep drafting when it does not pay: this measures acceptance
+    cfg = argparse.Namespace(target=args.model, binary=str(Path(args.worker).resolve()), n_ctx=4096,
+                             n_gpu_layers=args.n_gpu_layers, worker=["--threads", str(args.threads)])
+    pairs = dict.fromkeys((k, slots) for k in (2, 4, 7) if k <= block for slots in (k, block))
+    rows = []
+    for k, slots in [(0, 0), *pairs]:
+        arm = f"offer {k} of {slots}" if k else "plain"
+        drafter = ["--draft-spec", "draft-dspark", "--draft-model", args.draft, "--draft-n-max", str(slots)] if k else []
+        worker = Worker(f"dspark-{os.getpid()}-{k}-{slots}", cfg, drafter)
+        try:
+            for name, ids in prompts.items():
+                n = len(reference[name])
+                if k:
+                    out, total, rounds = worker.managed(ids, n, k)
+                else:
+                    out, total, rounds = worker.plain(ids, n), [0] * 6, n - 1
+                rows.append({"arm": arm, "prompt": name, "ids": [int(t) for t in out], "rounds": rounds,
+                             "offered": int(total[0]), "accepted": int(total[1]), "draft_us": int(total[3])})
+        finally:
+            (args.out.parent / f"worker-{k}-{slots}.log").write_text(worker.text())
+            worker.close()
+        print(f"worker {arm}: accepted {sum(r['accepted'] for r in rows if r['arm'] == arm)}", flush=True)
+    return rows
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--server", required=True)
     ap.add_argument("--model", required=True, help="target GGUF")
     ap.add_argument("--draft", required=True, help="DSpark drafter GGUF")
     ap.add_argument("--n-max", default="block", help="draft lengths to compare, comma separated; 'block' is the drafter's own")
+    ap.add_argument("--worker", default="", help="ls-worker-llamacpp: also measure managed decode")
     ap.add_argument("--predict", type=int, default=96, help="tokens per answer")
     ap.add_argument("--threads", type=int, default=os.cpu_count())
     ap.add_argument("--n-gpu-layers", type=int, default=99)
@@ -161,22 +213,25 @@ def main(argv=None) -> int:
               f"accepted {sum(r['accepted'] for r in mine)}/{sum(r['drafted'] for r in mine)}", flush=True)
 
     result = summarize(rows)
+    reference = {r["prompt"]: r["ids"] for r in rows if r["leg"] == 0}
     differs = {(d["prompt"], d["at"]): None for arm in result.values() for d in arm["differs"]}
     if differs:
-        reference = {r["prompt"]: r["ids"] for r in rows if r["leg"] == 0}
         with server(args, logs / "margins.log") as base:
             for prompt, at in differs:
                 differs[prompt, at] = margin(base, prompts[prompt] + reference[prompt][:at])
         for arm in result.values():
             for d in arm["differs"]:
                 d["margin"] = differs[d["prompt"], d["at"]]
+    worker_rows = managed_rows(args, block, prompts, reference) if args.worker else []
+    managed = summarize_managed(worker_rows)
     version = subprocess.run([args.server, "--version"], capture_output=True, text=True, check=False)
     args.out.write_text(json.dumps({
         "model": Path(args.model).name, "draft": Path(args.draft).name,
         "server": (version.stdout + version.stderr).strip().splitlines()[:1],
         "machine": f"{platform.system()} {platform.machine()}, {args.threads} threads",
         "block": block, "taps": tapped, "full_attention_layers": full, "tap_layout": dspark.tap_layout(tapped, full),
-        "predict": args.predict, "arms": result, "rows": rows}, indent=1) + "\n")
+        "predict": args.predict, "arms": result, "rows": rows,
+        "managed": managed, "managed_rows": worker_rows}, indent=1) + "\n")
 
     print(f"\n{Path(args.draft).name}: block {block}, taps {tapped}, {dspark.tap_layout(tapped, full)}\n")
     print("| arm | tok/s | speedup | acceptance length | accepted | same tokens as plain |\n|---|---:|---:|---:|---:|---:|")
@@ -187,7 +242,13 @@ def main(argv=None) -> int:
     for arm, r in result.items():
         for d in r["differs"]:
             print(f"{arm} {d['prompt']}: differs at token {d['at']}, margin of the target there {d['margin']}")
-    return 0
+    if managed:
+        print("\n| managed worker | acceptance length | accepted | drafter time per round | same tokens as plain |\n"
+              "|---|---:|---:|---:|---:|")
+        for arm, r in managed.items():
+            print(f"| {arm} | {r['acceptance_length']} | {r['acceptance_rate']:.1%} | {r['draft_ms_per_round']} ms "
+                  f"| {r['answers'] - len(r['differs'])}/{r['answers']} |")
+    return 1 if any(r["differs"] for r in managed.values()) else 0
 
 
 if __name__ == "__main__":

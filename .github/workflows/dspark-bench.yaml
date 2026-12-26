@@ -1,8 +1,9 @@
 name: dspark-bench
 
 # Acceptance length and token parity of published DSpark drafters on small hybrid targets, on a hosted CPU runner.
-# It uses the llama.cpp release at the commit that docs/standing-service.md pins (b13001 = fb8774a79f71). It runs by
-# hand and when the harness changes. The speed is that of a 4-core CPU and says nothing about a GPU.
+# It uses llama.cpp at the commit that docs/standing-service.md pins: the b13001 release for llama-server, and a build
+# with this repo's patch for the managed worker. It runs by hand and when the harness changes. The speed is that of a
+# 4-core CPU and says nothing about a GPU.
 on:
   workflow_dispatch:
   pull_request:
@@ -18,7 +19,9 @@ concurrency:
 jobs:
   bench:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      LLAMA_COMMIT: fb8774a79f7138415cb6d48d5fc85c632bfcdc0f
     strategy:
       fail-fast: false
       matrix:
@@ -47,12 +50,30 @@ jobs:
           mkdir llama && tar -xzf llama-b13001-bin-ubuntu-x64.tar.gz -C llama
           fetch "https://huggingface.co/${{ matrix.target }}" ${{ matrix.target_sha256 }}
           fetch "https://huggingface.co/${{ matrix.draft }}" ${{ matrix.draft_sha256 }}
+      - uses: actions/cache@v4
+        with:
+          path: llama-src
+          key: dspark-llama-${{ env.LLAMA_COMMIT }}-${{ hashFiles('layer-splice/native/llama-ls-partial.patch') }}
+      - name: build the managed worker as docs/standing-service.md does
+        run: |
+          python3 -m pip install numpy
+          if [ ! -d llama-src/build-ls/bin ]; then
+            git init -q llama-src
+            git -C llama-src fetch -q --depth 1 https://github.com/ggml-org/llama.cpp "$LLAMA_COMMIT"
+            git -C llama-src checkout -q FETCH_HEAD
+            git -C llama-src apply "$PWD/layer-splice/native/llama-ls-partial.patch"
+            cmake -S llama-src -B llama-src/build-ls -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+              -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON
+            cmake --build llama-src/build-ls --target llama-common -j4
+          fi
+          make -C layer-splice/native LLAMA_SRC="$PWD/llama-src" LLAMA_BUILD="$PWD/llama-src/build-ls" ls-worker-llamacpp
       - name: bench
         run: |
           set -o pipefail
           python3 tools/dspark_bench.py --server "$(find "$PWD/llama" -name llama-server -type f)" \
             --model "$(basename "${{ matrix.target }}")" --draft "$(basename "${{ matrix.draft }}")" \
-            --n-max 2,4,7,block --out "bench/${{ matrix.name }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
+            --n-max 2,4,7,block --worker layer-splice/native/ls-worker-llamacpp \
+            --out "bench/${{ matrix.name }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

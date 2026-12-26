@@ -58,7 +58,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import adapters, admission, auto_router, gpu_budget, llama_kv, persist_state, release_models
+from . import adapters, admission, auto_router, dspark, gpu_budget, llama_kv, persist_state, release_models
 from .checkout import LS_ROOT
 
 XKV = LS_ROOT.parent / "xkv-bridge"
@@ -1167,6 +1167,23 @@ def resolve_kv_cache(p: auto_router.ModelProfile, r: auto_router.Route, args,
     return worker_flags, native_flags, {"k": tk, "v": tv, "auto": auto}
 
 
+# One managed VERIFY submits at most eight rows: the last token and seven drafted ones.
+MANAGED_MAX_K = 7
+
+
+def dspark_block(spec: str, path: str) -> int:
+    """The block a DSpark drafter was trained to propose; 0 for other methods and for a header that does not say.
+
+    llama.cpp runs the drafter on as many slots as its draft limit, so a lower limit changes the drafter's input and
+    costs acceptance. The worker gets the whole block, and the door asks for the first --spec-k tokens of it."""
+    if spec != "draft-dspark" or not path:
+        return 0
+    try:
+        return dspark.draft_len(auto_router.read_gguf_meta(path))
+    except (OSError, ValueError, struct.error):
+        return 0  # the worker names the problem when it loads the file
+
+
 def managed_flags(args) -> list:
     """Worker flags for an in-process drafter (native/ls_managed.h). Empty
     unless --draft-spec or --draft-model asked for managed decode."""
@@ -1174,6 +1191,8 @@ def managed_flags(args) -> list:
     for name in ("draft_spec", "draft_model"):
         if value := getattr(args, name, ""):
             flags += ["--" + name.replace("_", "-"), value]
+    if block := dspark_block(getattr(args, "draft_spec", ""), getattr(args, "draft_model", "")):
+        flags += ["--draft-n-max", str(block)]
     if (mib := getattr(args, "chonk_cache_mib", None)) is not None:
         flags += ["--chonk-cache-mib", str(mib)]
     return flags
@@ -1246,7 +1265,8 @@ def build_door_cmd(core: str, plan: dict, r: auto_router.Route,
     if managed_flags(args) or strata_managed:
         # One MANAGED record per round; the worker owns the drafter.
         cmd.append("--managed-decode")
-        eff_k = args.spec_k if args.spec_k else (7 if strata_managed else 0)
+        block = dspark_block(getattr(args, "draft_spec", ""), getattr(args, "draft_model", ""))
+        eff_k = args.spec_k or (MANAGED_MAX_K if strata_managed else min(block, MANAGED_MAX_K))
         if eff_k:
             cmd += ["--spec-k", str(eff_k)]
     if sv.get("alt_target"):
@@ -1456,8 +1476,8 @@ def native_commands(args, draft="", *, embedded_mtp=False, candidates=(), kv_fla
                 commands.append([*plain, "--spec-type", "draft-simple", "--model-draft", draft])
             for spec, gguf in candidates:
                 arm = [*plain, "--spec-type", spec, "--model-draft", gguf]
-                if spec == "draft-dflash2":
-                    arm += ["--spec-draft-n-max", "4"]
+                if n_max := 4 if spec == "draft-dflash2" else dspark_block(spec, gguf):
+                    arm += ["--spec-draft-n-max", str(n_max)]
                 commands.append(arm)
         return commands
     mlx = shutil.which("mlx_lm.server")
@@ -2320,7 +2340,7 @@ def main(argv=None) -> int:
                     help="V cache quantization type for llama.cpp/strata-q4 (e.g. f16, q8_0)")
     sv.add_argument("--draft-spec", default="",
                     help="managed decode: llama.cpp speculator types the target worker hosts in-process "
-                         "(draft-mtp, draft-dflash2, draft-simple, ngram-simple, ...)")
+                         "(draft-mtp, draft-dflash2, draft-dspark, draft-simple, ngram-simple, ...)")
     sv.add_argument("--draft-model", default="", help="managed decode: draft GGUF for --draft-spec types that need one")
     sv.add_argument("--chonk-cache-mib", type=int, help="NemoChonk GPU expert cache in MiB; implies draft-mtp, K=2")
     sv.add_argument("--splice-only", action="store_true",
@@ -2376,7 +2396,7 @@ def main(argv=None) -> int:
                     help="also measure every serving arm for this model and record the fastest lossless one")
     for parser in (sv, tn):
         parser.add_argument("--draft-candidate", action="append", nargs=2, metavar=("METHOD", "PATH"), default=[],
-                            help="local drafter to probe (draft-dflash2 or draft-eagle3)")
+                            help="local drafter to probe (draft-dflash2, draft-dspark or draft-eagle3)")
     args = ap.parse_args(argv)
     if args.cmd == "serve":
         if args.chonk_cache_mib is not None:

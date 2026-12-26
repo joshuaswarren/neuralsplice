@@ -39,7 +39,7 @@ VERSION = 3
 REGRESSION_TOLERANCE = 0.10
 HISTORY = 8
 CHOICES = ("native", "door", "managed")
-MANAGED_SPECS = frozenset({"draft-dflash2", "draft-eagle3"})
+MANAGED_SPECS = frozenset({"draft-dflash2", "draft-dspark", "draft-eagle3"})
 
 
 def identity(paths) -> dict:
