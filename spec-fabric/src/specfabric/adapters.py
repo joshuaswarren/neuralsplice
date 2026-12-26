@@ -422,11 +422,9 @@ def make_verdict(
     if mode == "sampled":
         if dists is None:
             raise ProtocolError("sampled mode requires a full-distribution verify engine")
-        tables = [
-            step.topk[i] if step.topk is not None else ((step.tokens[i], step.selected_logprobs[i]),)
-            for i in range(len(step.tokens))
-        ]
-        q_linear = [{t: math.exp(lp) for t, lp in table} for table in tables]
+        tables = (step.topk if step.topk is not None else
+                  (((token, lp),) for token, lp in zip(step.tokens, step.selected_logprobs)))
+        q_linear = ({t: math.exp(lp) for t, lp in table} for table in tables)
         return verify_sampled(
             step.step_id, step.vocab, dists, step.tokens, q_linear, rng
         )
