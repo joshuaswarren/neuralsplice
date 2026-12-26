@@ -35,6 +35,7 @@ class LimitedServer(BoundedThreads, ThreadingHTTPServer):
 
 class LimitedHandler(BaseHTTPRequestHandler):
     timeout = 30
+    disable_nagle_algorithm = True
 
     def _read_chunked(self, error):
         """Decode an HTTP/1.1 chunked request body, capped at MAX_BODY."""
