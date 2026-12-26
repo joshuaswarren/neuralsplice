@@ -8,7 +8,10 @@ PINS = {
     # XkvWire.recognize models descriptors without `loop` and `index`: K and V planes from one start
     # token on. Those two fields add per-layer starts and a third plane, each still exact by
     # Chunks.exact_plane, but the recognizer does not model them (tests/unit/test_loop_cache.py does).
-    "xkv-bridge/xkv/wire.py": "dce00438f5326e2e7e5e2c5392cb7fc4a4b231623e09431c020393d39079684a",
+    # The `alloc` parameters on _slot/_copy_prefix change only where the destination arrays come from
+    # (a page pool's recycled pages instead of fresh mmaps); shapes, dtypes, tiling and coverage are
+    # unchanged, so buffer provenance stays below the modeled abstraction.
+    "xkv-bridge/xkv/wire.py": "06981c641d47274fe85c8de46c33a450012c1d556e6815320495aea4f972ba93",
     "layer-splice/layersplice/spec_verify_batch.py": "77269b06a0eb7c80a4e5ea39a41f5e419de454b740d17b76788976fe0b0db7ff",
     # The models cover commits, rollback and sampling. The request deadline (Lease) is not modelled: it decides
     # how long a wait may last, never which tokens are committed.
