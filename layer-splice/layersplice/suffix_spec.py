@@ -267,10 +267,13 @@ class VerifyLength:
 
     def pick(self, draft: Draft, limit: int) -> int:
         limit = min(limit, len(draft.tokens), len(self.pass_us) - 1)
-        best, rate, expected, alive = 0, 1 / self._cost(1), 1.0, 1.0
+        best, rate, expected, alive, likely = 0, 1 / self._cost(1), 1.0, 1.0, 0.5
         for i in range(limit):
             accepted, tried = self.seen.get((*self._kind(draft), i), (0, 0))
-            alive *= (accepted + 1) / (tried + 2)
+            # A place that was rarely tried is judged by the one before it. With a fixed guess, a draft that always
+            # holds could stay at the length it was first cut to.
+            likely = (accepted + 2 * likely) / (tried + 2)
+            alive *= likely
             expected += alive
             if expected / self._cost(i + 2) > rate:
                 best, rate = i + 1, expected / self._cost(i + 2)

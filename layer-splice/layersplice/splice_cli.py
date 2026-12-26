@@ -1963,7 +1963,7 @@ def serve(args) -> int:
               "online or adaptive", file=sys.stderr)
         return 2
     hosts, needs = (*LLAMA_TARGETS, "prismml", "strata-q4"), "llama.cpp worker (or strata-q4)"
-    if args.draft_spec == "suffix":
+    if getattr(args, "draft_spec", "") == "suffix":
         hosts, needs = SUFFIX_TARGETS, "MLX worker"
     if managed and r.engine and (r.mode != "monolith" or r.engine not in hosts):
         print(f"[splice] --draft-spec/--draft-model need the whole model on one {needs}; "
