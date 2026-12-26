@@ -33,14 +33,35 @@ def _install_fake_mlx(sys_modules, plan):
         def __getitem__(self, idx):
             return Logits(self._token)
 
+    class DevRow:
+        """An on-device token row: the draft loop feeds it without a host pull."""
+
+        def __init__(self, token):
+            self._token = token
+
+    class StackOut:
+        def __init__(self, values):
+            self._values = values
+
+        def tolist(self):
+            state["pulls"] += 1
+            return self._values
+
     class Scalar:
         def __init__(self, value):
             self._value = value
 
+        def reshape(self, *shape):
+            return DevRow(self._value)
+
+        def astype(self, dtype):
+            return self
+
         def item(self):
+            state["pulls"] += 1
             return self._value
 
-    state = {"step": 0, "fed_rows": []}
+    state = {"step": 0, "fed_rows": [], "pulls": 0, "model_rows": []}
 
     def fake_argmax(row):
         return Scalar(row._token)
@@ -51,9 +72,12 @@ def _install_fake_mlx(sys_modules, plan):
 
     core.array = mock.Mock(side_effect=fake_array)
     core.argmax = fake_argmax
+    core.stack = lambda seq: StackOut([a._value for a in seq])
+    core.int32 = "int32"
     mlx.core = core
 
-    def next_token(_rows, cache=None):
+    def next_token(rows, cache=None):
+        state["model_rows"].append(rows)
         token = plan[min(state["step"], len(plan) - 1)]
         state["step"] += 1
         return Arr(token)
@@ -116,8 +140,19 @@ class TestMlxLocalDraft(unittest.TestCase):
             # cache covers context[:-1]; the loop then forwards context[-1]
             # and each drafted token. The old want=len(context) bug fed the
             # tail token twice: [9,8,7] in _ensure then 7 again in the loop.
-            self.assertEqual(self.fake_tok._state["fed_rows"], [[9, 8], [7], [7]])
+            # Host-side array calls see only the context feed and the first
+            # draft row; later rows stay on-device.
+            self.assertEqual(self.fake_tok._state["fed_rows"], [[9, 8], [7]])
             self.assertEqual(draft._fed, [9, 8, 7, 7])
+            self.assertEqual(len(self.fake_tok._state["model_rows"]), 3)
+
+    def test_draft_loop_makes_one_host_pull_for_all_tokens(self):
+        with mock.patch.dict(sys.modules, self._modules):
+            draft = MlxLocalDraft("/m/draft", 1000, 42, depth=4)
+            draft.propose([9, 8, 7], depth=4, step_id=1)
+            # k forwards used to cost k .item() drains; the on-device feed
+            # leaves one stack().tolist() for the whole emitted step.
+            self.assertEqual(self.fake_tok._state["pulls"], 1)
 
     def test_divergent_context_trims_back(self):
         with mock.patch.dict(sys.modules, self._modules):
