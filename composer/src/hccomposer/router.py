@@ -721,8 +721,15 @@ class Router:
             raise RouteError(502, f"{engine} failed: {last_error}")
 
     def stream_chat(self, body: Mapping[str, Any], *, priority: str | None = None) -> Generator[bytes]:
-        """The same request as the engine's own SSE events, as they arrive. Failures before the first event raise
+        """The engine's SSE events as bytes. Failures before the first event raise
         RouteError. Close the generator to drop the engine call and free the engine."""
+        with closing(self._stream_chat(body, priority=priority)) as events:
+            for event in events:
+                yield bytes(event)
+
+    def _stream_chat(
+        self, body: Mapping[str, Any], *, priority: str | None = None
+    ) -> Generator[chat_stream.StreamPart]:
         with self._chat_engine(body, stream=True) as (engine, endpoint, ready):
             gate = self._chat_gates.get(engine)
             forward = self._chat_body(engine, body, stream=True)
@@ -736,7 +743,8 @@ class Router:
                             event = next(events, None)
                             if event is None:
                                 return
-                            if sandrunes.generating(event):
+                            # Only the staged prefill probe needs bytes for splitlines().
+                            if sandrunes.generating(bytes(event)):
                                 ready()
                                 ready = None
                             yield event
@@ -1971,7 +1979,7 @@ def make_server(router: Router, bind: str, port: int) -> ThreadingHTTPServer:
                 priority = self.headers.get("X-Darkhorse-Priority")
                 if not body.get("stream"):
                     return self._reply(200, router.complete_chat(body, priority=priority))
-                with closing(router.stream_chat(body, priority=priority)) as events:
+                with closing(router._stream_chat(body, priority=priority)) as events:
                     self._stream(events)
             except json.JSONDecodeError as error:
                 self._reply(502, {"error": {"code": 502, "message": f"an engine returned unparseable JSON: {error}"}})
@@ -2002,7 +2010,7 @@ def make_server(router: Router, bind: str, port: int) -> ThreadingHTTPServer:
                     return
             self._reply(200, router.gc_sessions(session=session, keep_tokens=keep_tokens))
 
-        def _stream(self, events: Iterator[bytes]) -> None:
+        def _stream(self, events: Iterator[chat_stream.StreamPart]) -> None:
             first = next(events)  # an engine that fails before its first event is still an HTTP error
             try:
                 self.send_response(200)

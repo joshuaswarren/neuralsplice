@@ -2216,15 +2216,16 @@ class FleetMeshRouter:
                 }
 
                 def _gen(
-                    first: bytes = first_event,
-                    it: Iterator[bytes] = relay_iter,
+                    first: chat_stream.StreamPart = first_event,
+                    it: Iterator[chat_stream.StreamPart] = relay_iter,
                     r: http.client.HTTPResponse = resp,
                     ep_id: str = cand.endpoint.id,
                     toks: int = plan.prompt_tokens,
                 ) -> Generator[bytes, None, None]:
                     try:
-                        yield first
-                        yield from it
+                        yield bytes(first)
+                        for event in it:
+                            yield bytes(event)
                     finally:
                         self._close_upstream(r)
                         self.health.release_slot(ep_id, toks)
