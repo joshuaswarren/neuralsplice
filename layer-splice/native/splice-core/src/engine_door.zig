@@ -891,13 +891,18 @@ fn handleReqME(
         return;
     }
 
-    // Reading the body invalidates header slices. Forward only this request's credential.
+    // Reading the body invalidates header slices. Forward only this request's credential and priority.
     var authorization: ?[]const u8 = null;
+    var priority: ?[]const u8 = null;
     var headers = req.iterateHeaders();
     while (headers.next()) |header| {
-        if (!std.ascii.eqlIgnoreCase(header.name, "authorization")) continue;
-        if (authorization != null) return writeJson(req, .bad_request, "{\"error\":{\"message\":\"duplicate authorization\"}}");
-        authorization = try alloc.dupe(u8, header.value);
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) {
+            if (authorization != null) return writeJson(req, .bad_request, "{\"error\":{\"message\":\"duplicate authorization\"}}");
+            authorization = try alloc.dupe(u8, header.value);
+        } else if (std.ascii.eqlIgnoreCase(header.name, "x-darkhorse-priority")) {
+            if (priority != null) return writeJson(req, .bad_request, "{\"error\":{\"message\":\"duplicate x-darkhorse-priority\"}}");
+            priority = try alloc.dupe(u8, header.value);
+        }
     }
 
     var body_buf: [8192]u8 = undefined;
@@ -952,7 +957,7 @@ fn handleReqME(
 
     // Fail-closed narrowed the error set to error.PreResponse alone, so a
     // switch with an else prong would not compile.
-    const res = relayWithDeadline(alloc, io, req, route, fwd, wants_stream, authorization, started) catch
+    const res = relayWithDeadline(alloc, io, req, route, fwd, wants_stream, authorization, priority, started) catch
         blk: {
             try writeJson(req, .bad_gateway, "{\"error\":{\"message\":\"engine unreachable\"}}");
             break :blk RelayResult{};
@@ -1099,6 +1104,7 @@ const RelayShared = struct {
     url: []u8 = "",
     body: []u8 = "",
     authorization: ?[]u8 = null,
+    priority: ?[]u8 = null,
 
     fn release(self: *RelayShared) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
@@ -1106,6 +1112,7 @@ const RelayShared = struct {
             if (self.url.len > 0) gpa.free(self.url);
             if (self.body.len > 0) gpa.free(self.body);
             if (self.authorization) |a| gpa.free(a);
+            if (self.priority) |p| gpa.free(p);
             gpa.destroy(self);
         }
     }
@@ -1114,7 +1121,7 @@ const RelayShared = struct {
 fn relayThread(io: std.Io, req: *std.http.Server.Request, shared: *RelayShared, wants_stream: bool, start_us: i128) void {
     defer shared.release();
     defer _ = in_flight_workers.fetchSub(1, .monotonic);
-    const out = relayResponse(std.heap.page_allocator, io, req, shared.url, shared.body, wants_stream, shared.authorization, start_us, shared) catch |err| {
+    const out = relayResponse(std.heap.page_allocator, io, req, shared.url, shared.body, wants_stream, shared.authorization, shared.priority, start_us, shared) catch |err| {
         if (err == error.Abandoned) return;
         switch (shared.phase.load(.seq_cst)) {
             .pending => shared.phase.store(.failed, .seq_cst),
@@ -1135,7 +1142,7 @@ fn relayThread(io: std.Io, req: *std.http.Server.Request, shared: *RelayShared, 
     shared.phase.store(.done, .seq_cst);
 }
 
-fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server.Request, route: Route, forward_body: []u8, wants_stream: bool, authorization: ?[]const u8, start_us: i128) !RelayResult {
+fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server.Request, route: Route, forward_body: []u8, wants_stream: bool, authorization: ?[]const u8, priority: ?[]const u8, start_us: i128) !RelayResult {
     // Fail closed (error.PreResponse -> the caller's 502): the sync fallback
     // relayResponse is unbounded, and a setup failure under memory pressure
     // must not turn into an unkillable request. The slot reservation is
@@ -1163,6 +1170,12 @@ fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server
         return error.PreResponse;
     };
     shared.authorization = if (authorization) |a| (gpa.dupe(u8, a) catch {
+        _ = in_flight_workers.fetchSub(1, .monotonic);
+        shared.release();
+        shared.release();
+        return error.PreResponse;
+    }) else null;
+    shared.priority = if (priority) |p| (gpa.dupe(u8, p) catch {
         _ = in_flight_workers.fetchSub(1, .monotonic);
         shared.release();
         shared.release();
@@ -1225,6 +1238,7 @@ fn relayResponse(
     forward_body: []u8,
     wants_stream: bool,
     authorization: ?[]const u8,
+    priority: ?[]const u8,
     start_us: i128,
     shared: ?*RelayShared,
 ) !RelayResult {
@@ -1236,12 +1250,18 @@ fn relayResponse(
     defer client.deinit();
 
     const uri = std.Uri.parse(url) catch return error.PreResponse;
+    var extra_headers: [1]std.http.Header = undefined;
+    const extra_len: usize = if (priority) |value| blk: {
+        extra_headers[0] = .{ .name = "X-Darkhorse-Priority", .value = value };
+        break :blk 1;
+    } else 0;
     var up_req = client.request(.POST, uri, .{
         .headers = .{
             .content_type = .{ .override = "application/json" },
             .accept_encoding = .{ .override = "identity" },
             .authorization = if (authorization) |value| .{ .override = value } else .default,
         },
+        .extra_headers = extra_headers[0..extra_len],
         .redirect_behavior = .not_allowed,
         .keep_alive = false,
     }) catch return error.PreResponse;
@@ -1365,7 +1385,7 @@ test "relay fails closed on shared allocation failure and drops its slot" {
     const body = try std.testing.allocator.alloc(u8, 0);
     defer std.testing.allocator.free(body);
     // req is never touched on this path: the allocation fails first.
-    try std.testing.expectError(error.PreResponse, relayWithDeadline(std.testing.allocator, std.testing.io, undefined, route, body, false, null, 0));
+    try std.testing.expectError(error.PreResponse, relayWithDeadline(std.testing.allocator, std.testing.io, undefined, route, body, false, null, null, 0));
     try std.testing.expectEqual(@as(u32, 0), in_flight_workers.load(.monotonic));
 }
 
