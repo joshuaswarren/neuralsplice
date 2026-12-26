@@ -1,0 +1,53 @@
+name: Paged KV compaction
+
+on:
+  pull_request:
+    paths:
+      - 'xkv-bridge/xkv/paged_batch.py'
+      - 'xkv-bridge/xkv/engines/shared_paged.py'
+      - 'xkv-bridge/tests/unit/test_paged_compaction.py'
+      - 'xkv-bridge/tools/bench_paged_compaction.py'
+      - '.github/workflows/paged-compaction.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  paired-gather:
+    runs-on: [self-hosted, Linux, X64, ns]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numpy and pytest
+        run: |
+          python -m venv "$RUNNER_TEMP/paged-compaction"
+          "$RUNNER_TEMP/paged-compaction/bin/python" -m pip install 'numpy>=1.26' 'pytest>=8'
+      - name: Run paged KV bit-parity tests
+        working-directory: xkv-bridge
+        run: |
+          "$RUNNER_TEMP/paged-compaction/bin/python" -m pytest -q \
+            tests/unit/test_paged_compaction.py tests/unit/test_paged_batch.py tests/unit/test_shared_page.py
+      - name: Measure exact base vs PR in paired rounds
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/paged-base"
+          git archive "$BASE_SHA" -- xkv-bridge/xkv/paged_batch.py xkv-bridge/xkv/engines/shared_paged.py |
+            tar -xf - -C "$RUNNER_TEMP/paged-base"
+          "$RUNNER_TEMP/paged-compaction/bin/python" xkv-bridge/tools/bench_paged_compaction.py \
+            --baseline-dir "$RUNNER_TEMP/paged-base/xkv-bridge/xkv" --baseline-sha "$BASE_SHA" \
+            --json "$RUNNER_TEMP/paged-compaction.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paged-compaction-measurement
+          path: ${{ runner.temp }}/paged-compaction.json
