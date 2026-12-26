@@ -295,6 +295,12 @@ produce(buf):                        consume():
   Qwen3.5 / 3.8 hybrids (`qwen35`, `qwen35moe`) follow the same flag on
   patched CUDA with F16 KV, and stop each round at a 256-cell KV pad block.
   Without a drafter the same worker answers MANAGED with plain steps.
+  Also implemented by `worker_mlx.py` with `--draft-spec suffix`, for a whole model without recurrent
+  layers. It drafts from text: what followed the last tokens earlier in the request, or in an answer it
+  gave before (`--draft-corpus-tokens`, 1M by default in 20 MiB on the device, 0 to turn it off). It
+  verifies as much of a draft as pays at the pass times it measured at startup. A VERIFY pass of several
+  rows is the same code as the wire op, and this worker does not check that its logits match one-row
+  passes bit for bit.
   `splice-core drive|serve --managed-decode [--spec-k K]` drives it with
   one round trip per round instead of a draft RTT, a VERIFY RTT and a
   COMMIT, and `/v1/splice/stats` adds `managed` round, row and

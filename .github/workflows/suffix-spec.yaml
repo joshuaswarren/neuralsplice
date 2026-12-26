@@ -1,0 +1,47 @@
+name: suffix speculation
+
+# The MLX worker's drafter (layersplice/suffix_spec.py) with MLX itself, which the gates job does not install: the unit
+# tests on mlx.core, and the worker process decoding a small model with and without drafts. MLX runs on the CPU here, so
+# this shows that the tokens are the same and that the drafts pay on this machine. It says nothing about a GPU.
+on:
+  pull_request:
+    paths:
+      - layer-splice/layersplice/suffix_spec.py
+      - layer-splice/layersplice/worker_mlx.py
+      - layer-splice/tests/unit/test_suffix_spec.py
+      - layer-splice/tools/suffix_replay.py
+      - layer-splice/tools/bench_suffix_worker.py
+      - .github/workflows/suffix-spec.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MODEL: mlx-community/Qwen2.5-0.5B-Instruct-4bit
+  MODEL_REVISION: a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3
+
+jobs:
+  mlx-cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash   # with pipefail, so that tee does not hide a failure
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install MLX for the CPU and the worker
+        run: pip install -q "mlx[cpu]==0.33.0" "mlx-lm==0.32.2" -e "./layer-splice[test]"
+      - name: unit tests on numpy and MLX
+        env:
+          LS_REQUIRE_MLX: "1"
+        run: python -m pytest -q -rA layer-splice/tests/unit/test_suffix_spec.py
+      - name: recorded decodes, replayed
+        run: python layer-splice/tools/suffix_replay.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: the worker with a small model
+        run: |
+          model=$(python -c 'import os; from huggingface_hub import snapshot_download as get; print(get(os.environ["MODEL"], revision=os.environ["MODEL_REVISION"]))')
+          python layer-splice/tools/bench_suffix_worker.py --model "$model" --device cpu | tee -a "$GITHUB_STEP_SUMMARY"

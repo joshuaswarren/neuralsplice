@@ -64,6 +64,7 @@ from .checkout import LS_ROOT
 XKV = LS_ROOT.parent / "xkv-bridge"
 TIER2 = LS_ROOT / "tier2-ane"
 LLAMA_TARGETS = ("llamacpp", "llamacpp-cpu")
+SUFFIX_TARGETS = ("omarchy-mlx", "mlx-lm", "mlx-serve")  # served by worker_mlx.py, which hosts --draft-spec suffix
 REPO_SPLICE_CORE = LS_ROOT / "native" / "splice-core" / "zig-out" / "bin" / "splice-core"
 
 DEFAULT_READY_WAIT_S = 120.0
@@ -1246,7 +1247,7 @@ def build_door_cmd(core: str, plan: dict, r: auto_router.Route,
     if managed_flags(args) or strata_managed:
         # One MANAGED record per round; the worker owns the drafter.
         cmd.append("--managed-decode")
-        eff_k = args.spec_k if args.spec_k else (7 if strata_managed else 0)
+        eff_k = args.spec_k or (7 if strata_managed else 8 if getattr(args, "draft_spec", "") == "suffix" else 0)
         if eff_k:
             cmd += ["--spec-k", str(eff_k)]
     if sv.get("alt_target"):
@@ -1961,9 +1962,11 @@ def serve(args) -> int:
         print("[splice] --mc-state, --component-profile and --router-state require --metacontroller "
               "online or adaptive", file=sys.stderr)
         return 2
-    if managed and r.engine and (r.mode != "monolith"
-                                 or r.engine not in (*LLAMA_TARGETS, "prismml", "strata-q4")):
-        print(f"[splice] --draft-spec/--draft-model need the whole model on one llama.cpp worker (or strata-q4); "
+    hosts, needs = (*LLAMA_TARGETS, "prismml", "strata-q4"), "llama.cpp worker (or strata-q4)"
+    if args.draft_spec == "suffix":
+        hosts, needs = SUFFIX_TARGETS, "MLX worker"
+    if managed and r.engine and (r.mode != "monolith" or r.engine not in hosts):
+        print(f"[splice] --draft-spec/--draft-model need the whole model on one {needs}; "
               f"this model routes {r.mode} on {r.engine}", file=sys.stderr)
         return 2
     if r.engine == "strata-q4":
@@ -2319,7 +2322,8 @@ def main(argv=None) -> int:
     sv.add_argument("--cache-type-v", default="",
                     help="V cache quantization type for llama.cpp/strata-q4 (e.g. f16, q8_0)")
     sv.add_argument("--draft-spec", default="",
-                    help="managed decode: llama.cpp speculator types the target worker hosts in-process "
+                    help="managed decode: suffix on an MLX target (drafts from the request and earlier answers, "
+                         "no draft model), else llama.cpp speculator types the target worker hosts in-process "
                          "(draft-mtp, draft-dflash2, draft-simple, ngram-simple, ...)")
     sv.add_argument("--draft-model", default="", help="managed decode: draft GGUF for --draft-spec types that need one")
     sv.add_argument("--chonk-cache-mib", type=int, help="NemoChonk GPU expert cache in MiB; implies draft-mtp, K=2")
@@ -2389,6 +2393,8 @@ def main(argv=None) -> int:
             args.draft_spec = "draft-mtp"
             args.spec_k = 2
         managed = bool(managed_flags(args))
+        if args.draft_spec == "suffix" and args.draft_model:
+            ap.error("--draft-spec suffix drafts from text it has seen and takes no --draft-model")
         if managed:
             # splice-core refuses --managed-decode beside these; say so before
             # anything loads. Managed decode already adapts K itself every

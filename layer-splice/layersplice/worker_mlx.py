@@ -30,9 +30,9 @@ import time
 import numpy as np
 
 try:
-    from layersplice import mlx_sushi_ports
+    from layersplice import mlx_sushi_ports, suffix_spec
 except ImportError:
-    from . import mlx_sushi_ports
+    from . import mlx_sushi_ports, suffix_spec
 
 try:
     import mlx.core as mx
@@ -47,6 +47,9 @@ COMMIT = 16
 RESET = 128
 DRAFT = 32
 NEXT_COMPANION = 64  # a second record follows: per-layer normed inputs
+WANT_PIECES = 256
+MANAGED = 1 << 20
+MANAGED_DONE = DRAFT | VERIFY | COMMIT
 
 
 def _is_moe_mlp(m):
@@ -213,6 +216,12 @@ def main():
                     help="emit post-component h for non-final layers (hop mode)")
     ap.add_argument("--device", default="gpu", choices=["gpu", "cpu"],
                     help="mx device this worker's layers run on")
+    ap.add_argument("--draft-spec", default="", choices=["", "suffix"],
+                    help="answer MANAGED rounds with drafts from this request and earlier answers")
+    ap.add_argument("--draft-corpus-tokens", type=int, default=suffix_spec.CORPUS_TOKENS,
+                    help="tokens of earlier answers to draft from (0: this request only)")
+    ap.add_argument("--draft-length", default="adaptive", choices=["adaptive", "full"],
+                    help="verify as much of a draft as pays on this host, or all of it")
     args = ap.parse_args()
     if args.hop and args.parts not in ("attn", "mlp"):
         ap.error("--hop dispatches only attn|mlp")
@@ -241,6 +250,10 @@ def main():
     assert 0 <= lo < hi <= len(layers)
     owned = layers[lo:hi]
     hybrid = any(hasattr(l, "is_linear") for l in owned)
+    if args.draft_spec and (hybrid or not (args.first and args.last) or len(owned) != len(layers)
+                            or args.parts != "all" or args.hop):
+        # A recurrent state cannot drop the rows of a rejected draft.
+        ap.error("--draft-spec needs the whole model in this worker, without recurrent layers")
     if args.parts == "sampler":
         if hi != len(layers) or hi - lo != 1 or hybrid:
             ap.error("sampler needs the final single non-hybrid layer index")
@@ -407,6 +420,21 @@ def main():
         del warm
         print("warmup done S=", ws, flush=True)
 
+    managed = None
+    if args.draft_spec:
+        def target(ids):
+            h = model.model.embed_tokens(mx.array([ids]))
+            h, _ = fwd(h, create_attention_mask(h, caches[0]), caches)
+            return mx.argmax(lm_head(model.model.norm(h)), axis=-1)
+
+        def drop(n):
+            for c in caches:
+                c.trim(n)
+        managed = suffix_spec.ManagedSuffix(mx, target, drop, args.draft_corpus_tokens)
+        if args.draft_length == "adaptive":
+            managed.calibrate()
+            print("pass time by rows, us:", [round(us) for us in managed.length.pass_us], flush=True)
+
     if args.loaded_file:
         open(args.loaded_file, "w").write("1")
 
@@ -549,8 +577,22 @@ def main():
                 if getattr(c, "is_trimmable", lambda: False)():
                     c.trim(n_trim)
             untrim.rollback(n_trim)
+            if managed:
+                managed.rewind(n_trim)
             if not args.last and not args.terminal_hidden:
                 _produce(out_ch, arr, flags=flags, end=end)
+            if end:
+                break
+            continue
+        if flags & MANAGED and managed:
+            anchor, k = (int(x) for x in arr.reshape(-1)[:2])
+            tokens, counters = managed.round(anchor, k)
+            eog = next((i for i, t in enumerate(tokens, 1) if t in eog_ids), 0)
+            _produce(out_ch, np.array(tokens, dtype=np.uint32).reshape(1, -1, 1),
+                     flags=flags & WANT_PIECES | MANAGED_DONE | eog << 16)
+            _produce(out_ch, np.array(counters, dtype=np.uint32).reshape(1, -1, 1), end=end)
+            stats["chunks"].append(
+                {"S": counters[2], "ms": round((time.perf_counter() - t0) * 1e3, 2)})
             if end:
                 break
             continue
@@ -580,6 +622,8 @@ def main():
             continue
         if args.first:
             h = model.model.embed_tokens(mx.array(arr.reshape(1, -1)))
+            if managed:
+                managed.feed(arr.reshape(-1))
         else:
             h = mx.array(arr).astype(h_dtype)
         untrim.note(int(h.shape[1]))
@@ -666,6 +710,8 @@ def main():
                     if getattr(c, "is_trimmable", lambda: False)():
                         c.trim(n_trim)
                 untrim.rollback(n_trim)
+                if managed:
+                    managed.rewind(n_trim)
                 if tend:
                     break
             else:
