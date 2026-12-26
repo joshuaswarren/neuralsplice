@@ -51,14 +51,32 @@ class TestKvEvict(unittest.TestCase):
         self.assertEqual(heap.pop_oldest(), (7, 100))
         self.assertIsNone(heap.pop_oldest())
 
-    def test_touch_overwrite_filters_stale(self) -> None:
+    def test_touch_reorders_in_both_directions(self) -> None:
         heap = EvictionHeap()
         heap.touch(1, 10)
         heap.touch(2, 20)
-        heap.touch(1, 30)  # stale (1, 10) must be filtered at pop time
+        heap.touch(1, 30)
         self.assertEqual(heap.peek_oldest(), (2, 20))
+        heap.touch(1, -5)
+        self.assertEqual(heap.peek_oldest(), (1, -5))
+        self.assertEqual(heap.pop_oldest(), (1, -5))
         self.assertEqual(heap.pop_oldest(), (2, 20))
-        self.assertEqual(heap.pop_oldest(), (1, 30))
+        self.assertIsNone(heap.pop_oldest())
+
+    def test_forget_and_readd_do_not_leave_duplicate_slots(self) -> None:
+        heap = EvictionHeap()
+        heap.touch(1, 10)
+        heap.touch(2, 20)
+        for tick in (10, 30, 10, -5, 20):
+            self.assertTrue(heap.forget(1))
+            self.assertEqual(heap._heap, [(20, 2)])
+            heap.touch(1, tick)
+            heap.touch(1, tick)
+            self.assertEqual(len(heap._heap), 2)
+        self.assertEqual(heap.pop_oldest(), (1, 20))
+        self.assertEqual(heap.pop_oldest(), (2, 20))
+        self.assertEqual(heap._index, {})
+        self.assertIsNone(heap.pop_oldest())
 
     def test_forget(self) -> None:
         heap = EvictionHeap()
@@ -80,27 +98,40 @@ class TestKvEvict(unittest.TestCase):
         heap = EvictionHeap()
         naive = NaiveEvictor()
         live = 0
-        for step in range(4000):
-            if live and rng.random() < 0.4:
+        for _ in range(4000):
+            action = rng.random()
+            if live and action < 0.2:
                 self.assertEqual(heap.pop_oldest(), naive.pop_oldest())
                 live -= 1
-            elif live and rng.random() < 0.2:
-                key = rng.randrange(300)
-                heap.forget(key)
-                naive.forget(key)
-                if key in heap._latest_tick or key in naive.ticks:
+            elif live and action < 0.4:
+                key = rng.randrange(40)
+                removed = naive.forget(key)
+                self.assertEqual(heap.forget(key), removed)
+                if removed:
                     live -= 1
             else:
-                key = rng.randrange(300)
-                heap.touch(key, step)
-                naive.touch(key, step)
-                if key not in heap._latest_tick or heap._latest_tick[key] == step:
+                key = rng.randrange(40)
+                tick = rng.randrange(-50, 51)
+                if key not in naive.ticks:
                     live += 1
-            self.assertEqual(len(heap), len(naive))
-        while live:
-            self.assertEqual(heap.pop_oldest(), naive.pop_oldest())
-            live -= 1
+                heap.touch(key, tick)
+                naive.touch(key, tick)
+            self.assertEqual(len(naive), live)
+            self.assertEqual(len(heap), live)
+            self.assertEqual(heap.peek_oldest(), naive.peek_oldest())
+            self.assertEqual(len(heap._index), live)
+            for i, entry in enumerate(heap._heap):
+                tick, key = entry
+                self.assertEqual(heap._index[key], i)
+                self.assertEqual(naive.ticks[key], tick)
+                if i:
+                    self.assertLessEqual(heap._heap[(i - 1) // 2], entry)
+        for _ in range(live):
+            expected = naive.pop_oldest()
+            self.assertIsNotNone(expected)
+            self.assertEqual(heap.pop_oldest(), expected)
         self.assertIsNone(heap.pop_oldest())
+        self.assertIsNone(naive.pop_oldest())
 
 
 if __name__ == "__main__":

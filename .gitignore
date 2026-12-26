@@ -1,2 +1,16 @@
 __pycache__/
-*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+.venv/
+squeal-parts/
+squeal-results-*.json.gz
+squeal-run.json
+layer-splice/native/test_strata_worker
+layer-splice/native/test_strata_q4_worker
+layer-splice/native/test_q4_prefix
+layer-splice/native/test_q4_rejection
+/layer-splice/native/test_aldrise_hooks
+/layer-splice/native/test_spec_tree
+/layer-splice/native/test_global_kv_tap
