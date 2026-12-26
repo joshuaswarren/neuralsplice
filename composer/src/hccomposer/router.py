@@ -39,6 +39,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from array import array
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
@@ -72,6 +73,7 @@ MAX_TIMEOUT_S = 3600.0  # the longest http_node accepts
 PROMPT_BYTES_PER_S = 400
 HEALTH_TIMEOUT_S = 1.0
 ERASE_TIMEOUT_S = 5.0  # an erase moves no data, so a slower one counts as failed
+_NATIVE_UINT_BYTES = array("I").itemsize
 
 
 @dataclass
@@ -131,8 +133,7 @@ def _root_digest(root_ids: Sequence[int], group_id: str | None = None,
     multi-depth looped trunk or a second tenant can never collide with
     another namespace's entries. A caller that passes none of them keeps its
     digests bit-for-bit."""
-    raw = _namespace_bytes(model, loop_depth, tenant_salt) + \
-        b"".join(i.to_bytes(4, "little") for i in root_ids)
+    namespace = _namespace_bytes(model, loop_depth, tenant_salt)
     if group_id:
         # group_id is not length-prefixed like the namespace fields; the
         # separator only stays unambiguous while group_id cannot hold a NUL.
@@ -141,8 +142,17 @@ def _root_digest(root_ids: Sequence[int], group_id: str | None = None,
         # request-controlled.
         if "\x00" in group_id:
             raise ValueError("group_id must not contain NUL bytes")
-        raw = group_id.encode("utf-8") + b"\x00" + raw
-    return hashlib.sha256(raw).hexdigest()[:16]
+        namespace = group_id.encode("utf-8") + b"\x00" + namespace
+    digest = hashlib.sha256(namespace)
+    # array() can interpret other sequences as prepacked bytes, not IDs.
+    if _NATIVE_UINT_BYTES == 4 and type(root_ids) in (list, tuple):
+        words = array("I", root_ids)
+        if sys.byteorder != "little":
+            words.byteswap()
+        digest.update(words)
+    else:
+        digest.update(b"".join(i.to_bytes(4, "little") for i in root_ids))
+    return digest.hexdigest()[:16]
 
 
 # Qwen4's chat template renders the reasoning-effort instruction in the leading
