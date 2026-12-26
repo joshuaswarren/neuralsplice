@@ -4,7 +4,10 @@
 Every run is one worker process that answers all prompts in turn, as it would behind the door. Plain decode is a worker
 without the drafter, one record per token. Each arm runs twice, in the order A B C D D C B A, so that drift of the
 machine falls on all of them. No prompt comes twice in one run: an answer the worker has given before would be drafted
-from memory. Exits 1 when an arm emits another token than plain decode.
+from memory.
+
+An answer may leave plain decode only at a near-tie: at the first token that differs, plain decode has to have the arm's
+token second, less than ``suffix_spec.TIE`` logits behind. Exits 1 on any other difference.
 
     python3 layer-splice/tools/bench_suffix_worker.py --model DIR --device cpu --json out.json
 """
@@ -136,6 +139,24 @@ def search_us(xp, request=4096, answers=256):
     return float(np.median(times[40:]))
 
 
+def plain_choices(path, prompts, answers):
+    """For each token of ``answers``: plain decode's best token there, its second, and the logits between them"""
+    import mlx.core as mx
+    import mlx_lm
+    from mlx_lm.models.cache import make_prompt_cache
+    model, _ = mlx_lm.load(path)
+    out = []
+    for prompt, answer in zip(prompts, answers, strict=True):
+        cache, rows, ids = make_prompt_cache(model), [], prompt
+        for token in answer:
+            logits = np.array(model(mx.array([ids]), cache=cache)[0, -1].astype(mx.float32))
+            second, best = np.argsort(logits)[-2:].tolist()
+            rows.append((best, second, float(logits[best] - logits[second])))
+            ids = [token]
+        out.append(rows)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--model", required=True)
@@ -153,8 +174,10 @@ def main():
         worker = Worker(args.model, args.device, ARMS[arm])
         runs[arm].append([(kind, *worker.decode(ids, args.tokens, bool(ARMS[arm]))) for kind, ids in prompts])
         worker.close()
+    answers = [r[1] for r in runs["plain"][0]]
+    choices = plain_choices(args.model, [ids for _, ids in prompts], answers)
     if args.json:
-        Path(args.json).write_text(json.dumps(runs))
+        Path(args.json).write_text(json.dumps({"runs": runs, "plain_choices": choices}))
 
     def speed(passes, kind="all"):
         rows = [r for rows in passes for r in rows if kind in ("all", r[0])]
@@ -164,18 +187,30 @@ def main():
     for arm, passes in runs.items():
         rows = [r for rows in passes for r in rows]
         offered, accepted = (sum(r[4][i] for r in rows) for i in (0, 1))
-        cells = [f"{speed(passes, kind):.1f} ({speed(passes, kind) / speed(runs['plain'], kind):.2f}x)" for kind in kinds]
+        cells = [f"{speed(passes, k):.1f} ({speed(passes, k) / speed(runs['plain'], k):.2f}x)" for k in kinds]
         print(f"| {arm} | {' | '.join(cells)} | {', '.join(f'{speed([rows]):.1f}' for rows in passes)} | "
               f"{sum(len(r[1]) - 1 for r in rows) / sum(r[3] for r in rows):.2f} | {accepted}/{offered} |")
     print("\nTokens per second after the first token, and the ratio to plain decode.")
-    print(f"To find and choose a draft after 4096 tokens, with 1M tokens of answers: {search_us(wire.mx):.0f} us with MLX, "
-          f"{search_us(np):.0f} us with numpy on the host.")
-    other = [(arm, i, next((j for j, (x, y) in enumerate(zip(r[1], p[1], strict=False)) if x != y), "length"))
-             for arm, passes in runs.items() for rows in passes
-             for i, (r, p) in enumerate(zip(rows, runs["plain"][0], strict=True)) if r[1] != p[1]]
-    print(f"Answers that differ from plain decode (arm, prompt, token): {other or 'none'}, of "
-          f"{2 * len(ARMS) * len(prompts)}.")
-    return 1 if other else 0
+    print(f"To find and choose a draft after 4096 tokens, with 1M tokens of answers: {search_us(wire.mx):.0f} us "
+          f"with MLX, {search_us(np):.0f} us with numpy on the host.")
+    ties = sum(margin < suffix_spec.TIE for rows in choices for _, _, margin in rows)
+    print(f"Plain decode has {ties} near-ties in {sum(map(len, answers))} tokens.\n")
+    differ = wrong = 0
+    for arm, passes in runs.items():
+        for run, rows in enumerate(passes):
+            for i, (row, answer) in enumerate(zip(rows, answers, strict=True)):
+                if row[1] == answer:
+                    continue
+                differ += 1
+                at = next((j for j, (x, y) in enumerate(zip(row[1], answer, strict=False)) if x != y), None)
+                best, second, margin = choices[i][at] if at is not None else (None, None, None)
+                tie = at is not None and (best, second) == (answer[at], row[1][at]) and margin < suffix_spec.TIE
+                wrong += not tie
+                print(f"{'near-tie' if tie else 'WRONG'}: {arm}, run {run}, prompt {i}, token {at}: "
+                      f"plain decode has {best} then {second}, margin {margin}")
+    print(f"{differ} of {len(prompts) * sum(map(len, runs.values()))} answers differ from the first plain run, "
+          f"{wrong} of them not at a near-tie.")
+    return 1 if wrong else 0
 
 
 if __name__ == "__main__":

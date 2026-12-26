@@ -298,9 +298,10 @@ produce(buf):                        consume():
   Also implemented by `worker_mlx.py` with `--draft-spec suffix`, for a whole model without recurrent
   layers. It drafts from text: what followed the last tokens earlier in the request, or in an answer it
   gave before (`--draft-corpus-tokens`, 1M by default in 20 MiB on the device, 0 to turn it off). It
-  verifies as much of a draft as pays at the pass times it measured at startup. A VERIFY pass of several
-  rows is the same code as the wire op, and this worker does not check that its logits match one-row
-  passes bit for bit.
+  verifies as much of a draft as pays at the pass times it measured at startup. Logits of a pass of
+  several rows are not bitwise those of one-row passes, so a row whose best two tokens are less than 0.5
+  logits apart is decoded again alone. The KV that wider passes wrote can still tip such a near-tie: there,
+  and only there, an answer may differ from plain decode.
   `splice-core drive|serve --managed-decode [--spec-k K]` drives it with
   one round trip per round instead of a draft RTT, a VERIFY RTT and a
   COMMIT, and `/v1/splice/stats` adds `managed` round, row and

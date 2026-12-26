@@ -19,6 +19,7 @@ which rows are verified. Every token that is emitted is the target's own argmax.
 
 A pass of several rows can round differently from the pass of one row that plain decode makes. That matters where two
 tokens are nearly tied, so a row of such a pass whose margin is below TIE is not used. Its place is decoded again alone.
+The KV keeps the rounding of the wider passes, so a near-tie can still fall the other way than in plain decode.
 
 At the defaults the ring and its tables hold 1M tokens in 20 MiB. vLLM needs 36 MB for the same: its entries carry the
 number of the answer, and here the distance to the write position gives the age.
