@@ -382,9 +382,9 @@ void test_longest_eligible_prefix_and_fallback() {
     s.set_limit(Tier::ram, 3 * B, x);
     s.set_limit(Tier::disk, 3 * B, x);
     s.set_limit(Tier::hot, 3 * B, x);
+    s.save(e4.data(), 4, 3, true, B, cap, x);
     s.save(e12.data(), 12, 1, false, B, cap, x); // exact, not a chunk boundary
     s.save(e8.data(), 8, 2, true, B, cap, x);
-    s.save(e4.data(), 4, 3, true, B, cap, x);
     int applies = 0, reused = 0, first = 0;
     bool attempted = false;
     auto ok = [&](const DiskImage&, Tier, int, size_t) { ++applies; return true; };
@@ -413,6 +413,16 @@ void test_longest_eligible_prefix_and_fallback() {
     s.save(e8.data(), 8, 2, true, B, cap, x);
     assert(s.restore(mkids(100, 6).data(), 6, 0, reused, first, ok, x) == Tier::miss);
     assert(reused == 8); // chunk 0: exact matches only, boundary never serves
+    auto sibling = e8;
+    ++sibling.back();
+    s.save(sibling.data(), 8, 4, true, B, cap, x);
+    assert(s.restore(sibling.data(), 8, 4, reused, first, ok, x) == Tier::hot);
+    assert(reused == 8 && first == 4);
+    assert(s.restore(e8.data(), 8, 4, reused, first, fail_all, x, &attempted) == Tier::miss);
+    assert(attempted && !s.has_exact(e8.data(), 8) && s.has_exact(sibling.data(), 8));
+    s.save(e8.data(), 8, 5, true, B, cap, x);
+    assert(s.restore(e8.data(), 8, 4, reused, first, ok, x) == Tier::hot);
+    assert(reused == 8 && first == 5);
     assert(dir_empty(dir));
     assert(::rmdir(dir.c_str()) == 0);
 }
