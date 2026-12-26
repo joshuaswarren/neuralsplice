@@ -34,33 +34,26 @@ POOL_MAX_BYTES = 16 << 30
 
 
 class _PooledArray(np.ndarray):
-    """A buffer a PagePool issued: dying returns it to the freelist.
+    """A buffer a PagePool issued.
 
     Constructed directly (not as a view), so it owns its memory and every
-    downstream view keeps .base pointed here — the buffer is reissued only
-    after the last slice, field view, or memoryview derived from it is gone.
+    downstream view keeps .base pointed here. Recycling is driven by
+    ``weakref.finalize`` on the wrapper, not ``__del__``: appending the dying
+    object to a freelist resurrects it, and CPython runs ``__del__`` at most
+    once — the second death would never recycle. The pool holds the *raw*
+    buffer and hands out a fresh wrapper per issue, so every issue's death
+    returns the buffer exactly once.
     """
 
     def __new__(cls, shape, dtype, pool):
         obj = super().__new__(cls, shape, dtype)
-        obj._pool_ref = weakref.ref(pool)
-        obj._in_pool = False
+        obj._pool = pool
         return obj
 
     def __array_finalize__(self, obj):
         # Views inherit the parent's __dict__; one is not the buffer's owner and
         # must never recycle itself while the pooled buffer lives on beneath it.
-        self._pool_ref = None
-        self._in_pool = False
-
-    def __del__(self):
-        try:
-            ref = getattr(self, "_pool_ref", None)
-            pool = ref() if ref is not None else None
-            if pool is not None:
-                pool._recycle(self)
-        except Exception:
-            pass
+        self._pool = None
 
 
 class PagePool:
@@ -85,6 +78,7 @@ class PagePool:
         self._bytes = 0
         self.hits = self.misses = self.releases = 0
         self._lock = threading.Lock()
+        self._finalizers = {}
 
     def acquire(self, shape, dtype) -> np.ndarray:
         """A writable buffer of exactly (shape, dtype): recycled if free, else fresh."""
@@ -92,29 +86,45 @@ class PagePool:
         with self._lock:
             free = self._free.get(key)
             if free:
-                a = free.pop()
-                self._bytes -= a.nbytes
+                raw = free.pop()
+                self._bytes -= raw.nbytes
                 self.hits += 1
-                a._in_pool = False
-                return a
-        self.misses += 1
-        return _PooledArray(shape, dtype, self)
+            else:
+                raw = np.empty(shape, dtype)
+                self.misses += 1
+        return self._issue(raw)
+
+    def _issue(self, raw) -> np.ndarray:
+        """A fresh wrapper around `raw`; its true death returns the raw buffer."""
+        wrapper = _PooledArray.__new__(_PooledArray, raw.shape, raw.dtype, self)
+        wrapper[...] = raw
+        finalize = weakref.finalize(wrapper, self._recycle_ref, raw)
+        # Holding the finalize on the pool (not the wrapper) keeps the callback
+        # callable even if the pool itself dies after the wrapper.
+        self._finalizers.setdefault(id(wrapper), finalize)
+        return wrapper
 
     def release(self, a) -> None:
-        """Return a pool-issued buffer to its freelist. Anything else is refused."""
-        ref = getattr(a, "_pool_ref", None)
-        if not isinstance(a, _PooledArray) or ref is None or ref() is not self:
+        """Return a pool-issued buffer to its freelist. Anything else is refused;
+        a second release of the same buffer is a no-op."""
+        if not isinstance(a, _PooledArray):
             raise ValueError("not a buffer this pool issued")
-        self._recycle(a)
+        if getattr(a, "_pool", None) is not self:
+            if id(a) not in self._finalizers:
+                raise ValueError("not a buffer this pool issued")
+            return  # already returned early; a second release is a no-op
+        finalize = self._finalizers.get(id(a))
+        if finalize is None:
+            raise ValueError("not a buffer this pool issued")
+        finalize()
+        a._pool = None
 
-    def _recycle(self, a) -> None:
+    def _recycle_ref(self, raw) -> None:
         with self._lock:
-            if getattr(a, "_in_pool", False):
-                return  # an explicit release raced or doubled the automatic one
-            if self._bytes + a.nbytes <= self.max_bytes:
-                a._in_pool = True
-                self._free.setdefault((tuple(a.shape), a.dtype), []).append(a)
-                self._bytes += a.nbytes
+            if self._bytes + raw.nbytes <= self.max_bytes:
+                key = (tuple(raw.shape), raw.dtype)
+                self._free.setdefault(key, []).append(raw)
+                self._bytes += raw.nbytes
                 self.releases += 1
 
     @property

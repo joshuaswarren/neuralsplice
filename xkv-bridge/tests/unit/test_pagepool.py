@@ -1,5 +1,7 @@
 """The page pool's recycling contract, and its wire.Reader integration."""
 
+import gc
+
 from dataclasses import replace
 
 import numpy as np
@@ -44,6 +46,21 @@ def test_a_dead_buffer_is_reissued_for_the_same_shape_and_dtype():
     del a
     b = pool.acquire((4, 4), np.uint8)
     assert pool.hits == 1 and pool.releases == 1 and pool.retained == 0
+def test_the_pool_survives_three_cycles_without_degrading():
+    """Recycling must not rely on ``__del__``: handing the dying object back
+    resurrects it and CPython never runs ``__del__`` again, so a pool built
+    that way reissues at half rate (hits plateau at 1). Finalize-on-wrapper
+    recycles every cycle: hits keep climbing across acquires."""
+    pool = pagepool.PagePool()
+    for _ in range(2):
+        buf = pool.acquire((4, 4), np.uint8)
+        del buf
+        gc.collect()
+        again = pool.acquire((4, 4), np.uint8)
+        del again
+        gc.collect()
+    # Four issues after one miss: every death recycled, no half-rate decay.
+    assert pool.hits == 3 and pool.misses == 1 and pool.retained == 1
 
 
 def test_shape_and_dtype_keep_buffers_on_separate_freelists():
