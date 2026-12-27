@@ -3,6 +3,7 @@ plan emission. No GPU, no live engines — probe_engines is faked."""
 import json
 import os
 import struct
+import subprocess
 import sys
 
 import pytest
@@ -538,16 +539,11 @@ def test_alternate_env_rejects_nonfinite_rope_theta(tmp_path):
             raise AssertionError(f'alternate_env accepted rope_theta={bad}')
 
 
-def test_inprocess_spec_hash_matches_xkv_swapgate(tmp_path):
-    """The in-process spec hash is byte-equal to the xkv.swapgate subprocess
-    output (the call it replaced) for every RoPE style, and matches the
-    commit-pinned golden. xkv-bridge ships beside layer-splice in the repo,
-    so the live check is skipped, not faked, on trees without it."""
-    import os
-    import subprocess
+def test_inprocess_spec_hash_matches_xkv_swapgate():
+    """Compare with the pinned digest and the live swapgate in a full checkout."""
     from layersplice import splice_cli
-    bridge = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__)))), "xkv-bridge")
+
+    bridge = splice_cli.XKV
     golden = {"qwen3": "0x68887bb7c9754469"}  # commit-pinned vector
     for arch, style, kw in (
             ("qwen3", "split_half", dict(n_layers=64, n_kv=8, head_dim=128,
@@ -564,7 +560,7 @@ def test_inprocess_spec_hash_matches_xkv_swapgate(tmp_path):
         got = splice_cli._xkv_spec_hash(desc)
         if arch in golden:
             assert got == golden[arch]
-        if os.path.isdir(os.path.join(bridge, "xkv")):
+        if (bridge / "xkv").is_dir():
             out = subprocess.check_output(
                 [sys.executable, "-m", "xkv.swapgate", "hash"], cwd=bridge,
                 input=json.dumps(desc, allow_nan=False), text=True).strip()
