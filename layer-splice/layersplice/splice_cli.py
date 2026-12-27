@@ -1023,22 +1023,29 @@ def _parked_root_int8_kv(p: auto_router.ModelProfile, n_ctx: int) -> tuple[int, 
     return None
 
 
-def _iq4_xs_context(p: auto_router.ModelProfile, r: auto_router.Route, args, kv_meta: dict) -> int:
+def _iq4_xs_context(p: auto_router.ModelProfile, r: auto_router.Route, args, kv_meta: dict,
+                    unified: str | None = None) -> int:
     """The context for an IQ4_XS GGUF started without --n-ctx: as much of its
     trained length, up to Strata's default, as free VRAM holds beside the
-    fully offloaded weights. Any draft model or second worker keeps the plain
-    default, because the budget does not know its KV."""
+    fully offloaded weights, or as unified memory (`unified`: its meminfo)
+    holds with a parked root of that context. Any draft model or second
+    worker keeps the plain default, because the budget does not know its KV."""
     if not auto_router.is_iq4_xs(p) or r.engine != "llamacpp" or r.mode != "monolith" or args.alt_target:
         return args.n_ctx
-    free = gpu_budget.probe_free_vram_bytes()
-    if free is None:
-        return args.n_ctx
-    n_ctx = gpu_budget.context_for(p, free_bytes=free, floor=args.n_ctx, cap=adapters.STRATA_CONTEXT,
-                                   kv_k=kv_meta["k"], kv_v=kv_meta["v"])
+    budget = {"floor": args.n_ctx, "cap": adapters.STRATA_CONTEXT, "kv_k": kv_meta["k"], "kv_v": kv_meta["v"]}
+    if unified:
+        n_ctx = gpu_budget.unified_context_for(p, meminfo=unified, **budget)
+        room = "unified memory with room to park it"
+    else:
+        free = gpu_budget.probe_free_vram_bytes()
+        if free is None:
+            return args.n_ctx
+        n_ctx = gpu_budget.context_for(p, free_bytes=free, **budget)
+        room = f"{free / (1 << 30):.1f} GiB of free VRAM"
     if n_ctx > args.n_ctx:
         kv = gpu_budget.kv_ctx_bytes(p, n_ctx, kv_meta["k"], kv_meta["v"])
         print(f"[splice] IQ4_XS: context {n_ctx} ({kv / (1 << 30):.1f} GiB of {kv_meta['k']} KV) fits "
-              f"{free / (1 << 30):.1f} GiB of free VRAM; --n-ctx overrides", file=sys.stderr)
+              f"{room}; --n-ctx overrides", file=sys.stderr)
     return n_ctx
 
 
@@ -2045,8 +2052,9 @@ def serve(args) -> int:
     # The only native arm of a recurrent model loads no drafter, so it keeps the room one would take.
     native_draft_bytes = 0 if recurrent else max(
         [draft_bytes, *(gpu_budget.file_size(gguf) for _spec, gguf in candidates)])
-    if zero_flag_ctx and vram_bytes and not (managed or candidates or draft or embedded_mtp):
-        args.n_ctx = _iq4_xs_context(p, r, args, kv_meta)
+    unified = gpu_budget.probe_unified_memory() if vram_bytes is None else None
+    if zero_flag_ctx and (vram_bytes or unified) and not (managed or candidates or draft or embedded_mtp):
+        args.n_ctx = _iq4_xs_context(p, r, args, kv_meta, unified)
     if vram_bytes is not None and r.engine != "llamacpp-cpu":
         budgeted = gpu_budget.layers_for(
             p, n_ctx=args.n_ctx, kv_k=kv_meta["k"], kv_v=kv_meta["v"],

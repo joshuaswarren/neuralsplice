@@ -618,7 +618,8 @@ def test_resolve_kv_cache_auto_int8_strata_stale_worker_falls_back(
             prof, route, argparse.Namespace(**{**vars(args), "kv_int8": True}), stale)
 
 
-def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates=(), vram=24 << 30):
+def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates=(), vram=24 << 30,
+             unified=None):
     """`splice-door serve` with a 24 GiB card, `free_gib` of it unused, and no --n-ctx unless argv has one.
     `vram` is what the layer budget is told the card has left."""
     model = _write_gguf(tmp_path / "model.gguf", file_type=file_type,
@@ -634,6 +635,7 @@ def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates
         "spawnable": True, "kind": "bin", "verify": True, "kv_precisions": ("fp16", "int8")}})
     monkeypatch.setattr(splice_cli.gpu_budget, "probe_vram_bytes", lambda: free_gib and vram)
     monkeypatch.setattr(splice_cli.gpu_budget, "probe_free_vram_bytes", lambda: free_gib and free_gib << 30)
+    monkeypatch.setattr(splice_cli.gpu_budget, "probe_unified_memory", lambda: unified)
     buf = io.StringIO()
     with redirect_stdout(buf):
         assert splice_cli.main(["serve", "--model", str(model), "--dry-run", "--no-persist-state", *argv]) == 0
@@ -740,3 +742,20 @@ def test_zero_flag_context_is_left_alone_when(tmp_path, monkeypatch, why, argv, 
 def test_zero_flag_context_is_left_alone_with_an_in_worker_drafter(tmp_path, monkeypatch):
     draft = _write_gguf(tmp_path / "head.gguf")
     assert _dry_run(tmp_path, monkeypatch, "--draft-spec", "draft-dflash2", "--draft-model", str(draft))[0] == 8192
+
+
+def test_zero_flag_iq4_xs_serves_a_long_context_from_unified_memory(tmp_path, monkeypatch, capsys):
+    """Apple Silicon Linux has no VRAM figure; the model used to stay at 8192 tokens."""
+    monkeypatch.delenv("LS_ROOT_MAX_BYTES", raising=False)
+    meminfo = f"MemTotal: {32 << 20} kB\nMemAvailable: {24 << 20} kB\n"
+    context, doc = _dry_run(tmp_path, monkeypatch, free_gib=None, unified=meminfo)
+    assert context == 262144
+    assert doc["kv_cache"] == {"k": "q8_0", "v": "q8_0", "auto": True}
+    assert "fits unified memory with room to park it" in capsys.readouterr().err
+    assert _dry_run(tmp_path, monkeypatch, "--n-ctx", "4096", free_gib=None, unified=meminfo)[0] == 4096
+
+
+def test_zero_flag_context_takes_the_240k_step(tmp_path, monkeypatch):
+    # 2.56 GiB of q8_0 KV at 245,760 tokens and 2.73 at 262,144, plus 2 GiB of headroom.
+    monkeypatch.setattr(splice_cli.gpu_budget, "HEADROOM_BYTES", (2 << 30) + (440 << 20))
+    assert _dry_run(tmp_path, monkeypatch, free_gib=5)[0] == 245760
