@@ -77,6 +77,15 @@ def test_installed_from_sandrunes_layout_not_generic_llama_server(tmp_path, monk
     assert "sandrune" in onboard.detect_installed(which=stock_only, env={"SANDRUNES_ROOT": str(root)}, build_dirs=[])
 
 
+def test_windows_release_bin_dir_requires_a_launcher(tmp_path, monkeypatch):
+    monkeypatch.setattr(onboard.sys, "platform", "win32")
+    env = {"SANDRUNES_BIN_DIR": str(tmp_path), "SANDRUNES_ROOT": str(tmp_path)}
+    (tmp_path / "llama-server.txt").touch()
+    assert onboard.detect_installed(lambda _: None, env, []) == ()
+    (tmp_path / "sandrunes.exe").touch()
+    assert onboard.detect_installed(lambda _: None, env, []) == ("sandrune",)
+
+
 @pytest.mark.parametrize("oecp", [{}, {**L0, "supported_levels": [False]}, {**L0, "supported_levels": [1]},
                                   {**L0, "oecp_version": "0.9"}, {**L0, "engine": {"name": "llamacpp"}}])
 def test_server_without_valid_l0_remains_http(monkeypatch, oecp):
