@@ -629,6 +629,7 @@ def _dry_run(tmp_path, monkeypatch, *argv, free_gib=24, file_type=30, candidates
     tool.chmod(0o755)
     monkeypatch.setattr(splice_cli, "find_splice_core", lambda: str(tool))
     monkeypatch.setattr(splice_cli, "find_llama_server", lambda: str(tool))
+    monkeypatch.setenv("PATH", str(tmp_path))  # the planner also asks PATH for a second llama-server
     monkeypatch.setattr(splice_cli, "find_tokenizer", lambda: ("", ""))
     monkeypatch.setattr(splice_cli, "collect_draft_candidates", lambda *a: list(candidates))
     monkeypatch.setattr(auto_router, "probe_engines", lambda: {"llamacpp": {
