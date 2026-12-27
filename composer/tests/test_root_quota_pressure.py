@@ -6,7 +6,7 @@ import pytest
 
 from hccomposer.parity import ParityLedger
 from hccomposer.planner import EngineCost, Single
-from hccomposer.router import Endpoint, Router
+from hccomposer.router import Endpoint, Router, _RootPrefix
 
 
 def _router(tmp_path, token_quota, max_roots=None):
@@ -21,7 +21,7 @@ def _router(tmp_path, token_quota, max_roots=None):
 
 
 def _hold(router, session, ids):
-    lease, new, parked = router._root_lease(session, ids, "engine")
+    lease, new, parked = router._root_lease(_RootPrefix(session, ids), "engine")
     assert lease is not None and new == 1 and not parked
     return lease
 
@@ -43,12 +43,12 @@ def test_oversized_root_never_parks_a_warm_root_even_at_the_count_cap(tmp_path, 
     ready = [_idle(router, f"warm-{i}", [i + 1]) for i in range(max_roots)]
     before = _snapshot(router)
 
-    assert router._root_lease("oversized", [100] * (max_roots + 1), "engine") == (None, 1, False)
+    assert router._root_lease(_RootPrefix("oversized", [100] * (max_roots + 1)), "engine") == (None, 1, False)
     assert _snapshot(router) == before
     assert router.metrics()["kv_prefix_cache"]["refusals"] == 1
     assert router.metrics()["conversation_parking"]["parks"] == 0
 
-    reused, new, parked = router._root_lease("warm-0", [1], "engine")
+    reused, new, parked = router._root_lease(_RootPrefix("warm-0", [1]), "engine")
     assert reused is ready[0] and new == 0 and not parked
     router._release_root(reused)
 
@@ -108,7 +108,7 @@ def test_feasible_admission_enforces_token_quota_after_freeing_a_slot(tmp_path):
 def test_feasible_count_cannot_evict_a_held_root_even_with_token_headroom(tmp_path):
     router = _router(tmp_path, 16, max_roots=1)
     held = _hold(router, "held", [1])
-    assert router._root_lease("incoming", [2], "engine") == (None, 1, False)
+    assert router._root_lease(_RootPrefix("incoming", [2]), "engine") == (None, 1, False)
     assert _snapshot(router) == {"held": (held.generation, 1)}
     assert router.metrics()["conversation_parking"]["parks"] == 0
     router._release_root(held)

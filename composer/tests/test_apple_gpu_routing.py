@@ -11,7 +11,7 @@ from hccomposer import cli, hardware
 from hccomposer.apple_gpu import WIRED_RESIDENCY_MIN_BYTES, Regime, Requirement, classify
 from hccomposer.hardware import Accelerator, HostInventory
 from hccomposer.planfile import load_plan
-from hccomposer.router import AUTO, RouteError, load_router
+from hccomposer.router import AUTO, RouteError, _RootPrefix, load_router
 
 GIB = 1 << 30
 
@@ -268,7 +268,8 @@ def test_apple_root_owner_cannot_override_a_portable_model_request(lease_route, 
 def test_ineligible_owner_cannot_restore_a_removed_single_mode(lease_route, wide, unhealthy, reason):
     router, seen = lease_route(wide=wide, unhealthy=unhealthy)
     # A split's decode side can own a root without being runnable as a single.
-    lease, _, _ = router._root_lease(LEASE_REQUEST["session"], [41, 42], "wide", LEASE_REQUEST["group_id"])
+    root = _RootPrefix(LEASE_REQUEST["session"], [41, 42], LEASE_REQUEST["group_id"])
+    lease, _, _ = router._root_lease(root, "wide")
     router._release_root(lease)
     decision = router.complete({**LEASE_REQUEST, "model": AUTO, "decide_only": True})
     assert decision["mode"] == "single:portable"
