@@ -1,0 +1,62 @@
+name: RTX 3090 external retest
+
+# The external RTX 3090 retest is a blocking item: while any open issue or
+# pull request in this repository carries the `rtx-3090-retest` label, the
+# retest has not landed and this check fails. Nothing open carries the
+# label: it passes.
+#
+# tools/ci_rtx3090_retest.py asks two independent sources (the REST issue
+# list, which is immediate, and the search index, which can be ahead of
+# it) and fails closed — exit 2 — whenever it cannot prove the answer, so
+# an unreachable API, a rate limit or a half-finished search never reads
+# as green. Standard library only; the job takes seconds.
+#
+# It runs on every push to main, on every pull request, and on a schedule:
+# the label can be applied long after the last commit, and a scheduled run
+# is what catches that without waiting for the next push.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  no-open-retest:
+    runs-on: [self-hosted]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: fail while any open issue or PR carries rtx-3090-retest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 tools/ci_rtx3090_retest.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --label rtx-3090-retest \
+            --report "$RUNNER_TEMP/rtx-3090-retest-report.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rtx-3090-retest-report
+          path: ${{ runner.temp }}/rtx-3090-retest-report.json
+          if-no-files-found: ignore
