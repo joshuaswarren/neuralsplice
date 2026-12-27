@@ -207,6 +207,10 @@ def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _
     root = url.rstrip("/").removesuffix("/v1")
     try:
         props = get(f"{root}/props", timeout_s)
+        # SandRunes retains llama.cpp's default_generation_settings and
+        # owned_by. Only its own marker distinguishes the fork, not Vulkan.
+        if isinstance(props.get("sandrune_multipliers"), Mapping):
+            return "sandrune"
         if isinstance(props.get("default_generation_settings"), Mapping):
             # Betelgeuse is a llama.cpp fork with the same /props shape; its
             # /betelgeuse/telemetry endpoint is the distinguishing marker.

@@ -761,6 +761,26 @@ def _up(tmp_path, monkeypatch, capsys, urls, *argv, door="exit 0", free=2**40, c
     return rc, execs, said.err, said.out
 
 
+def test_second_copy_counts_supervisor_split_footprint(tmp_path, monkeypatch, capsys, gguf):
+    # Shard one alone would be admitted by the legacy 1.2x check.
+    door = """echo '{"memory":{"live_bytes":2000}}'"""
+    for url in _llama_server({"model_path": str(gguf)}):
+        rc, _, _, out = _up(tmp_path, monkeypatch, capsys, [url], "--dry-run", free=1999, door=door)
+        assert rc == 0 and "second copy" in json.loads(out)["managed_decode"]["why_not"]
+
+
+def test_up_pins_sandrune_worker(monkeypatch, gguf):
+    from hccomposer import cli
+
+    calls = []
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(cli, "_native_dflash2_running", lambda weights: None)
+    monkeypatch.setattr(cli, "_launch_door", lambda cmd: calls.append(cmd) or 0)
+    assert cli.main(["up", str(gguf), "--dry-run", "--no-auto-draft", "--gguf-backend", "sandrune"]) == 0
+    cmd, = calls
+    assert cmd[cmd.index("--gguf-backend") + 1] == "sandrune"
+
+
 def test_up_starts_managed_decode_on_the_model_its_engine_serves(tmp_path, monkeypatch, capsys, gguf):
     for url in _llama_server({"model_path": str(gguf)}):
         rc, execs, err, _ = _up(tmp_path, monkeypatch, capsys, [url], "--port", "18111")

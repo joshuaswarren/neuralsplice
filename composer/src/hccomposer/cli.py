@@ -419,7 +419,7 @@ def _native_dflash2_running(weights: Path) -> str | None:
         ):
             continue
         caps = engine.capabilities or {}
-        if "dflash2" not in tuple(caps.get("spec_mechanisms") or ()):
+        if not any(m in ("dflash2", "draft-dflash2") for m in caps.get("spec_mechanisms") or ()):
             continue
         if not (caps.get("delegation") or {}).get("delegate_speculation"):
             continue
@@ -898,7 +898,7 @@ def _engine_door() -> str:
 # relays, prefix residency and offload proofs all need the plan modes, parity
 # gating and session root leases the engine door knows nothing about.
 _ROUTER_ONLY_KEYS = frozenset({
-    "xkv", "prefill_node", "slot_dir", "relay", "prefix_tokens", "offload_proof", "sandrunes_slots",
+    "xkv", "prefill_node", "slot_dir", "relay", "prefix_tokens", "offload_proof", "sandrunes_slots", "llamacpp_slots",
 })
 
 
@@ -1046,6 +1046,8 @@ def _up_model(argv: Sequence[str]) -> int:
     """A model path gives us the decode loop; existing servers keep their own."""
     parser = argparse.ArgumentParser(prog="splice up")
     parser.add_argument("weights", type=Path, metavar="MODEL")
+    parser.add_argument("--gguf-backend", choices=("auto", "llamacpp", "sandrune"), default="auto",
+                        help="pin the upstream llama.cpp or SandRunes GGUF worker instead of racing servers")
     parser.add_argument("--port", type=_port, default=18092)
     parser.add_argument("--meta-weights", help="Neural Reflex SPLM weights instead of online adaptation")
     parser.add_argument("--tier2-shm", help="fresh advisory page for a separate Neural Conductor worker")
@@ -1099,13 +1101,16 @@ def _up_model(argv: Sequence[str]) -> int:
         guidance = proxy_vs_managed_guidance(
             args.weights,
             has_worker=recommend.find_managed_worker("llamacpp") is not None,
-            live_http_url=_live_http_llamacpp_url() if args.weights.suffix.lower() == ".gguf" else None,
+            live_http_url=(_live_http_llamacpp_url() if args.weights.suffix.lower() == ".gguf"
+                           and args.gguf_backend != "sandrune" else None),
         )
         if guidance:
             print(guidance, file=sys.stderr)
         return 1
-    if not args.dry_run and args.weights.suffix.lower() == ".gguf":
+    if not args.dry_run and args.weights.suffix.lower() == ".gguf" and args.gguf_backend != "sandrune":
         has_worker = recommend.find_managed_worker("llamacpp") is not None
+        if not has_worker and args.gguf_backend == "auto":
+            has_worker = recommend.find_managed_worker("sandrune") is not None
         if not has_worker:
             guidance = proxy_vs_managed_guidance(
                 args.weights,
@@ -1115,6 +1120,8 @@ def _up_model(argv: Sequence[str]) -> int:
             if guidance:
                 print(guidance, file=sys.stderr)
     cmd = [binary, "serve", "--model", str(args.weights.absolute()), "--port", str(args.port)]
+    if args.gguf_backend != "auto":
+        cmd.extend(["--gguf-backend", args.gguf_backend])
     if args.strata_vision_url is not None:
         if args.weights.suffix != ".strata" or not args.strata_vision_url.strip():
             parser.error("--strata-vision-url requires a .strata pack and a nonempty local server URL")
@@ -1228,15 +1235,6 @@ def _managed_model(route: Any, bind: str) -> tuple[Path | None, str, list[str]]:
         return None, "free memory cannot be measured on this host", []
     whys = []
     for name, model in candidates:
-        # shortcut: 1.2x the file stands in for weights plus context; ask the supervisor's
-        # model profile instead once it reports a measured footprint.
-        need = model.stat().st_size * 6 // 5
-        if free < need:
-            whys.append(
-                f"a second copy of {model.name} needs {need / 2**30:.1f} GiB and "
-                f"{free / 2**30:.1f} GiB is free beside the running engine"
-            )
-            continue
         # The supervisor knows whether its binaries are built and an engine can load this model.
         try:
             plan = subprocess.run(
@@ -1253,6 +1251,20 @@ def _managed_model(route: Any, bind: str) -> tuple[Path | None, str, list[str]]:
                 detail += (f" (HTTP llama-server is proxy-only; build {worker_name} "
                            "or set LS_LLAMACPP_BIN for managed decode)")
             whys.append(f"splice-door has no plan for it: {detail}")
+            continue
+        # A Nano plan counts every shard, live state and compute slack.
+        # Keep the previous approximation for supervisors without a footprint.
+        try:
+            need = json.loads(plan.stdout)["memory"]["live_bytes"]
+            if type(need) is not int or need <= 0:
+                raise ValueError("invalid live footprint")
+        except (ValueError, TypeError, KeyError):
+            need = model.stat().st_size * 6 // 5
+        if free < need:
+            whys.append(
+                f"a second copy of {model.name} needs {need / 2**30:.1f} GiB and "
+                f"{free / 2**30:.1f} GiB is free beside the running engine"
+            )
             continue
         return model, "", [n for n, _ in served if n != name]
     return None, "; ".join(dict.fromkeys(whys)), []

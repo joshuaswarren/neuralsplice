@@ -25,8 +25,8 @@ GetJson = Callable[[str, float], Mapping[str, Any]]
 PROBE_TIMEOUT_S = 2.0
 
 # Families whose in-process speculation these probes decide. TensorFold and
-# YASAKANI keep their own richer modules; this one covers the mlx-serve line.
-NATIVE_DRAFT_FAMILIES = ("omarchy-mlx", "mlx-serve")
+# YASAKANI keep their own richer modules; this one also handles SandRunes.
+NATIVE_DRAFT_FAMILIES = ("omarchy-mlx", "mlx-serve", "sandrune")
 
 _NONE_DRAFTER = {"none", "off", "disabled", ""}
 
@@ -102,6 +102,7 @@ def probe_capabilities(
     if isinstance(reply_health, Mapping):
         health = reply_health
 
+    native = bool(health.get("native_speculation", False))
     mechanisms: list[str] = []
     raw_mechs = health.get("spec_mechanisms")
     if isinstance(raw_mechs, (list, tuple)):
@@ -120,6 +121,11 @@ def probe_capabilities(
                 continue
             entry_caps = entry.get("capabilities")
             if isinstance(entry_caps, Mapping):
+                if family == "sandrune":
+                    native |= entry_caps.get("native_speculation") is True
+                    entry_sources = entry_caps.get("draft_sources")
+                    if isinstance(entry_sources, list):
+                        sources.extend(s for s in entry_sources if isinstance(s, str))
                 if entry_caps.get("dflash2") and "dflash2" not in mechanisms:
                     mechanisms.append("dflash2")
                 entry_mechs = entry_caps.get("spec_mechanisms")
@@ -128,7 +134,7 @@ def probe_capabilities(
 
     return NativeDraftCapabilities(
         family=family,
-        native_speculation=bool(health.get("native_speculation", False)),
+        native_speculation=native,
         spec_mechanisms=tuple(dict.fromkeys(mechanisms)),
         draft_sources=tuple(dict.fromkeys(sources)),
     )
