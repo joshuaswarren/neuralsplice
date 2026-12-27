@@ -62,6 +62,7 @@ from hccomposer.parity import ParityLedger
 from hccomposer.planfile import load_plan
 from hccomposer.planner import Estimate, Mode, Request, Single, SpecFabric, UnifiedMemoryKV, XKVBridge, choose, estimate
 
+from . import sandrunes
 from .http_limits import LimitedHandler, LimitedServer
 
 AUTO = "composer"
@@ -373,10 +374,11 @@ def _healthy(endpoint: Endpoint, timeout_s: float) -> bool:
         return False
 
 
-def _answer_timeout(body: Mapping[str, Any]) -> float:
+def _answer_timeout(body: Mapping[str, Any] | bytes) -> float:
     """Seconds to wait for an answer to `body`. A buffered engine is silent until its last token, so a wait cannot
     tell a long prompt from a dead engine. It grows with the request, and a short one still fails as soon as before."""
-    return min(TIMEOUT_S + len(json.dumps(body)) / PROMPT_BYTES_PER_S, MAX_TIMEOUT_S)
+    size = len(body) if isinstance(body, bytes) else len(json.dumps(body))
+    return min(TIMEOUT_S + size / PROMPT_BYTES_PER_S, MAX_TIMEOUT_S)
 
 
 class Router:
@@ -403,6 +405,7 @@ class Router:
         # mode: the router then plans it instead of gating it out.
         self._specfabric_executor = specfabric_executor
         self._locks = {name: threading.Lock() for name in self.endpoints}
+        self._slots: dict[str, sandrunes.SlotPool] = {}
         # Engines whose slot may still hold KV state that another engine computed, because its erase failed.
         self._quarantined: set[str] = set()
         self._retries: dict[str, threading.Thread] = {}
@@ -503,7 +506,9 @@ class Router:
             raise RouteError(502, str(error)) from error
 
     @contextmanager
-    def _chat_engine(self, body: Mapping[str, Any]) -> Generator[tuple[str, Endpoint]]:
+    def _chat_engine(
+        self, body: Mapping[str, Any], *, stream: bool = False,
+    ) -> Generator[tuple[str, Endpoint, Callable[[], None] | None]]:
         """Hold the engine that serves the requested model. Available when no
         handoff block is configured; with a handoff block, only the explicit
         'handoff' model is accepted on the chat path, as before."""
@@ -517,18 +522,36 @@ class Router:
         if engine is None:
             raise RouteError(404, f"no engine serves model {model!r}")
         endpoint = self.endpoints[engine]
-        if not _healthy(endpoint, HEALTH_TIMEOUT_S):
+        pool = self._slots.get(engine)
+        if pool:
+            healthy = pool.healthy(lambda: _healthy(endpoint, HEALTH_TIMEOUT_S))
+        else:
+            healthy = _healthy(endpoint, HEALTH_TIMEOUT_S)
+        if not healthy:
             raise RouteError(503, f"{engine} not healthy")
+        ready = None
         with ExitStack() as held:
             try:
-                held.enter_context(self._holding(engine))
+                # A caller pin or parallel sampling can reserve arbitrary slots.
+                # Parity runs cannot assume OECP concurrency_exact.
+                if (pool and body.get("id_slot", -1) == -1 and body.get("n", 1) == 1
+                        and not body.get("parity")):
+                    ready = held.enter_context(pool.chat(body, stream=stream))
+                    self._check_quarantine(engine)
+                else:
+                    held.enter_context(self._holding(engine))
             except ValueError as error:
                 raise RouteError(503, str(error)) from error
-            yield engine, endpoint
+            try:
+                yield engine, endpoint, ready
+            except RouteError:
+                if pool:
+                    pool.invalidate_health()
+                raise
 
     def complete_chat(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Forward a chat request to its engine, using that engine's native chat template."""
-        with self._chat_engine(body) as (engine, endpoint):
+        with self._chat_engine(body) as (engine, endpoint, _):
             node = http_node(url=f"{endpoint.url}/v1/chat/completions", model=endpoint.model,
                              timeout_s=_answer_timeout(body))
             try:
@@ -540,11 +563,20 @@ class Router:
     def stream_chat(self, body: Mapping[str, Any]) -> Generator[bytes]:
         """The same request as the engine's own SSE events, as they arrive. Failures before the first event raise
         RouteError. Close the generator to drop the engine call and free the engine."""
-        with self._chat_engine(body) as (engine, endpoint):
+        with self._chat_engine(body, stream=True) as (engine, endpoint, ready):
             forward = {**body, "model": endpoint.model, "stream": True}
             try:
-                response = open_post(f"{endpoint.url}/v1/chat/completions", forward, _answer_timeout(forward))
+                data = json.dumps(forward, allow_nan=False).encode()
+                response = open_post(f"{endpoint.url}/v1/chat/completions", data, _answer_timeout(data))
                 with response, closing(chat_stream.relay(response, engine)) as events:
+                    while ready is not None:
+                        event = next(events, None)
+                        if event is None:
+                            return
+                        if sandrunes.generating(event):
+                            ready()
+                            ready = None
+                        yield event
                     yield from events
             except chat_stream.BROKEN as error:
                 raise RouteError(502, f"{engine} failed: {error}") from error
@@ -1236,7 +1268,7 @@ class Router:
         return healthy
 
     def _retry_erase(self, name: str) -> None:
-        with self._locks[name]:
+        with self._exclusive(name):
             self._erase(name)
 
     def _best_single(self, request: Request, model: str, failed: str) -> str:
@@ -1271,16 +1303,23 @@ class Router:
         # the planner needs only a cost estimate, so fall back to a chars/4 guess.
         return max(1, len(prompt) // 4)
 
+    def _exclusive(self, name: str):
+        pool = self._slots.get(name)
+        return pool.exclusive() if pool else self._locks[name]
+
+    def _check_quarantine(self, *names: str) -> None:
+        # Recheck after admission: a preceding erase may have failed while we waited.
+        with self._retry_lock:
+            quarantined = sorted(self._quarantined.intersection(names))
+        if quarantined:
+            raise ValueError(f"{', '.join(quarantined)} quarantined: an erase of its slot failed")
+
     @contextmanager
     def _holding(self, *names: str) -> Generator[None, None, None]:
         with ExitStack() as stack:
             for name in sorted(set(names)):
-                stack.enter_context(self._locks[name])
-            # A request planned before an erase failed on one of its engines must not use that engine.
-            with self._retry_lock:
-                quarantined = sorted(self._quarantined.intersection(names))
-            if quarantined:
-                raise ValueError(f"{', '.join(quarantined)} quarantined: an erase of its slot failed")
+                stack.enter_context(self._exclusive(name))
+            self._check_quarantine(*names)
             yield
 
     def _timed(self, stages: dict[str, Any], name: str, call: Callable[[], T]) -> T:
@@ -1574,7 +1613,9 @@ def load_router(path: Path, conversation_cache_mib: float | None = None) -> Rout
     """A route file names the plan, the parity ledger (both relative to it) and each engine's endpoint.
     Optional `"specfabric_executor": true` declares that a spec-fabric front door runs SpecFabric modes.
     Optional `"kv_quota_tokens": N` bounds retained root-prefix tokens across sessions (0/absent: count only).
-    `"conversation_cache_mib"` sizes the host-RAM conversation parking; the flag wins when given."""
+    `"conversation_cache_mib"` sizes the host-RAM conversation parking; the flag wins when given.
+    Engine `"sandrunes_slots": {"max_inflight": 2, "unified_kv": true}` opts into HTTP slot admission.
+    Set unified_kv only for a unified KV server with PRO_KV off; it is not advertised in L0."""
     config = json.loads(path.read_text(encoding="utf-8"))
     endpoints = {name: _endpoint(spec, path.parent) for name, spec in config["engines"].items()}
     mib = conversation_cache_mib if conversation_cache_mib is not None \
@@ -1592,6 +1633,12 @@ def load_router(path: Path, conversation_cache_mib: float | None = None) -> Rout
         conversation_cache_mib=mib,
         hardware_gated=loaded.blocked_modes,
     )
+    for name, ep in router.endpoints.items():
+        spec = config["engines"][name]
+        if "sandrunes_slots" in spec:
+            if ep.xkv or ep.managed or sum(other.url == ep.url for other in router.endpoints.values()) != 1:
+                raise ValueError("sandrunes_slots needs a dedicated HTTP engine; use aliases for extra model ids")
+            router._slots[name] = sandrunes.probe(ep.url, ep.model, spec["sandrunes_slots"], HEALTH_TIMEOUT_S)
     if "handoff" in config:
         if any(ep.model == HANDOFF_MODEL for ep in endpoints.values()):
             raise ValueError("handoff conflicts with a served model id")
@@ -1605,6 +1652,9 @@ def make_server(router: Router, bind: str, port: int) -> ThreadingHTTPServer:
     block, the chat path accepts only the explicit 'handoff' model instead."""
 
     class Handler(LimitedHandler):
+        # Don't hold a small first delta behind the ACK for the response headers.
+        disable_nagle_algorithm = True
+
         def do_GET(self) -> None:
             if self.path == "/health":
                 self._reply(200, {"status": "ok"})

@@ -58,7 +58,8 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedire
 
 def open_post(url, body, timeout_s):
     """POST JSON and return the open response. Never forward caller headers or follow redirects."""
-    data = json.dumps(body, allow_nan=False).encode()
+    # The stream path has already encoded the request to size its timeout.
+    data = body if isinstance(body, bytes) else json.dumps(body, allow_nan=False).encode()
     return _OPENER.open(urllib.request.Request(url, data, {"Content-Type": "application/json"}), timeout=timeout_s)
 
 
