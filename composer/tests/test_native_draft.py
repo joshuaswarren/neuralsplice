@@ -103,6 +103,19 @@ def _plan_files(tmp_path, target_caps=None):
 # ---- probe: advertisement vs honest empty --------------------------------
 
 
+def test_sandrune_models_advertisement_delegates_only_when_present():
+    def no_health(url, timeout):
+        raise OSError("no health endpoint")
+
+    models = {"data": [{"id": "NemoChonk", "capabilities": {
+        "native_speculation": True, "draft_sources": ["mtp"], "spec_mechanisms": ["draft-dflash2"]}}]}
+    caps = native_draft.probe_capabilities("", family="sandrune", get_json=no_health, models_reply=models)
+    assert caps.native_speculation and caps.draft_sources == ("mtp",)
+    assert native_draft.delegation_from_mapping(caps.as_dict(), "sandrune").delegate_speculation
+    silent = native_draft.probe_capabilities("", family="sandrune", get_json=no_health)
+    assert not native_draft.delegation_policy(silent).delegate_speculation
+
+
 def test_advertised_health_delegates():
     def get(url, t):
         return {"status": "ok", "native_speculation": True, "spec_mechanisms": ["dflash2"]}

@@ -57,9 +57,10 @@ class Footprint:
     weight_bytes: int
     kv_bytes_per_token: float
     headroom_bytes: int
+    recurrent_bytes: int = 0
 
     def needs(self, context: int) -> int:
-        return self.weight_bytes + int(self.kv_bytes_per_token * context) + self.headroom_bytes
+        return self.weight_bytes + int(self.kv_bytes_per_token * context) + self.recurrent_bytes + self.headroom_bytes
 
     @property
     def shape(self) -> ModelShape:
@@ -95,7 +96,8 @@ def footprint(model: Path) -> Footprint:
     try:
         facts = json.loads(out)
         return Footprint(int(facts["n_layers"]), int(facts["weight_bytes"]),
-                         float(facts["kv_bytes_per_token"]), int(facts["headroom_bytes"]))
+                         float(facts["kv_bytes_per_token"]), int(facts["headroom_bytes"]),
+                         int(facts.get("recurrent_bytes", 0)))
     except (ValueError, KeyError, TypeError) as error:
         # The probe exited 0 but printed no readable JSON (a banner, a warning,
         # or nothing): answer with the named ValueError contract the callers
