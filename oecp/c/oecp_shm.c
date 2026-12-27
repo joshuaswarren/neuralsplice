@@ -330,18 +330,24 @@ oecp_status_t oecp_cxl_shm_create(const char *path,
     if (link(pending, path) == 0) {
         unlink(pending);
     } else {
-        if (errno != EEXIST || lstat(path, &st) != 0) {
+        int existing;
+        if (errno != EEXIST) {
             goto fail;
         }
-        if (S_ISLNK(st.st_mode) || (unlink_existing && !S_ISREG(st.st_mode))) {
-            status = OECP_ERR_INVALID_ARG;
+        existing = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+        if (existing < 0) {
+            status = errno == ELOOP || unlink_existing ? OECP_ERR_INVALID_ARG : OECP_ERR_BUSY;
             goto fail;
         }
         if (!unlink_existing) {
             status = OECP_ERR_BUSY;
-            goto fail;
+        } else if (fstat(existing, &st) != 0 || !S_ISREG(st.st_mode)) {
+            status = OECP_ERR_INVALID_ARG;
+        } else if (rename(pending, path) == 0) {
+            status = OECP_OK;
         }
-        if (rename(pending, path) != 0) {
+        close(existing);
+        if (status != OECP_OK) {
             goto fail;
         }
     }
