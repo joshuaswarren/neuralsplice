@@ -8,6 +8,7 @@
 
 #include <assert.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -370,7 +371,9 @@ static void test_engine_and_session_lifecycle(void) {
 }
 
 static void test_cxl_shm_roundtrip_and_negative_controls(void) {
-    char path[128];
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], path[PATH_MAX];
+    int n;
     oecp_cxl_region_t *writer = NULL;
     oecp_cxl_region_t *reader = NULL;
     oecp_cxl_slot_info_t wslot;
@@ -380,13 +383,22 @@ static void test_cxl_shm_roundtrip_and_negative_controls(void) {
     const uint8_t payload[] = "OECP-1 cxl_shm zero-copy KV block payload 0123456789";
     struct stat st;
 
-    snprintf(path, sizeof(path), "/tmp/oecp_cxl_test_%ld.shm", (long)getpid());
-    unlink(path);
+    n = snprintf(dir, sizeof(dir), "%s/oecp-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    assert(n > 0 && (size_t)n < sizeof(dir) && mkdtemp(dir));
+    n = snprintf(path, sizeof(path), "%s/test.shm", dir);
+    assert(n > 0 && (size_t)n < sizeof(path));
 
     /* Create 0600 region */
     assert(oecp_cxl_shm_create(path, 8192u, 8u, true, &writer) == OECP_OK);
     assert(lstat(path, &st) == 0);
     assert((st.st_mode & 0777) == 0600);
+
+    assert(oecp_cxl_shm_create(path, 8192u, 8u, false, &reader) == OECP_ERR_BUSY);
+    assert(oecp_cxl_shm_create(path, INT64_MAX, 8u, true, &reader) == OECP_ERR_CAPACITY);
+    {
+        struct stat current;
+        assert(lstat(path, &current) == 0 && current.st_ino == st.st_ino);
+    }
 
     /* Publish and verify 64-byte alignment + visibility barrier */
     assert(oecp_cxl_shm_publish(writer, 101u, 1u, 0xCAFEBABEULL, 3u, 128u,
@@ -495,7 +507,16 @@ static void test_cxl_shm_roundtrip_and_negative_controls(void) {
         close(fd);
     }
 
-    unlink(path);
+    assert(oecp_cxl_shm_create(path, 8192u, 8u, true, &writer) == OECP_OK);
+    assert(oecp_cxl_shm_open(path, true, &reader) == OECP_OK);
+    oecp_cxl_shm_close(reader);
+    oecp_cxl_shm_close(writer);
+    assert(unlink(path) == 0);
+    assert(symlink("absent", path) == 0);
+    assert(oecp_cxl_shm_create(path, 8192u, 8u, true, &writer) == OECP_ERR_INVALID_ARG);
+    assert(lstat(path, &st) == 0 && S_ISLNK(st.st_mode));
+    assert(unlink(path) == 0);
+    assert(rmdir(dir) == 0);
 }
 
 int main(void) {

@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -236,15 +237,19 @@ oecp_status_t oecp_cxl_shm_create(const char *path,
                                   bool unlink_existing,
                                   oecp_cxl_region_t **out_region) {
     struct stat st;
-    mode_t old_umask;
-    int fd = -1;
+    static const char suffix[] = ".oecp-XXXXXX";
+    const char *slash;
+    size_t dir_len;
+    char *pending;
+    oecp_status_t status = OECP_ERR_INTERNAL;
+    int fd;
     uint64_t dir_bytes;
     uint64_t data_offset;
     uint64_t aligned_cap;
     uint64_t region_size;
     uint8_t *mm = NULL;
     oecp_cxl_region_t *reg = NULL;
-    uint32_t hcrc;
+    uint8_t header[OECP_CXL_CACHE_LINE] = {0};
 
     if (!path || path[0] == '\0' || !out_region || data_capacity == 0u) {
         return OECP_ERR_INVALID_ARG;
@@ -257,20 +262,6 @@ oecp_status_t oecp_cxl_shm_create(const char *path,
     }
     if (data_capacity > UINT64_MAX - (OECP_CXL_PAGE_BYTES - 1u)) {
         return OECP_ERR_CAPACITY;
-    }
-
-    if (lstat(path, &st) == 0) {
-        if (S_ISLNK(st.st_mode)) {
-            return OECP_ERR_INVALID_ARG;
-        }
-        if (unlink_existing) {
-            if (!S_ISREG(st.st_mode)) {
-                return OECP_ERR_INVALID_ARG;
-            }
-            if (unlink(path) != 0) {
-                return OECP_ERR_INTERNAL;
-            }
-        }
     }
 
     dir_bytes   = (uint64_t)OECP_CXL_DIR_OFFSET + (uint64_t)max_slots * (uint64_t)OECP_CXL_SLOT_BYTES;
@@ -288,65 +279,73 @@ oecp_status_t oecp_cxl_shm_create(const char *path,
         return OECP_ERR_CAPACITY;
     }
 
-    old_umask = umask(0177);
-    fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
-    umask(old_umask);
+    slash = strrchr(path, '/');
+    dir_len = slash ? (size_t)(slash - path) + 1u : 0u;
+    pending = malloc(dir_len + sizeof(suffix));
+    if (!pending) {
+        return OECP_ERR_CAPACITY;
+    }
+    memcpy(pending, path, dir_len);
+    memcpy(pending + dir_len, suffix, sizeof(suffix));
+    fd = mkstemp(pending);
     if (fd < 0) {
-        if (errno == EEXIST) {
-            return OECP_ERR_BUSY;
-        }
+        free(pending);
         return OECP_ERR_INTERNAL;
     }
     if (fchmod(fd, 0600) != 0 || ftruncate(fd, (off_t)region_size) != 0) {
-        close(fd);
-        unlink(path);
-        return OECP_ERR_INTERNAL;
+        goto fail;
     }
     if (fstat(fd, &st) != 0 || (st.st_mode & 0777) != 0600) {
-        close(fd);
-        unlink(path);
-        return OECP_ERR_INTEGRITY;
+        status = OECP_ERR_INTEGRITY;
+        goto fail;
     }
 
-    mm = (uint8_t *)mmap(NULL, (size_t)region_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    wr_le32(header + OFF_MAGIC, OECP_CXL_MAGIC);
+    wr_le32(header + OFF_VERSION, OECP_CXL_VERSION);
+    wr_le32(header + OFF_CACHE_LINE, OECP_CXL_CACHE_LINE);
+    wr_le32(header + OFF_MAX_SLOTS, max_slots);
+    wr_le64(header + OFF_REGION_SIZE, region_size);
+    wr_le64(header + OFF_DIR_OFFSET, OECP_CXL_DIR_OFFSET);
+    wr_le64(header + OFF_DATA_OFFSET, data_offset);
+    wr_le64(header + OFF_DATA_CAPACITY, aligned_cap);
+    wr_le32(header + OFF_HEADER_CRC32, oecp_crc32(0u, header, OFF_HEADER_CRC32));
+    if (pwrite(fd, header, sizeof(header), 0) != (ssize_t)sizeof(header) || fsync(fd) != 0) {
+        if (errno == ENOSPC || errno == EDQUOT) {
+            status = OECP_ERR_CAPACITY;
+        }
+        goto fail;
+    }
+
+    mm = mmap(NULL, (size_t)region_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mm == MAP_FAILED) {
-        close(fd);
-        unlink(path);
-        return OECP_ERR_CAPACITY;
+        status = OECP_ERR_CAPACITY;
+        goto fail;
     }
 
-    memset(mm, 0, (size_t)data_offset);
-    wr_le32(mm + OFF_MAGIC, OECP_CXL_MAGIC);
-    wr_le32(mm + OFF_VERSION, OECP_CXL_VERSION);
-    wr_le32(mm + OFF_CACHE_LINE, OECP_CXL_CACHE_LINE);
-    wr_le32(mm + OFF_MAX_SLOTS, max_slots);
-    wr_le64(mm + OFF_REGION_SIZE, region_size);
-    wr_le64(mm + OFF_DIR_OFFSET, OECP_CXL_DIR_OFFSET);
-    wr_le64(mm + OFF_DATA_OFFSET, data_offset);
-    wr_le64(mm + OFF_DATA_CAPACITY, aligned_cap);
-    hcrc = oecp_crc32(0u, mm, OFF_HEADER_CRC32);
-    wr_le32(mm + OFF_HEADER_CRC32, hcrc);
-
-    {
-        uint64_t init_sync = align_up(data_offset, host_page_bytes());
-        if (init_sync > region_size) {
-            init_sync = region_size;
-        }
-        if (msync(mm, (size_t)init_sync, MS_SYNC) != 0) {
-            munmap(mm, (size_t)region_size);
-            close(fd);
-            unlink(path);
-            return OECP_ERR_INTERNAL;
-        }
-    }
-
-    reg = (oecp_cxl_region_t *)calloc(1u, sizeof(oecp_cxl_region_t));
+    reg = calloc(1u, sizeof(*reg));
     if (!reg) {
-        munmap(mm, (size_t)region_size);
-        close(fd);
-        unlink(path);
-        return OECP_ERR_CAPACITY;
+        status = OECP_ERR_CAPACITY;
+        goto fail;
     }
+    if (link(pending, path) == 0) {
+        unlink(pending);
+    } else {
+        if (errno != EEXIST || lstat(path, &st) != 0) {
+            goto fail;
+        }
+        if (S_ISLNK(st.st_mode) || (unlink_existing && !S_ISREG(st.st_mode))) {
+            status = OECP_ERR_INVALID_ARG;
+            goto fail;
+        }
+        if (!unlink_existing) {
+            status = OECP_ERR_BUSY;
+            goto fail;
+        }
+        if (rename(pending, path) != 0) {
+            goto fail;
+        }
+    }
+    free(pending);
     reg->fd            = fd;
     reg->mm            = mm;
     reg->region_size   = region_size;
@@ -356,6 +355,16 @@ oecp_status_t oecp_cxl_shm_create(const char *path,
     reg->max_slots     = max_slots;
     *out_region        = reg;
     return OECP_OK;
+
+fail:
+    free(reg);
+    if (mm && mm != MAP_FAILED) {
+        munmap(mm, (size_t)region_size);
+    }
+    close(fd);
+    unlink(pending);
+    free(pending);
+    return status;
 }
 
 oecp_status_t oecp_cxl_shm_open(const char *path,
