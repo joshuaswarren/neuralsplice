@@ -53,11 +53,19 @@ share memory, the context must also leave room for a parked copy of its KV cache
 that the worker will admit (8 GiB at most unless `LS_ROOT_MAX_BYTES` says
 otherwise). The startup log prints the context it chose. It stays at 8,192 with
 a draft model or when free VRAM is unknown, as on macOS.
-When a standalone server is available, the startup trial keeps it unless the
-door or managed arm matches the measured tokens, wins the held-out request,
-and has at least 5% lower median decode latency. A saved door or managed
-choice must still meet that margin on restart. The short startup trial is
-not a proof of parity for long, warm chats.
+
+For a recurrent IQ4_XS GGUF, or another recurrent GGUF with a context of
+245,760 tokens or more, `splice up` defaults to plain `llama-server` when
+available (`LS_LLAMA_SERVER_BIN` before `PATH`). This is **not accelerated**.
+A short, cold probe cannot establish that the next turn of a long chat will
+match. Neither startup timings nor an old trial winner can change this
+default. `--dry-run` shows the command in `fixed_native`. With no standalone
+server, the door remains available.
+
+Other models, and explicit `--retune` trials, compare the door and managed
+arms against the standalone server. A challenger must match the measured
+tokens, win the held-out request, and have at least 5% lower median decode
+latency. A saved choice must still meet that margin on replay.
 To require the managed path, use `--splice-only`, `--meta-weights FILE` for an explicit SPLM
 policy or `--tier2-shm PATH` for a fresh advisory page. Start the optional
 [Neural Conductor worker](../layer-splice/tier2-ane/README.md) separately on
@@ -137,6 +145,12 @@ splice install strata --dry-run  # report patch state and build commands only
 splice install strata --no-build # apply the patches only
 splice up Qwen4-35B-A3B-Compact.strata
 ```
+
+The worker loads the expert pack and may also page in a PLE sidecar before
+signalling readiness. Initial startup and respawn allow 300–1,800 seconds
+based on their combined size. An early exit still fails immediately.
+`splice-door serve --ready-wait` overrides the startup budget; `--respawn-wait`
+overrides the replacement budget. Neither changes the request timeout.
 
 The command resolves the checkout from `--strata-src` or `$STRATA`, verifies
 the pinned revision, and sets `Q4LITE_CUDA_ARCH` to the architectures of the

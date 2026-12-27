@@ -9,9 +9,9 @@ NeuralSplice package's unified front door — the two packages must never
 clobber each other's entry point).
 
 With an available native server, compare matched greedy completions on
-private ports before binding the public port. Direct mode execs the native
-server: no proxy, and no NeuralSplice-specific response fields or stats. Pass
---splice-only for the LSP1 contract.
+private ports unless recurrent chat parity requires the plain reference.
+Direct mode execs the native server: no proxy, and no NeuralSplice-specific
+response fields or stats. Pass --splice-only for the LSP1 contract.
 
 NeuralSplice plan:
 
@@ -2068,6 +2068,26 @@ def serve(args) -> int:
                                                getattr(p, "file_type", 0)
                                                in adapters.SPECIAL_GGUF_FILE_TYPES),
                                n_gpu_layers=native_ngl, recurrent=recurrent)
+    # A short cold completion cannot certify recurrent state on the next
+    # chat turn. Even a clear timing win (or a saved one) is not that proof.
+    # Use the same plain reference on every default start, including when
+    # free VRAM changes an IQ4_XS model's automatically selected context.
+    # native_commands puts the operator's binary before PATH and emits
+    # only plain commands for recurrent GGUFs. Explicit managed modes
+    # suppress those commands; --retune explicitly requests the trial.
+    fixed_native = None
+    if (commands and recurrent and p.fmt == "gguf"
+            and (auto_router.is_iq4_xs(p) or args.n_ctx >= gpu_budget.CONTEXT_240K)
+            and not (args.draft or args.alt_target or tune_only or getattr(args, "retune", False))):
+        fixed_native = commands[0]
+    if fixed_native and not args.dry_run:
+        print("[splice] recurrent chat: using plain llama-server; short startup probes "
+              "cannot establish warm turn parity (not accelerated)", file=sys.stderr)
+        try:
+            return exec_native(fixed_native, args.port)
+        except OSError as exc:
+            print(f"[splice] cannot start plain llama-server: {exc}", file=sys.stderr)
+            return 1
     if r.engine and not r.verify:
         # The door must never send drafts to a worker that cannot verify them.
         args.metacontroller = "off"
@@ -2113,19 +2133,16 @@ def serve(args) -> int:
                 st["argv"] += kv_worker_flags
     if managed:
         plan["stages"][0]["argv"] += managed
-    # Compact faults its PLE sidecar synchronously before publishing ready,
-    # independently of LS_PLE_PREWARM. Extend only worker readiness, not
-    # tokenizer/reference probing or the timeout of an inference request.
+    # Compact loads the expert pack *before* faulting any RAM/mmap PLE
+    # sidecar. Both block the same ready file. Keep the cold-start floor
+    # even if sidecar discovery/stat fails. This is not the request timeout.
     args.worker_ready_wait = args.ready_wait
-    if default_ready_wait:
-        ple_bytes = max((_strata_ple_bytes(stage) for stage in plan["stages"]), default=0)
-        if ple_bytes:
-            page_in_s = (ple_bytes + PLE_PAGE_IN_BPS - 1) // PLE_PAGE_IN_BPS
-            ple_wait = min(PLE_READY_CAP_S, max(PLE_READY_FLOOR_S, DEFAULT_READY_WAIT_S + page_in_s))
-            args.worker_ready_wait = max(args.ready_wait, ple_wait)
-            if args.worker_ready_wait > args.ready_wait:
-                print(f"[splice] strata-q4: allowing up to {args.worker_ready_wait:g}s for worker readiness "
-                      f"(cold PLE sidecar: {ple_bytes / 2**30:.2f} GiB)", file=sys.stderr)
+    if default_ready_wait and r.engine == "strata-q4":
+        cold_bytes = p.size_bytes + _strata_ple_bytes(plan["stages"][0])
+        page_in_s = (cold_bytes + PLE_PAGE_IN_BPS - 1) // PLE_PAGE_IN_BPS
+        args.worker_ready_wait = min(PLE_READY_CAP_S, max(PLE_READY_FLOOR_S, DEFAULT_READY_WAIT_S + page_in_s))
+        print(f"[splice] strata-q4: allowing up to {args.worker_ready_wait:g}s for worker readiness "
+              f"(cold pack + PLE: {cold_bytes / 2**30:.2f} GiB)", file=sys.stderr)
     if args.respawn_wait is None:
         args.respawn_wait = args.worker_ready_wait
     print(f"[splice] {p.arch or args.model}: "
@@ -2214,6 +2231,7 @@ def serve(args) -> int:
                "worker_ready_wait": args.worker_ready_wait,
                "kv_cache": kv_meta,
                "native_candidates": commands,
+               "fixed_native": fixed_native,
                "draft_candidates": [{"method": s, "path": g} for s, g in candidates],
                "door": door_cmd, "door_env": door_env,
                "tier2": tier2_argv(args) if getattr(args, "tier2_pkg", "") else None,
@@ -2409,7 +2427,7 @@ def main(argv=None) -> int:
     sv.add_argument("--ready-wait", type=float, default=None,
                     help="max wait for worker ready files before declaring serving "
                     "(default 120 s, 300 s for PLE prewarm populate, or 300–1800 s "
-                    "scaled by the sidecar size for strata-q4 RAM/mmap PLE)")
+                    "for strata-q4 scaled by pack and RAM/mmap PLE size)")
     sv.add_argument("--tokenizer-url", default="",
                     help="external tokenizer base URL (skip sidecar)")
     sv.add_argument("--no-tokenizer", action="store_true")

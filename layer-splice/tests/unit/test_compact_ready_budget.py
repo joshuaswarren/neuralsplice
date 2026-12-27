@@ -48,15 +48,23 @@ def test_compact_cold_start_and_replacement_share_the_extended_defaults(compact,
     assert dry_run(capsys, compact) == (300, 300)
 
 
-def test_no_ple_sidecar_keeps_the_normal_startup_budget(compact, capsys):
-    assert dry_run(capsys, compact) == (120, 120)
+def test_cold_expert_load_has_a_floor_even_without_a_visible_sidecar(compact, capsys):
+    assert dry_run(capsys, compact) == (300, 300)
+
+
+def test_cold_experts_and_ple_consume_the_same_deadline(compact, capsys):
+    with compact.open("r+b") as pack:
+        pack.truncate(16 * GIB)
+    sparse(compact.with_name("ple-q8_0.gguf"), COMPACT_PLE_BYTES)
+    # 120 s + ceil((16 + 20.27) GiB / 128 MiB/s), including respawn.
+    assert dry_run(capsys, compact) == (411, 411)
 
 
 def test_ple_size_scales_the_budget_and_the_worker_sibling_priority_is_used(compact, capsys):
     # The native worker searches for q8_0 before q8, not by file size or label order.
     sparse(compact.with_name("a-ple-q8.gguf"), 96 * GIB)
     sparse(compact.with_name("z-PLE-Q8_0.GGUF"), 64 * GIB)
-    assert dry_run(capsys, compact) == (632, 632)
+    assert dry_run(capsys, compact) == (633, 633)  # 64 GiB plus the pack header, rounded up
 
 
 def test_automatic_budget_is_bounded(compact, capsys):
@@ -68,7 +76,7 @@ def test_environment_ple_path_takes_priority_over_siblings(compact, capsys, monk
     sparse(compact.with_name("ple-q8_0.gguf"), 64 * GIB)
     chosen = sparse(tmp_path / "selected PLE table.gguf", 32 * GIB)
     monkeypatch.setenv("LS_STRATA_PLE_GGUF", str(chosen))
-    assert dry_run(capsys, compact) == (376, 376)
+    assert dry_run(capsys, compact) == (377, 377)
 
 
 @pytest.mark.parametrize("mode,expected", [("ram", 32 * GIB), ("mmap", 32 * GIB), ("direct", 0)])

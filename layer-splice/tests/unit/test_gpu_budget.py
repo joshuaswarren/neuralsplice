@@ -316,6 +316,13 @@ def test_a_query_that_fails_never_makes_a_busy_card_look_empty(tmp_path, monkeyp
     assert gpu_budget.probe_vram_bytes() is None  # now every query fails: unknown, not empty
 
 
+@pytest.mark.parametrize("used", ["", "[N/A]"])
+def test_a_missing_used_field_is_not_an_empty_card(tmp_path, monkeypatch, used):
+    _fake_smi(tmp_path, monkeypatch, "24576", used)
+    monkeypatch.setattr(gpu_budget, "_sysfs_vram_bytes", lambda root, free=False: None)
+    assert gpu_budget.probe_vram_bytes() is None
+
+
 # MiB. An RTX 3090 read on 2026-12-23, except the empty card, whose free memory is that reading's used + free.
 # The driver reserves about 457 MiB more, so `memory.free` alone would refuse full offload on an empty card.
 @pytest.mark.parametrize("total,used,free,left", [
@@ -324,7 +331,6 @@ def test_a_query_that_fails_never_makes_a_busy_card_look_empty(tmp_path, monkeyp
     ("24576", "768", "23353", 23808),
     ("24576", "1025", "23095", 23551),  # two other processes
     ("24576\n2048", "0\n2000", "24119\n0", 24576),  # a busy second GPU takes nothing from the first
-    ("24576", "[N/A]", "[N/A]", 24576),  # a driver that cannot say what is used
     ("24576\n[N/A]", "736\n[N/A]", "23383\n[N/A]", 23840),  # a second GPU that cannot say hides nothing
     ("24576", "24576", "0", 0),  # full, with the driver's own share counted as used
 ])

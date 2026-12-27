@@ -1047,6 +1047,8 @@ def _up_model(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="splice up")
     parser.add_argument("weights", type=Path, metavar="MODEL")
     parser.add_argument("--port", type=_port, default=18092)
+    parser.add_argument("--splice-only", action="store_true",
+                        help="require the managed door instead of a direct native server")
     parser.add_argument("--meta-weights", help="Neural Reflex SPLM weights instead of online adaptation")
     parser.add_argument("--tier2-shm", help="fresh advisory page for a separate Neural Conductor worker")
     parser.add_argument("--strata-vision-url", metavar="LOCAL_URL",
@@ -1137,15 +1139,17 @@ def _up_model(argv: Sequence[str]) -> int:
         cmd.extend(managed)
     else:
         cmd.extend(["--metacontroller", "on" if args.meta_weights else "online"])
-        if not args.meta_weights and not args.tier2_shm:
+        if not args.splice_only and not args.meta_weights and not args.tier2_shm:
             native = _native_dflash2_running(args.weights)
             if native and not (args.draft_spec or args.draft_model):
                 print(f"splice: {native} natively drafts DFlash2 for this model; skipping local "
                       "drafter discovery — decoding delegates to its native speculation", file=sys.stderr)
             else:
                 cmd.extend(_draft_args(args.weights, args))
+    if args.splice_only or args.meta_weights:
+        cmd.append("--splice-only")
     if args.meta_weights:
-        cmd.extend(["--splice-only", "--meta-weights", args.meta_weights])
+        cmd.extend(["--meta-weights", args.meta_weights])
     if args.tier2_shm:
         cmd.extend(["--tier2-shm", args.tier2_shm])
     if args.kv_int8 and args.kv == "fp16":
