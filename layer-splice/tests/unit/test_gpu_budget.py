@@ -257,7 +257,8 @@ def _context(p, free_gib):
 def test_context_for_takes_the_largest_step_that_fits():
     need = 4 + 10.625 + 2  # weights + KV + headroom
     assert _context(_iq4(), need) == 262144
-    assert _context(_iq4(), need - 0.01) == 131072
+    assert _context(_iq4(), need - 0.01) == 245760
+    assert _context(_iq4(), need - 1) == 131072
     assert _context(_iq4(), 4 + 10.625 / 8 + 2) == 32768
     assert _context(_iq4(), 6) == 8192
 
@@ -388,3 +389,51 @@ def test_context_for_looped_trunk_never_exceeds_first_pass_budget():
     assert gpu_budget.gpu_bytes_for(p, p.n_layers + 1, ctx) + gpu_budget.HEADROOM_BYTES <= free
     # and the old window-shaped answer (8192 at this budget) must be refused
     assert gpu_budget.gpu_bytes_for(p, p.n_layers + 1, 8192) + gpu_budget.HEADROOM_BYTES > free
+
+
+@pytest.mark.parametrize("trained", [262144, 245760])
+def test_context_for_keeps_240k_on_a_card_that_cannot_hold_256k(trained):
+    need_240k = 4 + 43520 * 245760 / (1 << 30) + 2  # weights + KV + headroom
+    assert _context(_iq4(context_length=trained), need_240k) == 245760
+    below = 122880 if trained == 245760 else 131072
+    assert _context(_iq4(context_length=trained), need_240k - 0.01) == below
+
+
+def _unified(total_gib, available_gib, **kw):
+    # n_kv=1: 21,760 q8_0 bytes per token, 4.98 GiB at 240K and 5.31 GiB at 256K, beside 4 GiB of weights.
+    meminfo = f"MemTotal: {int(total_gib * (1 << 20))} kB\nMemAvailable: {int(available_gib * (1 << 20))} kB\n"
+    return gpu_budget.unified_context_for(_iq4(n_kv=1, **kw), meminfo=meminfo, floor=8192, cap=262144,
+                                          kv_k="q8_0", kv_v="q8_0")
+
+
+@pytest.mark.parametrize("total,available,context", [
+    (32, 28, 262144),
+    (32, 22.3, 245760),  # room for 240K and its parked copy, not for 256K
+    (16, 14, 131072),    # weights and 256K of KV fit, but the worker would refuse to park them
+    (8, 5, 8192),
+])
+def test_unified_context_leaves_room_for_the_parked_root(monkeypatch, total, available, context):
+    monkeypatch.delenv("LS_ROOT_MAX_BYTES", raising=False)
+    assert _unified(total, available) == context
+
+
+def test_unified_context_honors_the_root_cap_and_never_grows_on_a_guess(monkeypatch):
+    monkeypatch.setenv("LS_ROOT_MAX_BYTES", str(3 << 30))
+    assert _unified(64, 60) == 131072
+    monkeypatch.setenv("LS_ROOT_MAX_BYTES", str(1 << 40))  # a huge cap does not create memory
+    assert _unified(16, 8) == 32768
+    assert _unified(64, 60, context_length=0) == 8192
+    assert gpu_budget.unified_context_for(_iq4(), meminfo="", floor=8192, cap=262144) == 8192
+
+
+@pytest.mark.parametrize("compatible,apple", [
+    (b"apple,j413\0apple,t8112\0apple,arm-platform\0", True),
+    (b"raspberrypi,5-model-b\0brcm,bcm2712\0", False),
+    (None, False),  # no device tree: x86
+])
+def test_probe_unified_memory_is_apple_silicon_only(tmp_path, compatible, apple):
+    node, meminfo = tmp_path / "compatible", tmp_path / "meminfo"
+    if compatible is not None:
+        node.write_bytes(compatible)
+    meminfo.write_text("MemTotal: 1 kB\n")
+    assert gpu_budget.probe_unified_memory(node, meminfo) == ("MemTotal: 1 kB\n" if apple else None)
