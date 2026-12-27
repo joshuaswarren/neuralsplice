@@ -85,9 +85,10 @@ inline int select_committed_indices(int lim, int width, int sink_tokens,
             const float step = (hi - lo) / static_cast<float>(n_mid - 1);
             const int halfway = n_mid / 2;
             for (int i = 0; i < n_mid; ++i) {
-                const float t = i < halfway
-                                    ? lo + step * static_cast<float>(i)
-                                    : hi - step * static_cast<float>(n_mid - i - 1);
+                // Round the FP32 product before addition: an ARM FMA can change the truncated slot.
+                const int distance = i < halfway ? i : n_mid - i - 1;
+                const volatile float delta = step * static_cast<float>(distance);
+                const float t = i < halfway ? lo + delta : hi - delta;
                 out[n++] = static_cast<int32_t>(t);
             }
         }
