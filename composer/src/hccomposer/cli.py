@@ -20,13 +20,14 @@ from urllib.parse import urlparse
 
 from hccomposer import (
     autosplit,
+    coreai,
     devices,
     discovery,
     drafters,
     hardware,
     host_profile,
-    llamacpp_sdk,
     linkprobe,
+    llamacpp_sdk,
     native_draft,
     onboard,
     policy_tune,
@@ -35,8 +36,8 @@ from hccomposer import (
     strata_sdk,
 )
 from hccomposer.engine import OpenAICompletions, bench, cost_from_bench, kv_handoff
-from hccomposer.mtp_bench import BONSAI_PTQ1, DEFAULT_WIDTHS, run_mtp_bench
 from hccomposer.hardware import probe_host
+from hccomposer.mtp_bench import BONSAI_PTQ1, DEFAULT_WIDTHS, run_mtp_bench
 from hccomposer.parity import ParityLedger, run_parity_gate
 from hccomposer.planfile import has_apple_gpu_routes, identity_fingerprint, load_plan
 from hccomposer.planner import LinkCost, Request, Single, choose, crossover_segments
@@ -85,6 +86,30 @@ def _seconds(text: str) -> float:
     if not 0 <= value < float("inf"):
         raise argparse.ArgumentTypeError(f"expected seconds, got {text!r}")
     return value
+
+
+def _coreai_plan(args: argparse.Namespace) -> int:
+    host = probe_host()
+    report: dict[str, Any] = {"profile": coreai.PROFILE}
+    try:
+        backend = coreai.discover(host, args.pack)
+    except (OSError, ValueError) as error:
+        backend = None
+        report["unavailable"] = str(error)
+    report["backend"] = asdict(backend) if backend else None
+    try:
+        memory = coreai.budget(backend, hardware.free_model_memory(), args.gpu_reserve_bytes)
+        report["budget"] = asdict(memory)
+        route = coreai.route(
+            backend, memory, Request(args.prompt_tokens, args.output_tokens),
+            gpu_available=any(a.kind == "gpu" for a in host.accelerators),
+            model=args.model, vision=args.vision,
+        )
+    except ValueError as error:
+        _emit({**report, "error": str(error)})
+        return 1
+    _emit({**report, "route": asdict(route)})
+    return 0
 
 
 def _auto_plan(args: argparse.Namespace) -> int:
@@ -169,7 +194,7 @@ def _vs_baseline(points: Sequence[Any], base_points: Sequence[Any]) -> list[dict
     """Per-length side-by-side of the bench and the baseline: >1 speedup means
     the engine under test is faster than the baseline on that leg."""
     rows = []
-    for p, b in zip(points, base_points):
+    for p, b in zip(points, base_points, strict=False):
         rows.append({
             "prompt_tokens": p.prompt_tokens,
             "prefill_s": p.prefill_s,
@@ -1223,7 +1248,8 @@ def _managed_model(route: Any, bind: str) -> tuple[Path | None, str, list[str]]:
             detail = said[-1] if said else f"exit {plan.returncode}"
             if recommend.find_managed_worker("llamacpp") is None:
                 worker_name = "ls-worker-llamacpp.exe" if sys.platform == "win32" else "ls-worker-llamacpp"
-                detail += f" (HTTP llama-server is proxy-only; build {worker_name} or set LS_LLAMACPP_BIN for managed decode)"
+                detail += (f" (HTTP llama-server is proxy-only; build {worker_name} "
+                           "or set LS_LLAMACPP_BIN for managed decode)")
             whys.append(f"splice-door has no plan for it: {detail}")
             continue
         return model, "", [n for n, _ in served if n != name]
@@ -1602,6 +1628,20 @@ def _parser() -> argparse.ArgumentParser:
     )
     command.add_argument("--llama-bench", help="the llama-bench to ask (default: PATH, then the usual build folders)")
     command.set_defaults(run=_devices)
+
+    command = commands.add_parser(
+        "coreai-plan", help="discover local Tier-2 Gemma and plan ANE/GPU placement without launching a model",
+        description="Plan a co-resident Tier-2 decoder alongside GPU workloads. GPU placement is advisory; "
+                    "supply the additional GPU working set to check memory fit.",
+    )
+    command.add_argument("--pack", type=Path, help="local .litertlm file or directory (default: local HF cache)")
+    command.add_argument("--model", default="auto", help="auto, the exact Core AI repo id, or a primary GPU model id")
+    command.add_argument("--vision", action="store_true", help="require the GPU image encoder")
+    command.add_argument("--prompt-tokens", type=int, default=0, help="input tokens including image tokens")
+    command.add_argument("--output-tokens", type=int, default=256)
+    command.add_argument("--gpu-reserve-bytes", type=int, default=0,
+                         help="additional bytes to protect for vision or a primary GPU model, excluding resident loads")
+    command.set_defaults(run=_coreai_plan)
 
     command = commands.add_parser(
         "auto-plan", help="measure a model on every device here and plan which reads the prompt and which writes"

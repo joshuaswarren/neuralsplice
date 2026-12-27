@@ -158,7 +158,7 @@ def _hub_drafters(target: str) -> dict[str, tuple[str, str]]:
     return found
 
 
-def _cache_root() -> Path:
+def cache_root() -> Path:
     home = os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface"
     cache = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
     return Path(cache or Path(home) / "hub").expanduser().resolve()
@@ -195,7 +195,7 @@ def discover(model: str | Path, *, hf_repo: str = "") -> list[dict[str, str]]:
     target = _repo(hf_repo) if hf_repo else _target(model, offline)
     if not target:
         return []
-    root = _cache_root()
+    root = cache_root()
     snapshots = list(_snapshots(root, target))
     methods = {s.repo: s.spec for s in snapshots if s.spec}
     need_hub = not methods or any(s.missing_card for s in snapshots)
