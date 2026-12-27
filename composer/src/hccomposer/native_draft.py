@@ -1,16 +1,19 @@
-"""Native-draft probing for the mlx-serve family engines (omarchy-mlx, mlx-serve).
+"""Native-draft probing for engines advertising in-process speculation.
 
-These engines can run Inkling-2-Mini DFlash2 in-process (the mlx-lm 0.32
-inkling2-dflash2 patch; mlx-serve family plugins), so layering NeuralSplice's
-own drafter on top of them would double-speculate. A server advertises that
-it drafts with the generic markers the TensorFold/YASAKANI probes already
-read: `native_speculation`, `spec_mechanisms`, `drafter`, `draft_sources`
-on /health, or a `capabilities` mapping on a /v1/models entry carrying
-`dflash2`. A server that advertises nothing — stock mlx-omarchy-serve
-/health carries only status/model/queue/tps — is NOT assumed to draft:
-the probe returns empty capabilities, nothing delegates, and `splice up`
-keeps its own drafter discovery. Double speculation stays impossible by
-default; delegation fires only on an explicit advertisement.
+Covers the mlx-serve family (omarchy-mlx, mlx-serve) and KyaniteLabs
+SandRunes (native MTP, DFlash2, DSpark, loop-draft), so layering
+NeuralSplice's own drafter on top of them never double-speculates. A
+server advertises that it drafts with the generic markers the
+TensorFold/YASAKANI probes already read: `native_speculation`,
+`spec_mechanisms`, `drafter`, `draft_sources` on /health, or a
+`capabilities` mapping on a /v1/models entry carrying `dflash2`,
+`native_speculation`, `spec_mechanisms`, or `draft_sources`. A server
+that advertises nothing — stock mlx-omarchy-serve /health carries only
+status/model/queue/tps, and SandRunes without speculation omits the
+fields — is NOT assumed to draft: the probe returns empty capabilities,
+nothing delegates, and `splice up` keeps its own drafter discovery.
+Double speculation stays impossible by default; delegation fires only on
+an explicit advertisement.
 """
 
 from __future__ import annotations
@@ -25,8 +28,9 @@ GetJson = Callable[[str, float], Mapping[str, Any]]
 PROBE_TIMEOUT_S = 2.0
 
 # Families whose in-process speculation these probes decide. TensorFold and
-# YASAKANI keep their own richer modules; this one covers the mlx-serve line.
-NATIVE_DRAFT_FAMILIES = ("omarchy-mlx", "mlx-serve")
+# YASAKANI keep their own richer modules; this one covers the mlx-serve line
+# and SandRunes (PR #395+ native OECP/L0 /health + /v1/models advertisements).
+NATIVE_DRAFT_FAMILIES = ("omarchy-mlx", "mlx-serve", "sandrune")
 
 _NONE_DRAFTER = {"none", "off", "disabled", ""}
 
@@ -73,7 +77,7 @@ def _mechanisms_from_drafter(drafter: Any) -> tuple[str, ...]:
     if not isinstance(drafter, str) or drafter.strip().lower() in _NONE_DRAFTER:
         return ()
     low = drafter.strip().lower()
-    for method in ("dflash2", "eagle3", "mtp"):
+    for method in ("dflash2", "dspark", "eagle3", "loop_draft", "mtp"):
         if method in low:
             return (method,)
     return (low,)
@@ -112,6 +116,7 @@ def probe_capabilities(
     if isinstance(raw_sources, (list, tuple)):
         sources.extend(str(s) for s in raw_sources)
 
+    native_spec = bool(health.get("native_speculation", False))
     # /v1/models entries may carry the advertisement instead (discovery
     # already fetched the reply; reuse it rather than re-probing).
     if isinstance(models_reply, Mapping):
@@ -120,15 +125,20 @@ def probe_capabilities(
                 continue
             entry_caps = entry.get("capabilities")
             if isinstance(entry_caps, Mapping):
+                if entry_caps.get("native_speculation"):
+                    native_spec = True
                 if entry_caps.get("dflash2") and "dflash2" not in mechanisms:
                     mechanisms.append("dflash2")
                 entry_mechs = entry_caps.get("spec_mechanisms")
                 if isinstance(entry_mechs, (list, tuple)):
                     mechanisms.extend(str(m) for m in entry_mechs if str(m) not in mechanisms)
+                entry_sources = entry_caps.get("draft_sources")
+                if isinstance(entry_sources, (list, tuple)):
+                    sources.extend(str(s) for s in entry_sources if str(s) not in sources)
 
     return NativeDraftCapabilities(
         family=family,
-        native_speculation=bool(health.get("native_speculation", False)),
+        native_speculation=native_spec,
         spec_mechanisms=tuple(dict.fromkeys(mechanisms)),
         draft_sources=tuple(dict.fromkeys(sources)),
     )

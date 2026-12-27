@@ -128,8 +128,9 @@ SPECS = {
     },
     "sandrune": {
         # KyaniteLabs sandrune (llama.cpp fork): the same ls_worker_llamacpp
-        # source linked against a sandrune tree carrying
-        # native/sandrune-ls-partial.patch — build with
+        # source linked against SandRunes — main (post-PR #395) ships all 9
+        # llama_ls_* C API exports natively with zero patch required; older
+        # trees (<= v0.10.3) require native/sandrune-ls-partial.patch:
         #   make ls-worker-llamacpp LLAMA_SRC=<sandrune> \
         #       LLAMA_BUILD=<sandrune>/build-ls
         # then rename/copy the output to ls-worker-sandrune.

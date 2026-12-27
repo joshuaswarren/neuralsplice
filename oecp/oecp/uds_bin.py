@@ -642,11 +642,15 @@ class UdsBinClient:
 
 
 def probe_uds_bin(path: str | Path, *, timeout: float = 1.0) -> bool:
-    """Return True iff `path` is a live 0600 OECP-1 `uds_bin` endpoint answering OP_PING."""
+    """Return True iff `path` is a live 0600 OECP-1 `uds_bin` endpoint answering OP_PING.
+
+    Accepts either an echoed probe payload (NeuralSplice UdsBinServer) or an
+    empty OECP_OK ack payload (SandRunes native llama_oecp_uds_serve).
+    """
     if not is_uds_bin_available():
         return False
     try:
         with UdsBinClient(path, timeout=timeout, require_private_mode=True) as client:
-            return client.ping(b"probe") == b"probe"
+            return client.ping(b"probe") in (b"probe", b"")
     except (OecpError, OSError):
         return False

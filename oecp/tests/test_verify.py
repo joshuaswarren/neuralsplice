@@ -46,3 +46,50 @@ def test_verify_main_exit_codes(stack, capsys):
     out = capsys.readouterr().out
     assert "verdict: PASS" in out
     assert main(["--endpoint", "http://127.0.0.1:1", "--timeout", "2"]) == 1
+
+
+def test_t0_2_diagnostics_for_missing_probe_ids_and_bare_hex_prefix():
+    """SPEC §3.2 requires probe_token_ids and 0x-prefixed vocab_fingerprint;
+    T0.2 fails closed with explicit diagnostics for SandRunes-style omissions."""
+    from oecp.fingerprint import compute_vocab_fingerprint
+    from oecp.verify import Result, t0_2
+
+    probe = [1, 2, 3]
+    canonical_fp = compute_vocab_fingerprint(1000, [2], probe)
+
+    # 1. Missing probe_token_ids (SandRunes server-context.cpp omission)
+    res1 = Result()
+    caps_missing = {
+        "models": [
+            {
+                "model_id": "qwen4",
+                "tokenizer": {
+                    "vocab_size": 1000,
+                    "eos_token_ids": [2],
+                    "vocab_fingerprint": canonical_fp,
+                },
+            }
+        ]
+    }
+    t0_2("http://127.0.0.1:1", caps_missing, res1, timeout=1.0, model_id=None)
+    assert res1.tests["T0.2"] == "fail"
+    assert "probe_token_ids" in res1.details["T0.2"]
+
+    # 2. Bare 16-hex vocab_fingerprint without 0x prefix
+    res2 = Result()
+    caps_bare = {
+        "models": [
+            {
+                "model_id": "qwen4",
+                "tokenizer": {
+                    "vocab_size": 1000,
+                    "eos_token_ids": [2],
+                    "probe_token_ids": probe,
+                    "vocab_fingerprint": canonical_fp.removeprefix("0x"),
+                },
+            }
+        ]
+    }
+    t0_2("http://127.0.0.1:1", caps_bare, res2, timeout=1.0, model_id=None)
+    assert res2.tests["T0.2"] == "fail"
+    assert "missing '0x' prefix" in res2.details["T0.2"]

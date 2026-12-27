@@ -420,7 +420,8 @@ def _native_dflash2_running(weights: Path) -> str | None:
         ):
             continue
         caps = engine.capabilities or {}
-        if "dflash2" not in tuple(caps.get("spec_mechanisms") or ()):
+        mechs = {str(m).lower() for m in (caps.get("spec_mechanisms") or ())}
+        if not any(m in ("dflash2", "draft-dflash2") for m in mechs):
             continue
         if not (caps.get("delegation") or {}).get("delegate_speculation"):
             continue

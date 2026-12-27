@@ -313,3 +313,13 @@ def test_discover_reflects_real_uds_bin_availability(tmp_path: Path, monkeypatch
         assert caps_live["transports"]["uds_bin"]["supported"] is True
         assert caps_live["transports"]["uds_bin"]["path"] == str(sock_path)
         assert caps_live["transports"]["uds_bin"]["live"] is True
+
+
+@pytest.mark.parametrize(("reply", "accepted"), [(b"", True), (b"corrupted", False)])
+def test_sandrune_ping_ack(tmp_path: Path, monkeypatch, reply, accepted):
+    """SandRunes acknowledges OP_PING with an empty payload instead of an echo."""
+    monkeypatch.chdir(tmp_path)
+    sock = Path("ping.sock")
+    with UdsBinServer(sock) as srv:
+        srv.register(UdsOpcode.OP_PING, lambda _frame: reply)
+        assert probe_uds_bin(sock) is accepted
