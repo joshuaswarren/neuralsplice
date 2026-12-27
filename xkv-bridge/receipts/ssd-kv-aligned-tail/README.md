@@ -1,4 +1,4 @@
-# XKV aligned-tail spill and restore (#18128)
+# XKV aligned-tail spill and restore
 
 Baseline: `bc10576eb7c559b1729977a24344a6f66f1fad01`. Only `xkv/ssd_kv.py` differs between arms. Allocation still uses whole logical pages; transfers and staging stop at the 4 KiB-aligned payload length. The unused page suffix is never read back or used for another record.
 
