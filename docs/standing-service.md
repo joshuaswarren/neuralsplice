@@ -47,9 +47,12 @@ Replace `MODEL.gguf` with your model path. Neural Reflex adapts online.
 
 The context is 8,192 tokens unless you pass `--n-ctx N`. An IQ4_XS model on a
 GPU starts with more: as much of its trained length, up to 262,144, as the free
-VRAM holds beside the weights and 2 GiB of headroom. The startup log prints the
-context it chose. It stays at 8,192 with a draft model or when free VRAM is
-unknown, as on Apple Silicon.
+VRAM holds beside the weights and 2 GiB of headroom, halving from the top with
+one extra step at 245,760 (240K). On Apple Silicon Linux, where GPU and host
+share memory, the context must also leave room for a parked copy of its KV cache
+that the worker will admit (8 GiB at most unless `LS_ROOT_MAX_BYTES` says
+otherwise). The startup log prints the context it chose. It stays at 8,192 with
+a draft model or when free VRAM is unknown, as on macOS.
 When a standalone server is available, the startup trial keeps it unless the
 door or managed arm matches the measured tokens, wins the held-out request,
 and has at least 5% lower median decode latency. A saved door or managed

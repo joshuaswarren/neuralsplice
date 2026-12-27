@@ -96,12 +96,69 @@ def page_hash_u32(words, layer_id, head_id, page_idx, kv_tag, dtype_tag):
     return kv_hash_words(words, meta)
 
 
+def _kv_seed_rows(metas, pass_):
+    """kv_seed_u32 batched over a (P, KV_META_WORDS) meta matrix. Identical op
+    sequence, one uint32 lane per row, so each seed is bit-identical to the
+    scalar call for that row."""
+    metas = np.asarray(metas, dtype=np.uint64)
+    h = np.full(metas.shape[0], (KV_PRIME32_5 + int(pass_) * KV_PRIME32_1 + 28) & 0xFFFFFFFF,
+                dtype=np.uint64)
+    for k in range(KV_META_WORDS):
+        h = (h + metas[:, k] * KV_PRIME32_3) & 0xFFFFFFFF
+        h = ((h << 17) | (h >> 15)) & 0xFFFFFFFF
+        h = (h * KV_PRIME32_4) & 0xFFFFFFFF
+    return kv_avalanche_u32(h.astype(np.uint32))
+
+
 def page_hash_table(words, table):
     """Digest every page named by a table of KV_TABLE_ROW rows.
 
     Each row is the 7 metadata words then the first word index of the page.
     Returns a list of (h0, h1) pairs. Raises ValueError 1 when a row points
-    outside the buffer, mirroring the C reference's return codes."""
+    outside the buffer, mirroring the C reference's return codes.
+
+    Rows sharing a page length hash in one batched avalanche pass: the XOR
+    terms, the position salt and the xxHash32 mixes are the same uint32 ops
+    as the scalar path, so every digest is bit-identical."""
+    words = _u32(words).ravel()
+    table = _u32(table).reshape(-1, KV_TABLE_ROW)
+    n_total = words.shape[0]
+    spans = []
+    for row in table:
+        n = int(row[5]) | (int(row[6]) << 32)
+        start = int(row[7])
+        if start > n_total or n > n_total - start:
+            raise ValueError("page outside the buffer")
+        spans.append((n, start))
+    by_len: dict[int, list[int]] = {}
+    for r, (n, _start) in enumerate(spans):
+        by_len.setdefault(n, []).append(r)
+    out: list = [None] * len(spans)
+    with np.errstate(over='ignore'):   # uint32 multiply wraps by design
+        for n, rows in by_len.items():
+            metas = table[rows, :KV_META_WORDS]
+            s0 = _kv_seed_rows(metas, 0).astype(np.uint64)
+            s1 = _kv_seed_rows(metas, 1).astype(np.uint64)
+            if n == 0:
+                a0 = np.zeros(len(rows), dtype=np.uint32)
+                a1 = np.zeros(len(rows), dtype=np.uint32)
+            else:
+                starts = np.array([spans[r][1] for r in rows], dtype=np.intp)
+                page = words[starts[:, None] + np.arange(n, dtype=np.intp)]
+                idx = (np.arange(n, dtype=np.uint64) & 0xFFFFFFFF).astype(np.uint32)
+                t0 = kv_avalanche_u32(page ^ (idx * np.uint32(KV_PRIME32_1) + s0[:, None]).astype(np.uint32))
+                t1 = kv_avalanche_u32(page ^ (idx * np.uint32(KV_PRIME32_2) + s1[:, None]).astype(np.uint32))
+                a0 = np.bitwise_xor.reduce(t0, axis=1)
+                a1 = np.bitwise_xor.reduce(t1, axis=1)
+            h0 = kv_avalanche_u32(a0 ^ s0.astype(np.uint32))
+            h1 = kv_avalanche_u32(a1 ^ s1.astype(np.uint32))
+            for i, r in enumerate(rows):
+                out[r] = (h0[i], h1[i])
+    return out
+
+
+def _page_hash_table_ref(words, table):
+    """The original per-row scalar walk, kept as the parity oracle and ABBA arm."""
     words = _u32(words).ravel()
     table = _u32(table).reshape(-1, KV_TABLE_ROW)
     n_total = words.shape[0]

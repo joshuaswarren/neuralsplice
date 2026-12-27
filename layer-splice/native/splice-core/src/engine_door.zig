@@ -33,6 +33,7 @@ const builtin = @import("builtin");
 const os = @import("os_compat.zig");
 const listen = @import("listen.zig");
 const cxl = @import("oecp_shm_bridge.zig");
+const MlxAdmission = @import("mlx_admission.zig");
 
 const Engine = struct {
     name: []const u8,
@@ -61,6 +62,7 @@ const Engine = struct {
     /// it probes the engine itself (/v1/models in /v1/splice/engines). Relayed
     /// requests still use the caller's per-request Authorization header.
     authorization: ?[]const u8 = null,
+    mlx_admission: ?*MlxAdmission = null,
 };
 
 pub const Engines = struct {
@@ -108,6 +110,7 @@ pub fn loadEngines(alloc: std.mem.Allocator, route_json: []const u8) !Engines {
         else => return error.BadRoute,
     };
     var list = std.ArrayList(Engine).empty;
+    var admission_by_url: std.StringHashMapUnmanaged(*MlxAdmission) = .empty;
     var it = engines_obj.iterator();
     while (it.next()) |entry| {
         const ep = entry.value_ptr.*;
@@ -148,14 +151,30 @@ pub fn loadEngines(alloc: std.mem.Allocator, route_json: []const u8) !Engines {
         if (ep.object.get("authorization")) |av| {
             if (av == .string) authorization = try alloc.dupe(u8, av.string);
         }
+        const trimmed_url = try alloc.dupe(u8, std.mem.trimEnd(u8, url, "/"));
+        const family = ep.object.get("family") orelse .null;
+        const declared_mlx = (family == .string and std.mem.eql(u8, family.string, "omarchy-mlx")) or
+            std.mem.eql(u8, entry.key_ptr.*, "omarchy-mlx");
+        const admission_option = ep.object.get("mlx_lm_admission") orelse .null;
+        const admission = if (admission_option == .bool) admission_option.bool else declared_mlx;
+        const mlx_admission: ?*MlxAdmission = if (admission) blk: {
+            const backend_url = if (std.mem.endsWith(u8, trimmed_url, "/v1")) trimmed_url[0 .. trimmed_url.len - 3] else trimmed_url;
+            const found = try admission_by_url.getOrPut(alloc, backend_url);
+            if (!found.found_existing) {
+                found.value_ptr.* = try alloc.create(MlxAdmission);
+                found.value_ptr.*.* = .{};
+            }
+            break :blk found.value_ptr.*;
+        } else null;
         try list.append(alloc, .{
             .name = try alloc.dupe(u8, entry.key_ptr.*),
-            .url = try alloc.dupe(u8, std.mem.trimEnd(u8, url, "/")),
+            .url = trimmed_url,
             .model = try alloc.dupe(u8, model),
             .aliases = aliases,
             .replicas = replicas,
             .default_body_fields = defaults,
             .authorization = authorization,
+            .mlx_admission = mlx_admission,
         });
     }
     return .{ .list = try list.toOwnedSlice(alloc) };
@@ -1221,13 +1240,22 @@ fn handleReqME(
     // routing parse instead of re-parsing the body
     const fwd = try forwardBody(alloc, &parsed, body, route.wire_model, route.engine.default_body_fields);
 
-    // Fail-closed narrowed the error set to error.PreResponse alone, so a
-    // switch with an else prong would not compile.
-    const res = relayWithDeadline(alloc, io, req, route, fwd, wants_stream, authorization, priority, started) catch
-        blk: {
+    const res = relayWithDeadline(alloc, io, req, route, fwd, wants_stream, authorization, priority, started) catch |err| switch (err) {
+        error.EngineBusy => blk: {
+            try req.respond("{\"error\":{\"message\":\"MLX-LM admission queue busy\"}}", .{
+                .status = .too_many_requests,
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "application/json" },
+                    .{ .name = "retry-after", .value = "1" },
+                },
+            });
+            break :blk RelayResult{ .status = 429 };
+        },
+        error.PreResponse => blk: {
             try writeJson(req, .bad_gateway, "{\"error\":{\"message\":\"engine unreachable\"}}");
             break :blk RelayResult{};
-        };
+        },
+    };
     printAccess(alloc, io, log, telem_fd, .{
         .ts_us = realUs(),
         .method = method,
@@ -1380,6 +1408,7 @@ const RelayShared = struct {
     // 502 itself; after it, the exchange is committed and only closed.
     client_opened: std.atomic.Value(bool) = .init(false),
     refs: std.atomic.Value(u32) = .init(2), // caller + worker
+    permit: ?MlxAdmission.Permit = null,
     url: []u8 = "",
     body: []const u8 = "",
     authorization: ?[]u8 = null,
@@ -1399,6 +1428,7 @@ const RelayShared = struct {
 
 fn relayThread(io: std.Io, req: *std.http.Server.Request, shared: *RelayShared, wants_stream: bool, start_us: i128) void {
     defer shared.release();
+    defer if (shared.permit) |permit| permit.release(io);
     defer _ = in_flight_workers.fetchSub(1, .monotonic);
     const out = relayResponse(std.heap.page_allocator, io, req, shared.url, shared.body, wants_stream, shared.authorization, shared.priority, start_us, shared) catch |err| {
         if (err == error.Abandoned) return;
@@ -1427,13 +1457,15 @@ fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server
     // must not turn into an unkillable request. The slot reservation is
     // first, so every path below owns exactly one slot to drop.
     _ = alloc;
+    var permit = if (route.engine.mlx_admission) |gate| try gate.acquire(io, forward_body.len, priority) else null;
+    defer if (permit) |p| p.release(io);
     if (!reserveWorkerSlot()) return error.PreResponse;
     const gpa = shared_frame_alloc;
     const shared = gpa.create(RelayShared) catch {
         _ = in_flight_workers.fetchSub(1, .monotonic);
         return error.PreResponse;
     };
-    shared.* = .{};
+    shared.* = .{ .permit = permit };
     // refs=2 covers caller+worker upfront; on pre-spawn failure both are
     // dropped here and the request fails closed.
     shared.url = gpa.dupe(u8, route.url) catch {
@@ -1466,6 +1498,7 @@ fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server
         shared.release();
         return error.PreResponse;
     };
+    permit = null; // worker owns the engine slot, even if the client times out
     defer shared.release();
     const deadline_us = headDeadlineUs(forward_body.len);
     const started = nowUs();
