@@ -89,7 +89,7 @@ class ModelProfile:
     kv_head_dim: int = 0          # strata: K/V element width (QSA 256); 0 = use head_dim
     sliding_layers: int = 0
     recurrent_layers: int = 0
-    recurrent_state: bool = False  # the GGUF sizes an SSM, RWKV or short-convolution state
+    recurrent_state: bool = False  # GGUF recurrent mask or SSM, RWKV or short-convolution state
     moe_layers: int = 0
     dsa_top_k: int = 0
     profile_only: str = ""
@@ -420,10 +420,9 @@ def read_gguf_meta(path: str, want_arrays: bool = False) -> dict:
     return out
 
 
-# llama.cpp src/models/{qwen4exp,qwen3next}.cpp: hybrid linear-attention trunks
-# default full_attention_interval to 4 when the GGUF ships neither the
-# recurrent mask nor the interval key. Dense architectures have no default.
-_DEFAULT_FULL_ATTN_INTERVAL = {"qwen4exp": 4, "qwen3next": 4}
+# Match llama.cpp's hybrid loaders when the GGUF omits the mask and
+# full_attention_interval. MiniMax-01's converter also omits state sizes.
+_DEFAULT_FULL_ATTN_INTERVAL = {"qwen4exp": 4, "qwen3next": 4, "minimax-01": 8}
 
 
 def profile_gguf(path: str) -> ModelProfile:
@@ -493,20 +492,25 @@ def profile_gguf(path: str) -> ModelProfile:
         if arch == "glm_loop":
             for k, v in looped.items():
                 setattr(p, k, v)
+    # Masks describe physical trunk blocks, not loop passes or trailing NextN
+    # blocks. llama.cpp may encode a uniform mask as a single bool.
+    rec = fields.get("attention.recurrent_layers")
+    mask = rec[:p.physical_layers] if isinstance(rec, list) else []
+    # Even a short mask or an all-recurrent trunk (zero attention layers)
+    # is positive evidence against unchecked native speculation.
+    p.recurrent_state = (rec is True or any(mask)
+                         or any(k.startswith(("ssm.", "wkv.", "shortconv.")) for k in fields))
     if not p.is_looped:
-        # KV cache only exists on full-attention layers. The GGUF recurrent
-        # mask is authoritative (bool per block, NextN excluded by n_layers);
-        # full_attention_interval is the fallback when no mask shipped.
-        rec = fields.get("attention.recurrent_layers")
-        if isinstance(rec, list) and len(rec) >= p.n_layers:
-            p.attention_layers = sum(1 for v in rec[:p.n_layers] if not v)
+        if isinstance(rec, bool):
+            p.attention_layers = 0 if rec else p.n_layers
+        elif mask and len(mask) == p.n_layers:
+            p.attention_layers = mask.count(False)
         elif not p.attention_layers:
             interval = int(g("full_attention_interval")
                            or _DEFAULT_FULL_ATTN_INTERVAL.get(arch, 0))
             if interval > 1:
                 p.attention_layers = sum(
                     1 for i in range(p.n_layers) if (i + 1) % interval == 0)
-    p.recurrent_state = any(k.startswith(("ssm.", "wkv.", "shortconv.")) for k in fields)
     p.context_length = g("context_length")
     if arch == "hy_v4_flash":
         # kv_cmpr + k_pe per token per layer; DeepSeek-style GGUF keys.

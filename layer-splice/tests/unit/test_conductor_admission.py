@@ -4,6 +4,7 @@ recorded arm, and replays the arm while both are token-identical to the record,
 the arm clears the speed margin over native and is not slower than recorded; anything else
 rolls the decision back and every arm is measured again."""
 import json
+import shlex
 import socket
 import sys
 from types import SimpleNamespace
@@ -112,6 +113,61 @@ def test_the_first_start_measures_every_arm_and_the_next_replays_only_native_and
     # The door still hands back to native when it falls behind native as measured now.
     assert _flag(door, "--native-us-per-token") == "100"
     assert record()["measured_at"] == kept["measured_at"]
+
+
+@pytest.mark.parametrize("context", [(), ("--n-ctx", "245760"), ("--n-ctx", "262144")])
+def test_recurrent_iq4_starts_on_the_same_plain_reference_without_a_timing_race(
+        conductor, monkeypatch, context):
+    run, world, _, record, model = conductor
+    _mk_gguf(model, arch="qwen4exp", n_layers=48, vocab=3, extra=[
+        *TOKENS, ("general.file_type", 4, 30), ("qwen4exp.context_length", 4, 262144)])
+    # Exercise both layer planners, not just the admission result. The
+    # automatic context requires full offload; explicit windows can spill.
+    with model.open("r+b") as f:
+        f.truncate(18 << 30)
+    budget = splice_cli.gpu_budget
+    p = splice_cli.auto_router.profile_model(str(model))
+    available = 24 << 30
+    if context:
+        available = budget.gpu_bytes_for(p, 42, int(context[-1]), "q8_0", "q8_0") + budget.HEADROOM_BYTES
+    monkeypatch.setattr(budget, "probe_vram_bytes", lambda: available)
+    monkeypatch.setattr(budget, "probe_free_vram_bytes", lambda: available)
+
+    # A short cold holdout can look perfect and still miss on turn two.
+    # Even a saved winning door must not change the default serving path.
+    assert run(*context, "--retune")[0] == 0 and record()["choice"] == "door"
+    for extra, native, door in [
+        ((), _profile(17299), _profile(17156)),
+        ((), _profile(17299), _profile(12000)),
+        (("--no-persist-state",), None, _profile(12000)),
+    ]:
+        world.update(native=native, door=door)
+        rc, calls = run(*context, *extra)
+        assert rc == 0 and not calls["served"]
+        assert not calls["native_probes"] and calls["full"] == calls["door_probes"] == 0
+        cmd, = calls["native"]
+        assert cmd == record()["native_cmd"]
+        assert _flag(cmd, "--n-gpu-layers") == ("42" if context else "99")
+        assert _flag(cmd, "--ctx-size") == (context[-1] if context else "262144")
+        assert _flag(cmd, "--cache-type-k") == _flag(cmd, "--cache-type-v") == "q8_0"
+        assert _flag(cmd, "--flash-attn") == "on" and "--spec-type" not in cmd
+
+    rc, forced = run(*context, "--splice-only")
+    assert rc == 0 and forced["served"] and not forced["native"]
+    worker = shlex.split(_flag(forced["served"][0], "--worker-cmd"))
+    for flag in ("--n-gpu-layers", "--cache-type-k", "--cache-type-v"):
+        assert _flag(worker, flag) == _flag(cmd, flag)
+    assert _flag(worker, "--n-ctx") == _flag(cmd, "--ctx-size")
+
+
+def test_long_recurrent_chat_keeps_the_pinned_reference_ahead_of_path(conductor, monkeypatch, tmp_path):
+    run, _, _, _, _ = conductor
+    other = tmp_path / "llama-server"
+    other.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    rc, calls = run("--n-ctx", "262144")
+    assert rc == 0 and not calls["full"] and not calls["served"]
+    assert calls["native"][0][0] == sys.executable
 
 
 def test_3090_near_tie_keeps_direct_across_starts(conductor):

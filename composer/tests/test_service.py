@@ -694,6 +694,9 @@ def test_up_model_runs_controlled_decoder_without_probing_other_engines(native_d
     assert main(["up", str(model)]) == 0
     assert native_door.pop() == [str(door), "serve", "--model", str(model), "--port", "18092",
                                  "--metacontroller", "online"]
+    assert main(["up", str(model), "--splice-only"]) == 0
+    assert native_door.pop() == [str(door), "serve", "--model", str(model), "--port", "18092",
+                                 "--metacontroller", "online", "--splice-only"]
     assert main(["up", str(model), "--tier2-shm", "advice", "--meta-weights", "policy",
                  "--dry-run", "--port", "19191"]) == 0
     assert native_door.pop() == [str(door), "serve", "--model", str(model), "--port", "19191",

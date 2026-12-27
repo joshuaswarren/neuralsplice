@@ -669,7 +669,8 @@ def test_iq4_xs_serves_no_unchecked_native_speculation(tmp_path, monkeypatch, ar
         doc = _dry_run(tmp_path, monkeypatch, *argv, candidates=candidates)[1]
         assert len(doc["native_candidates"]) == 1
         assert "--spec-type" not in doc["native_candidates"][0]
-        # The in-worker drafter is still offered: its worker verifies one row at a time.
+        assert doc["fixed_native"] == doc["native_candidates"][0]
+        # Discovery is still visible for an explicit trial.
         assert doc["draft_candidates"] == [{"method": m, "path": p} for m, p in candidates]
 
 

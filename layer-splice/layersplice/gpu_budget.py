@@ -88,9 +88,9 @@ def probe_vram_bytes() -> int | None:
         return env
     # One query: a second one for the used memory could fail and make a busy card look empty.
     gpus = _smi_mib("memory.total", "memory.used")
-    if gpus and gpus[0][0]:
+    if gpus and gpus[0][0] and gpus[0][1] is not None:
         total, used = gpus[0]
-        return max(0, total - (used or 0)) * _MIB
+        return max(0, total - used) * _MIB
     root = Path("/sys/class/drm")
     if not root.is_dir():
         return None
