@@ -700,13 +700,13 @@ def m5_m2_rx9070_topology(
     *,
     m5_host: str = "127.0.0.1",
     m5_port: int = 18082,
-    m2_tb4_host: str = "169.254.10.2",
-    m2_10gbe_host: str = "192.168.2.142",
+    m2_tb4_host: str = "m2-tb4.example",
+    m2_10gbe_host: str = "m2-lan.example",
     m2_unified_port: int = 18082,
     m2_rx9070_port: int = 18084,
     m2_rx9070_draft_port: int | None = 18085,
     primary_model: str = "Qwen4-35B-A3B-4bit",
-    primary_aliases: Sequence[str] = ("darkhorse/assistant",),
+    primary_aliases: Sequence[str] = ("splice/assistant",),
     oversized_models: Sequence[str] = (),
     rx9070_models: Sequence[str] = (),
     drafter_model: str | None = "Qwen4-1.7B-Q4_K_M",
@@ -727,7 +727,7 @@ def m5_m2_rx9070_topology(
     """Build the canonical M5 Max <-> 14-inch M2 Max (TB4 + 10GbE) + RX 9070 eGPU topology.
 
     - M5 Max (`m5max`) is the local primary host (128 GiB unified, 40-core GPU).
-    - 14-inch M2 Max (`jw14m2`) is reachable over two redundant links:
+    - 14-inch M2 Max (`m2max`) is reachable over two redundant links:
       1. `tb4-direct` (`thunderbolt`, priority 10, Linux `thunderbolt_net` RX
          asymmetry priced conservatively via `down_Bps = 800 MB/s`)
       2. `lan-10gbe` (`10gbe`, priority 20, automatic failover if TB4 is unplugged)
@@ -781,7 +781,7 @@ def m5_m2_rx9070_topology(
             )
         )
     m2_node = MeshNode(
-        id="jw14m2",
+        id="m2max",
         role="peer",
         local=False,
         chip="Apple M2 Max",
@@ -819,7 +819,7 @@ def m5_m2_rx9070_topology(
         m2_roles.add("oversized")
     m2_unified = MeshEndpoint(
         id="m2-unified",
-        node_id="jw14m2",
+        node_id="m2max",
         port=m2_unified_port,
         family=m2_family,
         models=m2_models,
@@ -856,7 +856,7 @@ def m5_m2_rx9070_topology(
         endpoints.append(
             MeshEndpoint(
                 id="m2-rx9070-chat",
-                node_id="jw14m2",
+                node_id="m2max",
                 port=m2_rx9070_port,
                 family=m2_family,
                 models=tuple(dict.fromkeys(rx9070_models)),
@@ -876,7 +876,7 @@ def m5_m2_rx9070_topology(
         endpoints.append(
             MeshEndpoint(
                 id="m2-rx9070-draft",
-                node_id="jw14m2",
+                node_id="m2max",
                 port=m2_rx9070_draft_port,
                 family=m2_family,
                 models=(drafter_model,),

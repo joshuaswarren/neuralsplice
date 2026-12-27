@@ -1598,7 +1598,7 @@ def _mesh_init(args: argparse.Namespace) -> int:
             m2_rx9070_port=args.m2_rx9070_port,
             m2_rx9070_draft_port=None if args.no_drafter else args.m2_rx9070_draft_port,
             primary_model=args.primary_model,
-            primary_aliases=tuple(args.alias) if args.alias else ("darkhorse/assistant",),
+            primary_aliases=tuple(args.alias) if args.alias else ("splice/assistant",),
             oversized_models=tuple(args.oversized_model),
             rx9070_models=tuple(args.rx9070_model),
             drafter_model=None if args.no_drafter else args.drafter_model,
@@ -2222,13 +2222,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     m_init.add_argument("--m5-host", default="127.0.0.1")
     m_init.add_argument("--m5-port", type=_port, default=18082)
-    m_init.add_argument("--m2-tb4-host", default="169.254.10.2", help="M2 Max direct Thunderbolt 4 IP/host")
-    m_init.add_argument("--m2-10gbe-host", default="192.168.2.142", help="M2 Max 10GbE LAN fallback IP/host (empty to disable)")
+    m_init.add_argument("--m2-tb4-host", default="m2-tb4.example", help="M2 Max direct Thunderbolt 4 IP/host")
+    m_init.add_argument("--m2-10gbe-host", default="m2-lan.example", help="M2 Max 10GbE LAN fallback IP/host (empty to disable)")
     m_init.add_argument("--m2-unified-port", type=_port, default=18082)
     m_init.add_argument("--m2-rx9070-port", type=_port, default=18084)
     m_init.add_argument("--m2-rx9070-draft-port", type=_port, default=18085)
     m_init.add_argument("--primary-model", default="Qwen4-35B-A3B-4bit")
-    m_init.add_argument("--alias", action="append", default=[], help="OpenAI model alias (repeatable; default darkhorse/assistant)")
+    m_init.add_argument("--alias", action="append", default=[], help="OpenAI model alias (repeatable; default splice/assistant)")
     m_init.add_argument("--oversized-model", action="append", default=[], help="peer-only oversized model served on M2 Max unified RAM")
     m_init.add_argument("--rx9070-model", action="append", default=[], help="model served for concurrent chat/spillover on RX 9070 eGPU")
     m_init.add_argument("--drafter-model", default="Qwen4-1.7B-Q4_K_M", help="speculative drafter model on RX 9070 eGPU")

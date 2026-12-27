@@ -34,7 +34,7 @@ clients  --->  http://127.0.0.1:18092/v1   (`splice mesh serve` / `splice serve`
                        |
                        +--- tb4-direct (prio 10, thunderbolt0) ---+
                        |                                          v
-                       +--- lan-10gbe  (prio 20, failover) ----> jw14m2 (M2 Max, 96 GiB)
+                       +--- lan-10gbe  (prio 20, failover) ----> m2max (M2 Max, 96 GiB)
                                                                    m2-unified       :18082 (spillover + oversized)
                                                                    m2-rx9070-chat   :18084 (optional eGPU chat)
                                                                    m2-rx9070-draft  :18085 (RX 9070 drafter)
@@ -47,16 +47,19 @@ clients  --->  http://127.0.0.1:18092/v1   (`splice mesh serve` / `splice serve`
 
 ## 1. Generate the topology config
 
+Replace `m2-tb4.example` and `m2-lan.example` with the peer's Thunderbolt
+and Ethernet addresses. Use `--m2-10gbe-host ""` for Thunderbolt only.
+
 ```sh
 splice mesh init \
   --m5-host 127.0.0.1 --m5-port 18082 \
-  --m2-tb4-host 169.254.10.2 \
-  --m2-10gbe-host 192.168.2.142 \
+  --m2-tb4-host m2-tb4.example \
+  --m2-10gbe-host m2-lan.example \
   --m2-unified-port 18082 \
   --m2-rx9070-port 18084 \
   --m2-rx9070-draft-port 18085 \
   --primary-model Qwen4-35B-A3B-4bit \
-  --alias darkhorse/assistant \
+  --alias splice/assistant \
   --oversized-model Qwen4-122B-Q4_K_M \
   --rx9070-model Qwen4-14B-Q4_K_M \
   --drafter-model Qwen4-1.7B-Q4_K_M \
@@ -72,7 +75,7 @@ automatically.
 ```sh
 splice mesh status ~/.config/neuralsplice/m5-m2-mesh.json
 splice mesh plan ~/.config/neuralsplice/m5-m2-mesh.json \
-  --model darkhorse/assistant --prompt-tokens 4096 --priority p1
+  --model splice/assistant --prompt-tokens 4096 --priority p1
 ```
 
 During `status` / probing, NeuralSplice queries each endpoint over its highest
@@ -99,7 +102,7 @@ splice serve ~/.config/neuralsplice/m5-m2-mesh.json --bind 127.0.0.1 --port 1809
 
 Every chat/completion response includes transparent routing headers:
 
-- `X-Splice-Mesh-Node`: serving host (`m5max` or `jw14m2`)
+- `X-Splice-Mesh-Node`: serving host (`m5max` or `m2max`)
 - `X-Splice-Mesh-Endpoint`: serving endpoint (`m5-primary`, `m2-unified`, `m2-rx9070-chat`)
 - `X-Splice-Mesh-Link`: active interconnect (`loopback`, `tb4-direct`, `lan-10gbe`)
 - `X-Splice-Mesh-Spillover`: `1` if spilled over or priority-steered, `0` otherwise

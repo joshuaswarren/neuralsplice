@@ -274,7 +274,7 @@ def test_m5_m2_rx9070_topology_preset_and_roundtrip(tmp_path: Path):
     assert cfg.schema == SCHEMA
     assert len(cfg.nodes) == 2
     m5 = cfg.node("m5max")
-    m2 = cfg.node("jw14m2")
+    m2 = cfg.node("m2max")
     assert m5.local is True and m5.role == "primary"
     assert m2.local is False and m2.role == "peer"
 
@@ -309,7 +309,7 @@ def test_m5_m2_rx9070_topology_preset_and_roundtrip(tmp_path: Path):
 
 def test_mesh_link_from_measurement_classifies_tb4_and_10gbe():
     tb_meas = LinkMeasurement(
-        peer="169.254.10.2",
+        peer="m2-tb4.example",
         rtt_min_us=180.0,
         rtt_p50_us=220.0,
         rtt_p99_us=340.0,
@@ -321,14 +321,14 @@ def test_mesh_link_from_measurement_classifies_tb4_and_10gbe():
         link_class="thunderbolt",
         measured_at="2026-12-26T00:00:00Z",
     )
-    tb_link = MeshLink.from_measurement("tb4-direct", tb_meas, "169.254.10.2")
+    tb_link = MeshLink.from_measurement("tb4-direct", tb_meas, "m2-tb4.example")
     assert tb_link.kind == "thunderbolt"
     assert tb_link.interface == "thunderbolt0"
     assert tb_link.rtt_ms == pytest.approx(0.22)
     assert tb_link.effective_Bps == pytest.approx(810_000_000.0)
 
     gbe_meas = LinkMeasurement(
-        peer="192.168.2.142",
+        peer="m2-lan.example",
         rtt_min_us=450.0,
         rtt_p50_us=510.0,
         rtt_p99_us=700.0,
@@ -340,7 +340,7 @@ def test_mesh_link_from_measurement_classifies_tb4_and_10gbe():
         link_class="10gbe",
         measured_at="2026-12-26T00:00:00Z",
     )
-    gbe_link = MeshLink.from_measurement("lan-10gbe", gbe_meas, "192.168.2.142")
+    gbe_link = MeshLink.from_measurement("lan-10gbe", gbe_meas, "m2-lan.example")
     assert gbe_link.kind == "10gbe"
     assert gbe_link.effective_priority == 20
 
@@ -374,24 +374,24 @@ def test_link_selection_circuit_breaker_and_half_open_recovery():
     )
     tracker = PeerHealthTracker(cfg, clock=clock)
 
-    assert tracker.best_link("jw14m2").name == "tb4-direct"  # type: ignore[union-attr]
+    assert tracker.best_link("m2max").name == "tb4-direct"  # type: ignore[union-attr]
 
     # TB4 fails -> circuit opens for 10s -> shifts immediately to 10GbE
-    tracker.record_link_failure("jw14m2", "tb4-direct", "ETIMEDOUT")
-    assert tracker.best_link("jw14m2").name == "lan-10gbe"  # type: ignore[union-attr]
-    assert tracker.snapshot()["nodes"]["jw14m2"]["links"][0]["state"] == "open"
+    tracker.record_link_failure("m2max", "tb4-direct", "ETIMEDOUT")
+    assert tracker.best_link("m2max").name == "lan-10gbe"  # type: ignore[union-attr]
+    assert tracker.snapshot()["nodes"]["m2max"]["links"][0]["state"] == "open"
 
     # Second failure doubles backoff to 20s
     clock.advance(11.0)
-    assert tracker.snapshot()["nodes"]["jw14m2"]["links"][0]["state"] == "half_open"
+    assert tracker.snapshot()["nodes"]["m2max"]["links"][0]["state"] == "half_open"
     # Closed healthy 10GbE still ranks ahead of half_open TB4 until TB4 proves healthy
-    assert tracker.candidate_links("jw14m2")[0].name == "lan-10gbe"
-    assert tracker.candidate_links("jw14m2")[1].name == "tb4-direct"
+    assert tracker.candidate_links("m2max")[0].name == "lan-10gbe"
+    assert tracker.candidate_links("m2max")[1].name == "tb4-direct"
 
     # Successful TB4 probe closes circuit and restores TB4 precedence + EWMA RTT
-    tracker.record_link_success("jw14m2", "tb4-direct", rtt_ms=0.19)
-    assert tracker.best_link("jw14m2").name == "tb4-direct"  # type: ignore[union-attr]
-    assert tracker.effective_link_rtt_ms("jw14m2", cfg.node("jw14m2").link_by_name("tb4-direct")) == pytest.approx(0.19)  # type: ignore[arg-type]
+    tracker.record_link_success("m2max", "tb4-direct", rtt_ms=0.19)
+    assert tracker.best_link("m2max").name == "tb4-direct"  # type: ignore[union-attr]
+    assert tracker.effective_link_rtt_ms("m2max", cfg.node("m2max").link_by_name("tb4-direct")) == pytest.approx(0.19)  # type: ignore[arg-type]
 
 
 def test_oecp_l0_probe_captures_vocab_topology_and_native_spec():
@@ -399,9 +399,9 @@ def test_oecp_l0_probe_captures_vocab_topology_and_native_spec():
     cfg = m5_m2_rx9070_topology()
 
     def fake_get(url: str, timeout_s: float, headers: Any) -> dict[str, Any]:
-        if "169.254.10.2" in url and url.endswith("/v1/models"):
+        if "m2-tb4.example" in url and url.endswith("/v1/models"):
             return {"data": [{"id": "Qwen4-35B-A3B-4bit"}]}
-        if "169.254.10.2" in url and url.endswith("/.well-known/oecp"):
+        if "m2-tb4.example" in url and url.endswith("/.well-known/oecp"):
             return {
                 "oecp_version": "1.0",
                 "supported_levels": [0],
@@ -445,7 +445,7 @@ def test_egpu_port_refused_does_not_poison_tb4_link_for_m2_unified():
     ok_egpu, _ = tracker.probe_endpoint("m2-rx9070-chat", force=True)
     assert ok_egpu is False
 
-    # RX 9070 endpoint circuit opened, BUT jw14m2 TB4 link stays healthy for m2-unified!
+    # RX 9070 endpoint circuit opened, BUT m2max TB4 link stays healthy for m2-unified!
     assert tracker.endpoint_available("m2-rx9070-chat")[0] is False
     ok_m2, link_m2, _ = tracker.endpoint_available("m2-unified")
     assert ok_m2 is True and link_m2 is not None and link_m2.name == "tb4-direct"
@@ -456,14 +456,14 @@ def test_egpu_port_refused_does_not_poison_tb4_link_for_m2_unified():
 
 def test_prefix_hash_stable_across_multiturn_chat_and_priority_parsing():
     turn1 = {
-        "model": "darkhorse/assistant",
+        "model": "splice/assistant",
         "messages": [
             {"role": "system", "content": "You are a concise Rust engineer."},
             {"role": "user", "content": "Audit ggml-vulkan.cpp"},
         ],
     }
     turn2 = {
-        "model": "darkhorse/assistant",
+        "model": "splice/assistant",
         "messages": [
             *turn1["messages"],
             {"role": "assistant", "content": "Sure, reading now."},
@@ -471,7 +471,7 @@ def test_prefix_hash_stable_across_multiturn_chat_and_priority_parsing():
         ],
     }
     different = {
-        "model": "darkhorse/assistant",
+        "model": "splice/assistant",
         "messages": [
             {"role": "system", "content": "Different system prompt."},
             {"role": "user", "content": "Audit ggml-vulkan.cpp"},
@@ -500,7 +500,7 @@ def test_routing_local_solo_spillover_priority_and_oversized_peer():
         m5_spillover_tokens=40000,
     )
     router = FleetMeshRouter(cfg, clock=clock)
-    req = {"model": "darkhorse/assistant", "messages": [{"role": "user", "content": "hello"}]}
+    req = {"model": "splice/assistant", "messages": [{"role": "user", "content": "hello"}]}
 
     # 1. Solo chat stays local on M5 Max
     plan_solo = router.plan_route(req)
@@ -511,12 +511,12 @@ def test_routing_local_solo_spillover_priority_and_oversized_peer():
     # 2. M5 Max holding 1 active chat -> concurrent chat spills over TB4 to M2/RX 9070
     router.health.acquire_slot("m5-primary", 4096)
     plan_spill = router.plan_route(req)
-    assert plan_spill.chosen.node.id == "jw14m2"
+    assert plan_spill.chosen.node.id == "m2max"
     assert plan_spill.chosen.link.name == "tb4-direct"
     assert plan_spill.chosen.is_spillover is True
 
     # 3. Record prefix affinity on m2-unified -> follow-up sticks to m2-unified even after M5 frees
-    router._record_prefix_endpoint(plan_spill.prefix_hash, "darkhorse/assistant", "m2-unified")
+    router._record_prefix_endpoint(plan_spill.prefix_hash, "splice/assistant", "m2-unified")
     router.health.release_slot("m5-primary", 4096)
     plan_warm = router.plan_route(req)
     assert plan_warm.chosen.endpoint.id == "m2-unified"
@@ -533,7 +533,7 @@ def test_routing_local_solo_spillover_priority_and_oversized_peer():
     router_prio = FleetMeshRouter(cfg_hi_spill, clock=clock)
     router_prio.health.acquire_slot("m5-primary", 1024)
     p_bg = router_prio.plan_route(req, headers={"X-Darkhorse-Priority": "background"})
-    assert p_bg.chosen.node.id == "jw14m2"
+    assert p_bg.chosen.node.id == "m2max"
     assert p_bg.chosen.is_spillover is True
 
     # 6. Peer-only oversized 122B model routes cleanly to M2 Max, fails closed 503 when M2 offline
@@ -541,7 +541,7 @@ def test_routing_local_solo_spillover_priority_and_oversized_peer():
     assert p_big.chosen.endpoint.id == "m2-unified"
     assert p_big.chosen.link.name == "tb4-direct"
 
-    router.health.set_node_offline("jw14m2", True)
+    router.health.set_node_offline("m2max", True)
     with pytest.raises(MeshError) as exc_info:
         router.plan_route({"model": "Qwen4-122B-Q4_K_M", "messages": [{"role": "user", "content": "hi"}]})
     assert exc_info.value.status == 503
@@ -575,7 +575,7 @@ def test_drafter_offload_prefers_rx9070_egpu_and_gates_safely():
     eps.append(
         MeshEndpoint(
             id="m2-unified-draft",
-            node_id="jw14m2",
+            node_id="m2max",
             port=18086,
             models=("Qwen4-1.7B-Q4_K_M",),
             roles=frozenset({"drafter", "decode"}),
@@ -602,13 +602,13 @@ def test_drafter_offload_prefers_rx9070_egpu_and_gates_safely():
     assert plan_m2.link_name == "tb4-direct"
 
     # 3. TB4 unplugged -> M2 drafter shifts seamlessly to 10GbE (0.55ms RTT still <= 2.5ms gate)
-    router.health.set_link_offline("jw14m2", "tb4-direct", True, reason="TB4 cable unplugged")
+    router.health.set_link_offline("m2max", "tb4-direct", True, reason="TB4 cable unplugged")
     plan_10g = router.plan_drafter_offload(prompt_tokens=2048, output_tokens=128)
     assert plan_10g.active is True
     assert plan_10g.link_name == "lan-10gbe"
 
     # 4. Full M2 offline -> falls back cleanly to target-only
-    router.health.set_node_offline("jw14m2", True, reason="M2 sleeping")
+    router.health.set_node_offline("m2max", True, reason="M2 sleeping")
     plan_off = router.plan_drafter_offload()
     assert plan_off.active is False
     assert plan_off.fallback_mode == "target-only"
@@ -776,11 +776,11 @@ def test_live_full_m2_unplug_falls_back_to_m5_local_and_recovers():
     t.start()
     try:
         base = f"http://127.0.0.1:{mesh_port}"
-        chat_req = {"model": "darkhorse/assistant", "messages": [{"role": "user", "content": "stay alive"}]}
+        chat_req = {"model": "splice/assistant", "messages": [{"role": "user", "content": "stay alive"}]}
 
         # Force prefix affinity onto m2-unified, then kill BOTH M2 links (M2 completely unplugged)
         p_hash = compute_prefix_hash(chat_req)
-        router._record_prefix_endpoint(p_hash, "darkhorse/assistant", "m2-unified")
+        router._record_prefix_endpoint(p_hash, "splice/assistant", "m2-unified")
         m2_tb4.stop()
         m2_10g.stop()
 
@@ -860,7 +860,7 @@ def test_live_concurrent_chat_spillover_and_rx9070_egpu_unplug():
                 _http_json,
                 f"{base}/v1/chat/completions",
                 method="POST",
-                body={"model": "darkhorse/assistant", "messages": [{"role": "user", "content": "slow chat 1"}]},
+                body={"model": "splice/assistant", "messages": [{"role": "user", "content": "slow chat 1"}]},
             )
             assert m5_started.wait(timeout=5.0)
 
@@ -868,7 +868,7 @@ def test_live_concurrent_chat_spillover_and_rx9070_egpu_unplug():
             code2, hdrs2, body2 = _http_json(
                 f"{base}/v1/chat/completions",
                 method="POST",
-                body={"model": "darkhorse/assistant", "messages": [{"role": "user", "content": "fast chat 2"}]},
+                body={"model": "splice/assistant", "messages": [{"role": "user", "content": "fast chat 2"}]},
             )
             assert code2 == 200
             assert hdrs2["X-Splice-Mesh-Endpoint"] == "m2-rx9070-chat"
@@ -881,7 +881,7 @@ def test_live_concurrent_chat_spillover_and_rx9070_egpu_unplug():
             code3, hdrs3, body3 = _http_json(
                 f"{base}/v1/chat/completions",
                 method="POST",
-                body={"model": "darkhorse/assistant", "messages": [{"role": "user", "content": "fast chat 3"}]},
+                body={"model": "splice/assistant", "messages": [{"role": "user", "content": "fast chat 3"}]},
             )
             assert code3 == 200
             assert hdrs3["X-Splice-Mesh-Endpoint"] == "m2-unified"
@@ -926,8 +926,8 @@ def test_http_503_skips_backup_link_for_same_endpoint():
         m2_rx9070_draft_port=None,
     )
     router = FleetMeshRouter(cfg)
-    req = {"model": "darkhorse/assistant", "messages": [{"role": "user", "content": "503 test"}]}
-    router._record_prefix_endpoint(compute_prefix_hash(req), "darkhorse/assistant", "m2-unified")
+    req = {"model": "splice/assistant", "messages": [{"role": "user", "content": "503 test"}]}
+    router._record_prefix_endpoint(compute_prefix_hash(req), "splice/assistant", "m2-unified")
     try:
         reply, hdrs = router.complete_chat(req)
         assert hdrs["X-Splice-Mesh-Endpoint"] == "m5-primary"
@@ -976,8 +976,8 @@ def test_cli_mesh_init_status_plan_and_splice_serve(tmp_path: Path, capsys):
         assert st_out["endpoints"]["m5-primary"]["available"] is True
         assert st_out["endpoints"]["m2-unified"]["available"] is True
 
-        # 3. `splice mesh plan CONFIG --model darkhorse/assistant --no-probe`
-        rc_pl = cli.main(["mesh", "plan", str(cfg_path), "--model", "darkhorse/assistant", "--no-probe"])
+        # 3. `splice mesh plan CONFIG --model splice/assistant --no-probe`
+        rc_pl = cli.main(["mesh", "plan", str(cfg_path), "--model", "splice/assistant", "--no-probe"])
         assert rc_pl == 0
         pl_out = json.loads(capsys.readouterr().out)
         assert pl_out["route"]["chosen"]["endpoint_id"] == "m5-primary"
