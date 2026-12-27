@@ -872,7 +872,9 @@ def _engine_door() -> str:
 # Endpoint keys only the Router can serve: xkv handoffs, slot-file splits,
 # relays, prefix residency and offload proofs all need the plan modes, parity
 # gating and session root leases the engine door knows nothing about.
-_ROUTER_ONLY_KEYS = frozenset({"xkv", "prefill_node", "slot_dir", "relay", "prefix_tokens", "offload_proof"})
+_ROUTER_ONLY_KEYS = frozenset({
+    "xkv", "prefill_node", "slot_dir", "relay", "prefix_tokens", "offload_proof", "sandrunes_slots",
+})
 
 
 def _splice_needs_router(route: Any) -> bool:
