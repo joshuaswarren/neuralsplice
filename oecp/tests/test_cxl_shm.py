@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mmap
 import os
 import stat
 import struct
@@ -29,6 +30,23 @@ from oecp.errors import (
 )
 
 pytestmark = pytest.mark.skipif(not is_cxl_shm_available(), reason="POSIX cxl_shm unavailable")
+
+
+def test_publish_on_16k_host_keeps_4k_wire_layout(tmp_path, monkeypatch):
+    flushed = []
+
+    class HostMapping(mmap.mmap):
+        def flush(self, offset=0, size=0):
+            assert offset % 16384 == 0
+            flushed.append((offset, size))
+
+    monkeypatch.setattr(mmap, "mmap", HostMapping)
+    monkeypatch.setattr(mmap, "PAGESIZE", 16384)
+    with CxlShmRegion.create(tmp_path / "pool", data_capacity=20480) as region:
+        slot = region.publish(1, bytes(16384), owner_id=1)
+        assert slot.data_offset == 4096
+        region.publish(2, b"payload", owner_id=1)
+        assert (16384, 4096 + CXL_CACHE_LINE) in flushed
 
 
 def test_cxl_shm_roundtrip_0600_alignment_and_zero_copy_view(tmp_path: Path):
