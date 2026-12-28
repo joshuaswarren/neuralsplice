@@ -45,6 +45,37 @@ def test_cell_ext_records_are_12_bytes_and_roundtrip():
 
 
 @pytest.mark.parametrize("has_ext", [False, True])
+def test_emit_batches_cells_without_changing_their_bytes(has_ext):
+    positions = np.arange(-8192, 8194, dtype=np.int32)[::2]
+    ext = np.arange(3 * len(positions), dtype=np.int32).reshape(-1, 3)[::-1] if has_ext else None
+    st = ggml_state.GgmlSeqState(17, positions, False, 0, 0, [], [], ext)
+    parts = list(ggml_state.emit_parts(st))
+    expected = b"".join(
+        struct.pack("<iIiiii", p, 1, *ext[i], 17) if has_ext else struct.pack("<iIi", p, 1, 17)
+        for i, p in enumerate(positions)
+    )
+    assert b"".join(parts[1:-1]) == expected
+    assert len(parts) < 16  # a streaming writer should not see one write per token
+
+
+def test_emit_preserves_wider_integer_cells():
+    st = _state(F16, False, 0)
+    st.cell_ext = np.arange(3 * S, dtype=np.int32).reshape(S, 3)
+    expected = ggml_state.emit(st)
+    st.positions = st.positions.astype(np.int64)
+    st.cell_ext = st.cell_ext.astype(np.int64)
+    assert ggml_state.emit(st) == expected
+
+
+@pytest.mark.parametrize("field", ["positions", "cell_ext"])
+def test_emit_rejects_out_of_range_cell_words(field):
+    st = _state(F16, False, 0)
+    setattr(st, field, np.full(S if field == "positions" else (S, 3), 2**31, dtype=np.int64))
+    with pytest.raises(struct.error):
+        ggml_state.emit(st)
+
+
+@pytest.mark.parametrize("has_ext", [False, True])
 @pytest.mark.parametrize("seq_counts", [(), (1, 1, 1, 1), (2, 1, 1, 1), (1, 2, 0, 3), (1, 1, 1, 2)])
 def test_cell_layout_preserves_positions_and_tensor_boundary(has_ext, seq_counts):
     positions = [-19, 5, 123456, 7][:len(seq_counts)]
