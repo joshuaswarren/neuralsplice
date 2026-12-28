@@ -112,6 +112,38 @@ def _stats(port, key):
     return adm[key]
 
 
+def test_cross_family_parity_missing_response_head_does_not_repost(tmp_path):
+    if not BINARY.exists():
+        pytest.skip("build splice-engine-door first")
+
+    received = []
+
+    class DropAfterPost(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            # The engine saw the POST, but the door never sees a response.
+            self.close_connection = True
+
+        def log_message(self, *args):
+            pass
+
+    proc, engine, port = _spawn_door(tmp_path, DropAfterPost)
+    conn = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        body = {"model": "qwen4-35b", "prompt": "only once", "stream": True}
+        conn.request("POST", "/v1/completions", json.dumps(body), {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        assert response.status == 502
+        response.read()
+        assert received == [body]
+    finally:
+        conn.close()
+        proc.terminate()
+        proc.wait(timeout=5)
+        engine.shutdown()
+        engine.server_close()
+
+
 def test_cross_family_parity_head_timeout_holds_the_slot_until_the_late_worker_ends(tmp_path):
     """The finding, end to end: a head timeout abandons the relay, the worker
     keeps the admission slot held while the silent upstream still holds the

@@ -183,13 +183,26 @@ pub fn loadEngines(alloc: std.mem.Allocator, route_json: []const u8) !Engines {
                 else => {},
             }
         }
-        const scheduler = try alloc.create(sched.EngineScheduler);
-        scheduler.* = sched.EngineScheduler.init(sched_cfg);
+        const explicit_scheduler_config = ep.object.get("max_inflight") != null or
+            ep.object.get("max_inflight_tokens") != null or
+            ep.object.get("max_prefill") != null or
+            ep.object.get("prefix_warmup") != null;
         const trimmed_url = try alloc.dupe(u8, std.mem.trimEnd(u8, url, "/"));
         const declared_mlx = std.mem.eql(u8, family, "omarchy-mlx") or
             std.mem.eql(u8, entry.key_ptr.*, "omarchy-mlx");
         const admission_option = ep.object.get("mlx_lm_admission") orelse .null;
         const admission = if (admission_option == .bool) admission_option.bool else declared_mlx;
+        // An explicit mlx_lm_admission=false restores the legacy unmanaged
+        // path: no slot permit, no retrying scheduler, and no token budget.
+        // Explicit scheduler keys still opt back in independently.
+        const scheduler: ?*sched.EngineScheduler = if (admission_option == .bool and
+            !admission_option.bool and !explicit_scheduler_config)
+            null
+        else blk: {
+            const engine_scheduler = try alloc.create(sched.EngineScheduler);
+            engine_scheduler.* = sched.EngineScheduler.init(sched_cfg);
+            break :blk engine_scheduler;
+        };
         const mlx_admission: ?*MlxAdmission = if (admission) blk: {
             const backend_url = if (std.mem.endsWith(u8, trimmed_url, "/v1")) trimmed_url[0 .. trimmed_url.len - 3] else trimmed_url;
             const found = try admission_by_url.getOrPut(alloc, backend_url);
@@ -1339,6 +1352,24 @@ fn handleReqME(
     var answered = false;
     var attempt: u8 = 0;
     while (attempt < 3) : (attempt += 1) {
+        // The shared stock MLX gate must grant its permit before we occupy a
+        // per-route scheduler slot. Otherwise background waiters can hold
+        // every scheduler slot and prevent interactive work reaching the gate.
+        const permit = if (route.engine.mlx_admission) |gate|
+            gate.acquire(io, fwd.len, priority) catch {
+                try req.respond("{\"error\":{\"message\":\"MLX-LM admission queue busy\"}}", .{
+                    .status = .too_many_requests,
+                    .extra_headers = &.{
+                        .{ .name = "content-type", .value = "application/json" },
+                        .{ .name = "retry-after", .value = "1" },
+                    },
+                });
+                res = .{ .status = 429 };
+                answered = true;
+                break;
+            }
+        else
+            null;
         var lease = sched.Lease{};
         var has_lease = false;
         if (route.engine.scheduler) |engine_sched| {
@@ -1348,6 +1379,7 @@ fn handleReqME(
                 .prefix_hash = meta.prefix_hash,
                 .is_retry = attempt > 0,
             }, queue_timeout_us) catch {
+                if (permit) |p| p.release(io);
                 try writeJson(req, .service_unavailable, "{\"error\":{\"message\":\"engine admission queue timeout\"}}");
                 res = .{ .status = 503 };
                 answered = true;
@@ -1376,23 +1408,12 @@ fn handleReqME(
             if (has_lease) route.engine.scheduler else null,
             lease,
             has_lease and attempt < 2,
+            permit,
         ) catch |err| switch (err) {
             error.UpstreamOverload => {
                 // The worker already clamped (recordOverload) and released
                 // before this error surfaced; just retry with a fresh lease.
                 continue;
-            },
-            error.EngineBusy => {
-                try req.respond("{\"error\":{\"message\":\"MLX-LM admission queue busy\"}}", .{
-                    .status = .too_many_requests,
-                    .extra_headers = &.{
-                        .{ .name = "content-type", .value = "application/json" },
-                        .{ .name = "retry-after", .value = "1" },
-                    },
-                });
-                res = .{ .status = 429 };
-                answered = true;
-                break;
             },
             else => {
                 try writeJson(req, .bad_gateway, "{\"error\":{\"message\":\"engine unreachable\"}}");
@@ -1683,7 +1704,7 @@ fn relayThread(io: std.Io, req: *std.http.Server.Request, shared: *RelayShared, 
 }
 
 fn relayWithDeadline(alloc: std.mem.Allocator, io: std.Io, req: *std.http.Server.Request, route: Route, forward_body: []u8, wants_stream: bool, authorization: ?[]const u8, priority: ?[]const u8, start_us: i128) !RelayResult {
-    return relayWithDeadlineEx(alloc, io, req, route, forward_body, wants_stream, authorization, priority, start_us, null, null, .{}, false);
+    return relayWithDeadlineEx(alloc, io, req, route, forward_body, wants_stream, authorization, priority, start_us, null, null, .{}, false, null);
 }
 
 /// Lease ownership moves in with `lease`: from here on the handler never
@@ -1706,6 +1727,7 @@ fn relayWithDeadlineEx(
     scheduler: ?*sched.EngineScheduler,
     lease: sched.Lease,
     can_retry_overload: bool,
+    mlx_permit: ?MlxAdmission.Permit,
 ) !RelayResult {
     // Fail closed (error.PreResponse -> the caller's 502): the sync fallback
     // relayResponse is unbounded, and a setup failure under memory pressure
@@ -1715,15 +1737,7 @@ fn relayWithDeadlineEx(
     // Parameters are immutable in Zig; the pre-spawn release paths take the
     // lease's address, so ownership lands in this mutable local first.
     var owned_lease = lease;
-    var permit: ?MlxAdmission.Permit = null;
-    if (route.engine.mlx_admission) |gate| {
-        permit = gate.acquire(io, forward_body.len, priority) catch |err| {
-            // EngineBusy or any gate refusal: the owned admission slot is
-            // dropped before the 429 propagates — never double-counted.
-            if (scheduler) |eng| eng.release(io, &owned_lease, false);
-            return err;
-        };
-    }
+    var permit = mlx_permit;
     defer if (permit) |p| p.release(io);
     if (!reserveWorkerSlot()) {
         if (scheduler) |eng| eng.release(io, &owned_lease, false);
@@ -1855,72 +1869,73 @@ fn relayResponse(
         break :blk 1;
     } else 0;
 
-    // Prefer the shared keep-alive connection pool when available, falling back
-    // once to a fresh connection if a pooled idle socket was closed by upstream.
-    var local_client: ?std.http.Client = null;
-    defer if (local_client) |*lc| lc.deinit();
-
-    var up_req: std.http.Client.Request = undefined;
-    var resp: std.http.Client.Response = undefined;
-    var have_req = false;
-    defer if (have_req) up_req.deinit();
-
+    // Cull stale idle sockets before sending. Once we attempt the POST, a
+    // missing head cannot tell us whether the engine ran the request.
+    var local_client: std.http.Client = .{
+        .io = io,
+        .allocator = alloc,
+        .read_buffer_size = 16 * 1024,
+        .write_buffer_size = 32 * 1024,
+    };
+    defer local_client.deinit();
     const pooled = if (shared) |s| s.upstream_client else null;
-    if (pooled) |pclient| {
-        // Initialize directly into `up_req` (never move a Request after receiveHead:
-        // Response holds a pointer back to `&up_req` for reader state tracking).
-        up_req = pclient.request(.POST, uri, .{
-            .headers = .{
-                .content_type = .{ .override = "application/json" },
-                .accept_encoding = .{ .override = "identity" },
-                .authorization = if (authorization) |value| .{ .override = value } else .default,
-            },
-            .extra_headers = extra_headers[0..extra_len],
-            .redirect_behavior = .not_allowed,
-            .keep_alive = true,
-        }) catch return error.PreResponse;
-        have_req = true;
-        if (up_req.sendBodyComplete(forward_body)) |_| {
-            if (up_req.receiveHead(&.{})) |r| {
-                resp = r;
-            } else |_| {
-                if (up_req.connection) |c| c.closing = true;
-                up_req.deinit();
-                have_req = false;
+    var client = pooled orelse &local_client;
+    var conn: ?*std.http.Client.Connection = null;
+    if (builtin.os.tag != .windows) {
+        if (pooled) |pclient| {
+            var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+            const host = std.Io.net.HostName.fromUri(uri, &host_buf) catch return error.PreResponse;
+            const protocol = std.http.Client.Protocol.fromUri(uri) orelse return error.PreResponse;
+            for (0..8) |_| {
+                const idle = (pclient.connection_pool.findConnection(io, .{
+                    .host = host,
+                    .port = uri.port orelse if (protocol == .tls) 443 else 80,
+                    .protocol = protocol,
+                }) catch return error.PreResponse) orelse break;
+                const sock = idle.stream_writer.stream.socket.handle;
+                var probe: [1]u8 = undefined;
+                var n = std.c.recv(sock, &probe, 1, std.c.MSG.PEEK | std.c.MSG.DONTWAIT);
+                while (n < 0 and std.c.errno(n) == .INTR)
+                    n = std.c.recv(sock, &probe, 1, std.c.MSG.PEEK | std.c.MSG.DONTWAIT);
+                if (n < 0 and std.c.errno(n) == .AGAIN) {
+                    conn = idle;
+                    break;
+                }
+                idle.closing = true;
+                pclient.connection_pool.release(idle, io);
+            } else {
+                // A pool of stale sockets must not delay the request indefinitely.
+                client = &local_client;
             }
-        } else |_| {
-            if (up_req.connection) |c| c.closing = true;
-            up_req.deinit();
-            have_req = false;
         }
     }
-    if (!have_req) {
-        local_client = .{
-            .io = io,
-            .allocator = alloc,
-            .read_buffer_size = 16 * 1024,
-            .write_buffer_size = 32 * 1024,
-        };
-        up_req = local_client.?.request(.POST, uri, .{
-            .headers = .{
-                .content_type = .{ .override = "application/json" },
-                .accept_encoding = .{ .override = "identity" },
-                .authorization = if (authorization) |value| .{ .override = value } else .default,
-            },
-            .extra_headers = extra_headers[0..extra_len],
-            .redirect_behavior = .not_allowed,
-            .keep_alive = false,
-        }) catch return error.PreResponse;
-        have_req = true;
-        up_req.sendBodyComplete(forward_body) catch {
-            if (up_req.connection) |c| c.closing = true;
-            return error.PreResponse;
-        };
-        resp = up_req.receiveHead(&.{}) catch {
-            if (up_req.connection) |c| c.closing = true;
-            return error.PreResponse;
-        };
-    }
+
+    var up_req = client.request(.POST, uri, .{
+        .headers = .{
+            .content_type = .{ .override = "application/json" },
+            .accept_encoding = .{ .override = "identity" },
+            .authorization = if (authorization) |value| .{ .override = value } else .default,
+        },
+        .extra_headers = extra_headers[0..extra_len],
+        .redirect_behavior = .not_allowed,
+        .keep_alive = client != &local_client,
+        .connection = conn,
+    }) catch {
+        if (conn) |idle| {
+            idle.closing = true;
+            client.connection_pool.release(idle, io);
+        }
+        return error.PreResponse;
+    };
+    defer up_req.deinit();
+    up_req.sendBodyComplete(forward_body) catch {
+        if (up_req.connection) |c| c.closing = true;
+        return error.PreResponse;
+    };
+    var resp = up_req.receiveHead(&.{}) catch {
+        if (up_req.connection) |c| c.closing = true;
+        return error.PreResponse;
+    };
 
     result.ttft_us = nowUs() - start_us;
     const up_status: u16 = @backingInt(resp.head.status);
@@ -2168,7 +2183,7 @@ test "pre-spawn relay failure releases the owned admission lease exactly once" {
     defer shared_frame_alloc = old_alloc;
     const body = try std.testing.allocator.alloc(u8, 0);
     defer std.testing.allocator.free(body);
-    try std.testing.expectError(error.PreResponse, relayWithDeadlineEx(std.testing.allocator, io, undefined, route, body, false, null, null, 0, null, &engine_sched, acquired, false));
+    try std.testing.expectError(error.PreResponse, relayWithDeadlineEx(std.testing.allocator, io, undefined, route, body, false, null, null, 0, null, &engine_sched, acquired, false, null));
     try std.testing.expectEqual(@as(u32, 0), engine_sched.snapshot(io).active);
     try std.testing.expectEqual(@as(u32, 0), in_flight_workers.load(.monotonic));
 }
