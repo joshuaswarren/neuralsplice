@@ -491,6 +491,34 @@ static void t_f16_wire_bits() {
           "f16(NaN) %04x", ls_q4_f32_to_f16(std::numeric_limits<float>::quiet_NaN()));
 }
 
+static void t_f16_underflow() {
+    // Full blocks keep every case out of the scalar tail on AVX2 hosts.
+    auto check = [](const uint32_t (&bits)[8], const uint16_t (&expected)[8]) {
+        float src[8];
+        uint16_t dst[8];
+        std::memcpy(src, bits, sizeof(src));
+        ls_q4_f16_row(src, dst, 8);
+        for (size_t i = 0; i < 8; ++i) {
+            const auto scalar = ls_q4_f32_to_f16(src[i]);
+            CHECK(dst[i] == expected[i] && scalar == expected[i],
+                  "f32=%08x row=%04x scalar=%04x expected=%04x", bits[i], dst[i], scalar, expected[i]);
+        }
+    };
+
+    // Reported inputs, the tie at 2^-25 and its neighbors, carry to min normal, Inf and NaN.
+    check({0x03000001u, 0xa6cecc1bu, 0x32ffffffu, 0x33000000u,
+           0x33000001u, 0x387fe000u, 0xff800000u, 0x7f800001u},
+          {0x0000, 0x8000, 0x0000, 0x0000, 0x0001, 0x0400, 0xfc00, 0x7e00});
+
+    // Exponents 0..94 would require shifts >= 32; 95..101 also round to signed zero.
+    for (uint32_t exp = 0; exp <= 101; ++exp) {
+        const uint32_t p = exp << 23, n = p | 0x80000000u;
+        check({p, p | 1u, p | 0x400000u, p | 0x7fffffu,
+               n, n | 1u, n | 0x400000u, n | 0x7fffffu},
+              {0, 0, 0, 0, 0x8000, 0x8000, 0x8000, 0x8000});
+    }
+}
+
 static void t_f16_rows() {
     std::vector<float> logits;
     auto add = [&](uint32_t bits) {
@@ -589,6 +617,7 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--serve") == 0)
         return serve_mode(argc, argv);
     t_f16_wire_bits();
+    t_f16_underflow();
     t_f16_rows();
     t_managed_and_send_logits();
     t_prefix();

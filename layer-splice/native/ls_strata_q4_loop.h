@@ -81,7 +81,11 @@ static inline void ls_q4_f16_blocks(const float* src, uint16_t* dst, size_t n) {
 
         const auto sig = _mm256_or_si256(_mm256_and_si256(mag, _mm256_set1_epi32(0x7fffff)),
                                         _mm256_set1_epi32(0x800000));
-        const auto shift = _mm256_sub_epi32(_mm256_set1_epi32(126), e);
+        // Raw exponents below 102 always round to signed zero (scalar e < -10).
+        // At shift 25 even the largest 24-bit sig is below halfway; keep
+        // shifts 14..24 unchanged for gradual underflow and ties to even.
+        const auto shift = _mm256_min_epu32(_mm256_sub_epi32(_mm256_set1_epi32(126), e),
+                                            _mm256_set1_epi32(25));
         const auto half = _mm256_sllv_epi32(one, _mm256_sub_epi32(shift, one));
         const auto low_odd = _mm256_and_si256(_mm256_srlv_epi32(sig, shift), one);
         const auto bias = _mm256_sub_epi32(_mm256_add_epi32(half, low_odd), one);
