@@ -333,10 +333,8 @@ class CxlShmRegion:
         mm = self._require_open()
         if length <= 0:
             return
-        os_page = _os_page_bytes()
-        page_start = offset & ~(os_page - 1)
-        page_end = min(_align_up(offset + length, os_page), self.region_size)
-        mm.flush(page_start, page_end - page_start)
+        page_start = offset - offset % _os_page_bytes()
+        mm.flush(page_start, offset + length - page_start)
 
     @contextlib.contextmanager
     def _fabric_flock(self):

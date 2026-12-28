@@ -92,24 +92,10 @@ static uint64_t align_up(uint64_t v, uint64_t align) {
     return (v + (align - 1u)) & ~(align - 1u);
 }
 
-static uint64_t host_page_bytes(void) {
-    long ps = sysconf(_SC_PAGESIZE);
-    if (ps > (long)OECP_CXL_PAGE_BYTES) {
-        uint64_t ups = (uint64_t)ps;
-        if ((ups & (ups - 1u)) == 0u) {
-            return ups;
-        }
-    }
-    return (uint64_t)OECP_CXL_PAGE_BYTES;
-}
-
-/* Portable C99 + POSIX visibility barrier: flush modified range to backing
- * mapping via msync(MS_SYNC) on host OS page-aligned boundaries (supports
- * 16 KiB pages on Apple Silicon Linux/macOS while keeping 4 KiB wire layout). */
+/* Only the start of an msync range needs host-page alignment, not the end. */
 static oecp_status_t visibility_flush(oecp_cxl_region_t *r, uint64_t offset, uint64_t len) {
-    uint64_t os_page;
+    long page_size;
     uint64_t page_start;
-    uint64_t page_end;
     size_t sync_len;
 
     if (!r || !r->mm) {
@@ -121,13 +107,12 @@ static oecp_status_t visibility_flush(oecp_cxl_region_t *r, uint64_t offset, uin
     if (offset > r->region_size || len > r->region_size - offset) {
         return OECP_ERR_INTEGRITY;
     }
-    os_page    = host_page_bytes();
-    page_start = offset & ~(os_page - 1u);
-    page_end   = align_up(offset + len, os_page);
-    if (page_end > r->region_size) {
-        page_end = r->region_size;
+    page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) {
+        return OECP_ERR_INTERNAL;
     }
-    sync_len = (size_t)(page_end - page_start);
+    page_start = offset - offset % (uint64_t)page_size;
+    sync_len = (size_t)(offset + len - page_start);
     if (msync(r->mm + page_start, sync_len, MS_SYNC) != 0) {
         return OECP_ERR_INTERNAL;
     }

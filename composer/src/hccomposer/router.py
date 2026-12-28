@@ -574,13 +574,22 @@ class Router:
                     pool.invalidate_health()
                 raise
 
+    def _chat_body(self, engine: str, body: Mapping[str, Any], *, stream: bool) -> dict[str, Any]:
+        forward = {**body, "model": self.endpoints[engine].model, "stream": stream}
+        pool = self._slots.get(engine)
+        if pool and pool.replay:
+            # Request native checkpoint reuse without pinning a slot or
+            # trimming text. The server alone can prove a token/state match.
+            forward.setdefault("cache_prompt", True)
+        return forward
+
     def complete_chat(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Forward a chat request to its engine, using that engine's native chat template."""
         with self._chat_engine(body) as (engine, endpoint, _):
             node = http_node(url=f"{endpoint.url}/v1/chat/completions", model=endpoint.model,
                              timeout_s=_answer_timeout(body))
             try:
-                return chat_stream.checked_answer(node.call({**body, "model": endpoint.model, "stream": False}))
+                return chat_stream.checked_answer(node.call(self._chat_body(engine, body, stream=False)))
             except chat_stream.BROKEN as error:
                 # A refused, timed-out, 5xx or unreadable engine is not the caller's fault.
                 raise RouteError(502, f"{engine} failed: {error}") from error
@@ -589,7 +598,7 @@ class Router:
         """The same request as the engine's own SSE events, as they arrive. Failures before the first event raise
         RouteError. Close the generator to drop the engine call and free the engine."""
         with self._chat_engine(body, stream=True) as (engine, endpoint, ready):
-            forward = {**body, "model": endpoint.model, "stream": True}
+            forward = self._chat_body(engine, body, stream=True)
             try:
                 data = json.dumps(forward, allow_nan=False).encode()
                 response = open_post(f"{endpoint.url}/v1/chat/completions", data, _answer_timeout(data))
@@ -1631,7 +1640,8 @@ def load_router(path: Path, conversation_cache_mib: float | None = None) -> Rout
     Optional `"kv_quota_tokens": N` bounds retained root-prefix tokens across sessions (0/absent: count only).
     `"conversation_cache_mib"` sizes the host-RAM conversation parking; the flag wins when given.
     Engine `"sandrunes_slots": {"max_inflight": 2, "unified_kv": true}` opts into HTTP slot admission.
-    Set unified_kv only for a unified KV server with PRO_KV off; it is not advertised in L0."""
+    Set unified_kv only for a unified KV server with PRO_KV off; it is not advertised in L0.
+    Use `"llamacpp_slots": {"max_inflight": 2}` for upstream llama.cpp Vulkan instead."""
     config = json.loads(path.read_text(encoding="utf-8"))
     endpoints = {name: _endpoint(spec, path.parent) for name, spec in config["engines"].items()}
     mib = conversation_cache_mib if conversation_cache_mib is not None \
@@ -1651,10 +1661,15 @@ def load_router(path: Path, conversation_cache_mib: float | None = None) -> Rout
     )
     for name, ep in router.endpoints.items():
         spec = config["engines"][name]
-        if "sandrunes_slots" in spec:
+        slot_keys = {"sandrunes_slots", "llamacpp_slots"} & spec.keys()
+        if slot_keys:
+            if len(slot_keys) > 1:
+                raise ValueError("choose only one of sandrunes_slots and llamacpp_slots")
+            key = slot_keys.pop()
             if ep.xkv or ep.managed or sum(other.url == ep.url for other in router.endpoints.values()) != 1:
-                raise ValueError("sandrunes_slots needs a dedicated HTTP engine; use aliases for extra model ids")
-            router._slots[name] = sandrunes.probe(ep.url, ep.model, spec["sandrunes_slots"], HEALTH_TIMEOUT_S)
+                raise ValueError(f"{key} needs a dedicated HTTP engine; use aliases for extra model ids")
+            router._slots[name] = sandrunes.probe(ep.url, ep.model, spec[key], HEALTH_TIMEOUT_S,
+                                                  upstream=key == "llamacpp_slots", aliases=ep.aliases)
     if "handoff" in config:
         if any(ep.model == HANDOFF_MODEL for ep in endpoints.values()):
             raise ValueError("handoff conflicts with a served model id")

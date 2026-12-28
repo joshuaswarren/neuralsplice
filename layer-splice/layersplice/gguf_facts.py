@@ -5,6 +5,7 @@ never import each other — this module is the boundary. Everything printed
 here is computed by the same code the layer budget uses."""
 
 import json
+import struct
 import sys
 
 from . import auto_router, gpu_budget
@@ -18,7 +19,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         profile = auto_router.profile_gguf(argv[0])
         kv = gpu_budget.kv_ctx_bytes(profile, 1)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, struct.error) as error:
         print(f"{type(error).__name__}: {error}", file=sys.stderr)
         return 2
     if kv <= 0 or (profile.is_looped and not profile.latent_kv):
@@ -30,6 +31,10 @@ def main(argv: list[str] | None = None) -> int:
         "weight_bytes": profile.size_bytes,
         "kv_bytes_per_token": kv,
         "headroom_bytes": gpu_budget.HEADROOM_BYTES,
+        "recurrent_bytes": profile.recurrent_bytes,
+        "architecture": profile.arch,
+        "quant_name": profile.quant_name,
+        "quant_bits": profile.quant_bits,
     }))
     return 0
 

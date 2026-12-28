@@ -1,4 +1,4 @@
-"""Admission for a SandRunes HTTP server, not an OECP state transport.
+"""Slot admission for SandRunes and upstream llama-server, not an OECP state transport.
 
 SandRunes owns slot selection and exact token/LoRA matching. In particular,
 pinning id_slot defeats its cache scheduler. A text fingerprint here only
@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from .discovery import _get_json
+from .recommend import classify_model
 
 # Enough shared text to amortize waiting for a cold prefill. Bound the work
 # independently of context length; this is NOT a token count or a cache key.
@@ -63,9 +64,10 @@ def generating(event: bytes) -> bool:
 class SlotPool:
     """Bound chat readers; a queued handoff/erase takes priority over new readers."""
 
-    def __init__(self, width: int, *, share: bool) -> None:
+    def __init__(self, width: int, *, share: bool, replay: bool = False) -> None:
         self.width = width
-        self.share = share
+        self.replay = replay
+        self.share = share and not replay
         self._changed = threading.Condition()
         self._active = self._writers = 0
         self._prefilling: set[bytes] = set()
@@ -107,8 +109,10 @@ class SlotPool:
 
     @contextmanager
     def chat(self, body: Mapping[str, Any], *, stream: bool) -> Iterator[Callable[[], None] | None]:
-        # A buffered response cannot signal generation before decode finishes.
-        key = prefix_hint(body) if self.share and stream else None
+        # A hybrid cannot copy a generating slot's KV: the GDP checkpoint
+        # must match too. Wait for that slot to be idle for native replay,
+        # even for buffered requests. Other prefixes can still run in parallel.
+        key = prefix_hint(body) if self.replay or (self.share and stream) else None
         with self._changed:
             self._changed.wait_for(lambda: not self._writers and self._active < self.width
                                    and key not in self._prefilling)
@@ -137,13 +141,18 @@ class SlotPool:
                 self._changed.notify_all()
 
         try:
-            yield ready if key is not None else None
+            yield ready if key is not None and self.share else None
         finally:
             with self._changed:
                 self._active -= 1
                 if key is not None:
                     self._prefilling.remove(key)
                 self._changed.notify_all()
+
+
+def _nano(*labels: Any) -> bool:
+    return any(isinstance(label, str) and classify_model(label) in {"nemochonk", "mistral5"}
+               for label in labels)
 
 
 def _native_truncate(url: str, model: str, timeout: float) -> bool:
@@ -158,28 +167,39 @@ def _native_truncate(url: str, model: str, timeout: float) -> bool:
         if (caps.get("oecp_version") == "1.0" and isinstance(engine, Mapping) and engine.get("name") == "sandrune"
                 and isinstance(levels, list) and any(type(level) is int and level == 0 for level in levels)
                 and isinstance(models, list)):
-            return any(isinstance(m, Mapping) and m.get("model_id") == model
-                       and isinstance(m.get("exactness"), Mapping)
-                       and m["exactness"].get("rollback_strategy") == "native_truncate" for m in models)
+            matches = [m for m in models if isinstance(m, Mapping) and m.get("model_id") == model]
+            return (len(matches) == 1 and not _nano(matches[0].get("architecture"))
+                    and isinstance(matches[0].get("exactness"), Mapping)
+                    and matches[0]["exactness"].get("rollback_strategy") == "native_truncate")
         return False
     return False
 
 
-def probe(url: str, model: str, config: Any, timeout: float) -> SlotPool:
+def probe(url: str, model: str, config: Any, timeout: float, *,
+          upstream: bool = False, aliases: tuple[str, ...] = ()) -> SlotPool:
     """Validate opt-in once at route load. L0 alone proves neither slots nor unified KV."""
-    if not isinstance(config, dict) or config.keys() - {"max_inflight", "unified_kv"}:
-        raise ValueError("sandrunes_slots expects max_inflight and optional unified_kv")
+    key = "llamacpp_slots" if upstream else "sandrunes_slots"
+    allowed = {"max_inflight"} if upstream else {"max_inflight", "unified_kv"}
+    if not isinstance(config, dict) or config.keys() - allowed:
+        raise ValueError(f"{key} accepts only {sorted(allowed)}")
     limit = config.get("max_inflight")
     unified = config.get("unified_kv", False)
     if type(limit) is not int or not 1 <= limit <= 32 or type(unified) is not bool:
-        raise ValueError("sandrunes_slots requires integer max_inflight (1..32) and boolean unified_kv")
+        raise ValueError(f"invalid {key}: max_inflight must be an integer (1..32), unified_kv a boolean")
     props = _get_json(f"{url}/props", timeout)
     slots = props.get("total_slots")
-    multipliers = props.get("sandrune_multipliers")
-    if not isinstance(multipliers, Mapping) or type(slots) is not int or slots < 1:
-        raise ValueError("sandrunes_slots requires SandRunes /props with total_slots")
+    if type(slots) is not int or slots < 1:
+        raise ValueError(f"{key} requires /props with total_slots")
     width = min(limit, slots)
+    replay = _nano(model, *aliases, props.get("model_path"), props.get("model_alias"), props.get("architecture"))
+    if upstream:
+        if "sandrune_multipliers" in props or not isinstance(props.get("default_generation_settings"), Mapping):
+            raise ValueError("llamacpp_slots requires upstream llama.cpp /props")
+        return SlotPool(width, share=False, replay=replay)
+    multipliers = props.get("sandrune_multipliers")
+    if not isinstance(multipliers, Mapping):
+        raise ValueError("sandrunes_slots requires SandRunes /props with total_slots")
     flags = multipliers.get("enabled_flags")
-    share = (unified and width > 1 and isinstance(flags, Mapping) and flags.get("radix_prefix") is True
-             and _native_truncate(url, model, timeout))
-    return SlotPool(width, share=share)
+    share = (not replay and unified and width > 1 and isinstance(flags, Mapping)
+             and flags.get("radix_prefix") is True and _native_truncate(url, model, timeout))
+    return SlotPool(width, share=share, replay=replay)

@@ -16,10 +16,10 @@ layers_for() returns None and callers keep their legacy value.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 from . import llama_kv
 
@@ -223,7 +223,13 @@ def kv_ctx_bytes(p, n_ctx: int, kv_k: str = "f16", kv_v: str = "f16") -> int:
     per_token_layer = _kv_per_token_layer(p, kv_k, kv_v)
     if per_token_layer <= 0:
         return 0
-    return int(kv_layer_count(p) * n_ctx * per_token_layer)
+    index = getattr(p, "indexer_kv", 0) * _kv_elem(kv_k)
+    return int(n_ctx * (kv_layer_count(p) * per_token_layer + index))
+
+
+def snapshot_bytes(p, n_ctx: int, kv_k: str = "f16", kv_v: str = "f16") -> int:
+    """One sequence's cache payload: token planes plus fixed recurrent state."""
+    return kv_ctx_bytes(p, n_ctx, kv_k, kv_v) + getattr(p, "recurrent_bytes", 0)
 
 
 def _layer_geometry(p) -> tuple[float, float]:
@@ -258,15 +264,20 @@ def gpu_bytes_for(p, ngl: int, n_ctx: int,
     n_layers = getattr(p, "n_layers", 0) or 0
     if n_layers <= 0 or ngl <= 0:
         return 0
-    per_layer, _fixed = _layer_geometry(p)
-    size = float(getattr(p, "size_bytes", 0) or 0)
     if ngl >= n_layers:
-        weights = size
-    else:
-        weights = per_layer * ngl
+        return int(getattr(p, "size_bytes", 0) or 0) + snapshot_bytes(p, n_ctx, kv_k, kv_v)
+    layer_bytes = getattr(p, "layer_bytes", ())
+    weights = sum(layer_bytes[-ngl:]) if layer_bytes else _layer_geometry(p)[0] * ngl
     if getattr(p, "latent_kv", 0):
         kv = kv_ctx_bytes(p, n_ctx, kv_k, kv_v) * min(ngl, n_layers) // n_layers
         return int(weights) + kv
+    if mask := getattr(p, "attention_mask", ()):
+        # llama.cpp offloads a suffix. DSA follows the attention blocks,
+        # fixed state follows the GDP blocks; neither follows average BPW.
+        attn = sum(mask[-ngl:])
+        kv = kv_ctx_bytes(p, n_ctx, kv_k, kv_v) * attn // p.attention_layers
+        state = p.recurrent_bytes * (ngl - attn) // p.recurrent_layers
+        return int(weights) + kv + state
     kv_layers = min(ngl, kv_layer_count(p))
     per_token_layer = _kv_per_token_layer(p, kv_k, kv_v)
     kv = int(kv_layers * n_ctx * per_token_layer) if per_token_layer > 0 else 0
@@ -318,7 +329,7 @@ def unified_context_for(p, *, meminfo: str, floor: int, cap: int,
 
     def fits(n_ctx: int) -> bool:
         left = available - gpu_bytes_for(p, p.n_layers + 1, n_ctx, kv_k, kv_v)
-        root = kv_ctx_bytes(p, n_ctx, kv_k, kv_v)
+        root = snapshot_bytes(p, n_ctx, kv_k, kv_v)
         limit = llama_kv.host_root_limit(
             f"MemTotal: {total_kb} kB\nMemAvailable: {max(0, left) >> 10} kB\n")
         return root <= limit and root + HEADROOM_BYTES <= left

@@ -1253,6 +1253,7 @@ _TOOL_INSTALL_HINTS: dict[str, str] = {
 # corresponding LSP1 worker binary.
 MANAGED_WORKER_BINS: dict[str, str] = {
     "llamacpp": "ls-worker-llamacpp",
+    "sandrune": "ls-worker-sandrune",
     "strata": "ls-worker-strata-q4",
     "prism": "ls-worker-prismml",
 }
