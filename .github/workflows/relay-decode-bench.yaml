@@ -1,0 +1,79 @@
+name: relay-decode-bench
+
+# Relay decode (prefill on one device, KV slot over the slot relay, decode on another) against one device alone.
+# The live run uses two llama-servers on a hosted CPU: it proves that the harness and the relay work, and its speed
+# says nothing about a GPU. No CI runner has two GPUs, so the GPU gap comes from the newest committed receipt.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - tools/relay_decode_bench.py
+      - tools/test_relay_decode_bench.py
+      - composer/src/hccomposer/relay.py
+      - composer/src/hccomposer/router.py
+      - receipts/*relay-decode-gap*/**
+      - .github/workflows/relay-decode-bench.yaml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      MODEL: Qwen3-0.6B-Q8_0.gguf
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Current multi-GPU gap, from the newest committed receipt
+        run: |
+          set -o pipefail
+          newest=$(ls -d receipts/*relay-decode-gap*/result.json 2>/dev/null | sort | tail -1)
+          if [ -n "$newest" ]; then
+            { python3 tools/relay_decode_bench.py --render "$newest"; echo "Source: \`$newest\`"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "**Multi-GPU gap: not measured.** No receipt is committed." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Harness tests
+        run: |
+          python3 -m pip install pytest
+          python3 -m pytest -q tools/test_relay_decode_bench.py
+      - name: Fetch llama.cpp b13001 and the model
+        run: |
+          fetch() { curl -fsSL --retry 3 -O "$1" && echo "$2  $(basename "$1")" | sha256sum -c -; }
+          fetch https://github.com/ggml-org/llama.cpp/releases/download/b13001/llama-b13001-bin-ubuntu-x64.tar.gz \
+            8030e9f4111158b5cdf7e02796689f2376258e6e6f0a63314f7b635ff98f1729
+          mkdir llama && tar -xzf llama-b13001-bin-ubuntu-x64.tar.gz -C llama
+          fetch "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/$MODEL" \
+            9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031
+      - name: Live relay on two CPU servers
+        run: |
+          set -o pipefail
+          server=$(find "$PWD/llama" -name llama-server -type f)
+          mkdir -p bench slots/prefill slots/decode
+          serve() {
+            "$server" --model "$MODEL" --alias qwen3-0.6b --host 127.0.0.1 --port "$2" --ctx-size 4096 --parallel 1 \
+              --threads 4 --slots --slot-save-path "$PWD/slots/$1" > "bench/$1-server.log" 2>&1 &
+          }
+          serve prefill 18081
+          serve decode 18082
+          PYTHONPATH=composer/src python3 -m hccomposer.cli slot-relay slots/prefill --port 18091 > bench/relay.log 2>&1 &
+          for port in 18081 18082 18091; do
+            timeout 120 bash -c "until curl -fsS http://127.0.0.1:$port/health > /dev/null 2>&1; do sleep 1; done"
+          done
+          python3 tools/relay_decode_bench.py --prefill cpu-a=http://127.0.0.1:18081 --decode cpu-b=http://127.0.0.1:18082 \
+            --relay http://127.0.0.1:18091 --slot-dir "$PWD/slots/decode" --model qwen3-0.6b \
+            --device "cpu-a=cpu:hosted runner" --device "cpu-b=cpu:hosted runner" \
+            --records 16,48 --prompts 2 --max-tokens 32 --out bench/result.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: relay-decode-bench
+          path: bench/
