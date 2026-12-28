@@ -391,18 +391,34 @@ fn accumulateTextString(stats: *TextStats, raw: []const u8) void {
         stats.image_tokens += 1024;
         return;
     }
+    if (raw.len == 0) return;
     stats.text_bytes += raw.len;
-    if (raw.len > 0) stats.last_text_slice = raw;
-    var in_word = false;
-    for (raw) |c| {
-        const is_ws = (c == ' ' or c == '\t' or c == '\n' or c == '\r');
-        if (is_ws) {
-            in_word = false;
-        } else if (!in_word) {
-            in_word = true;
-            stats.word_count += 1;
+    stats.last_text_slice = raw;
+    stats.word_count += countRawWords(raw);
+}
+
+/// scanString rejects literal controls and leaves escapes encoded, so only
+/// spaces separate words. Overlap adjacent loads by one byte across blocks.
+fn countRawWords(raw: []const u8) usize {
+    var count: usize = @intFromBool(raw[0] != ' ');
+    var i: usize = 1;
+    const lanes = std.simd.suggestVectorLength(u8) orelse 1;
+    if (lanes > 1) {
+        const V = @Vector(lanes, u8);
+        const Mask = @Int(.unsigned, lanes);
+        const spaces: V = @splat(' ');
+        while (raw.len - i >= lanes) : (i += lanes) {
+            const prev: V = raw[i - 1 ..][0..lanes].*;
+            const curr: V = raw[i..][0..lanes].*;
+            const prev_spaces: Mask = @bitCast(prev == spaces);
+            const curr_spaces: Mask = @bitCast(curr == spaces);
+            count += @popCount(prev_spaces & ~curr_spaces);
         }
     }
+    while (i < raw.len) : (i += 1) {
+        count += @intFromBool(raw[i - 1] == ' ' and raw[i] != ' ');
+    }
+    return count;
 }
 
 /// Recursively scan a `messages` value, validating JSON syntax while summing
@@ -1238,6 +1254,23 @@ test "inspectRequestBody extracts fields, validates JSON, and estimates tokens i
     try std.testing.expectError(error.BadJson, inspectRequestBody("{\"model\":"));
     try std.testing.expectError(error.BadJson, inspectRequestBody("{\"a\":1} trailing"));
     try std.testing.expectError(error.BadJson, inspectRequestBody("{\"a\":true,}"));
+}
+
+test "admission counts words across vector boundaries, escapes and separate strings" {
+    const alloc = std.testing.allocator;
+    var text: [129]u8 = undefined;
+    const unit = "x a b  c d e f ";
+    for (&text, 0..) |*c, i| c.* = unit[i % unit.len];
+    for (0..text.len + 1) |len| {
+        const body = try std.fmt.allocPrint(alloc, "{{\"prompt\":[\"{s}\",\"a\\nb c d e f g h i j k\",\"\"]}}", .{text[0..len]});
+        defer alloc.free(body);
+        var words: u32 = 10;
+        var it = std.mem.tokenizeScalar(u8, text[0..len], ' ');
+        while (it.next() != null) words += 1;
+        const meta = try inspectRequestBody(body);
+        try std.testing.expectEqual(words, meta.est_prompt_tokens);
+    }
+    try std.testing.expectError(error.BadJson, inspectRequestBody("{\"prompt\":\"a\tb\"}"));
 }
 
 test "inspectRequestBody detects shared system prefix and splices aliases without DOM" {
