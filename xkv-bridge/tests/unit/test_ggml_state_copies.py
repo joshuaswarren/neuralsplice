@@ -134,6 +134,15 @@ def test_emit_copies_a_fresh_tensor_once(v_trans):
     assert _peak(drain) < one_tensor * 1.5
 
 
+@pytest.mark.parametrize(("h", "s", "d"), [(4, 8193, 64), (128, 3, 4096)])
+def test_emit_streams_large_head_major_tensors_in_bounded_parts(h, s, d):
+    ks, vs = _canonical(F16, h, s, d, 1)
+    st = _fresh_state(F16, ks, vs, False)
+    parts = list(ggml_state.emit_parts(st))
+    assert b"".join(parts) == _pack(F16, ks, vs, False)
+    assert max(map(len, parts)) <= 1 << 20
+
+
 @pytest.mark.parametrize("v_trans", [False, True])
 def test_wire_frames_of_a_parsed_state_equal_frames_of_an_eager_copy(v_trans):
     """Lazy views must not change a single byte on the wire."""

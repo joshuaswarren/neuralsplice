@@ -276,10 +276,48 @@ def _q8_0_rows(t: EncodedTensor) -> memoryview:
     return memoryview(rows.view(np.uint8).reshape(-1))
 
 
-def _tensor_rows(t: EncodedTensor) -> memoryview:
+def _emit_tensor(t: EncodedTensor):
+    h, _, d = t.shape
+    row_bytes = h * d * 34 // 32 if t.encoding == Q8_0 else h * d * _ELEM[t.encoding].itemsize
+    yield struct.pack("<iQ", GGML_TYPE_IDS[t.encoding], row_bytes)
     if t.encoding == Q8_0:
-        return _q8_0_rows(t)
-    return _flat(t.data["x"].transpose(1, 0, 2), _ELEM[t.encoding])
+        yield _q8_0_rows(t)
+        return
+    rows = t.data["x"].transpose(1, 0, 2)
+    el = _ELEM[t.encoding]
+    if rows.flags.c_contiguous:
+        yield _flat(rows, el)
+        return
+    # Stream the transpose to the state file while each tile is still hot.
+    step = max(1, (512 << 10) // row_bytes)
+    for start in range(0, len(rows), step):
+        yield _flat(rows[start:start + step], el)
+
+
+def _cell_array(a, shape):
+    return isinstance(a, np.ndarray) and a.dtype == np.int32 and a.shape == shape
+
+
+def _emit_cells(st: GgmlSeqState):
+    pos, ext = st.positions, st.cell_ext
+    n = len(pos)
+    if not _cell_array(pos, (n,)) or (ext is not None and not _cell_array(ext, (n, 3))):
+        # Preserve struct.pack's range checks for non-int32 inputs.
+        for i, p in enumerate(pos):
+            extra = b"" if ext is None else struct.pack("<iii", *map(int, ext[i]))
+            yield struct.pack("<iI", int(p), 1) + extra + struct.pack("<i", st.seq_id)
+        return
+
+    batch = 4096
+    for start in range(0, n, batch):
+        stop = min(start + batch, n)
+        cells = np.empty((stop - start, 3 if ext is None else 6), dtype="<i4")
+        cells[:, 0] = pos[start:stop]
+        cells[:, 1] = 1
+        if ext is not None:
+            cells[:, 2:5] = ext[start:stop]
+        cells[:, -1] = st.seq_id
+        yield memoryview(cells).cast("B")
 
 
 def emit(st: GgmlSeqState) -> bytes:
@@ -291,26 +329,19 @@ def emit_parts(st: GgmlSeqState):
     already be in the target context's type, dim order, and rotation."""
     s = len(st.positions)
     yield struct.pack("<IiII", IO_MAGIC, st.seq_id, 1, s)
-    for i, p in enumerate(st.positions):
-        ext = b"" if st.cell_ext is None else struct.pack("<iii", *map(int, st.cell_ext[i]))
-        yield struct.pack("<iI", int(p), 1) + ext + struct.pack("<i", st.seq_id)
+    yield from _emit_cells(st)
     yield struct.pack("<IIII", int(st.v_trans), len(st.k), st.n_rot_k, st.n_rot_v)
     if st.policy_fp is not None:
         if len(st.policy_fp) != POLICY_FP_BYTES:
             raise ValueError(f"policy_fp must be {POLICY_FP_BYTES} bytes, got {len(st.policy_fp)}")
         yield st.policy_fp
     for t in st.k:
-        h, _, d = t.shape
-        row = h * d * 34 // 32 if t.encoding == Q8_0 else h * d * _ELEM[t.encoding].itemsize
-        yield struct.pack("<iQ", GGML_TYPE_IDS[t.encoding], row)
-        yield _tensor_rows(t)
+        yield from _emit_tensor(t)
     for t in st.v:
-        h, _, d = t.shape
         if not st.v_trans:
-            row = h * d * 34 // 32 if t.encoding == Q8_0 else h * d * _ELEM[t.encoding].itemsize
-            yield struct.pack("<iQ", GGML_TYPE_IDS[t.encoding], row)
-            yield _tensor_rows(t)
+            yield from _emit_tensor(t)
         else:
+            h, _, d = t.shape
             el = _ELEM[t.encoding]
             yield struct.pack("<iII", GGML_TYPE_IDS[t.encoding], el.itemsize, h * d)
             yield _flat(t.data["x"].transpose(0, 2, 1), el)
