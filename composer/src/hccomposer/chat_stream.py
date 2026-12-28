@@ -18,20 +18,44 @@ BROKEN = (OSError, HTTPException, ValueError)  # what a dead, non-HTTP or nonsen
 
 def _events(response: HTTPResponse) -> Generator[bytes]:
     """Whole events, each ending in its blank line. An event cut off by the end of the stream is dropped."""
-    event = b""
-    while line := response.readline(MAX_REPLY + 1):
-        event += line
-        if len(event) > MAX_REPLY:
+    readline = response.readline
+    limit = MAX_REPLY + 1
+    first: bytes | None = None
+    parts: list[bytes] | None = None
+    size = 0
+    while line := readline(limit):
+        size += len(line)
+        if size > MAX_REPLY:
             raise ValueError("oversized event")
-        if not line.strip():
-            if event.strip():
-                yield event
-            event = b""
-    if _data(event) == b"[DONE]":  # some servers close right after it, without the blank line
-        yield event.rstrip() + b"\n\n"
+        if line in (b"\n", b"\r\n") or not line.strip():
+            if first is not None:
+                if parts is None:
+                    yield first + line
+                else:
+                    parts.append(line)
+                    yield b"".join(parts)
+                    parts = None
+                first = None
+            size = 0
+            continue
+        if first is None:
+            first = line
+        elif parts is None:
+            parts = [first, line]
+        else:
+            parts.append(line)
+    if first is not None:
+        event = first if parts is None else b"".join(parts)
+        if _data(event) == b"[DONE]":  # some servers close right after it, without the blank line
+            yield event.rstrip() + b"\n\n"
 
 
 def _data(event: bytes) -> bytes:
+    if event.startswith(b"data:"):
+        nl = event.find(b"\n")
+        if nl == -1:
+            return event[5:].strip()
+        return event[5:nl].strip()
     return next((line[5:].strip() for line in event.splitlines() if line.startswith(b"data:")), b"")
 
 
@@ -73,7 +97,7 @@ def relay(response: HTTPResponse, engine: str) -> Generator[bytes]:
     try:
         for event in events:
             yield event
-            if _data(event) == b"[DONE]":
+            if b"[DONE]" in event and _data(event) == b"[DONE]":
                 return
     except BROKEN as error:
         problem = f"broke off mid-stream: {error}"
