@@ -34,10 +34,12 @@ jobs:
         run: python -m pytest -q layer-splice/tests/unit/test_iq4xs_int8kv_parity.py
       - name: Measure base vs candidate in ABBA order
         if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          git show "$BASE_SHA:layer-splice/layersplice/iq4xs_int8kv.py" > "$RUNNER_TEMP/iq4xs_base.py"
+          # The depth-2 checkout contains the tested merge's parents, not
+          # necessarily the base SHA recorded when the PR event was queued.
+          base=$(git rev-parse HEAD^1)
+          echo "ABBA base: $base; candidate: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          git show "$base:layer-splice/layersplice/iq4xs_int8kv.py" > "$RUNNER_TEMP/iq4xs_base.py"
           python layer-splice/scripts/bench_iq4xs_codec.py \
             --base-file "$RUNNER_TEMP/iq4xs_base.py" \
             --values 524288 --blocks 4096 --reps 3 \
