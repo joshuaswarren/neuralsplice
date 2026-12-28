@@ -741,6 +741,11 @@ def test_live_tb4_unplug_failover_to_10gbe_buffered_and_streaming():
         _, _, oecp = _http_json(f"{base}/.well-known/oecp")
         assert oecp["oecp_version"] == "1.0"
         assert oecp["supported_levels"] == [0]
+
+        _, events = router.stream_chat({**oversized_req, "stream": True})
+        parts = list(events)
+        assert parts and all(isinstance(part, bytes) for part in parts)
+        assert b"".join(parts).decode() == sse_raw
     finally:
         mesh_srv.shutdown()
         mesh_srv.server_close()

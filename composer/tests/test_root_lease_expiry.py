@@ -5,7 +5,7 @@ import pytest
 
 from hccomposer import router as router_module
 from hccomposer.parity import ParityLedger
-from hccomposer.router import Router
+from hccomposer.router import Router, _RootPrefix
 
 
 @pytest.fixture
@@ -21,7 +21,7 @@ def router_and_clock(tmp_path, monkeypatch):
 @pytest.mark.parametrize("seconds_past_deadline", [0, 5])
 def test_expired_held_lease_cannot_be_reused(router_and_clock, seconds_past_deadline):
     router, clock = router_and_clock
-    root = ("session-a", (1, 2, 3), "apple")
+    root = (_RootPrefix("session-a", (1, 2, 3)), "apple")
     old, new, parked = router._root_lease(*root)
     assert old is not None and new == 1 and not parked
     deadline = old.expires_at
@@ -36,7 +36,7 @@ def test_expired_held_lease_cannot_be_reused(router_and_clock, seconds_past_dead
     assert router.metrics()["kv_prefix_cache"]["refusals"] == 1
     assert router.metrics()["conversation_parking"]["parks"] == 0
     # The expired hold still consumes its token quota until its owner releases it.
-    assert router._root_lease("session-b", (4,), "apple") == (None, 1, False)
+    assert router._root_lease(_RootPrefix("session-b", (4,)), "apple") == (None, 1, False)
 
     router._release_root(old)
     fresh, new, parked = router._root_lease(*root)
@@ -48,7 +48,7 @@ def test_expired_held_lease_cannot_be_reused(router_and_clock, seconds_past_dead
 
 def test_unexpired_held_lease_can_still_be_reused(router_and_clock):
     router, clock = router_and_clock
-    root = ("session-a", (1, 2, 3), "apple")
+    root = (_RootPrefix("session-a", (1, 2, 3)), "apple")
     first, new, parked = router._root_lease(*root)
     assert first is not None and new == 1 and not parked
     deadline = first.expires_at

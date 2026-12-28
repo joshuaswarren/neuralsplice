@@ -260,7 +260,7 @@ def streaming(tmp_path, stack, engine, **body):
         yield router, conn.getresponse()
 
 
-def test_chat_stream_relays_the_engines_events_byte_for_byte(tmp_path, stack):
+def test_cross_family_parity_chat_stream_relays_the_engines_events_byte_for_byte(tmp_path, stack):
     """Tool-call indexes, heartbeats and the usage chunk only survive if nothing re-frames them. vLLM rejects
     stream_options without stream=true, so both must reach the engine."""
     calls = []
@@ -364,6 +364,34 @@ def test_chat_stream_accepts_done_without_its_blank_line(tmp_path, stack):
     engine = _sse_engine(lambda write: write(chunk({}, "stop") + b"data: [DONE]"))
     with streaming(tmp_path, stack, engine) as (_, reply):
         assert reply.read() == chunk({}, "stop") + b"data: [DONE]\n\n"
+
+
+def test_cross_family_parity_sse_relay_uses_the_original_read_buffer_and_preserves_wire_bytes():
+    from email.message import Message
+
+    # Split an event and a whitespace-only CRLF delimiter across reads. The
+    # other two events share a read buffer, with no need to join or copy it.
+    first = b'\n  \r\ndata: {"delta":"first"}\r\n \t'
+    last = b'\r\ndata: {"delta":"[DONE] is text"}\n\n: heartbeat\n\ndata: [DONE]\n\nignored'
+    headers = Message()
+    headers["Content-Type"] = "text/event-stream"
+
+    class Response:
+        def __init__(self):
+            self.headers = headers
+            self.blocks = iter((first, last, b""))
+
+        def read1(self, limit):
+            return next(self.blocks)
+
+    output = list(chat_stream.relay(Response(), "engine"))
+    expected = first.removeprefix(b"\n  \r\n") + last.removesuffix(b"ignored")
+    assert b"".join(output) == expected
+    assert isinstance(output[1], memoryview) and output[1].obj is last
+    assert isinstance(output[2], memoryview) and output[2].obj is last
+    fragmented = Response()
+    fragmented.blocks = iter([bytes((byte,)) for byte in first + last] + [b""])
+    assert b"".join(chat_stream.relay(fragmented, "engine")) == expected
 
 
 def test_chat_stream_bounds_one_event(tmp_path, stack, monkeypatch):

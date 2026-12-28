@@ -26,6 +26,7 @@ Read them in order the first time. Each page links to the next.
 | Understand why output stays identical | [Architecture](architecture.md#draft-verify-rollback) |
 | Speed up long prompts with a second GPU | [xkv-bridge long context](xkv-bridge-long-context.md) |
 | Reproduce a number | [Benchmarking and parity](benchmarking-and-parity.md#reproduce) |
+| Close an RTX 3090 retest report | [RTX 3090 retest workflow](rtx3090-retest.md) |
 | Fix something | [Troubleshooting](troubleshooting.md) |
 
 ## Reference

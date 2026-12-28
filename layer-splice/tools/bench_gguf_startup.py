@@ -78,8 +78,17 @@ def measure(baseline, path: Path, blocks: int) -> dict:
     if auto_router.read_gguf_meta(model) != reference:
         raise RuntimeError("raw GGUF metadata/tokenizer fingerprint differs")
     expected = asdict(baseline.profile_gguf(model))
-    if asdict(auto_router.profile_gguf(model)) != expected:
-        raise RuntimeError("prelaunch model profile differs")
+    # These hybrid-only fields were added after some baselines. They must
+    # still be empty for the dense Llama fixture; compare all other fields
+    # exactly rather than dropping fields from the candidate profile.
+    expected.setdefault("layer_bytes", ())
+    expected.setdefault("attention_mask", ())
+    expected.setdefault("recurrent_bytes", 0)
+    actual = asdict(auto_router.profile_gguf(model))
+    if actual != expected:
+        changed = sorted(k for k in expected.keys() | actual.keys()
+                         if k not in expected or k not in actual or expected[k] != actual[k])
+        raise RuntimeError(f"prelaunch model profile differs: {', '.join(changed)}")
     result = {"bytes": path.stat().st_size, "tokens": reference["_token_count"],
               "token_map": reference["_token_map"], "cases": {}}
     for condition in ("warm", "evict_hint"):

@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler
 
 import pytest
 
-from hccomposer import sandrunes
+from hccomposer import discovery, sandrunes
 from hccomposer.cli import _splice_needs_router
 from hccomposer.router import RouteError, load_router, make_server
 from test_chat_passthrough import configure
@@ -194,6 +194,91 @@ def test_bad_post_releases_slot_and_invalidates_health(tmp_path, monkeypatch):
             next(router.stream_chat(body))
         assert not pool.healthy(lambda: False)
         assert not pool._active and not pool._prefilling
+
+
+UPSTREAM = {"default_generation_settings": {}, "total_slots": 2, "device": "Vulkan0"}
+NANO = "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"
+
+
+@pytest.mark.parametrize("upstream", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+def test_hybrid_waits_for_idle_checkpoint_not_first_delta(monkeypatch, upstream, stream):
+    props = {**UPSTREAM, **({} if upstream else PROPS), "model_path": f"/models/{NANO}"}
+    # Even an optimistic native_truncate advertisement cannot make GDP
+    # states safe to copy from an active slot. Don't probe for it.
+    monkeypatch.setattr(sandrunes, "_get_json", lambda url, timeout: {"/props": props}[url])
+    config = {"max_inflight": 12} if upstream else CONFIG
+    pool = sandrunes.probe("", "coder", config, 1, upstream=upstream)
+    assert pool.width == 2 and pool.replay and not pool.share
+    waiting = observe_wait(pool, monkeypatch)
+
+    def sibling():
+        with pool.chat(chat("sibling"), stream=stream) as ready:
+            assert ready is None
+
+    with ThreadPoolExecutor(1) as threads:
+        with pool.chat(chat("leader"), stream=stream) as ready:
+            assert ready is None
+            other = threads.submit(sibling)
+            assert waiting.wait(WAIT)
+            with pool.chat(chat("independent", " bar"), stream=stream):
+                assert not other.done()
+            with pool.chat({**chat("cold"), "cache_prompt": False}, stream=stream):
+                assert not other.done()
+        other.result(WAIT)
+    assert not pool._warm and not pool._prefilling and pool._active == 0
+
+
+@pytest.mark.parametrize("upstream", [True, False])
+def test_nano_replay_request_keeps_text_and_caller_options(tmp_path, monkeypatch, upstream):
+    with ExitStack() as stack:
+        path, calls, _ = configure(tmp_path, stack)
+        config = json.loads(path.read_text())
+        spec = config["engines"]["apple"]
+        spec["aliases"].append("Mistral-5-Nano-95B-A7B")
+        spec["llamacpp_slots" if upstream else "sandrunes_slots"] = {"max_inflight": 2}
+        assert _splice_needs_router(config)
+        path.write_text(json.dumps(config))
+        monkeypatch.setattr(sandrunes, "_get_json", lambda url, timeout: UPSTREAM if upstream else PROPS)
+        router = load_router(path)
+        body = chat("tail")
+        router.complete_chat(body)
+        router.complete_chat({**body, "cache_prompt": False, "id_slot": 1})
+        assert "cache_prompt" not in body
+        assert calls == [{**body, "model": "coder", "stream": False, "cache_prompt": True},
+                         {**body, "model": "coder", "stream": False, "cache_prompt": False, "id_slot": 1}]
+
+
+def test_server_flavor_is_not_inferred_from_vulkan_or_owned_by(monkeypatch):
+    models = {"data": [{"id": NANO, "owned_by": "llamacpp"}]}
+
+    def get(url, timeout):
+        if url == "/props":
+            return props
+        raise OSError("absent")
+
+    props = UPSTREAM
+    assert discovery.detect_family("", models, get=get) == "llamacpp"
+    monkeypatch.setattr(sandrunes, "_get_json", get)
+    assert sandrunes.probe("", NANO, {"max_inflight": 1}, 1, upstream=True).replay
+    with pytest.raises(ValueError, match="sandrunes_slots"):
+        sandrunes.probe("", NANO, CONFIG, 1)
+    props = {**UPSTREAM, **PROPS}
+    assert discovery.detect_family("", models, get=get) == "sandrune"
+    with pytest.raises(ValueError, match="llamacpp_slots"):
+        sandrunes.probe("", NANO, {"max_inflight": 1}, 1, upstream=True)
+    with pytest.raises(ValueError, match="llamacpp_slots"):
+        sandrunes.probe("", NANO, CONFIG, 1, upstream=True)
+
+
+def test_cannot_declare_both_servers_on_one_route(tmp_path):
+    with ExitStack() as stack:
+        path, _, _ = configure(tmp_path, stack)
+        config = json.loads(path.read_text())
+        config["engines"]["apple"].update(llamacpp_slots={"max_inflight": 2}, sandrunes_slots=CONFIG)
+        path.write_text(json.dumps(config))
+        with pytest.raises(ValueError, match="choose only one"):
+            load_router(path)
 
 
 def test_32k_pair_through_door_waits_for_prefill_not_done(tmp_path, monkeypatch):

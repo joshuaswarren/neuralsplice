@@ -3,6 +3,7 @@ plan emission. No GPU, no live engines — probe_engines is faked."""
 import json
 import os
 import struct
+import subprocess
 import sys
 
 import pytest
@@ -519,6 +520,51 @@ def test_alternate_gguf_families(tmp_path, monkeypatch, capsys):
         env = json.loads(capsys.readouterr().out)['door_env']
         assert env['SPLICE_SPECHASH_PRIMARY'] == env['SPLICE_SPECHASH_ALT']
         assert (int(env['SPLICE_SPECHASH_ALT'], 16) == 0) == (arch in {'qwen35moe', 'glm4moe', 'kimi-linear'})
+
+
+def test_alternate_env_rejects_nonfinite_rope_theta(tmp_path):
+    """A NaN or +inf rope.freq_base must not reach the descriptor hash — the
+    subprocess path refused to serialize it."""
+    from layersplice import splice_cli
+    model = tmp_path / 'nonfinite.gguf'
+    _mk_gguf(model, arch='qwen3')
+    for bad in (float('nan'), float('inf')):
+        p = ar.profile_model(str(model))
+        p.rope_theta = bad
+        try:
+            splice_cli.alternate_env(p, ar.decide(p, _engines()), True)
+        except ValueError as exc:
+            assert 'cannot verify' in str(exc)
+        else:
+            raise AssertionError(f'alternate_env accepted rope_theta={bad}')
+
+
+def test_inprocess_spec_hash_matches_xkv_swapgate():
+    """Compare with the pinned digest and the live swapgate in a full checkout."""
+    from layersplice import splice_cli
+
+    bridge = splice_cli.XKV
+    golden = {"qwen3": "0x68887bb7c9754469"}  # commit-pinned vector
+    for arch, style, kw in (
+            ("qwen3", "split_half", dict(n_layers=64, n_kv=8, head_dim=128,
+                                         head_dim_v=128, rope_theta=1000000.0)),
+            ("llama", "interleaved", dict(n_layers=32, n_kv=8, head_dim=128,
+                                          head_dim_v=128, rope_theta=500000.0)),
+            ("gemma3", "split_half", dict(n_layers=48, n_kv=4, head_dim=256,
+                                          head_dim_v=256, rope_theta=10000.0))):
+        desc = dict(version=1, model_id=f"{arch}-t", n_layer=kw["n_layers"],
+                    n_head_kv=kw["n_kv"], head_dim=kw["head_dim"],
+                    head_dim_v=kw["head_dim_v"], rope_style=style,
+                    rope_theta=kw["rope_theta"], n_tokens=0, pos0=0,
+                    k={"encoding": "f16"}, v={"encoding": "f16"})
+        got = splice_cli._xkv_spec_hash(desc)
+        if arch in golden:
+            assert got == golden[arch]
+        if (bridge / "xkv").is_dir():
+            out = subprocess.check_output(
+                [sys.executable, "-m", "xkv.swapgate", "hash"], cwd=bridge,
+                input=json.dumps(desc, allow_nan=False), text=True).strip()
+            assert got == out, f"{arch}: in-process {got} != swapgate {out}"
 
 
 def test_public_dense_draft_override_actually_starts_a_drafter(tmp_path, monkeypatch, capsys):

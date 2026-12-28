@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -10,6 +11,7 @@ from typing import Any, Literal
 
 from hccomposer.parity import Generation
 from hccomposer.planner import EngineCost, fit_engine_cost
+from hccomposer.router_pool import DEFAULT_HTTP_POOL
 from hccomposer.system import Clock
 
 PostJson = Callable[[str, Mapping[str, Any], float], Mapping[str, Any]]
@@ -18,11 +20,15 @@ KV_SLOT = 0  # the llama.cpp slot the KV probe prefills, saves and restores
 
 
 def post_json(url: str, body: Mapping[str, Any], timeout_s: float) -> Mapping[str, Any]:
-    request = urllib.request.Request(
-        url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST"
-    )
+    data = json.dumps(body).encode()
     try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+        with DEFAULT_HTTP_POOL.request(
+            "POST",
+            url,
+            body=data,
+            headers={"Content-Type": "application/json"},
+            timeout_s=timeout_s,
+        ) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as error:
         detail = error.read()[:300].decode(errors="replace")

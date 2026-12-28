@@ -33,7 +33,7 @@ from hccomposer.parity import ParityLedger, ParityReceipt
 from hccomposer.planfile import identity_fingerprint, load_modes
 from hccomposer.planner import Single, XKVBridge
 from hccomposer.relay import STALE_S, make_relay
-from hccomposer.router import AUTO, Endpoint, RouteError, Router, load_router, make_server
+from hccomposer.router import AUTO, Endpoint, RouteError, Router, _RootPrefix, load_router, make_server
 
 XKV = "xkv:b60->apple via shm"
 SPEC = "specfabric:b60->apple via shm"
@@ -537,6 +537,9 @@ def test_the_router_must_see_the_slot_file_the_server_saved(lab):
         ({"prompt": PROMPT, "stream": True}, 400, "streaming"),
         ({"prompt": []}, 400, "prompt must be one string or a non-empty array"),
         ({"prompt": [1, "x"]}, 400, "prompt must be one string or a non-empty array"),
+        ({"prompt": [1, True]}, 400, "prompt must be one string or a non-empty array"),
+        ({"prompt": [1, -1]}, 400, "prompt must be one string or a non-empty array"),
+        ({"prompt": [1, 2**32]}, 400, "prompt must be one string or a non-empty array"),
         ({"prompt": PROMPT, "max_tokens": 0}, 400, "max_tokens"),
         ({"prompt": PROMPT, "max_tokens": True}, 400, "max_tokens"),
         ({"prompt": PROMPT, "n_predict": 8}, 400, "n_predict"),
@@ -1497,6 +1500,22 @@ def test_v1_completions_accepts_a_raw_id_prompt(lab):
     assert lab.engines[served].last_prompt == IDS
 
 
+def test_root_and_forwarded_prompt_use_the_same_snapshot(lab, monkeypatch):
+    router, _ = lab.router()
+    expected = [0, 2**32 - 1, *IDS]
+    prompt = expected.copy()
+    healthy = router._healthy_engines
+
+    def probe():
+        prompt[0] = 99
+        return healthy()
+
+    monkeypatch.setattr(router, "_healthy_engines", probe)
+    reply = router.complete({"prompt": prompt, "session": "jobA", "root_prefix": 3, "model": "single:apple"})
+    assert reply["timings"]["root_n"] == 3
+    assert lab.engines["apple"].last_prompt == expected
+
+
 def test_a_root_lease_counts_one_fill_per_session_root(lab):
     """Same session + same causal prefix across waves: one fill, stable epoch."""
     _, url = lab.router()
@@ -1518,6 +1537,25 @@ def test_a_root_lease_pins_the_owner_engine(lab):
     _, second = call(url, {**body, "model": "composer"})
     assert second["model"] == "single:apple"
     assert second["timings"]["fills"] == 0
+
+
+def test_grouped_prefix_is_hashed_once_even_on_engine_fallback(lab, monkeypatch):
+    router, _ = lab.router()
+    hashed = []
+    digest = router_module._root_digest
+
+    def track(ids, group_id=None):
+        hashed.append((tuple(ids), group_id))
+        return digest(ids, group_id)
+
+    monkeypatch.setattr(router_module, "_root_digest", track)
+    body = {"prompt": IDS, "max_tokens": 4, "session": "jobA", "root_prefix": 3, "group_id": "g1"}
+    first = router.complete({**body, "model": "single:apple"})
+    lab.engines["apple"].fault = "complete-error"
+    second = router.complete(body)
+    assert second["model"] == "single:b60"
+    assert second["timings"]["root_epoch"] != first["timings"]["root_epoch"]
+    assert hashed == [(tuple(IDS[:3]), "g1")] * 2
 
 
 def test_a_stale_root_generation_is_rejected_after_invalidation(lab):
@@ -1586,7 +1624,7 @@ def test_an_unmanaged_endpoint_never_sees_lease_keys(lab):
 
 
 def _acquire(router, session, ids, engine="apple", group_id=None):
-    lease, fills, parked = router._root_lease(session, ids, engine, group_id)
+    lease, fills, parked = router._root_lease(_RootPrefix(session, ids, group_id), engine)
     router._release_root(lease)
     return lease, fills, parked
 
@@ -1730,8 +1768,8 @@ def test_kv_quota_refusal_runs_leaseless_when_every_lease_is_held(lab):
     the quota runs leaseless rather than kill a live hold."""
     router, _ = lab.router()
     router._kv_quota_tokens = 4
-    held_lease, _, _parked = router._root_lease("sA", [1, 1, 1, 1], "apple")  # refcount 1
-    lease, fills, _parked = router._root_lease("sB", [2, 2], "apple")
+    held_lease, _, _parked = router._root_lease(_RootPrefix("sA", [1, 1, 1, 1]), "apple")  # refcount 1
+    lease, fills, _parked = router._root_lease(_RootPrefix("sB", [2, 2]), "apple")
     assert lease is None and fills == 1
     router._release_root(held_lease)
 
@@ -1739,7 +1777,7 @@ def test_kv_quota_refusal_runs_leaseless_when_every_lease_is_held(lab):
 def test_kv_quota_admits_a_root_larger_than_the_budget_leaseless(lab):
     router, _ = lab.router()
     router._kv_quota_tokens = 4
-    lease, fills, _parked = router._root_lease("sA", [9] * 9, "apple")
+    lease, fills, _parked = router._root_lease(_RootPrefix("sA", [9] * 9), "apple")
     assert lease is None and fills == 1
     assert not router._roots
 
@@ -1751,7 +1789,7 @@ def test_kv_quota_oversized_refusal_preserves_idle_leases(lab):
     router, _ = lab.router()
     router._kv_quota_tokens = 4
     _acquire(router, "sA", [1, 1, 1, 1])
-    lease, fills, _parked = router._root_lease("sB", [9] * 9, "apple")
+    lease, fills, _parked = router._root_lease(_RootPrefix("sB", [9] * 9), "apple")
     assert lease is None and fills == 1
     assert {(l.session, l.root_ids) for l in router._roots.values()} == {("sA", (1, 1, 1, 1))}
 
@@ -1762,9 +1800,9 @@ def test_kv_quota_held_blocked_refusal_preserves_idle_leases(lab):
     refusal - nothing could have freed enough anyway."""
     router, _ = lab.router()
     router._kv_quota_tokens = 4
-    held, _, _parked = router._root_lease("sH", [1, 1], "apple")  # held in-flight, 2 tokens
+    held, _, _parked = router._root_lease(_RootPrefix("sH", [1, 1]), "apple")  # held in-flight, 2 tokens
     _acquire(router, "sI", [2, 2])                       # idle, 2 tokens
-    lease, fills, _parked = router._root_lease("sB", [3, 3, 3], "apple")  # held 2 + 3 > 4
+    lease, fills, _parked = router._root_lease(_RootPrefix("sB", [3, 3, 3]), "apple")  # held 2 + 3 > 4
     assert lease is None and fills == 1
     assert {(l.session, l.root_ids) for l in router._roots.values()} == {
         ("sH", (1, 1)), ("sI", (2, 2)),
@@ -2062,9 +2100,9 @@ def test_metrics_count_a_refusal_when_every_lease_is_held(lab):
     """An admission that runs leaseless (every live lease held in-flight)
     counts as a refusal, not a miss and not a hit."""
     router, _ = lab.router()
-    lease, _, _ = router._root_lease("sA", [1, 2, 3], "apple", None)  # held in-flight
+    lease, _, _ = router._root_lease(_RootPrefix("sA", [1, 2, 3]), "apple")  # held in-flight
     router._max_roots = 0
-    lease_b, fills, _ = router._root_lease("sB", [4, 5, 6], "apple", None)
+    lease_b, fills, _ = router._root_lease(_RootPrefix("sB", [4, 5, 6]), "apple")
     router._release_root(lease)
     assert lease_b is None and fills == 1
     kv = router.metrics()["kv_prefix_cache"]
