@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import io
+import logging
 import select
 import socket
 import threading
@@ -22,7 +23,11 @@ from collections import OrderedDict, deque
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
+
+from hccomposer import host_profile
+from hccomposer.system import run_command
 
 BATCHING_CHAT_FAMILIES = frozenset({"omarchy-mlx", "mlx-lm", "mlx-serve", "omlx"})
 DEFAULT_BATCH_MAX_INFLIGHT = 4
@@ -701,6 +706,7 @@ class ChatAdmissionGate:
     - Bounds concurrent requests (`max_inflight`) and active prompt tokens
       (`max_inflight_tokens`, default 81,920 to stay below the 80K KV cliff so
       4K/4 batches 4-wide while 32K/4 runs 2 active + 2 queued with 0 OOMs).
+    - Halves concurrent slots during OS thermal throttling without revoking live leases.
     - Always admits a solo request when idle (`active_inflight == 0`).
     - Schedules queued waiters by `(priority, aged_sjf_tokens, seq)`.
     - Coalesces cold shared-prefix stampedes via single-flight warmup.
@@ -728,6 +734,9 @@ class ChatAdmissionGate:
         self.age_boost_s = float(age_boost_s)
 
         self._lock = threading.Lock()
+        self._thermal_lock = threading.Lock()
+        self._thermal_until = 0.0
+        self._slot_limit = self.max_inflight
         self._active_inflight = 0
         self._active_tokens = 0
         self._seq = 0
@@ -746,8 +755,26 @@ class ChatAdmissionGate:
         self.aimd_clamps_total = 0
         self.retries_total = 0
 
+    def _refresh_thermal_limit(self) -> None:
+        # Share a bounded OS probe across a burst, outside the admission lock.
+        with self._thermal_lock:
+            if self.max_inflight == 1 or time.monotonic() < self._thermal_until:
+                return
+            state = host_profile.thermal_state(run=partial(run_command, timeout=0.25))
+            self._thermal_until = time.monotonic() + 2.0
+            slots = self.max_inflight // 2 if state == host_profile.ThermalState.throttled else self.max_inflight
+            with self._lock:
+                if slots == self._slot_limit:
+                    return
+                self._slot_limit = slots
+                if slots == self.max_inflight:
+                    self._dispatch_waiters_locked()
+                    return
+        logging.getLogger(__name__).warning("Thermal throttling: reducing chat slots from %d to %d",
+                                            self.max_inflight, slots)
+
     def _can_admit(self, tokens: int) -> bool:
-        if self._active_inflight >= self.max_inflight:
+        if self._active_inflight >= self._slot_limit:
             return False
         if self._active_inflight == 0:
             return True  # Solo request always admits even if larger than budget.
@@ -830,6 +857,7 @@ class ChatAdmissionGate:
         is_leader = self._wait_prefix_if_cold(prefix_key)
         try:
             waiter: _Waiter | None = None
+            self._refresh_thermal_limit()
             with self._lock:
                 if not self._waiters and self._can_admit(tokens):
                     self._active_inflight += 1
@@ -879,6 +907,10 @@ class ChatAdmissionGate:
                         self.max_inflight_tokens,
                         self.effective_token_budget + 4096,
                     )
+            if not self._waiters:
+                return
+        self._refresh_thermal_limit()
+        with self._lock:
             self._dispatch_waiters_locked()
 
     @contextmanager
@@ -902,6 +934,7 @@ class ChatAdmissionGate:
         with self._lock:
             return {
                 "max_inflight": self.max_inflight,
+                "effective_max_inflight": self._slot_limit,
                 "max_inflight_tokens": self.max_inflight_tokens,
                 "effective_token_budget": self.effective_token_budget,
                 "active_inflight": self._active_inflight,

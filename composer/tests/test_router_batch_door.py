@@ -21,13 +21,16 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
+from hccomposer import host_profile, router_pool
 from hccomposer import router as router_module
 from hccomposer.router import load_router, make_server
 from hccomposer.router_pool import (
@@ -39,6 +42,13 @@ from hccomposer.router_pool import (
 )
 
 MODEL = "qwen4-35b-a3b"
+
+
+@pytest.fixture(autouse=True)
+def thermal_probe(monkeypatch):
+    probe = Mock(return_value=host_profile.ThermalState.nominal)
+    monkeypatch.setattr(host_profile, "thermal_state", probe)
+    return probe
 
 
 def _sse_chunk(delta: dict[str, Any], finish: str | None = None) -> bytes:
@@ -540,6 +550,60 @@ def test_single_flight_prefix_warmup_coalesces_cold_32k_siblings(tmp_path: Path)
         assert cold_prefills == 1
         assert warm_hits == 3
         assert router.metrics()["chat_admission"]["apple"]["prefix_waits_total"] >= 3
+
+
+@pytest.mark.parametrize(("slots", "hot_slots"), [(2, 1), (4, 2), (5, 2)])
+def test_thermal_throttling_limits_concurrent_chats_and_logs_once(slots, hot_slots, thermal_probe, caplog):
+    thermal_probe.return_value = host_profile.ThermalState.throttled
+    gate = ChatAdmissionGate(max_inflight=slots)
+    with ExitStack() as active:
+        for _ in range(hot_slots):
+            active.enter_context(gate.admit(1, timeout_s=0))
+        with pytest.raises(TimeoutError, match="chat admission queue timed out"):
+            gate.acquire(1, timeout_s=0)
+        assert gate.stats()["active_inflight"] == hot_slots
+        assert gate.stats()["effective_max_inflight"] == hot_slots
+    assert caplog.messages == [f"Thermal throttling: reducing chat slots from {slots} to {hot_slots}"]
+    thermal_probe.assert_called_once()
+
+
+def test_thermal_throttling_never_blocks_the_only_slot(thermal_probe, caplog):
+    thermal_probe.return_value = host_profile.ThermalState.throttled
+    gate = ChatAdmissionGate(max_inflight=1)
+    with gate.admit(1, timeout_s=0):
+        assert gate.stats()["active_inflight"] == 1
+    assert not caplog.messages
+
+
+def test_thermal_limit_refreshes_before_dispatching_queued_chats(thermal_probe, monkeypatch, caplog):
+    clock = Mock()
+    clock.monotonic.return_value = 1
+    monkeypatch.setattr(router_pool, "time", clock)
+    gate = ChatAdmissionGate(max_inflight=2)
+    with ThreadPoolExecutor(1) as pool, gate.admit(1), gate.admit(1) as second:
+        waiting = pool.submit(gate.acquire, 1, timeout_s=5)
+        deadline = time.monotonic() + 2
+        while not gate.stats()["queued"] and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert gate.stats()["queued"] == 1
+
+        thermal_probe.return_value = host_profile.ThermalState.throttled
+        clock.monotonic.return_value += 2
+        second.release()
+        assert gate.stats()["effective_max_inflight"] == 1
+        assert gate.stats()["queued"] == 1
+        assert gate.stats()["active_inflight"] == 1
+        clock.monotonic.return_value += 2
+        with pytest.raises(TimeoutError):
+            gate.acquire(1, timeout_s=0)
+        assert len(caplog.messages) == 1
+
+        thermal_probe.return_value = host_profile.ThermalState.nominal
+        clock.monotonic.return_value += 2
+        with pytest.raises(TimeoutError):
+            gate.acquire(1, timeout_s=0)
+        assert gate.stats()["active_inflight"] == 2
+        waiting.result(timeout=1).release()
 
 
 def test_priority_p0_jumps_ahead_of_queued_background_work():

@@ -7,5 +7,5 @@ Clock = Callable[[], float]
 CommandRunner = Callable[[Sequence[str]], str]
 
 
-def run_command(argv: Sequence[str]) -> str:
-    return subprocess.run(argv, check=True, capture_output=True, text=True, errors="replace", timeout=20).stdout
+def run_command(argv: Sequence[str], *, timeout: float = 20) -> str:
+    return subprocess.run(argv, check=True, capture_output=True, text=True, errors="replace", timeout=timeout).stdout
