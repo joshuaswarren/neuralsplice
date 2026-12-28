@@ -196,8 +196,15 @@ def test_c99_python_wire_and_cxl_shm_bit_interop(tmp_path: Path):
     # 3. CRC-32 matches Python zlib.crc32
     lib.oecp_crc32.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t]
     lib.oecp_crc32.restype = ctypes.c_uint32
-    sample = b"OECP-1 cross-language CRC-32 verification payload"
-    assert lib.oecp_crc32(0, sample, len(sample)) == (zlib.crc32(sample) & 0xFFFFFFFF)
+    for byte in range(256):
+        sample = bytes([byte])
+        assert lib.oecp_crc32(0, sample, 1) == zlib.crc32(sample)
+    seed = 0x89ABCDEF
+    assert lib.oecp_crc32(seed, None, 0) == seed
+    assert lib.oecp_crc32(seed, None, 1) == seed
+    payload = bytes(range(256)) * 4096
+    crc = lib.oecp_crc32(seed, payload, 57)
+    assert lib.oecp_crc32(crc, payload[57:], len(payload) - 57) == zlib.crc32(payload, seed)
 
     # 4. Bidirectional C99 <-> Python cxl_shm zero-copy interop
     if not is_cxl_shm_available():
@@ -279,6 +286,13 @@ def test_c99_python_wire_and_cxl_shm_bit_interop(tmp_path: Path):
         assert r_slot.token_count == 256
         assert r_slot.prefix_hash_lo == 0xCAFE000012345678
         assert ctypes.string_at(r_ptr, r_slot.payload_len) == py_payload
+
+        # A verified read must still reject corruption after an earlier successful read.
+        with shm_path.open("r+b") as f:
+            f.seek(r_slot.data_offset + len(py_payload) - 1)
+            f.write(b"\x00")
+        status = lib.oecp_cxl_shm_read_view(c_reg, 200, ctypes.byref(r_slot), ctypes.byref(r_ptr))
+        assert status == int(OECP_ERR_INTEGRITY)
     finally:
         lib.oecp_cxl_shm_close(c_reg)
 
