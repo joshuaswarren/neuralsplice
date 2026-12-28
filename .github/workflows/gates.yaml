@@ -358,7 +358,7 @@ jobs:
         run: |
           PYTHONPATH=composer/src python3 -c 'from hccomposer.cli import _engine_door; print(_engine_door())'
           test -x layer-splice/native/splice-core/zig-out/bin/splice-engine-door
-          python3 -m pytest -q layer-splice/tests/unit/test_engine_door.py layer-splice/tests/unit/test_mlx_admission.py
+          python3 -m pytest -q layer-splice/tests/unit/test_engine_door.py layer-splice/tests/unit/test_mlx_admission.py layer-splice/tests/unit/test_engine_door_cross_family_parity.py
 
       - name: zig build + test splice-core (host + macOS arm64 cross)
         run: |
