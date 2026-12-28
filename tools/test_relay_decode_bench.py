@@ -45,7 +45,7 @@ def test_parity_is_judged_against_the_decode_device():
             row("single:a", 1, prompt=1), row("single:b", 1, prompt=1), relayed(2, (1, 2, 7), prompt=1),
             row("single:b", 1, prompt=2), row("single:b", 1, (1, 5, 3), prompt=2), relayed(2, prompt=2)]
     [cell] = bench.summarize(runs, SINGLES, RELAY)
-    assert cell["parity"] == {"prompts": 3, "exact": 2, "differs": [{"prompt": 1, "first_difference": 2}],
+    assert cell["parity"] == {"prompts": 3, "exact": 1, "differs": [{"prompt": 1, "first_difference": 2}],
                               "reference_unstable": [2]}
 
 
@@ -68,11 +68,28 @@ def reply(mode, tokens, **timings):
 @pytest.mark.parametrize("answer, message", [
     (reply("single:b", [1, 2]), "single:b answered"),
     (reply("single:a", [1]), "returned 1 token IDs"),
-    (reply("single:a", [1, 2], cache_n=5), "reused 5 cached"),
+    (reply("single:a", [1, 2], cache_n=5), "cache_n=5"),
+    (reply("single:a", [1, 2]), "cache_n=None"),
 ])
 def test_a_run_that_did_not_do_the_work_is_refused(answer, message):
     with pytest.raises(ValueError, match=message):
         bench.run_once(lambda body: answer, "single:a", "p", 2)
+
+
+ON_GPU = ("llama_prepare_model_devices: using device CUDA0 (NVIDIA GeForce RTX 3090) (0000:01:00.0) - 23000 MiB free\n"
+          "load_tensors: offloaded 29/29 layers to GPU\n")
+
+
+def test_a_gpu_is_proved_by_its_startup_log():
+    assert bench.gpu_evidence(ON_GPU) == "CUDA0 (NVIDIA GeForce RTX 3090); offloaded 29/29 layers"
+
+
+@pytest.mark.parametrize("log", [
+    "", "warning: no usable GPU found, --gpu-layers option will be ignored\n", ON_GPU.replace("29/29", "12/29"),
+    ON_GPU.replace("NVIDIA GeForce RTX 3090", "llvmpipe")])
+def test_a_server_on_the_cpu_is_not_a_gpu(log):
+    with pytest.raises(ValueError):
+        bench.gpu_evidence(log)
 
 
 @pytest.fixture
@@ -81,10 +98,12 @@ def pair(tmp_path):
     engines = {name: FakeLlama(name, tmp_path / name, []) for name in ("a", "b")}
     for name in engines:
         (tmp_path / name).mkdir()
+        (tmp_path / f"{name}.log").write_text(ON_GPU)
     with serving(engines["a"].server()) as a, serving(engines["b"].server()) as b, \
             serving(make_relay(tmp_path / "a", "127.0.0.1", 0)) as relay:
         yield engines, ["--prefill", f"a={a}", "--decode", f"b={b}", "--relay", relay, "--slot-dir",
                         str(tmp_path / "b"), "--model", "m", "--records", "2,4", "--prompts", "2", "--max-tokens", "4",
+                        "--server-log", f"a={tmp_path / 'a.log'}", "--server-log", f"b={tmp_path / 'b.log'}",
                         "--out", str(tmp_path / "out" / "result.json")], tmp_path / "out" / "result.json"
 
 
@@ -115,6 +134,14 @@ def test_a_decode_server_that_recomputes_the_prompt_fails_the_run(pair):
     with pytest.raises(Exception, match="reused 0 of its"):
         bench.main([*argv, "--device", "a=gpu:A", "--device", "b=gpu:B"])
     assert not out.exists()
+
+
+def test_a_gpu_whose_server_fell_back_to_the_cpu_is_refused(pair, capsys):
+    _, argv, out = pair
+    (out.parent.parent / "b.log").write_text("warning: no usable GPU found, --gpu-layers option will be ignored\n")
+    with pytest.raises(SystemExit):
+        bench.main([*argv, "--device", "a=gpu:A", "--device", "b=gpu:B"])
+    assert "b: the server log does not show a GPU" in capsys.readouterr().err
 
 
 def test_every_server_needs_a_device(pair):

@@ -9,6 +9,8 @@ on:
     paths:
       - tools/relay_decode_bench.py
       - tools/test_relay_decode_bench.py
+      - composer/src/hccomposer/cli.py
+      - composer/src/hccomposer/engine.py
       - composer/src/hccomposer/relay.py
       - composer/src/hccomposer/router.py
       - receipts/*relay-decode-gap*/**
@@ -56,7 +58,7 @@ jobs:
       - name: Live relay on two CPU servers
         run: |
           set -o pipefail
-          server=$(find "$PWD/llama" -name llama-server -type f)
+          server=$(find "$PWD/llama" -name llama-server -type f -print -quit)
           mkdir -p bench slots/prefill slots/decode
           serve() {
             "$server" --model "$MODEL" --alias qwen3-0.6b --host 127.0.0.1 --port "$2" --ctx-size 4096 --parallel 1 \

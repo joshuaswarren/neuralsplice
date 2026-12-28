@@ -5,19 +5,21 @@ The relay arm is the composer's own slot handoff: one llama-server prefills, its
 (or a shared directory), and another llama-server decodes from it. The single arms run the same prompt on one server.
 All three go through `hccomposer.router.Router`, so a relay run whose decode server recomputed the prompt is an error.
 
-Start both servers first, with `--slots --slot-save-path DIR`. Run this on the decode server's host:
+Start both servers first, with `--slots --slot-save-path DIR -lv 4 > LOG 2>&1`, from builds that share one
+LLAMA_STATE_SEQ_VERSION. Run this on the decode server's host:
 
   tools/relay_decode_bench.py --prefill b60=http://127.0.0.1:18081 --decode apple=http://127.0.0.1:18082 \\
       --slot-dir /dev/shm/decode-slots --relay http://127.0.0.1:18091 --model qwen3-0.6b \\
-      --device "b60=gpu:Arc Pro B60" --device "apple=gpu:Apple M1" --out result.json
+      --device "b60=gpu:Arc Pro B60" --server-log b60=b60.log \\
+      --device "apple=gpu:Apple M1" --server-log apple=apple.log --out result.json
 
   tools/relay_decode_bench.py --render result.json     # the Markdown that CI puts in the job summary
 
 `speedup` is the faster single device's median time over the relay's, per prompt length. `gap_percent` is
 (1 - speedup) * 100: positive means the relay is slower than one device, 0 is break-even. `no_transfer_speedup` is
 the speedup if export, transfer, import and erase cost nothing. Token parity compares the relay with the decode
-device alone, by token ID. `--device` is what the operator says each server runs on; the script cannot see it. A
-result counts as a multi-GPU gap only when both are `gpu`.
+device alone, by token ID. A result counts as a multi-GPU gap only when both devices are `gpu`, and a `gpu` device
+needs its server's startup log: llama-server only warns when it finds no GPU, then runs on the CPU.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import json
 import math
 import platform
 import random
+import re
 import statistics
 import subprocess
 import sys
@@ -70,10 +73,21 @@ def run_once(complete: Complete, label: str, prompt: str, max_tokens: int) -> di
     if not isinstance(tokens, list) or len(tokens) != max_tokens:
         raise ValueError(f"{label} returned {len(tokens) if isinstance(tokens, list) else 'no'} token IDs, "
                          f"not {max_tokens}")
-    if not label.startswith("xkv:") and timings.get("cache_n"):
-        raise ValueError(f"{label} reused {timings['cache_n']} cached prompt tokens; a single arm must prefill it all")
+    if not label.startswith("xkv:") and timings.get("cache_n") != 0:
+        raise ValueError(f"{label} reports cache_n={timings.get('cache_n')}; a single arm must prefill it all")
     return {"arm": label, "elapsed_s": composer["elapsed_s"], "prompt_tokens": composer["prompt_tokens"],
             "stages": composer["stages"], "decode_tok_s": timings.get("predicted_per_second"), "token_ids": tokens}
+
+
+def gpu_evidence(log: str) -> str:
+    """The lines of a llama-server startup log that show every layer on a GPU, or ValueError."""
+    offloads = re.findall(r"offloaded (\d+)/(\d+) layers to GPU", log)
+    if "no usable GPU found" in log or "llvmpipe" in log or not offloads:
+        raise ValueError("the server log does not show a GPU (start llama-server with -lv 4)")
+    if any(done != total for done, total in offloads):
+        raise ValueError(f"only {offloads[0][0]} of {offloads[0][1]} layers are on the GPU")
+    devices = dict.fromkeys(re.findall(r"using device (\S+ \([^)]*\)+)", log))
+    return "; ".join([*devices, f"offloaded {offloads[0][0]}/{offloads[0][1]} layers"])
 
 
 def measure(complete: Complete, singles: tuple[str, str], relay: str, records: Sequence[int], *, prompts: int,
@@ -111,7 +125,7 @@ def _parity(runs: Sequence[Mapping[str, Any]], decode: str, relay: str) -> dict[
         at = [i for i in (first_difference(reference, tokens) for tokens in relayed) if i is not None]
         if at:
             differs.append({"prompt": prompt, "first_difference": min(at)})
-        else:
+        elif prompt not in unstable:
             exact += 1
     return {"prompts": len(prompts), "exact": exact, "differs": differs, "reference_unstable": unstable}
 
@@ -126,6 +140,7 @@ def summarize(runs: Sequence[Mapping[str, Any]], singles: tuple[str, str], relay
         stages = {name: statistics.median(r["stages"][name] for r in by_arm[relay])
                   for name in STAGES if name in by_arm[relay][0]["stages"]}
         move = statistics.median(_move_s(r["stages"]) for r in by_arm[relay])
+        unmoved = statistics.median(r["elapsed_s"] - _move_s(r["stages"]) for r in by_arm[relay])
         speedup = median[best] / median[relay]
         cells.append({
             "prompt_tokens": round(statistics.median(r["prompt_tokens"] for r in cell)),
@@ -139,7 +154,7 @@ def summarize(runs: Sequence[Mapping[str, Any]], singles: tuple[str, str], relay
             "speedup_by_single": {label: median[label] / median[relay] for label in singles},
             "relay_stages_s": stages,
             "move_s": move,
-            "no_transfer_speedup": median[best] / (median[relay] - move),
+            "no_transfer_speedup": median[best] / unmoved,
             "kv_bytes": max(r["stages"].get("kv_bytes") or 0 for r in by_arm[relay]),
             "parity": _parity(cell, singles[1], relay),
         })
@@ -214,6 +229,13 @@ def _named_url(text: str) -> tuple[str, str]:
     return name, url.rstrip("/")
 
 
+def _named_path(text: str) -> tuple[str, Path]:
+    name, sep, path = text.partition("=")
+    if not (name and sep and path):
+        raise argparse.ArgumentTypeError(f"{text!r} is not NAME=FILE")
+    return name, Path(path)
+
+
 def _device(text: str) -> tuple[str, str, str]:
     name, _, rest = text.partition("=")
     kind, _, description = rest.partition(":")
@@ -233,6 +255,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--prefill", type=_named_url, metavar="NAME=URL")
     parser.add_argument("--decode", type=_named_url, metavar="NAME=URL")
     parser.add_argument("--device", type=_device, action="append", default=[], metavar="NAME=KIND:DESCRIPTION")
+    parser.add_argument("--server-log", type=_named_path, action="append", default=[], metavar="NAME=FILE",
+                        help="startup log of a server whose --device is gpu")
     parser.add_argument("--slot-dir", type=Path, help="the decode server's --slot-save-path")
     parser.add_argument("--relay", help="slot relay of the prefill server; without it both servers save to --slot-dir")
     parser.add_argument("--model", help="the model ID both servers answer to")
@@ -254,6 +278,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     names = (args.prefill[0], args.decode[0])
     if names[0] == names[1] or set(declared) != set(names):
         parser.error("give the two servers different names and each one a --device")
+    logs = dict(args.server_log)
+    for name, device in declared.items():
+        if device["kind"] == "gpu":
+            if name not in logs:
+                parser.error(f"{name} is a gpu device, so it needs --server-log {name}=FILE")
+            try:
+                device["evidence"] = gpu_evidence(logs[name].read_text(encoding="utf-8", errors="replace"))
+            except ValueError as error:
+                parser.error(f"{name}: {error}")
     records = [int(size) for size in args.records.split(",")]
     if min(*records, args.prompts, args.rounds, args.max_tokens, 1) < 1:
         parser.error("--records, --prompts, --rounds and --max-tokens must be positive")
