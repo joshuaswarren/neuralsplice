@@ -39,7 +39,7 @@ That is a parity failure and should be treated as a bug, not a tuning issue:
 1. Confirm both sides ran the same model ID, temperature 0, and the same prompt.
 2. Compare token IDs (`return_tokens`), not just text.
 3. Check the parity counters in `/v1/splice/stats`: `tie_flip` counts verified greedy tie flips (margin under 0.25 logits) where two backends choose between effectively equal logits — reported, never hidden.
-4. If a real difference remains, file an issue with the model, quant, both token streams and the receipt of the run. The parity gate in [Benchmarking and parity](benchmarking-and-parity.md) is what stands between a route and serving traffic.
+4. If a real difference remains, file an issue with the model, quant, both token streams and the receipt of the run. The parity gate in [Benchmarking and parity](benchmarking-and-parity.md) is what stands between a route and serving traffic. If the report is an RTX 3090 retest, its closure workflow — the exact command, what a clean pass is, and the filing SLA — is [RTX 3090 retest](rtx3090-retest.md).
 
 ## A split or bridge route is not used
 
