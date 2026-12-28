@@ -234,7 +234,7 @@ def test_splice_mlx_32k_4_admission_and_aimd_prevent_generation_failed(tmp_path)
         assert state["peak"] <= 80_000
 
 
-def test_chat_stream_fast_events_exact_parity():
+def test_cross_family_parity_chat_stream_fast_events():
     """Fast single-line and multi-line SSE framing preserves exact bytes."""
     stream = (
         b": keep-alive\n\n"
@@ -254,8 +254,8 @@ def test_chat_stream_fast_events_exact_parity():
         def __init__(self, data: bytes):
             self._bio = BytesIO(data)
 
-        def readline(self, limit: int = -1) -> bytes:
-            return self._bio.readline(limit)
+        def read1(self, limit: int = -1) -> bytes:
+            return self._bio.read1(limit)
 
     relayed = b"".join(chat_stream.relay(_FakeResp(stream), "mlx"))
     assert relayed == stream

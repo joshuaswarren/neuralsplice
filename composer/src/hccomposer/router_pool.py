@@ -152,6 +152,20 @@ class ReplayPrefixResponse:
             return prefix[:amt]
         return prefix + self._inner.read(amt - len(prefix))
 
+    def read1(self, amt: int = 65_536) -> bytes:
+        """Prompt-block read for the zero-copy SSE relay: replay peeked lines first,
+        never more than `amt` bytes, then hand the rest to the pooled response."""
+        prefix = b""
+        if self._buf:
+            prefix = b"".join(self._buf)
+            self._buf.clear()
+        if len(prefix) >= amt:
+            rem = prefix[amt:]
+            if rem:
+                self._buf.appendleft(rem)
+            return prefix[:amt]
+        return prefix + self._inner.read1(amt - len(prefix))
+
     def close(self) -> None:
         self._inner.close()
 

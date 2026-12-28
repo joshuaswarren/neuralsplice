@@ -16,6 +16,7 @@ Verifies zero-compile Python door optimizations for hybrid MLX models
 
 from __future__ import annotations
 
+import email.message
 import json
 import threading
 import time
@@ -30,15 +31,17 @@ from unittest.mock import Mock
 
 import pytest
 
-from hccomposer import host_profile, router_pool
+from hccomposer import chat_stream, host_profile, router_pool
 from hccomposer import router as router_module
 from hccomposer.router import load_router, make_server
 from hccomposer.router_pool import (
     DEFAULT_HTTP_POOL,
     ChatAdmissionGate,
     EngineRWLock,
+    ReplayPrefixResponse,
     UpstreamHttpPool,
     estimate_body_bytes,
+    peek_first_sse_event,
 )
 
 MODEL = "qwen4-35b-a3b"
@@ -120,6 +123,80 @@ def _post_chat(
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
+
+
+class _SseStreamStub:
+    """One-buffer inner response so readline()/read1() share consumed bytes."""
+
+    def __init__(self, body: bytes) -> None:
+        self._buf = bytearray(body)
+        self.read1_calls = 0
+        self.closed = False
+        self.status = 200
+        self.reason = "OK"
+        self.headers = email.message.Message()
+        self.headers["Content-Type"] = "text/event-stream"
+
+    def readline(self, limit: int = -1) -> bytes:
+        newline = self._buf.find(b"\n")
+        end = len(self._buf) if newline < 0 else newline + 1
+        if limit >= 0:
+            end = min(end, limit)
+        line = bytes(self._buf[:end])
+        del self._buf[:end]
+        return line
+
+    def read1(self, amt: int = 65_536) -> bytes:
+        self.read1_calls += 1
+        out = bytes(self._buf[:amt])
+        del self._buf[:amt]
+        return out
+
+    def read(self, amt: int | None = None) -> bytes:
+        out = bytes(self._buf) if amt is None else bytes(self._buf[:amt])
+        del self._buf[:len(out)]
+        return out
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_cross_family_parity_replay_prefix_response_read1_replays_peeked_event_through_relay():
+    """The gated SSE path peeks the first event, then the zero-copy relay reads in
+    prompt blocks via read1(): ReplayPrefixResponse must replay the peeked lines
+    first and then delegate, so chat_stream.relay observes the exact byte stream."""
+    body = b"".join([
+        _sse_chunk({"content": "ok"}),
+        _sse_chunk({}, "stop") + b"data: [DONE]\n\n",
+    ])
+    inner = _SseStreamStub(body)
+    raw_first, first_lines = peek_first_sse_event(inner, chat_stream.MAX_REPLY)
+    assert raw_first == _sse_chunk({"content": "ok"})
+
+    replay = ReplayPrefixResponse(inner, first_lines)
+    events = [bytes(part) for part in chat_stream.relay(replay, MODEL)]
+    assert b"".join(events) == body
+
+
+def test_cross_family_parity_replay_prefix_response_read1_is_bounded_and_replays_before_inner():
+    """read1() returns at most `amt` bytes: while the peeked prefix lasts it never
+    touches the inner response; the remainder is pushed back; after it drains,
+    reads delegate and EOF surfaces as b''."""
+    body = _sse_chunk({"content": "ok"}) + _sse_chunk({}, "stop") + b"data: [DONE]\n\n"
+    inner = _SseStreamStub(body)
+    _, first_lines = peek_first_sse_event(inner, chat_stream.MAX_REPLY)
+    prefix_len = len(b"".join(first_lines))
+    replay = ReplayPrefixResponse(inner, first_lines)
+
+    assert replay.read1(5) == body[:5]
+    assert inner.read1_calls == 0  # served entirely from the replay buffer
+    assert replay.read1(prefix_len - 5) == body[5:prefix_len]
+    assert inner.read1_calls == 0
+
+    assert replay.read1(65_536) == body[prefix_len:]
+    assert inner.read1_calls == 1  # drained: delegated the rest to the inner read
+    assert replay.read1(65_536) == b""  # EOF
+    assert inner.read1_calls == 2
 
 
 def test_http_pool_reuses_keepalive_connections_for_json_and_chunked_sse():
