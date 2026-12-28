@@ -1848,6 +1848,78 @@ fn relayWithDeadlineEx(
     }
 }
 
+fn upstreamPool(client: ?*std.http.Client, uri: std.Uri) ?*std.http.Client {
+    // MSG_PEEK cannot see plaintext already buffered in a TLS reader.
+    if (builtin.os.tag == .windows or std.http.Client.Protocol.fromUri(uri) != .plain) return null;
+    return client;
+}
+
+test "only plain HTTP can enter the idle socket probe" {
+    var client: std.http.Client = .{ .io = std.testing.io, .allocator = std.testing.allocator };
+    defer client.deinit();
+    try std.testing.expect(upstreamPool(&client, try std.Uri.parse("https://localhost/")) == null);
+    if (builtin.os.tag != .windows)
+        try std.testing.expect(upstreamPool(&client, try std.Uri.parse("http://localhost/")) == &client);
+}
+
+/// request(null) searches its client's pool again. Only an explicitly acquired
+/// socket may use the shared client; a miss must dial through an empty pool.
+fn upstreamPost(pool: ?*std.http.Client, local: *std.http.Client, uri: std.Uri, options: std.http.Client.RequestOptions) !std.http.Client.Request {
+    if (options.connection) |conn| {
+        const client = pool.?;
+        errdefer {
+            conn.closing = true;
+            client.connection_pool.release(conn, client.io);
+        }
+        return try client.request(.POST, uri, options);
+    }
+
+    const client = pool orelse return local.request(.POST, uri, options);
+    // Keep cold starts reusable. Zig sizes/frees a plain connection through
+    // its owning client, so match its allocation settings before dialing.
+    local.allocator = client.allocator;
+    local.read_buffer_size = client.read_buffer_size;
+    local.write_buffer_size = client.write_buffer_size;
+    var req = try local.request(.POST, uri, options);
+    const conn = req.connection.?;
+    // The local pool is private. Transfer the still-acquired socket before
+    // sending; only Request.deinit may publish it for another worker.
+    local.connection_pool.used.remove(&conn.pool_node);
+    conn.client = client;
+    errdefer conn.destroy(client.io);
+    try client.connection_pool.addUsed(client.io, conn);
+    req.client = client;
+    return req;
+}
+
+test "a pool miss cannot acquire a socket returned just before request" {
+    const io = std.testing.io;
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    const host = try std.Io.net.HostName.init("127.0.0.1");
+    var uri = try std.Uri.parse("http://127.0.0.1/");
+    uri.port = port;
+    var pool: std.http.Client = .{ .io = io, .allocator = std.testing.allocator };
+    defer pool.deinit();
+    var local: std.http.Client = .{ .io = io, .allocator = std.testing.allocator };
+    defer local.deinit();
+
+    const late = try pool.connectTcp(host, port, .plain);
+    const miss = try pool.connection_pool.findConnection(io, .{ .host = host, .port = port, .protocol = .plain });
+    pool.connection_pool.release(late, io);
+    try std.testing.expect(miss == null);
+    {
+        var req = try upstreamPost(&pool, &local, uri, .{ .connection = miss });
+        defer req.deinit();
+        try std.testing.expect(req.connection.? != late);
+        try std.testing.expectEqual(1, pool.connection_pool.free_len);
+    }
+    // A fresh plain connection must still seed the shared keep-alive pool.
+    try std.testing.expectEqual(2, pool.connection_pool.free_len);
+}
+
 /// Both modes use the same redirect policy and bounded JSON path before any SSE.
 fn relayResponse(
     alloc: std.mem.Allocator,
@@ -1878,19 +1950,17 @@ fn relayResponse(
         .write_buffer_size = 32 * 1024,
     };
     defer local_client.deinit();
-    const pooled = if (shared) |s| s.upstream_client else null;
-    var client = pooled orelse &local_client;
+    var pool = upstreamPool(if (shared) |s| s.upstream_client else null, uri);
     var conn: ?*std.http.Client.Connection = null;
     if (builtin.os.tag != .windows) {
-        if (pooled) |pclient| {
+        if (pool) |pclient| {
             var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
             const host = std.Io.net.HostName.fromUri(uri, &host_buf) catch return error.PreResponse;
-            const protocol = std.http.Client.Protocol.fromUri(uri) orelse return error.PreResponse;
             for (0..8) |_| {
                 const idle = (pclient.connection_pool.findConnection(io, .{
                     .host = host,
-                    .port = uri.port orelse if (protocol == .tls) 443 else 80,
-                    .protocol = protocol,
+                    .port = uri.port orelse 80,
+                    .protocol = .plain,
                 }) catch return error.PreResponse) orelse break;
                 const sock = idle.stream_writer.stream.socket.handle;
                 var probe: [1]u8 = undefined;
@@ -1905,12 +1975,12 @@ fn relayResponse(
                 pclient.connection_pool.release(idle, io);
             } else {
                 // A pool of stale sockets must not delay the request indefinitely.
-                client = &local_client;
+                pool = null;
             }
         }
     }
 
-    var up_req = client.request(.POST, uri, .{
+    var up_req = upstreamPost(pool, &local_client, uri, .{
         .headers = .{
             .content_type = .{ .override = "application/json" },
             .accept_encoding = .{ .override = "identity" },
@@ -1918,15 +1988,9 @@ fn relayResponse(
         },
         .extra_headers = extra_headers[0..extra_len],
         .redirect_behavior = .not_allowed,
-        .keep_alive = client != &local_client,
+        .keep_alive = pool != null,
         .connection = conn,
-    }) catch {
-        if (conn) |idle| {
-            idle.closing = true;
-            client.connection_pool.release(idle, io);
-        }
-        return error.PreResponse;
-    };
+    }) catch return error.PreResponse;
     defer up_req.deinit();
     up_req.sendBodyComplete(forward_body) catch {
         if (up_req.connection) |c| c.closing = true;
