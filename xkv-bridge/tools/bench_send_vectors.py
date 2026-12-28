@@ -1,7 +1,7 @@
 """Compare contiguous staging vs scatter/gather on identical KV bytes.
 
-Report staging work in isolation and the production sender over an AF_UNIX
-stream. The receiver drains bytes, not KV tensors: this is not decode timing.
+Report isolated staging, the production sender over an AF_UNIX stream, and a
+TCP loopback handoff through the full XKV receiver (no model or native build).
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import json
 import socket
 import statistics
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import perf_counter_ns
 
@@ -98,6 +99,32 @@ def loopback_once(module, desc, tokens, layers, tpc, *, hash_bytes=False):
     return {"ns": elapsed, **drained}
 
 
+def tcp_once(module, desc, tokens, layers, tpc):
+    first, stats = [], {}
+
+    def arrived(layer, *_):
+        if layer == 0:
+            first.append(perf_counter_ns())
+
+    with socket.create_server(("127.0.0.1", 0)) as listener, socket.create_connection(listener.getsockname()) as a:
+        b, _ = listener.accept()
+        with b, ThreadPoolExecutor(1) as pool:
+            for sock in (a, b):
+                sock.settimeout(30)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            received = pool.submit(module.receive, b, arrived, stats=stats)
+            start = perf_counter_ns()
+            try:
+                sent = module.send(a, desc, tokens, iter(layers), tpc)
+            finally:
+                a.shutdown(socket.SHUT_WR)
+            received.result()
+            end = perf_counter_ns()
+    if stats["rx_bytes"] != sent:
+        raise RuntimeError("TCP loopback sent and received different byte counts")
+    return {"ns": end - start, "bytes": sent, "first_layer_ns": first[0] - start}
+
+
 def load_baseline(path):
     spec = importlib.util.spec_from_file_location("xkv._baseline_transport", path)
     module = importlib.util.module_from_spec(spec)
@@ -121,22 +148,29 @@ def benchmark(baseline, data, tpc, blocks):
             raise RuntimeError("production sender disagrees with the canonical wire bytes")
     result = {"tokens_per_chunk": tpc, "bytes": expected_bytes, "frames": len(frames),
               "byte_parity_sha256": expected.hexdigest()}
-    for metric in ("staging", "socketpair"):
+    for metric in ("staging", "socketpair", "tcp"):
         legs = []
         for arm in ORDER * blocks:
             if metric == "staging":
                 row = stage_once(modules[arm], frames)
-            else:
+            elif metric == "socketpair":
                 row = loopback_once(modules[arm], desc, tokens, layers, tpc)
+            else:
+                row = tcp_once(modules[arm], desc, tokens, layers, tpc)
             if row["bytes"] != expected_bytes:
                 raise RuntimeError(f"{metric} arm {arm} sent the wrong byte count")
             legs.append({"arm": arm, **row})
-        med = {arm: statistics.median(row["ns"] for row in legs if row["arm"] == arm) / 1e6
-               for arm in modules}
-        result[metric] = {"median_ms": med, "A_over_B": med["A"] / med["B"], "legs": legs}
+        result[metric] = summarize(legs, "ns")
+        if metric == "tcp":
+            result["tcp_first_layer"] = summarize(legs, "first_layer_ns")
     if any(row["batches"] != result["staging"]["legs"][0]["batches"] for row in result["staging"]["legs"]):
         raise RuntimeError("isolated staging arms used different batch counts")
     return result
+
+
+def summarize(legs, field):
+    med = {arm: statistics.median(row[field] for row in legs if row["arm"] == arm) / 1e6 for arm in ORDER[:2]}
+    return {"median_ms": med, "A_over_B": med["A"] / med["B"], "legs": legs}
 
 
 def format_timing(metric):
@@ -161,11 +195,12 @@ def main():
     report = {"baseline": args.baseline_sha, "head": args.head_sha, "arm_order": ORDER * args.blocks,
               "layers": args.layers, "cases": cases}
     args.json.write_text(json.dumps(report, indent=2) + "\n")
-    print("| tokens/chunk | wire parity | staging A → B | socketpair A → B |")
-    print("|---:|---|---:|---:|")
+    print("| tokens/chunk | wire parity | staging A → B | socketpair A → B | TCP first layer A → B | TCP total A → B |")
+    print("|---:|---|---:|---:|---:|---:|")
     for case in cases:
         print(f"| {case['tokens_per_chunk']} | SHA-256 identical | "
-              f"{format_timing(case['staging'])} | {format_timing(case['socketpair'])} |")
+              f"{format_timing(case['staging'])} | {format_timing(case['socketpair'])} | "
+              f"{format_timing(case['tcp_first_layer'])} | {format_timing(case['tcp'])} |")
 
 
 if __name__ == "__main__":

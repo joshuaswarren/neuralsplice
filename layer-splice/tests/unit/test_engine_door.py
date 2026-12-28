@@ -432,3 +432,347 @@ def test_unknown_flag_reports_unknown_not_missing_value(tmp_path):
     bad = subprocess.run([BINARY, route, '127.0.0.1', '18199', '--head-timeout', 'nope'],
                          capture_output=True, text=True, timeout=10)
     assert bad.returncode != 0 and 'bad --head-timeout' in bad.stderr
+    bad = subprocess.run([BINARY, route, '127.0.0.1', '18199', '--max-inflight-tokens', 'nope'],
+                         capture_output=True, text=True, timeout=10)
+    assert bad.returncode != 0 and 'bad --max-inflight-tokens' in bad.stderr
+    bad = subprocess.run([BINARY, route, '127.0.0.1', '18199', '--prefix-warmup', 'bogus'],
+                         capture_output=True, text=True, timeout=10)
+    assert bad.returncode != 0 and 'bad --prefix-warmup' in bad.stderr
+
+
+def _spawn_custom_door(tmp_path, handler_cls, engine_spec=None, args=(), env=None):
+    if not BINARY.exists():
+        pytest.skip('build splice-engine-door first')
+    engine = ThreadingHTTPServer(('127.0.0.1', 0), handler_cls)
+    threading.Thread(target=engine.serve_forever, daemon=True).start()
+    spec = {'url': f'http://127.0.0.1:{engine.server_port}', 'model': 'qwen4-35b'}
+    if engine_spec:
+        spec.update(engine_spec)
+    route = tmp_path / f'route-{engine.server_port}.json'
+    route.write_text(json.dumps({'engines': {'mlx': spec}}))
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    proc = subprocess.Popen(
+        [BINARY, route, '127.0.0.1', str(port), *args],
+        env=None if env is None else os.environ | env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for _ in range(100):
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=1):
+                break
+        except ConnectionRefusedError:
+            time.sleep(0.02)
+    return proc, engine, port
+
+
+def test_32k_4_token_budget_admission_prevents_generation_failed(tmp_path):
+    """4 concurrent 32K prompts hit a mock MLX-LM backend that OOMs above 80K
+    active tokens (mirroring M5 Max Vulkan 32K/2 OK vs 32K/4 generation_failed).
+    The door's default 81,920-token budget admits 2 at a time so 4/4 succeed."""
+    import concurrent.futures
+
+    lock = threading.Lock()
+    state = {'active': 0, 'peak': 0, 'oom': 0}
+
+    class MlxCliff(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers['Content-Length']))
+            est = len(raw) // 4
+            with lock:
+                if state['active'] + est > 80_000 and state['active'] > 0:
+                    state['oom'] += 1
+                    err = b'{"error":{"message":"generation_failed: VK_ERROR_OUT_OF_DEVICE_MEMORY"}}'
+                    self.send_response(500)
+                    self.send_header('Content-Length', str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                state['active'] += est
+                state['peak'] = max(state['peak'], state['active'])
+            try:
+                time.sleep(0.08)
+                sse = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+            finally:
+                with lock:
+                    state['active'] -= est
+
+        def log_message(self, *args):
+            pass
+
+    proc, engine, port = _spawn_custom_door(tmp_path, MlxCliff)
+    try:
+        payloads = [
+            json.dumps({
+                'model': 'qwen4-35b',
+                'messages': [{'role': 'user', 'content': f'p{i} ' + ('abcd ' * 26_000)}],
+                'stream': True,
+            }).encode()
+            for i in range(4)
+        ]
+
+        def send(body):
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
+            try:
+                conn.request('POST', '/v1/chat/completions', body, {'Content-Type': 'application/json'})
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(send, payloads))
+        assert all(st == 200 and b'[DONE]' in raw for st, raw in results)
+        assert state['oom'] == 0
+        assert state['peak'] <= 80_000
+
+        # Wait briefly for the final server handler thread to run defer release()
+        # after flushing the terminal chunk to the client.
+        adm = None
+        for _ in range(50):
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+            conn.request('GET', '/v1/splice/stats')
+            stats = json.loads(conn.getresponse().read())
+            conn.close()
+            adm = stats['engines'][0]['admission']
+            if adm['active'] == 0:
+                break
+            time.sleep(0.02)
+        assert adm is not None
+        assert adm['admitted_total'] == 4
+        assert adm['queued_total'] >= 2
+        assert adm['active'] == 0
+    finally:
+        proc.terminate()
+        engine.shutdown()
+
+
+@pytest.mark.parametrize('sse_error', [False, True])
+def test_adaptive_aimd_recovers_from_generation_failed_pre_header(tmp_path, sse_error):
+    """Even when an engine's true KV cliff is tighter than configured, the door
+    catches HTTP 500 or first-chunk SSE `generation_failed`, clamps its adaptive
+    ceiling, retries transparently, and delivers 200 OK to every caller."""
+    import concurrent.futures
+
+    lock = threading.Lock()
+    active = [0]
+
+    class TightCliff(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers['Content-Length']))
+            with lock:
+                if active[0] >= 1:
+                    if sse_error:
+                        err = b'data: {"error":{"message":"generation_failed"}}\n\ndata: [DONE]\n\n'
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/event-stream')
+                        self.send_header('Content-Length', str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                    else:
+                        err = b'{"error":{"message":"generation_failed: out of memory"}}'
+                        self.send_response(500)
+                        self.send_header('Content-Length', str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                    return
+                active[0] += 1
+            try:
+                time.sleep(0.10)
+                sse = b'data: {"choices":[{"delta":{"content":"clean"}}]}\n\ndata: [DONE]\n\n'
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+            finally:
+                with lock:
+                    active[0] -= 1
+
+        def log_message(self, *args):
+            pass
+
+    proc, engine, port = _spawn_custom_door(
+        tmp_path, TightCliff,
+        engine_spec={'max_inflight_tokens': 200_000, 'prefix_warmup': 'off'},
+    )
+    try:
+        payloads = [
+            json.dumps({
+                'model': 'qwen4-35b',
+                'messages': [{'role': 'user', 'content': f'u{i} ' + ('wxyz ' * 4000)}],
+                'stream': True,
+            }).encode()
+            for i in range(3)
+        ]
+
+        def send(body):
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
+            try:
+                conn.request('POST', '/v1/chat/completions', body, {'Content-Type': 'application/json'})
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            results = list(ex.map(send, payloads))
+        assert all(st == 200 and b'clean' in raw and b'generation_failed' not in raw for st, raw in results)
+
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        conn.request('GET', '/v1/splice/stats')
+        adm = json.loads(conn.getresponse().read())['engines'][0]['admission']
+        conn.close()
+        assert adm['overload_clamps'] >= 1
+        assert adm['retries_total'] >= 1
+    finally:
+        proc.terminate()
+        engine.shutdown()
+
+
+def test_priority_queue_dispatches_p0_ahead_of_queued_background(tmp_path):
+    """Under max_inflight=1, a p0/interactive request arriving while a background
+    request is already queued must dispatch before the background request."""
+    import concurrent.futures
+
+    dispatch_order = []
+    lock = threading.Lock()
+    first_entered = threading.Event()
+    release_first = threading.Event()
+
+    class SerialEngine(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            tag = body['prompt']
+            with lock:
+                dispatch_order.append(tag)
+            if tag == 'holder':
+                first_entered.set()
+                release_first.wait(5)
+            out = json.dumps({'ok': tag}).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *args):
+            pass
+
+    proc, engine, port = _spawn_custom_door(
+        tmp_path, SerialEngine,
+        engine_spec={'max_inflight': 1, 'prefix_warmup': 'off'},
+    )
+    try:
+        def send(tag, prio):
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+            try:
+                conn.request('POST', '/v1/completions',
+                             json.dumps({'model': 'qwen4-35b', 'prompt': tag}),
+                             {'Content-Type': 'application/json', 'X-Darkhorse-Priority': prio})
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read())['ok']
+            finally:
+                conn.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            f_hold = ex.submit(send, 'holder', 'p1')
+            assert first_entered.wait(5)
+            f_bg = ex.submit(send, 'bg-job', 'background')
+            time.sleep(0.05)
+            f_p0 = ex.submit(send, 'interactive', 'p0/interactive')
+            time.sleep(0.05)
+            release_first.set()
+            assert f_hold.result() == (200, 'holder')
+            assert f_p0.result() == (200, 'interactive')
+            assert f_bg.result() == (200, 'bg-job')
+        assert dispatch_order == ['holder', 'interactive', 'bg-job']
+    finally:
+        release_first.set()
+        proc.terminate()
+        engine.shutdown()
+
+
+def test_single_flight_prefix_warmup_and_alias_fast_splice(tmp_path):
+    """Concurrent requests sharing a long unwarmed system prefix wait for the
+    leader's first byte so the engine warms its KV cache once; route aliases
+    rewrite `model` via zero-DOM splicing without dropping messages."""
+    import concurrent.futures
+
+    lock = threading.Lock()
+    warm = [False]
+    cold_hits = [0]
+    seen_models = []
+
+    class WarmupEngine(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            with lock:
+                seen_models.append(body['model'])
+                was_warm = warm[0]
+                if not was_warm:
+                    cold_hits[0] += 1
+            if not was_warm:
+                time.sleep(0.10)
+                with lock:
+                    warm[0] = True
+            sse = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Content-Length', str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
+
+        def log_message(self, *args):
+            pass
+
+    proc, engine, port = _spawn_custom_door(
+        tmp_path, WarmupEngine,
+        engine_spec={'aliases': ['darkhorse/assistant'], 'prefix_warmup': 'prefill'},
+    )
+    try:
+        shared_sys = 'Long shared prefix context for single-flight warmup. ' * 40
+        payloads = [
+            json.dumps({
+                'model': 'darkhorse/assistant',
+                'messages': [
+                    {'role': 'system', 'content': shared_sys},
+                    {'role': 'user', 'content': f'question {i}'},
+                ],
+                'stream': True,
+            }).encode()
+            for i in range(4)
+        ]
+
+        def send(body):
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+            try:
+                conn.request('POST', '/v1/chat/completions', body, {'Content-Type': 'application/json'})
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(send, payloads))
+        assert all(st == 200 and b'[DONE]' in raw for st, raw in results)
+        # Only the single leader prefills cold; the 3 followers hit warm cache!
+        assert cold_hits[0] == 1
+        assert seen_models == ['qwen4-35b'] * 4
+    finally:
+        proc.terminate()
+        engine.shutdown()

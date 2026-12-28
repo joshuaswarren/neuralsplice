@@ -30,12 +30,16 @@ run of the output engine. Missing IDs or a missing single mode mean unchecked.
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
+import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from .http_limits import LimitedHandler, LimitedServer
@@ -301,6 +305,455 @@ def _post_json(url: str, body: Mapping[str, Any], timeout: float = 30.0,
 
 
 _CHAT_ONLY_KEYS = ("tools", "tool_choice", "parallel_tool_calls", "response_format")
+_MLX_FAMILIES = frozenset({"omarchy-mlx", "mlx-lm"})
+_DEFAULT_MLX_MAX_INFLIGHT = 4
+_DEFAULT_MLX_MAX_INFLIGHT_TOKENS = 81_920
+_MIN_PREFIX_BYTES = 1024
+_OVERLOAD_MARKERS = (
+    "generation_failed",
+    "vk_error_out_of_device_memory",
+    "out of memory",
+    "insufficient memory",
+    "kv cache full",
+    "server busy",
+    "overloaded",
+)
+
+
+def _parse_priority(headers: Mapping[str, str] | None) -> tuple[int, str | None]:
+    """Extract `(rank, raw_value)` from `X-Darkhorse-Priority` (0=p0 .. 3=p3)."""
+    if not headers:
+        return 1, None
+    raw = None
+    for name, value in headers.items():
+        if str(name).strip().casefold() == "x-darkhorse-priority":
+            text = str(value).strip()
+            if text:
+                raw = text
+                break
+    if raw is None:
+        return 1, None
+    low = raw.casefold()
+    if low.startswith("p0") or low in ("interactive", "urgent", "high", "realtime"):
+        return 0, raw
+    if low.startswith("p1") or low in ("normal", "default"):
+        return 1, raw
+    if low.startswith("p2") or low == "low":
+        return 2, raw
+    if low.startswith("p3") or low in ("background", "batch", "bulk", "idle"):
+        return 3, raw
+    return 1, raw
+
+
+def _forward_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
+    """Forward sticky session and Darkhorse priority headers to upstream engines."""
+    out = augur.forward_session_headers(headers)
+    _, prio = _parse_priority(headers)
+    if prio is not None:
+        out["X-Darkhorse-Priority"] = prio
+    return out
+
+
+def _is_overload_text(text: str) -> bool:
+    low = text.casefold()
+    return any(marker in low for marker in _OVERLOAD_MARKERS)
+
+
+def _estimate_prompt_tokens(body: Mapping[str, Any]) -> int:
+    """Fast local prompt-token estimate without a `/tokenize` HTTP round-trip."""
+    ids = body.get("prompt_token_ids")
+    if isinstance(ids, list) and ids:
+        return len(ids)
+    prompt = body.get("prompt")
+    if isinstance(prompt, list) and prompt:
+        return len(prompt)
+    text_bytes = 0
+    word_count = 0
+    image_tokens = 0
+    if isinstance(prompt, str):
+        text_bytes += len(prompt.encode("utf-8", "ignore"))
+        word_count += len(prompt.split())
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, Mapping):
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                text_bytes += len(content.encode("utf-8", "ignore"))
+                word_count += len(content.split())
+            elif isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, Mapping):
+                        continue
+                    txt = part.get("text")
+                    if isinstance(txt, str):
+                        text_bytes += len(txt.encode("utf-8", "ignore"))
+                        word_count += len(txt.split())
+                    elif part.get("type") == "image_url":
+                        image_tokens += 1024
+    tools = body.get("tools")
+    tools_est = len(json.dumps(tools)) // 4 if tools else 0
+    return max(1, max((text_bytes + 3) // 4, word_count) + image_tokens + tools_est)
+
+
+def _prefix_fingerprint(body: Mapping[str, Any]) -> str | None:
+    """Stable digest of a long shared prompt prefix (>= 1024 B) for single-flight warmup."""
+    messages = body.get("messages")
+    if isinstance(messages, list) and len(messages) >= 2:
+        prior = json.dumps(messages[:-1], separators=(",", ":"), sort_keys=True).encode("utf-8")
+        if len(prior) >= _MIN_PREFIX_BYTES:
+            return hashlib.blake2b(prior, digest_size=16).hexdigest()
+        last = messages[-1]
+        content = last.get("content") if isinstance(last, Mapping) else None
+        if isinstance(content, str) and len(content) >= _MIN_PREFIX_BYTES:
+            win = 2048 if len(content) >= 4096 else _MIN_PREFIX_BYTES
+            return hashlib.blake2b(prior + content[:win].encode("utf-8", "ignore"), digest_size=16).hexdigest()
+    elif isinstance(messages, list) and len(messages) == 1:
+        content = messages[0].get("content") if isinstance(messages[0], Mapping) else None
+        if isinstance(content, str) and len(content) >= _MIN_PREFIX_BYTES:
+            win = 2048 if len(content) >= 4096 else _MIN_PREFIX_BYTES
+            return hashlib.blake2b(content[:win].encode("utf-8", "ignore"), digest_size=16).hexdigest()
+    elif isinstance(body.get("prompt"), str) and len(body["prompt"]) >= _MIN_PREFIX_BYTES:
+        text = body["prompt"]
+        win = 2048 if len(text) >= 4096 else _MIN_PREFIX_BYTES
+        return hashlib.blake2b(text[:win].encode("utf-8", "ignore"), digest_size=16).hexdigest()
+    return None
+
+
+class _UpstreamPool:
+    """Thread-safe HTTP/1.1 keep-alive connection pool with TCP_NODELAY."""
+
+    def __init__(self, max_idle: int = 16, idle_ttl_s: float = 60.0) -> None:
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[str, str, int], deque[tuple[http.client.HTTPConnection, float]]] = {}
+        self._max_idle = max_idle
+        self._idle_ttl_s = idle_ttl_s
+
+    def _acquire(self, scheme: str, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._idle.get(key)
+            while bucket:
+                conn, ts = bucket.pop()
+                if now - ts <= self._idle_ttl_s and conn.sock is not None:
+                    conn.timeout = timeout
+                    try:
+                        conn.sock.settimeout(timeout)
+                        return conn, True
+                    except OSError:
+                        pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+        cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        conn = cls(host, port, timeout=timeout)
+        conn.connect()
+        if conn.sock is not None:
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        return conn, False
+
+    def _release(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection, reusable: bool) -> None:
+        if not reusable or conn.sock is None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._idle.setdefault(key, deque())
+            while len(bucket) >= self._max_idle:
+                old, _ = bucket.popleft()
+                try:
+                    old.close()
+                except OSError:
+                    pass
+            bucket.append((conn, now))
+
+    def request(
+        self,
+        url: str,
+        payload: bytes,
+        headers: Mapping[str, str],
+        timeout: float,
+    ) -> tuple[http.client.HTTPResponse, Callable[[bool], None]]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme or "http"
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        req_headers = dict(headers)
+        req_headers.setdefault("Content-Length", str(len(payload)))
+        req_headers.setdefault("Connection", "keep-alive")
+
+        for attempt in range(2):
+            try:
+                conn, reused = self._acquire(scheme, host, port, timeout)
+            except (OSError, http.client.HTTPException) as err:
+                raise RouteError(502, f"{url}: {err}") from None
+            try:
+                conn.request("POST", path, body=payload, headers=req_headers)
+                resp = conn.getresponse()
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError) as err:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                raise RouteError(502, f"{url}: {err}") from None
+            except (OSError, http.client.HTTPException) as err:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise RouteError(502, f"{url}: {err}") from None
+
+            released = False
+
+            def finish(clean: bool, _conn: http.client.HTTPConnection = conn, _resp: http.client.HTTPResponse = resp) -> None:
+                nonlocal released
+                if released:
+                    return
+                released = True
+                can_reuse = clean and not _resp.will_close and _resp.isclosed()
+                if not can_reuse:
+                    try:
+                        _resp.close()
+                    except OSError:
+                        pass
+                self._release(scheme, host, port, _conn, can_reuse)
+
+            return resp, finish
+
+        raise RouteError(502, f"{url}: upstream connection failed")
+
+
+@dataclass
+class _GateWaiter:
+    priority: int
+    est_tokens: int
+    prefix_key: str | None
+    is_retry: bool
+    seq: int
+    enqueued_s: float
+    granted: bool = False
+    active_at_dispatch: int = 1
+    tokens_at_dispatch: int = 0
+    is_prefix_leader: bool = False
+
+
+class _PassthroughGate:
+    """Per-engine priority-queue, token-budget, prefix-warmup, and AIMD gate."""
+
+    def __init__(
+        self,
+        *,
+        max_inflight: int = 0,
+        max_inflight_tokens: int = 0,
+        prefix_warmup: bool = False,
+        aging_s: float = 5.0,
+        prefix_ttl_s: float = 300.0,
+    ) -> None:
+        self.max_inflight = max_inflight
+        self.max_inflight_tokens = max_inflight_tokens
+        self.prefix_warmup = prefix_warmup
+        self.aging_s = aging_s
+        self.prefix_ttl_s = prefix_ttl_s
+        self._cond = threading.Condition()
+        self.active = 0
+        self.active_tokens = 0
+        self.adaptive_max_tokens = 0
+        self._clean_streak = 0
+        self._seq = 0
+        self._waiters: list[_GateWaiter] = []
+        self._warming: set[str] = set()
+        self._warm: dict[str, float] = {}
+        self.admitted_total = 0
+        self.queued_total = 0
+        self.retries_total = 0
+        self.overload_clamps = 0
+
+    def effective_max_tokens(self) -> int:
+        if self.adaptive_max_tokens > 0:
+            if self.max_inflight_tokens > 0:
+                return min(self.max_inflight_tokens, self.adaptive_max_tokens)
+            return self.adaptive_max_tokens
+        return self.max_inflight_tokens
+
+    def _can_admit(self, est_tokens: int, prefix_key: str | None) -> bool:
+        if self.max_inflight > 0 and self.active >= self.max_inflight:
+            return False
+        if self.prefix_warmup and prefix_key and prefix_key in self._warming:
+            return False
+        cap = self.effective_max_tokens()
+        if cap > 0 and self.active > 0 and self.active_tokens + est_tokens > cap:
+            return False
+        return True
+
+    def _eff_key(self, w: _GateWaiter, now: float) -> tuple[int, int, int]:
+        base = max(0, w.priority - (1 if w.is_retry else 0))
+        waited = max(0.0, now - w.enqueued_s)
+        steps = min(3, int(waited // self.aging_s)) if self.aging_s > 0 else 0
+        eff_prio = max(0, base - steps)
+        shift = min(10, int(waited // self.aging_s)) if self.aging_s > 0 else 0
+        return eff_prio, w.est_tokens >> shift, w.seq
+
+    def _grant(self, w: _GateWaiter, now: float) -> None:
+        self.active += 1
+        self.active_tokens += w.est_tokens
+        self.admitted_total += 1
+        if w.is_retry:
+            self.retries_total += 1
+        w.active_at_dispatch = self.active
+        w.tokens_at_dispatch = self.active_tokens
+        if self.prefix_warmup and w.prefix_key:
+            warm_ts = self._warm.get(w.prefix_key)
+            if (warm_ts is None or now - warm_ts > self.prefix_ttl_s) and w.prefix_key not in self._warming:
+                self._warming.add(w.prefix_key)
+                w.is_prefix_leader = True
+        w.granted = True
+
+    def _promote(self, now: float) -> None:
+        woke = False
+        cap = self.effective_max_tokens()
+        while self._waiters:
+            top_blocked_prio: int | None = None
+            for w in self._waiters:
+                blocked_prefix = self.prefix_warmup and w.prefix_key and w.prefix_key in self._warming
+                if not blocked_prefix and not self._can_admit(w.est_tokens, w.prefix_key):
+                    p = self._eff_key(w, now)[0]
+                    if top_blocked_prio is None or p < top_blocked_prio:
+                        top_blocked_prio = p
+            best: _GateWaiter | None = None
+            best_key: tuple[int, int, int] | None = None
+            for w in self._waiters:
+                if not self._can_admit(w.est_tokens, w.prefix_key):
+                    continue
+                key = self._eff_key(w, now)
+                if top_blocked_prio is not None and key[0] > top_blocked_prio and cap > 0 and w.est_tokens > cap // 4:
+                    continue
+                if best is None or key < best_key:  # type: ignore[operator]
+                    best = w
+                    best_key = key
+            if best is None:
+                break
+            self._waiters.remove(best)
+            self._grant(best, now)
+            woke = True
+        if woke:
+            self._cond.notify_all()
+
+    def acquire(
+        self,
+        *,
+        priority: int,
+        est_tokens: int,
+        prefix_key: str | None,
+        is_retry: bool = False,
+        timeout_s: float = 300.0,
+    ) -> _GateWaiter:
+        now = time.monotonic()
+        with self._cond:
+            self._seq += 1
+            w = _GateWaiter(priority, est_tokens, prefix_key, is_retry, self._seq, now)
+            if not self._waiters and self._can_admit(est_tokens, prefix_key):
+                self._grant(w, now)
+                return w
+            self.queued_total += 1
+            self._waiters.append(w)
+            self._promote(now)
+            if w.granted:
+                return w
+            deadline = now + timeout_s
+            while not w.granted:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    if w in self._waiters:
+                        self._waiters.remove(w)
+                    self._promote(time.monotonic())
+                    raise RouteError(503, "passthrough admission queue timeout")
+                self._cond.wait(timeout=min(rem, self.aging_s))
+                if not w.granted:
+                    self._promote(time.monotonic())
+            return w
+
+    def is_concurrent(self, lease: _GateWaiter) -> bool:
+        if lease.active_at_dispatch > 1:
+            return True
+        with self._cond:
+            return self.active > 1
+
+    def on_first_byte(self, lease: _GateWaiter) -> None:
+        if not lease.is_prefix_leader:
+            return
+        with self._cond:
+            if lease.is_prefix_leader and lease.prefix_key:
+                lease.is_prefix_leader = False
+                self._warming.discard(lease.prefix_key)
+                self._warm[lease.prefix_key] = time.monotonic()
+                if len(self._warm) > 64:
+                    oldest = min(self._warm, key=self._warm.__getitem__)
+                    del self._warm[oldest]
+                self._promote(time.monotonic())
+
+    def record_overload(self, lease: _GateWaiter) -> None:
+        with self._cond:
+            self._clean_streak = 0
+            conc_active = max(self.active, lease.active_at_dispatch)
+            if conc_active <= 1:
+                return
+            conc_tokens = max(self.active_tokens, lease.tokens_at_dispatch)
+            safe = min(max(1, conc_tokens // 2), max(1, conc_tokens - lease.est_tokens))
+            cur = self.effective_max_tokens()
+            self.adaptive_max_tokens = max(1, min(cur, safe) if cur > 0 else safe)
+            self.overload_clamps += 1
+
+    def release(self, lease: _GateWaiter, *, succeeded: bool) -> None:
+        with self._cond:
+            now = time.monotonic()
+            if lease.is_prefix_leader and lease.prefix_key:
+                lease.is_prefix_leader = False
+                self._warming.discard(lease.prefix_key)
+                if succeeded:
+                    self._warm[lease.prefix_key] = now
+            self.active = max(0, self.active - 1)
+            self.active_tokens = max(0, self.active_tokens - lease.est_tokens)
+            if succeeded and self.adaptive_max_tokens > 0:
+                self._clean_streak += 1
+                if self._clean_streak >= 8:
+                    self._clean_streak = 0
+                    grown = self.adaptive_max_tokens + max(4096, self.adaptive_max_tokens // 8)
+                    if self.max_inflight_tokens > 0 and grown >= self.max_inflight_tokens:
+                        self.adaptive_max_tokens = 0
+                    else:
+                        self.adaptive_max_tokens = grown
+            self._promote(now)
+
+
+def _fast_sse_delta_frame(frame: dict[str, Any]) -> bool:
+    """Only skip re-encoding when the relay would keep this choice unchanged."""
+    choices = frame.get("choices")
+    if "error" in frame or "usage" in frame or not isinstance(choices, list) or len(choices) != 1:
+        return False
+    choice = choices[0]
+    return (
+        isinstance(choice, dict)
+        and type(choice.get("index")) is int
+        and choice["index"] == 0
+        and isinstance(choice.get("delta"), dict)
+        and "finish_reason" in choice
+        and choice["finish_reason"] is None
+    )
 
 
 class Splice:
@@ -311,6 +764,8 @@ class Splice:
         router: Router,
         spec: SpecExecutor | None = None,
         apply_template: Callable[[str, Sequence[Mapping[str, Any]]], str] | None = None,
+        *,
+        health_ttl_s: float = 2.0,
     ) -> None:
         self._router = router
         self._spec = spec
@@ -318,6 +773,22 @@ class Splice:
             # an executor exists for specfabric modes: ungate them
             router._specfabric_executor = True
         self._apply_template = apply_template or self._llama_apply_template
+        self._pool = _UpstreamPool()
+        self._health_ttl_s = health_ttl_s
+        self._health_lock = threading.Lock()
+        self._health_cache: tuple[float, set[str]] | None = None
+        self._gates_lock = threading.Lock()
+        self._gates: dict[str, _PassthroughGate] = {}
+        endpoints = getattr(router, "endpoints", None)
+        if isinstance(endpoints, Mapping):
+            for name, ep in endpoints.items():
+                family = str(getattr(ep, "family", "") or "").casefold()
+                if family in _MLX_FAMILIES:
+                    self._gates[ep.url] = _PassthroughGate(
+                        max_inflight=_DEFAULT_MLX_MAX_INFLIGHT,
+                        max_inflight_tokens=_DEFAULT_MLX_MAX_INFLIGHT_TOKENS,
+                        prefix_warmup=True,
+                    )
 
     # ---- engine helpers -----------------------------------------------------
 
@@ -328,7 +799,30 @@ class Splice:
         return prompt
 
     def _healthy(self) -> set[str]:
-        return self._router._healthy_engines()
+        fresh = self._router._healthy_engines()
+        with self._health_lock:
+            self._health_cache = (time.monotonic(), set(fresh))
+        return fresh
+
+    def _healthy_cached(self) -> set[str]:
+        now = time.monotonic()
+        with self._health_lock:
+            cached = self._health_cache
+            if cached is not None and now - cached[0] <= self._health_ttl_s:
+                return set(cached[1])
+        return self._healthy()
+
+    def _invalidate_health(self) -> None:
+        with self._health_lock:
+            self._health_cache = None
+
+    def _gate_for(self, engine_url: str) -> _PassthroughGate:
+        with self._gates_lock:
+            gate = self._gates.get(engine_url)
+            if gate is None:
+                gate = _PassthroughGate()
+                self._gates[engine_url] = gate
+            return gate
 
     # ---- request handling ----------------------------------------------------
 
@@ -387,6 +881,52 @@ class Splice:
         model = body.get("model", SPLICE_MODEL)
         return not body.get("parity") and (model not in self._router.modes or model.startswith("single:"))
 
+    def _direct_pinned_engine(self, body: Mapping[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
+        """Fast path for model-pinned or `single:<name>` chat passthrough.
+
+        Skips the `/apply-template` and `/tokenize` HTTP round-trips (which
+        404 on stock MLX-LM) and reuses the short-TTL health cache when the
+        caller already named a single HTTP engine.
+        """
+        requested = str(body.get("model", SPLICE_MODEL))
+        if requested in AUTO_MODELS:
+            return None
+        endpoints = getattr(self._router, "endpoints", None)
+        if not isinstance(endpoints, Mapping) or not endpoints:
+            return None
+        modes = getattr(self._router, "modes", {}) or {}
+        if requested in modes and not requested.startswith("single:"):
+            return None
+        quarantined = getattr(self._router, "_quarantined", set()) or set()
+
+        target_name: str | None = None
+        if requested.startswith("single:"):
+            cand = requested.split(":", 1)[1]
+            if cand in endpoints:
+                target_name = cand
+        else:
+            for name, ep in endpoints.items():
+                if ep.xkv or not ep.url.startswith(("http://", "https://")):
+                    continue
+                if requested == ep.model or requested in getattr(ep, "aliases", ()):
+                    target_name = name
+                    break
+        if target_name is None:
+            return None
+        ep = endpoints[target_name]
+        if ep.xkv or not ep.url.startswith(("http://", "https://")) or target_name in quarantined:
+            return None
+        healthy = self._healthy_cached()
+        if target_name not in healthy:
+            healthy = self._healthy()
+            if target_name not in healthy:
+                return None
+        return ep.url, ep.model, {
+            "mode": f"single:{target_name}",
+            "forced": True,
+            "prompt_tokens": _estimate_prompt_tokens(body),
+        }
+
     def _passthrough_engine(
         self, body: Mapping[str, Any]
     ) -> tuple[str, str, dict[str, Any]]:
@@ -394,6 +934,9 @@ class Splice:
         bearing request and its model id (the decided single engine when it
         is HTTP and the planner picked one, else the first healthy HTTP
         engine) plus the routing decision."""
+        pinned = self._direct_pinned_engine(body)
+        if pinned is not None:
+            return pinned
         prompt = self._prompt_text(body)
         decision = self._decide(prompt, int(body.get("max_tokens", 16)),
                                 str(body.get("model", SPLICE_MODEL)))
@@ -431,11 +974,58 @@ class Splice:
             forward["stream_options"] = {"include_usage": True}
         else:
             forward.pop("stream_options", None)
-        reply = _post_json(f"{engine}/v1/chat/completions", forward, timeout=600.0,
-                           headers=augur.forward_session_headers(headers))
-        if not isinstance(reply.get("choices"), list) or not reply["choices"]:
+        payload = json.dumps(forward).encode()
+        req_headers = {"Content-Type": "application/json"}
+        req_headers.update(_forward_headers(headers))
+        prio_rank, _ = _parse_priority(headers)
+        est_tokens = int(decision.get("prompt_tokens") or 0) or _estimate_prompt_tokens(body)
+        prefix_key = _prefix_fingerprint(body)
+        gate = self._gate_for(engine)
+        url = f"{engine}/v1/chat/completions"
+
+        reply: dict[str, Any] | None = None
+        for attempt in range(3):
+            lease = gate.acquire(
+                priority=prio_rank,
+                est_tokens=est_tokens,
+                prefix_key=prefix_key,
+                is_retry=attempt > 0,
+            )
+            succeeded = False
+            try:
+                try:
+                    resp, finish = self._pool.request(url, payload, req_headers, timeout=600.0)
+                except RouteError:
+                    self._invalidate_health()
+                    raise
+                clean = False
+                try:
+                    raw = resp.read()
+                    status = resp.status
+                    clean = True
+                except (OSError, http.client.HTTPException) as error:
+                    raise RouteError(502, f"{url}: {error}") from None
+                finally:
+                    finish(clean)
+                if status >= 400:
+                    text = raw.decode("utf-8", "replace")
+                    if attempt < 2 and gate.is_concurrent(lease) and (status == 503 or _is_overload_text(text)):
+                        gate.record_overload(lease)
+                        continue
+                    raise RouteError(status, f"{url}: HTTP {status}")
+                gate.on_first_byte(lease)
+                try:
+                    reply = json.loads(raw)
+                except ValueError as error:
+                    raise RouteError(502, f"{url}: {error}") from None
+                succeeded = True
+                break
+            finally:
+                gate.release(lease, succeeded=succeeded)
+
+        if not isinstance(reply, dict) or not isinstance(reply.get("choices"), list) or not reply["choices"]:
             raise RouteError(502, "chat passthrough: engine returned no choices")
-        resp = {
+        resp_obj = {
             "id": reply.get("id") or f"chatcmpl-{int(time.time() * 1000):x}",
             "object": "chat.completion",
             "created": reply.get("created") or int(time.time()),
@@ -444,9 +1034,9 @@ class Splice:
         }
         usage = reply.get("usage")
         if isinstance(usage, Mapping):
-            resp["usage"] = dict(usage)
-        resp["splice"] = {"mode": f"chat:{engine}", "decision": decision}
-        return resp
+            resp_obj["usage"] = dict(usage)
+        resp_obj["splice"] = {"mode": f"chat:{engine}", "decision": decision}
+        return resp_obj
 
     def _chat_passthrough_stream(
         self, body: Mapping[str, Any], send: Callable[[str], None],
@@ -456,7 +1046,7 @@ class Splice:
         arrive, tool_call deltas pass through unmodified, and SSE comment
         heartbeats such as ': keep-alive' pass through instead of being
         dropped as malformed input."""
-        engine, wire_model, _decision = self._passthrough_engine(body)
+        engine, wire_model, decision = self._passthrough_engine(body)
         model = str(body.get("model", SPLICE_MODEL))
         created = int(time.time())
         cid = f"chatcmpl-{created:x}"
@@ -465,58 +1055,115 @@ class Splice:
         if wire_model:
             forward["model"] = wire_model
         forward.setdefault("stream_options", {"include_usage": True})
+        payload = json.dumps(forward).encode()
         request_headers = {"Content-Type": "application/json"}
-        request_headers.update(augur.forward_session_headers(headers))
-        req = urllib.request.Request(
-            f"{engine}/v1/chat/completions",
-            data=json.dumps(forward).encode(),
-            headers=request_headers)
-        try:
-            resp = urllib.request.urlopen(req, timeout=600.0)
-        except urllib.error.HTTPError as error:
-            raise RouteError(error.code, f"{engine}: HTTP {error.code}") from None
-        except OSError as error:
-            raise RouteError(502, f"{engine}: {error}") from None
-        with resp:
-            usage = None
-            finish_sent = False
-            for raw in resp:
-                if augur.is_sse_comment(raw):
-                    send(augur.sse_comment_frame(raw))
-                    continue
-                if not raw.startswith(b"data:"):
-                    continue
-                payload = raw[5:].strip()
-                if payload == b"[DONE]":
-                    break
+        request_headers.update(_forward_headers(headers))
+        prio_rank, _ = _parse_priority(headers)
+        est_tokens = int(decision.get("prompt_tokens") or 0) or _estimate_prompt_tokens(body)
+        prefix_key = _prefix_fingerprint(body)
+        gate = self._gate_for(engine)
+        url = f"{engine}/v1/chat/completions"
+        same_model = (not wire_model) or (model == wire_model)
+
+        for attempt in range(3):
+            lease = gate.acquire(
+                priority=prio_rank,
+                est_tokens=est_tokens,
+                prefix_key=prefix_key,
+                is_retry=attempt > 0,
+            )
+            succeeded = False
+            try:
                 try:
-                    frame = json.loads(payload)
-                except ValueError as error:
-                    raise RouteError(502, "malformed upstream SSE") from error
-                if frame.get("error"):
-                    raise RouteError(502, str(frame["error"]))
-                if frame.get("usage"):
-                    usage = frame["usage"]
-                choices = frame.get("choices") or []
-                if not choices:
+                    resp, finish = self._pool.request(url, payload, request_headers, timeout=600.0)
+                except RouteError:
+                    self._invalidate_health()
+                    raise
+                clean = False
+                retry_overload = False
+                emitted_any = False
+                try:
+                    if resp.status >= 400:
+                        err_raw = resp.read()
+                        clean = True
+                        err_text = err_raw.decode("utf-8", "replace")
+                        if attempt < 2 and gate.is_concurrent(lease) and (resp.status == 503 or _is_overload_text(err_text)):
+                            gate.record_overload(lease)
+                            retry_overload = True
+                        else:
+                            raise RouteError(resp.status, f"{engine}: HTTP {resp.status}")
+                    else:
+                        usage = None
+                        finish_sent = False
+                        first_data_seen = False
+                        for raw in resp:
+                            if augur.is_sse_comment(raw):
+                                send(augur.sse_comment_frame(raw))
+                                emitted_any = True
+                                continue
+                            if not raw.startswith(b"data:"):
+                                continue
+                            data_bytes = raw[5:].strip()
+                            if data_bytes == b"[DONE]":
+                                if not resp.will_close and resp.length is not None and 0 < resp.length <= 4:
+                                    resp.read(resp.length)
+                                break
+                            if not first_data_seen:
+                                first_data_seen = True
+                                if (not emitted_any and attempt < 2 and gate.is_concurrent(lease)
+                                        and _is_overload_text(data_bytes.decode("utf-8", "replace"))):
+                                    gate.record_overload(lease)
+                                    retry_overload = True
+                                    break
+                                gate.on_first_byte(lease)
+                            try:
+                                data = data_bytes.decode("utf-8")
+                                frame = json.loads(data)
+                            except ValueError as error:
+                                raise RouteError(502, "malformed upstream SSE") from error
+                            if not isinstance(frame, dict):
+                                raise RouteError(502, "malformed upstream SSE")
+                            if same_model and _fast_sse_delta_frame(frame):
+                                send("data: " + data + "\n\n")
+                                emitted_any = True
+                                continue
+                            if frame.get("error"):
+                                raise RouteError(502, str(frame["error"]))
+                            if frame.get("usage"):
+                                usage = frame["usage"]
+                            choices = frame.get("choices") or []
+                            if not choices:
+                                continue
+                            choice = dict(choices[0])
+                            choice["index"] = 0
+                            finish_sent = finish_sent or bool(choice.get("finish_reason"))
+                            send("data: " + json.dumps({
+                                "id": cid, "object": "chat.completion.chunk",
+                                "created": created, "model": model,
+                                "choices": [choice],
+                            }) + "\n\n")
+                            emitted_any = True
+                        if not retry_overload:
+                            if not finish_sent:
+                                raise RouteError(502, "chat stream ended without a finish reason")
+                            if usage is not None:
+                                send("data: " + json.dumps({
+                                    "id": cid, "object": "chat.completion.chunk",
+                                    "created": created, "model": model,
+                                    "choices": [], "usage": usage,
+                                }) + "\n\n")
+                            send("data: [DONE]\n\n")
+                            clean = resp.isclosed()
+                            succeeded = True
+                finally:
+                    finish(clean)
+                if retry_overload:
                     continue
-                choice = dict(choices[0])
-                choice["index"] = 0
-                finish_sent = finish_sent or bool(choice.get("finish_reason"))
-                send("data: " + json.dumps({
-                    "id": cid, "object": "chat.completion.chunk",
-                    "created": created, "model": model,
-                    "choices": [choice],
-                }) + "\n\n")
-            if not finish_sent:
-                raise RouteError(502, "chat stream ended without a finish reason")
-            if usage is not None:
-                send("data: " + json.dumps({
-                    "id": cid, "object": "chat.completion.chunk",
-                    "created": created, "model": model,
-                    "choices": [], "usage": usage,
-                }) + "\n\n")
-            send("data: [DONE]\n\n")
+                return
+            finally:
+                gate.release(lease, succeeded=succeeded)
+
+        raise RouteError(503, f"{engine}: overloaded after retries")
 
     def complete(
         self,

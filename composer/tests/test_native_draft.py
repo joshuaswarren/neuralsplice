@@ -103,6 +103,19 @@ def _plan_files(tmp_path, target_caps=None):
 # ---- probe: advertisement vs honest empty --------------------------------
 
 
+def test_sandrune_models_advertisement_delegates_only_when_present():
+    def no_health(url, timeout):
+        raise OSError("no health endpoint")
+
+    models = {"data": [{"id": "NemoChonk", "capabilities": {
+        "native_speculation": True, "draft_sources": ["mtp"], "spec_mechanisms": ["draft-dflash2"]}}]}
+    caps = native_draft.probe_capabilities("", family="sandrune", get_json=no_health, models_reply=models)
+    assert caps.native_speculation and caps.draft_sources == ("mtp",)
+    assert native_draft.delegation_from_mapping(caps.as_dict(), "sandrune").delegate_speculation
+    silent = native_draft.probe_capabilities("", family="sandrune", get_json=no_health)
+    assert not native_draft.delegation_policy(silent).delegate_speculation
+
+
 def test_advertised_health_delegates():
     def get(url, t):
         return {"status": "ok", "native_speculation": True, "spec_mechanisms": ["dflash2"]}
@@ -407,3 +420,146 @@ def test_native_dflash2_running_probes_unmarked_openai_endpoints(tmp_path, monke
     finally:
         advert_server.shutdown()
         stock_server.shutdown()
+
+
+# ---- SandRunes main (PR #395+) L0 OECP + native-speculation delegation ----
+
+
+def _sandrune_server(*, spec_mechanisms=(), draft_sources=(), include_multipliers=True):
+    """Loopback stub matching KyaniteLabs/SandRunes main server-context.cpp."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                entry = {"id": "Qwen4-35B-A3B", "owned_by": "llamacpp"}
+                if spec_mechanisms:
+                    entry["capabilities"] = {
+                        "native_speculation": True,
+                        "spec_mechanisms": list(spec_mechanisms),
+                        "draft_sources": list(draft_sources),
+                    }
+                reply = {"data": [entry]}
+            elif self.path == "/props":
+                reply = {"default_generation_settings": {"n_predict": 128}}
+                if include_multipliers:
+                    reply["sandrune_multipliers"] = {"enabled_flags": {"radix_prefix": True}}
+            elif self.path == "/health":
+                reply = {"status": "ok"}
+                if spec_mechanisms:
+                    reply["native_speculation"] = True
+                    reply["spec_mechanisms"] = list(spec_mechanisms)
+                    reply["draft_sources"] = list(draft_sources)
+            elif self.path == "/.well-known/oecp":
+                reply = {
+                    "oecp_version": "1.0",
+                    "engine": {"name": "sandrune", "version": "0.10.3", "build_id": "test"},
+                    "supported_levels": [0],
+                    "models": [
+                        {
+                            "model_id": "Qwen4-35B-A3B",
+                            "architecture": "qwen4exp",
+                            "state_topology": {"kind": "hybrid_gdn"},
+                            "exactness": {
+                                "rollback_exact": False,
+                                "rollback_strategy": "checkpoint_replay",
+                            },
+                        }
+                    ],
+                }
+            else:
+                self.send_error(404)
+                return
+            data = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_address[1]}", server
+
+
+def test_sandrune_detection_oecp_l0_and_zero_double_speculation(tmp_path, monkeypatch):
+    url_spec, srv_spec = _sandrune_server(
+        spec_mechanisms=("draft-dflash2",), draft_sources=("dflash",)
+    )
+    url_plain, srv_plain = _sandrune_server(include_multipliers=False)
+    try:
+        eng = discovery.probe_endpoint(
+            url_spec, clock=lambda: 0.0, now=lambda: datetime.now(UTC)
+        )
+        assert eng.family == "sandrune"
+        assert eng.capabilities is not None
+        assert eng.capabilities["native_speculation"] is True
+        assert eng.capabilities["spec_mechanisms"] == ["draft-dflash2"]
+        assert eng.capabilities["draft_sources"] == ["dflash"]
+        assert eng.capabilities["delegation"]["delegate_speculation"] is True
+        assert eng.capabilities["oecp"]["engine"]["name"] == "sandrune"
+        assert eng.capabilities["oecp"]["models"][0]["state_topology"] == "hybrid_gdn"
+
+        # Without /props sandrune_multipliers, /.well-known/oecp still names sandrune,
+        # and a plain server without native speculation does not delegate.
+        plain = discovery.probe_endpoint(
+            url_plain, clock=lambda: 0.0, now=lambda: datetime.now(UTC)
+        )
+        assert plain.family == "sandrune"
+        assert plain.capabilities["delegation"]["delegate_speculation"] is False
+
+        # splice up auto-probe recognizes SandRunes's "draft-dflash2" mechanism name.
+        weights = tmp_path / "Qwen4-35B-A3B.gguf"
+        weights.write_bytes(b"GGUF" + bytes(96))
+        monkeypatch.setattr(cli.discovery, "default_endpoint_urls", lambda *a, **k: (url_spec,))
+        assert cli._native_dflash2_running(weights) == f"sandrune @ {url_spec}"
+        monkeypatch.setattr(cli.discovery, "default_endpoint_urls", lambda *a, **k: (url_plain,))
+        assert cli._native_dflash2_running(weights) is None
+    finally:
+        srv_spec.shutdown()
+        srv_plain.shutdown()
+
+
+def test_sandrune_models_entry_alone_delegates_in_router(tmp_path):
+    """/v1/models capabilities alone (even if /health fails) delegates in Router."""
+    models = {
+        "data": [
+            {
+                "id": "Qwen4-35B-A3B",
+                "owned_by": "llamacpp",
+                "capabilities": {
+                    "native_speculation": True,
+                    "spec_mechanisms": ["draft-mtp"],
+                    "draft_sources": ["mtp"],
+                },
+            }
+        ]
+    }
+    caps = native_draft.probe_capabilities(
+        "http://127.0.0.1:1",
+        family="sandrune",
+        get_json=lambda _u, _t: (_ for _ in ()).throw(OSError("no health")),
+        models_reply=models,
+    )
+    assert caps.native_speculation is True
+    assert caps.spec_mechanisms == ("draft-mtp",)
+    assert caps.draft_sources == ("mtp",)
+    deleg = native_draft.delegation_policy(caps)
+    assert deleg.delegate_speculation is True
+
+    route = _plan_files(
+        tmp_path,
+        target_caps={**caps.as_dict(), "delegation": deleg.as_dict()},
+    )
+    doc = json.loads(route.read_text())
+    doc["engines"]["target"]["family"] = "sandrune"
+    route.write_text(json.dumps(doc))
+
+    from hccomposer.router import load_router
+
+    router = load_router(route)
+    mode = next(iter(router.modes.values()))[0]
+    gap = router._executor_gap(mode)
+    assert gap and "double-speculation" in gap

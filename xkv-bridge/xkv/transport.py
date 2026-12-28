@@ -1,21 +1,21 @@
 """XKV over a stream socket: a layer-pipelined sender and an incremental receiver.
 
-Both sides run CRC-32 on a small thread pool beside the socket: zlib and socket
-calls release the GIL, so the sender CRCs later frames while earlier ones are on
-the wire, and the receiver checks arrived chunks while the next ones arrive. The
-sender stages finished frames as scatter/gather vectors on sockets with
-sendmsg, or joins the batch for sockets that only support sendall. A steady
-stream still costs one send call per batch instead of one per frame.
+Both sides run large CRC-32 jobs beside the socket and check small frames
+inline. A ready send batch goes out even if the next CRC is still running.
+Unix sockets scatter/gather directly from and into the tensor buffers. On
+macOS, CRC workers request performance-core QoS; on Linux, XKV_CRC_CPUS
+can pin just these workers to a comma-separated list of allowed CPU IDs.
 """
 
 from __future__ import annotations
 
 import os
 import queue
+import sys
 import threading
 from collections import deque
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 
@@ -24,6 +24,7 @@ from .tensor import EncodedTensor
 
 _END, _ABORT = object(), object()
 CRC_THREADS = 4
+CRC_MIN_BYTES = 64 << 10
 FRAMED_RING = 2 * CRC_THREADS  # ring 1: framed (CRC queued or done), not yet staged
 STAGE_FRAMES = 16  # frames per send batch
 STAGE_BYTES = 1 << 20  # staged-batch byte capacity; a larger frame stages alone
@@ -31,15 +32,37 @@ STAGE_FLOOR_BYTES = 64 << 10  # the floor a congested wire's staged bytes fall t
 STAGE_BATCHES = 4  # ring 2: staged batches waiting for the wire
 
 
+def _prefer_p_core() -> None:
+    from ctypes import CDLL
+
+    CDLL(None).pthread_set_qos_class_self_np(0x21, 0)  # QOS_CLASS_USER_INTERACTIVE, not hard affinity
+
+
+def _crc_pool(name: str) -> ThreadPoolExecutor:
+    if sys.platform == "darwin":
+        return ThreadPoolExecutor(CRC_THREADS, thread_name_prefix=name, initializer=_prefer_p_core)
+    if sys.platform == "linux" and (pin := os.getenv("XKV_CRC_CPUS")):
+        cpus = {int(cpu) for cpu in pin.split(",")}
+        if not cpus <= os.sched_getaffinity(0):
+            raise ValueError("XKV_CRC_CPUS must name only CPUs in the caller's affinity mask")
+        return ThreadPoolExecutor(
+            CRC_THREADS, thread_name_prefix=name, initializer=os.sched_setaffinity, initargs=(0, cpus)
+        )
+    return ThreadPoolExecutor(CRC_THREADS, thread_name_prefix=name)
+
+
 class _PooledWriter(wire.Writer):
-    """A Writer whose sink receives a future of each frame's parts; the CRC runs on the pool."""
+    """Send completed frames or futures for expensive CRCs to the same ordered sink."""
 
     def __init__(self, sink, desc: wire.Descriptor, pool: ThreadPoolExecutor):
         self.pool = pool
         super().__init__(sink, desc)
 
     def _frame(self, ftype: int, *parts) -> None:
-        self.sink(self.pool.submit(wire.frame, ftype, self.seq, parts))
+        if sum(memoryview(p).nbytes for p in parts) >= CRC_MIN_BYTES:
+            self.sink(self.pool.submit(wire.frame, ftype, self.seq, parts))
+        else:
+            self.sink(wire.frame(ftype, self.seq, parts))
         self.seq += 1
 
 
@@ -119,8 +142,8 @@ def send(
     At most `depth` produced layers wait for
     the framer, and a layer is pulled only once it has a place. The staged
     batch's byte capacity follows the wire's drain rate, and a partial batch is
-    flushed whenever no further frame is framed, so a stalled producer never
-    holds staged bytes hostage. If the iterator raises, no END frame is sent,
+    flushed whenever the next frame isn't ready, so a stalled producer or CRC
+    never holds staged bytes hostage. If the iterator raises, no END frame is sent,
     so the receiver sees a truncated stream.
     """
     layers_q: queue.Queue = queue.Queue()
@@ -131,43 +154,46 @@ def send(
     cap = [STAGE_BYTES]
     iov_max = _iov_limit() if _has_sendmsg(sock) else 0
 
-    def sink(fut) -> None:
+    def sink(frame) -> None:
         if failure:
             raise failure[0]
-        framed_q.put(fut)
+        framed_q.put(frame)
 
     def stager() -> None:
-        fut = None
+        item = None
         try:
             packer = _StagedPacker(cap, iov_max=iov_max)
-            while (fut := framed_q.get()) is not _END:
+
+            def flush():
+                if packer.n:
+                    staged_q.put(packer.flush())
+
+            while True:
+                try:
+                    item = framed_q.get_nowait()
+                except queue.Empty:
+                    flush()
+                    item = framed_q.get()
+                if item is _END:
+                    break
                 if failure:
                     continue  # the wire already failed; drain the ring
-                if (batch := packer.add(fut.result())) is not None:
+                if isinstance(item, Future):
+                    if not item.done():
+                        flush()
+                    parts = item.result()
+                else:
+                    parts = item
+                if (batch := packer.add(parts)) is not None:
                     staged_q.put(batch)
-                while not failure:  # drain everything already framed
-                    try:
-                        fut = framed_q.get_nowait()
-                    except queue.Empty:
-                        fut = None
-                        break
-                    if fut is _END:
-                        break
-                    if (batch := packer.add(fut.result())) is not None:
-                        staged_q.put(batch)
-                if fut is _END:
-                    break
-                if batch := packer.flush():  # nothing else framed; don't hold the wire idle
-                    staged_q.put(batch)
-            if batch := packer.flush():
-                staged_q.put(batch)
+            flush()
         except Exception as e:
             if not failure:
                 failure.append(e)
             # A framer already blocked in put() can't see failure until there
             # is room. Keep consuming until it can enqueue its terminal marker.
             # The final flush can fail after that marker was already taken.
-            if fut is not _END:
+            if item is not _END:
                 for _ in iter(framed_q.get, _END):
                     pass
         finally:
@@ -216,7 +242,7 @@ def send(
             framed_q.put(_END)
 
     it = iter(layers)
-    with ThreadPoolExecutor(CRC_THREADS, thread_name_prefix="xkv-crc") as pool:
+    with _crc_pool("xkv-crc") as pool:
         threads = [threading.Thread(target=framer, args=(pool,), name="xkv-frame"),
                    threading.Thread(target=stager, name="xkv-stage"),
                    threading.Thread(target=sender, name="xkv-send")]  # fmt: skip
@@ -243,11 +269,17 @@ class _Verifier:
     so the first mismatch reported is the earliest corrupt frame."""
 
     def __init__(self):
-        self.pool = ThreadPoolExecutor(CRC_THREADS, thread_name_prefix="xkv-verify")
+        self.pool = _crc_pool("xkv-verify")
         self.pending: deque = deque()
 
-    def check(self, seq: int, header: bytes, chunk_head: bytes, targets) -> None:
-        self.pending.append((seq, self.pool.submit(wire.chunk_crc_ok, header, chunk_head, targets)))
+    def check(self, seq: int, header, chunk_head, targets, n: int) -> None:
+        if n < CRC_MIN_BYTES:
+            if not wire.chunk_crc_ok(header, chunk_head, targets):
+                self.drain()
+                raise ValueError(f"corrupt XKV frame {seq}")
+            return
+        job = self.pool.submit(wire.chunk_crc_ok, bytes(header), bytes(chunk_head), targets)
+        self.pending.append((seq, job))
 
     def _pop(self) -> None:
         seq, fut = self.pending.popleft()
@@ -287,6 +319,8 @@ def receive(
     `pool` (a pagepool.PagePool) recycles those arrays across requests.
     """
     r = wire.Reader(prefix_cache, pool)
+    recvmsg_into = getattr(sock, "recvmsg_into", None)
+    iov_max = _iov_limit() if callable(recvmsg_into) else 0
     header, chunk_head = bytearray(wire.FRAME.size), bytearray(wire.CHUNK.size)
     verifier = _Verifier()
     rx = 0
@@ -298,12 +332,14 @@ def receive(
             ftype = wire.FRAME.unpack(header)[1]
             if ftype == wire.CHUNK_FRAME:
                 _recv_exact(sock, chunk_head)
-                rx += wire.CHUNK.size
                 targets = r.chunk_targets(header, chunk_head)
-                for tg in targets:
-                    _recv_exact(sock, tg)
-                    rx += len(tg)
-                verifier.check(r.seq, bytes(header), bytes(chunk_head), targets)
+                if iov_max and len(targets) > 1:
+                    _recv_vectors(recvmsg_into, targets, n - wire.CHUNK.size, iov_max)
+                else:
+                    for tg in targets:
+                        _recv_exact(sock, tg)
+                rx += n
+                verifier.check(r.seq, header, chunk_head, targets, n)
                 layer = r.record_chunk(chunk_head, targets)
             else:
                 payload = bytearray(n)
@@ -332,6 +368,26 @@ def _recv_exact(sock, buf) -> None:
         if n == 0:
             raise ValueError("truncated XKV stream")
         o += n
+
+
+def _recv_vectors(recvmsg_into, targets, total: int, limit: int) -> None:
+    """Fill final tensor views without crossing the current frame boundary."""
+    first = skip = 0
+    pending = targets if len(targets) <= limit else targets[:limit]
+    while total:
+        n, _, _, _ = recvmsg_into(pending)
+        if not n:
+            raise ValueError("truncated XKV stream")
+        total -= n
+        if not total:
+            return
+        skip += n
+        while skip >= len(targets[first]):
+            skip -= len(targets[first])
+            first += 1
+        pending = targets[first : first + limit]
+        if skip:
+            pending[0] = pending[0][skip:]
 
 
 def _has_sendmsg(sock) -> bool:

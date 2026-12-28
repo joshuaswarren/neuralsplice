@@ -1,0 +1,27 @@
+{
+  "bench": "prefix-tree shared KV-cache block deduplication",
+  "agents": 4,
+  "block_size": 16,
+  "system_tokens": 4096,
+  "context_tokens": 512,
+  "turn_tokens": 512,
+  "turns": 6,
+  "seed": 29,
+  "private": {
+    "allocated_blocks": 1920,
+    "peak_blocks": 1920,
+    "index_hits": 0,
+    "indexed_blocks": 0
+  },
+  "prefix_tree": {
+    "allocated_blocks": 1152,
+    "peak_blocks": 1152,
+    "index_hits": 768,
+    "indexed_blocks": 1152
+  },
+  "unique_block_reduction": 0.4,
+  "peak_block_reduction": 0.4,
+  "rows_bitwise_equal": true,
+  "min_reduction": 0.3,
+  "pass": true
+}

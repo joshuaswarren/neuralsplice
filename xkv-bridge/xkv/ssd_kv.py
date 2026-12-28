@@ -3,10 +3,11 @@
 The store keeps KV bytes in fixed, 4 KiB-aligned pages of one unlinked file,
 opened with O_DIRECT where the filesystem takes it. Writes and reads go
 through page-aligned host buffers, so the kernel can move them without the
-page cache. Contiguous pages move in one positional call. A record keeps the
-CRC-32 of its bytes (folded in 16 MiB windows, and each window's own CRC-32 is
-kept too, so a corrupt read names the window), and a read whose bytes differ
-raises. A write refuses when it would leave the store's filesystem below a
+page cache. Contiguous pages move in one positional call. I/O stops at the
+next 4 KiB boundary after the payload instead of padding the whole last page.
+A record keeps a CRC-32 over its bytes and one per 16 MiB window to pinpoint
+corruption. A read whose bytes differ raises. A write refuses when it would
+leave the store's filesystem below a
 2 GiB free-disk floor, and a failed layer read rolls the whole spilled restore
 back: read-ahead drained, pages freed, later reads refused.
 
@@ -49,6 +50,10 @@ FREE_DISK_FLOOR = 2 << 30  # refuse a write that would leave less than 2 GiB fre
 def aligned(nbytes: int) -> np.ndarray:
     """nbytes zeroed bytes on a page boundary (an anonymous mapping)."""
     return np.frombuffer(mmap.mmap(-1, max(nbytes, 1)), np.uint8, nbytes)
+
+
+def _io_bytes(nbytes: int) -> int:
+    return nbytes + (-nbytes % ALIGN)
 
 
 def _runs(pages: Sequence[int]):
@@ -251,15 +256,15 @@ class BlockStore:
         the disk fails whole, never partially."""
         views = [memoryview(p).cast("B") for p in parts]
         n = sum(v.nbytes for v in views)
+        aligned_len = _io_bytes(n)
         free = _free_disk_bytes(self.directory)
-        if free - n < self.free_floor:
+        if free - aligned_len < self.free_floor:
             raise KVWriteError(
                 errno.ENOSPC,
-                f"KV spill refuses a {n}-byte write: {free} bytes free would cross the "
-                f"{self.free_floor}-byte floor",
+                f"KV spill refuses a {n}-byte record ({aligned_len} bytes aligned): "
+                f"{free} bytes free would cross the {self.free_floor}-byte floor",
             )
         pages = self._alloc(-(-n // self.page))
-        aligned_len = len(pages) * self.page
         with self._stage_lock:
             buf = self._write_stage(aligned_len)
             if aligned_len:
@@ -278,6 +283,8 @@ class BlockStore:
             rec = Record(pages, n, crc, windows)
             try:
                 for i, first, count in _runs(pages):
+                    # The slice clips the last run to the aligned payload
+                    # without changing any of the allocated page offsets.
                     self._io(os.pwrite, buf[i * self.page : (i + count) * self.page], first * self.page)
             except BaseException:
                 self.free(rec)
@@ -287,7 +294,8 @@ class BlockStore:
 
     def read(self, rec: Record) -> np.ndarray:
         """The record's bytes, on a page-aligned buffer of their own; raises if their CRC-32 differs."""
-        buf = aligned(len(rec.pages) * self.page)
+        aligned_len = _io_bytes(rec.nbytes)
+        buf = aligned(aligned_len)
         try:
             for i, first, count in _runs(rec.pages):
                 self._io(lambda fd, mv, off: os.preadv(fd, [mv], off), buf[i * self.page : (i + count) * self.page],
@@ -295,7 +303,7 @@ class BlockStore:
         except OSError as e:
             raise KVReadError(e.errno, f"NVMe KV read failed: {e}") from e
         with self._count:
-            self.bytes_read += len(rec.pages) * self.page
+            self.bytes_read += aligned_len
         data = buf[: rec.nbytes]
         _verify_crc(data, rec)
         return data

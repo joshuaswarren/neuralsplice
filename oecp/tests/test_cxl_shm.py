@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mmap
 import os
 import stat
 import struct
@@ -29,6 +30,23 @@ from oecp.errors import (
 )
 
 pytestmark = pytest.mark.skipif(not is_cxl_shm_available(), reason="POSIX cxl_shm unavailable")
+
+
+def test_publish_on_16k_host_keeps_4k_wire_layout(tmp_path, monkeypatch):
+    flushed = []
+
+    class HostMapping(mmap.mmap):
+        def flush(self, offset=0, size=0):
+            assert offset % 16384 == 0
+            flushed.append((offset, size))
+
+    monkeypatch.setattr(mmap, "mmap", HostMapping)
+    monkeypatch.setattr(mmap, "PAGESIZE", 16384)
+    with CxlShmRegion.create(tmp_path / "pool", data_capacity=20480) as region:
+        slot = region.publish(1, bytes(16384), owner_id=1)
+        assert slot.data_offset == 4096
+        region.publish(2, b"payload", owner_id=1)
+        assert (16384, 4096 + CXL_CACHE_LINE) in flushed
 
 
 def test_cxl_shm_roundtrip_0600_alignment_and_zero_copy_view(tmp_path: Path):
@@ -257,3 +275,34 @@ def test_discover_advertises_cxl_shm_bulk_state(tmp_path: Path, monkeypatch):
         "path": str(shm_path),
         "mode": "0600",
     }
+
+
+def test_cxl_shm_visibility_flush_aligns_to_16k_host_pages(tmp_path: Path, monkeypatch):
+    """On 16 KiB page hosts (Apple Silicon Linux/macOS), data_offset=4096 is
+    not host-page-aligned; msync/mmap.flush must align down to mmap.PAGESIZE
+    to avoid EINVAL."""
+    import mmap as std_mmap
+    import oecp.cxl_shm as cxl_mod
+
+    flushes: list[tuple[int, int]] = []
+
+    class _SpyMmap(std_mmap.mmap):
+        def flush(self, offset: int = 0, size: int = 0) -> None:
+            assert offset % 16384 == 0, f"unaligned flush offset {offset} for 16 KiB pages"
+            flushes.append((offset, size))
+            return super().flush(offset, size)
+
+    monkeypatch.setattr(cxl_mod.mmap, "PAGESIZE", 16384)
+    monkeypatch.setattr(cxl_mod.mmap, "mmap", _SpyMmap)
+    shm_path = tmp_path / "page16k.cxlshm"
+
+    with CxlShmRegion.create(shm_path, data_capacity=32768, max_slots=8) as reg:
+        assert reg.data_offset == CXL_PAGE_BYTES == 4096
+        reg.publish(1, b"x" * 256, owner_id=1)
+        reg.publish(2, b"y" * 256, owner_id=1)
+        reg.header()
+        # Offset 20480 (16384 + 4096) must flush starting at 16384, not 20480.
+        reg._visibility_flush(20480, 128)
+    assert any(off == 0 for off, _ in flushes)
+    assert any(off == 16384 for off, _ in flushes)
+    assert all(off % 16384 == 0 for off, _ in flushes)

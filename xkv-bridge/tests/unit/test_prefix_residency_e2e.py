@@ -123,15 +123,17 @@ def test_a_prefix_kept_on_disk_restores_byte_identically(tmp_path, n):
             # Between requests the prefix holds no KV arrays in memory, only its pages on disk.
             assert isinstance(layers, ssd_kv.SpilledLayers)
             assert layers.nbytes >= 2 * L * H * len(shared) * D * 4 and store.used_pages * store.page >= layers.nbytes
-            read0 = store.bytes_read
+            read0, wrote = store.bytes_read, store.bytes_written
+            assert layers.nbytes <= wrote < store.used_pages * store.page
 
             s_hit: dict = {}
             hit, _ = node.fetch(addr, ids_b, prefix_tokens=len(shared), prefix_cache=cache, prefix_spill=spill,
                                 stats=s_hit)
             assert hit.desc.extra["prefix_hit"] is True
             assert s_hit["rx_bytes"] == costmodel.stream_bytes(hit.desc, node.CHUNK_TOKENS)
-            assert store.bytes_read - read0 == store.used_pages * store.page  # each page read once
-            assert next(iter(cache[addr].values())) is kept  # a hit writes nothing new
+            assert store.bytes_read - read0 == wrote  # each aligned layer payload read once
+            assert store.bytes_written == wrote
+            assert next(iter(cache[addr].values())) is kept
 
             full, _ = node.fetch(addr, ids_b)
             assert np.array_equal(hit.tokens, full.tokens)

@@ -9,9 +9,9 @@ NeuralSplice package's unified front door — the two packages must never
 clobber each other's entry point).
 
 With an available native server, compare matched greedy completions on
-private ports before binding the public port. Direct mode execs the native
-server: no proxy, and no NeuralSplice-specific response fields or stats. Pass
---splice-only for the LSP1 contract.
+private ports unless recurrent chat parity requires the plain reference.
+Direct mode execs the native server: no proxy, and no NeuralSplice-specific
+response fields or stats. Pass --splice-only for the LSP1 contract.
 
 NeuralSplice plan:
 
@@ -39,7 +39,9 @@ dev drop-in; a real supervisor should own restart policy.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -962,6 +964,24 @@ def resolve_meta_weights(args, params_b: float = 0.0) -> str:
     return ""
 
 
+def _xkv_spec_hash(desc: dict) -> str:
+    """The u64 arm-spec hash xkv.swapgate prints for a wire Descriptor, in-process.
+
+    xkv.swapgate.spec_hash digests ``json.dumps`` of the session-static fields
+    (``xkv.swapgate.COMPAT_FIELDS``), sorted keys, default separators, through
+    sha256[:8] as a u64. This mirrors that exactly — verified against the
+    subprocess output for the pinned test vector (0x68887bb7c9754469) — so the
+    per-admission subprocess spawn (~300 ms: interpreter + xkv package import)
+    disappears. Keep the field set in lockstep with xkv.swapgate.COMPAT_FIELDS;
+    the parity test in tests/unit/test_auto_router.py covers both branches.
+    """
+    spec = {k: desc[k] for k in
+            ("n_head_kv", "head_dim", "head_dim_v", "rope_style", "rope_theta",
+             "n_tokens", "pos0")}
+    canon = json.dumps(spec, sort_keys=True).encode()
+    return f"0x{int.from_bytes(hashlib.sha256(canon).digest()[:8], 'big'):016x}"
+
+
 def alternate_env(p: auto_router.ModelProfile, r: auto_router.Route, available: bool) -> dict:
     """Both llama targets load the same GGUF with empty KV at admission."""
     if not available or r.engine not in LLAMA_TARGETS or r.mode == "split" or p.fmt != "gguf":
@@ -979,15 +999,14 @@ def alternate_env(p: auto_router.ModelProfile, r: auto_router.Route, available: 
         style = "split_half"
     else:
         raise ValueError(f"unknown alternate GGUF architecture: {p.arch}")
-    if min(p.n_layers, p.n_kv, p.head_dim, p.head_dim_v, p.rope_theta) <= 0:
+    if min(p.n_layers, p.n_kv, p.head_dim, p.head_dim_v) <= 0 or not (
+            math.isfinite(p.rope_theta) and p.rope_theta > 0):
         raise ValueError("cannot verify alternate KV descriptor for this GGUF")
     desc = dict(version=1, model_id=Path(p.path).stem, n_layer=p.n_layers,
                 n_head_kv=p.n_kv, head_dim=p.head_dim, head_dim_v=p.head_dim_v,
                 rope_style=style, rope_theta=p.rope_theta, n_tokens=0, pos0=0,
                 k={"encoding": "f16"}, v={"encoding": "f16"})
-    digest = subprocess.check_output(
-        [sys.executable, "-m", "xkv.swapgate", "hash"], cwd=XKV if XKV.is_dir() else None,
-        input=json.dumps(desc, allow_nan=False), text=True).strip()
+    digest = _xkv_spec_hash(desc)
     if not 0 < int(digest, 16) < 2**64:
         raise ValueError("invalid XKV descriptor hash")
     return {"SPLICE_SPECHASH_PRIMARY": digest, "SPLICE_SPECHASH_ALT": digest}
@@ -1023,22 +1042,33 @@ def _parked_root_int8_kv(p: auto_router.ModelProfile, n_ctx: int) -> tuple[int, 
     return None
 
 
-def _iq4_xs_context(p: auto_router.ModelProfile, r: auto_router.Route, args, kv_meta: dict) -> int:
-    """The context for an IQ4_XS GGUF started without --n-ctx: as much of its
+def _gguf_context(p: auto_router.ModelProfile, r: auto_router.Route, args, kv_meta: dict,
+                  unified: str | None = None) -> int:
+    """The context for an IQ4_XS or Nano GGUF without --n-ctx: as much of its
     trained length, up to Strata's default, as free VRAM holds beside the
-    fully offloaded weights. Any draft model or second worker keeps the plain
-    default, because the budget does not know its KV."""
-    if not auto_router.is_iq4_xs(p) or r.engine != "llamacpp" or r.mode != "monolith" or args.alt_target:
+    fully offloaded weights, or as unified memory (`unified`: its meminfo)
+    holds with a parked root of that context. Any draft model or second
+    worker keeps the plain default, because the budget does not know its KV."""
+    nano = getattr(p, "fmt", "") == "gguf" and p.arch in release_models.NANO
+    if (not (nano or auto_router.is_iq4_xs(p)) or r.engine not in ("llamacpp", "sandrune")
+            or r.mode != "monolith" or args.alt_target):
         return args.n_ctx
-    free = gpu_budget.probe_free_vram_bytes()
-    if free is None:
-        return args.n_ctx
-    n_ctx = gpu_budget.context_for(p, free_bytes=free, floor=args.n_ctx, cap=adapters.STRATA_CONTEXT,
-                                   kv_k=kv_meta["k"], kv_v=kv_meta["v"])
+    budget = {"floor": args.n_ctx, "cap": adapters.STRATA_CONTEXT, "kv_k": kv_meta["k"], "kv_v": kv_meta["v"]}
+    if unified:
+        n_ctx = gpu_budget.unified_context_for(p, meminfo=unified, **budget)
+        room = "unified memory with room to park it"
+    else:
+        free = gpu_budget.probe_free_vram_bytes()
+        if free is None:
+            return args.n_ctx
+        n_ctx = gpu_budget.context_for(p, free_bytes=free, **budget)
+        room = f"{free / (1 << 30):.1f} GiB of free VRAM"
     if n_ctx > args.n_ctx:
-        kv = gpu_budget.kv_ctx_bytes(p, n_ctx, kv_meta["k"], kv_meta["v"])
-        print(f"[splice] IQ4_XS: context {n_ctx} ({kv / (1 << 30):.1f} GiB of {kv_meta['k']} KV) fits "
-              f"{free / (1 << 30):.1f} GiB of free VRAM; --n-ctx overrides", file=sys.stderr)
+        kv = gpu_budget.snapshot_bytes(p, n_ctx, kv_meta["k"], kv_meta["v"])
+        label = p.arch if nano else "IQ4_XS"
+        kind = "KV/state" if nano else "KV"
+        print(f"[splice] {label}: context {n_ctx} ({kv / (1 << 30):.1f} GiB of {kv_meta['k']} {kind}) fits "
+              f"{room}; --n-ctx overrides", file=sys.stderr)
     return n_ctx
 
 
@@ -1124,9 +1154,10 @@ def resolve_kv_cache(p: auto_router.ModelProfile, r: auto_router.Route, args,
                       "(--kv fp16 opts out)", file=sys.stderr)
             return ["--kv-int8"], [], {"k": "int8", "v": "int8", "auto": auto}
         return [], [], {"k": "fp16", "v": "fp16", "auto": False}
-    if r.engine not in LLAMA_TARGETS:
+    if r.engine not in (*LLAMA_TARGETS, "sandrune"):
         if explicit:
-            raise ValueError(f"KV cache precision flags are only supported on llama.cpp and strata-q4 workers, not {r.engine}")
+            raise ValueError(f"KV cache precision flags are only supported on llama.cpp and strata-q4 workers, "
+                             f"not {r.engine}")
         return [], [], {"k": "f16", "v": "f16", "auto": False}
     auto = False
     if raw_k or raw_v:
@@ -1154,11 +1185,13 @@ def resolve_kv_cache(p: auto_router.ModelProfile, r: auto_router.Route, args,
         return [], [], {"k": "f16", "v": "f16", "auto": False}
     precs = (engines or {}).get(r.engine, {}).get("kv_precisions")
     if precs is not None and "int8" not in precs:
-        rebuild = "rebuild it (make -C layer-splice/native ls-worker-llamacpp)"
+        worker = adapters.SPECS[r.engine]["bin"]
+        rebuild = ("rebuild against SandRunes" if r.engine == "sandrune"
+                   else "rebuild it (make -C layer-splice/native ls-worker-llamacpp)")
         if not auto:
-            raise ValueError(f"installed ls-worker-llamacpp predates the KV cache flags; {rebuild} or drop them")
+            raise ValueError(f"installed {worker} predates the KV cache flags; {rebuild} or drop them")
         label = getattr(p, "quant_name", "") or Path(getattr(p, "path", "model") or "model").stem
-        print(f"[splice] {label}: installed ls-worker-llamacpp predates q8_0 KV, serving f16; {rebuild} to enable it",
+        print(f"[splice] {label}: installed {worker} predates q8_0 KV, serving f16; {rebuild} to enable it",
               file=sys.stderr)
         return [], [], {"k": "f16", "v": "f16", "auto": False}
     worker_flags = ["--cache-type-k", tk, "--cache-type-v", tv]
@@ -1933,6 +1966,16 @@ def serve(args) -> int:
         print("[splice] --chonk-cache-mib requires --n-ctx >= 259", file=sys.stderr)
         return 2
     engines = auto_router.probe_engines()
+    backend = getattr(args, "gguf_backend", "auto")
+    if backend != "auto":
+        if p.fmt != "gguf" or args.hot_experts or args.alt_target:
+            print("[splice] --gguf-backend needs a GGUF and no --hot-experts/--alt-target", file=sys.stderr)
+            return 2
+        if not engines.get(backend, {}).get("spawnable"):
+            print(f"[splice] --gguf-backend {backend} needs {adapters.SPECS[backend]['bin']} "
+                  f"(set LS_{backend.upper()}_BIN)", file=sys.stderr)
+            return 2
+        engines = {backend: engines[backend]}
     parent = os.path.dirname(os.path.abspath(args.model))
     roots = [args.models_root] if args.models_root else []
     roots += [parent, os.path.dirname(parent)]
@@ -2045,8 +2088,23 @@ def serve(args) -> int:
     # The only native arm of a recurrent model loads no drafter, so it keeps the room one would take.
     native_draft_bytes = 0 if recurrent else max(
         [draft_bytes, *(gpu_budget.file_size(gguf) for _spec, gguf in candidates)])
-    if zero_flag_ctx and vram_bytes and not (managed or candidates or draft or embedded_mtp):
-        args.n_ctx = _iq4_xs_context(p, r, args, kv_meta)
+    unified = gpu_budget.probe_unified_memory() if vram_bytes is None else None
+    nano = getattr(p, "fmt", "") == "gguf" and p.arch in release_models.NANO
+    # NextN in a Nano file is not itself a live drafter. Recurrent native
+    # arms run plain, and explicit in-worker drafting is covered by managed.
+    has_draft = managed or candidates or draft or (embedded_mtp and not nano)
+    if zero_flag_ctx and (vram_bytes or unified) and not has_draft:
+        args.n_ctx = _gguf_context(p, r, args, kv_meta, unified)
+    if nano:
+        snapshot = gpu_budget.snapshot_bytes(p, args.n_ctx, kv_meta["k"], kv_meta["v"])
+        live = p.size_bytes + draft_bytes + snapshot + gpu_budget.HEADROOM_BYTES
+        # CPU offload cannot rescue an undersized shared pool, even at
+        # the default floor or an explicitly requested context.
+        avail = unified and re.search(r"^MemAvailable:\s+(\d+) kB$", unified, re.M)
+        if avail and live > int(avail[1]) << 10:
+            print(f"[splice] {p.arch}: weights and live state with headroom need "
+                  f"{live / 2**30:.1f} GiB, exceeding available unified memory", file=sys.stderr)
+            return 2
     if vram_bytes is not None and r.engine != "llamacpp-cpu":
         budgeted = gpu_budget.layers_for(
             p, n_ctx=args.n_ctx, kv_k=kv_meta["k"], kv_v=kv_meta["v"],
@@ -2056,10 +2114,29 @@ def serve(args) -> int:
             native_ngl = budgeted
     commands = native_commands(args, draft, embedded_mtp=embedded_mtp,
                                candidates=candidates, kv_flags=kv_native_flags,
-                               stock_gguf=not (getattr(p, "fmt", "") == "gguf" and
-                                               getattr(p, "file_type", 0)
-                                               in adapters.SPECIAL_GGUF_FILE_TYPES),
+                               stock_gguf=(backend == "auto" and r.engine != "sandrune"
+                                           and getattr(p, "file_type", -1) not in adapters.SPECIAL_GGUF_FILE_TYPES),
                                n_gpu_layers=native_ngl, recurrent=recurrent)
+    # A short cold completion cannot certify recurrent state on the next
+    # chat turn. Even a clear timing win (or a saved one) is not that proof.
+    # Use the same plain reference on every default start, including when
+    # free VRAM changes an IQ4_XS model's automatically selected context.
+    # native_commands puts the operator's binary before PATH and emits
+    # only plain commands for recurrent GGUFs. Explicit managed modes
+    # suppress those commands; --retune explicitly requests the trial.
+    fixed_native = None
+    if (commands and recurrent and p.fmt == "gguf"
+            and (auto_router.is_iq4_xs(p) or args.n_ctx >= gpu_budget.CONTEXT_240K)
+            and not (args.draft or args.alt_target or tune_only or getattr(args, "retune", False))):
+        fixed_native = commands[0]
+    if fixed_native and not args.dry_run:
+        print("[splice] recurrent chat: using plain llama-server; short startup probes "
+              "cannot establish warm turn parity (not accelerated)", file=sys.stderr)
+        try:
+            return exec_native(fixed_native, args.port)
+        except OSError as exc:
+            print(f"[splice] cannot start plain llama-server: {exc}", file=sys.stderr)
+            return 1
     if r.engine and not r.verify:
         # The door must never send drafts to a worker that cannot verify them.
         args.metacontroller = "off"
@@ -2101,23 +2178,20 @@ def serve(args) -> int:
     if kv_worker_flags:
         model_path = getattr(p, "path", None)
         for st in plan["stages"]:
-            if st.get("engine") in (*LLAMA_TARGETS, "strata-q4") and st.get("model") == model_path:
+            if st.get("engine") in (*LLAMA_TARGETS, "sandrune", "strata-q4") and st.get("model") == model_path:
                 st["argv"] += kv_worker_flags
     if managed:
         plan["stages"][0]["argv"] += managed
-    # Compact faults its PLE sidecar synchronously before publishing ready,
-    # independently of LS_PLE_PREWARM. Extend only worker readiness, not
-    # tokenizer/reference probing or the timeout of an inference request.
+    # Compact loads the expert pack *before* faulting any RAM/mmap PLE
+    # sidecar. Both block the same ready file. Keep the cold-start floor
+    # even if sidecar discovery/stat fails. This is not the request timeout.
     args.worker_ready_wait = args.ready_wait
-    if default_ready_wait:
-        ple_bytes = max((_strata_ple_bytes(stage) for stage in plan["stages"]), default=0)
-        if ple_bytes:
-            page_in_s = (ple_bytes + PLE_PAGE_IN_BPS - 1) // PLE_PAGE_IN_BPS
-            ple_wait = min(PLE_READY_CAP_S, max(PLE_READY_FLOOR_S, DEFAULT_READY_WAIT_S + page_in_s))
-            args.worker_ready_wait = max(args.ready_wait, ple_wait)
-            if args.worker_ready_wait > args.ready_wait:
-                print(f"[splice] strata-q4: allowing up to {args.worker_ready_wait:g}s for worker readiness "
-                      f"(cold PLE sidecar: {ple_bytes / 2**30:.2f} GiB)", file=sys.stderr)
+    if default_ready_wait and r.engine == "strata-q4":
+        cold_bytes = p.size_bytes + _strata_ple_bytes(plan["stages"][0])
+        page_in_s = (cold_bytes + PLE_PAGE_IN_BPS - 1) // PLE_PAGE_IN_BPS
+        args.worker_ready_wait = min(PLE_READY_CAP_S, max(PLE_READY_FLOOR_S, DEFAULT_READY_WAIT_S + page_in_s))
+        print(f"[splice] strata-q4: allowing up to {args.worker_ready_wait:g}s for worker readiness "
+              f"(cold pack + PLE: {cold_bytes / 2**30:.2f} GiB)", file=sys.stderr)
     if args.respawn_wait is None:
         args.respawn_wait = args.worker_ready_wait
     print(f"[splice] {p.arch or args.model}: "
@@ -2136,7 +2210,7 @@ def serve(args) -> int:
     tok_kind = None
     tok_base = args.tokenizer_url.rstrip("/") if args.tokenizer_url else ""
     if (not args.no_tokenizer and not tok_base
-            and (r.engine.startswith("llamacpp") or r.engine == "prismml")
+            and r.engine in (*LLAMA_TARGETS, "sandrune", "prismml")
             and args.model.endswith(".gguf")):
         tok_bin, tok_kind = find_tokenizer()
         if tok_bin:
@@ -2206,12 +2280,17 @@ def serve(args) -> int:
                "worker_ready_wait": args.worker_ready_wait,
                "kv_cache": kv_meta,
                "native_candidates": commands,
+               "fixed_native": fixed_native,
                "draft_candidates": [{"method": s, "path": g} for s, g in candidates],
                "door": door_cmd, "door_env": door_env,
                "tier2": tier2_argv(args) if getattr(args, "tier2_pkg", "") else None,
                "tokenizer": (tokenizer_argv(tok_kind, tok_bin, args.model,
                                             tok_port)
                                if tok_port else None)}
+        if nano:
+            out["memory"] = {"architecture": p.arch, "quant_name": p.quant_name, "quant_bits": p.quant_bits,
+                             "weight_bytes": p.size_bytes, "live_bytes": live, "snapshot_bytes": snapshot,
+                             "recurrent_bytes": p.recurrent_bytes}
         print(json.dumps(out, indent=2))
         return 0
 
@@ -2289,7 +2368,7 @@ def run_plan(args, p, r, plan, door_cmd, door_env, tok_port, tok_bin, tok_kind, 
         for i, st in enumerate(plan["stages"]):
             engine, model = st["engine"], st["model"]
             share = (sys.platform == "linux"
-                     and (engine.startswith("llamacpp") or engine == "prismml")
+                     and engine in (*LLAMA_TARGETS, "sandrune", "prismml")
                      and model.endswith(".gguf"))
             # Only the door may respawn stage0: two readers would violate SPSC.
             kids.spawn(f"stage{i}", st["argv"], st.get("env"),
@@ -2343,6 +2422,8 @@ def main(argv=None) -> int:
     sv.add_argument("--draft", default="")
     sv.add_argument("--models-root", default="")
     sv.add_argument("--budget-gb", type=float, default=0.0)
+    sv.add_argument("--gguf-backend", choices=("auto", "llamacpp", "sandrune"), default="auto",
+                    help="pin the GGUF worker (upstream llama.cpp or SandRunes); skip stock-server trials")
     sv.add_argument("--n-ctx", type=int)
     sv.add_argument("--spec-k", type=int, default=0, choices=range(13),
                     help="try this draft depth on dense models, including below the automatic threshold")
@@ -2401,7 +2482,7 @@ def main(argv=None) -> int:
     sv.add_argument("--ready-wait", type=float, default=None,
                     help="max wait for worker ready files before declaring serving "
                     "(default 120 s, 300 s for PLE prewarm populate, or 300–1800 s "
-                    "scaled by the sidecar size for strata-q4 RAM/mmap PLE)")
+                    "for strata-q4 scaled by pack and RAM/mmap PLE size)")
     sv.add_argument("--tokenizer-url", default="",
                     help="external tokenizer base URL (skip sidecar)")
     sv.add_argument("--no-tokenizer", action="store_true")

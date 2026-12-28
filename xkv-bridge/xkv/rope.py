@@ -34,9 +34,20 @@ def to_hf_order(k: np.ndarray, dim_order: str) -> np.ndarray:
     if dim_order == HF:
         return k
     if dim_order == GGML_LLAMA_PERMUTED:
-        p = ggml_llama_permutation(k.shape[-1])
+        # GGML interleaves the two halves of each head.  Viewing pairs and
+        # transposing them back is the same inverse permutation, but the copy
+        # uses contiguous two-element rows instead of a scalar fancy-index
+        # scatter through ggml_llama_permutation().
+        assert k.shape[-1] % 2 == 0
+        half = k.shape[-1] // 2
+        if k.flags.c_contiguous:
+            pairs = k.reshape(*k.shape[:-1], half, 2)
+            return pairs.swapaxes(-1, -2).reshape(k.shape)
+        # A transposed reshape of a non-contiguous input first materializes a
+        # badly strided intermediate.  Two bulk copies are much cheaper there.
         out = np.empty_like(k)
-        out[..., p] = k
+        out[..., :half] = k[..., 0::2]
+        out[..., half:] = k[..., 1::2]
         return out
     raise ValueError(f"unknown dim order {dim_order!r}")
 
@@ -45,5 +56,13 @@ def from_hf_order(k: np.ndarray, dim_order: str) -> np.ndarray:
     if dim_order == HF:
         return k
     if dim_order == GGML_LLAMA_PERMUTED:
-        return k[..., ggml_llama_permutation(k.shape[-1])]
+        # k_ggml[2j] = k_hf[j] and k_ggml[2j+1] = k_hf[half+j].  Two
+        # strided bulk copies avoid the per-element gather performed by
+        # k[..., ggml_llama_permutation(d)] while preserving exact values.
+        assert k.shape[-1] % 2 == 0
+        half = k.shape[-1] // 2
+        out = np.empty_like(k)
+        out[..., 0::2] = k[..., :half]
+        out[..., 1::2] = k[..., half:]
+        return out
     raise ValueError(f"unknown dim order {dim_order!r}")

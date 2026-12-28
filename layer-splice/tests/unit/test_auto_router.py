@@ -3,6 +3,7 @@ plan emission. No GPU, no live engines — probe_engines is faked."""
 import json
 import os
 import struct
+import subprocess
 import sys
 
 import pytest
@@ -74,9 +75,9 @@ def _mk_gguf(path, arch="qwen3", n_layers=28, hidden=2048, vocab=151936,
             body += struct.pack("<Q", len(val)) + val.encode()
         elif isinstance(val, list):
             body += struct.pack("<IQ", ty, len(val))
-            body += struct.pack(f"<{len(val)}I", *val)
+            body += struct.pack(f"<{len(val)}{'?' if ty == 7 else 'I'}", *val)
         else:
-            body += struct.pack("<I", val)
+            body += struct.pack("<?" if ty == 7 else "<I", val)
     with open(path, "wb") as f:
         f.write(body)
 
@@ -521,6 +522,51 @@ def test_alternate_gguf_families(tmp_path, monkeypatch, capsys):
         assert (int(env['SPLICE_SPECHASH_ALT'], 16) == 0) == (arch in {'qwen35moe', 'glm4moe', 'kimi-linear'})
 
 
+def test_alternate_env_rejects_nonfinite_rope_theta(tmp_path):
+    """A NaN or +inf rope.freq_base must not reach the descriptor hash — the
+    subprocess path refused to serialize it."""
+    from layersplice import splice_cli
+    model = tmp_path / 'nonfinite.gguf'
+    _mk_gguf(model, arch='qwen3')
+    for bad in (float('nan'), float('inf')):
+        p = ar.profile_model(str(model))
+        p.rope_theta = bad
+        try:
+            splice_cli.alternate_env(p, ar.decide(p, _engines()), True)
+        except ValueError as exc:
+            assert 'cannot verify' in str(exc)
+        else:
+            raise AssertionError(f'alternate_env accepted rope_theta={bad}')
+
+
+def test_inprocess_spec_hash_matches_xkv_swapgate():
+    """Compare with the pinned digest and the live swapgate in a full checkout."""
+    from layersplice import splice_cli
+
+    bridge = splice_cli.XKV
+    golden = {"qwen3": "0x68887bb7c9754469"}  # commit-pinned vector
+    for arch, style, kw in (
+            ("qwen3", "split_half", dict(n_layers=64, n_kv=8, head_dim=128,
+                                         head_dim_v=128, rope_theta=1000000.0)),
+            ("llama", "interleaved", dict(n_layers=32, n_kv=8, head_dim=128,
+                                          head_dim_v=128, rope_theta=500000.0)),
+            ("gemma3", "split_half", dict(n_layers=48, n_kv=4, head_dim=256,
+                                          head_dim_v=256, rope_theta=10000.0))):
+        desc = dict(version=1, model_id=f"{arch}-t", n_layer=kw["n_layers"],
+                    n_head_kv=kw["n_kv"], head_dim=kw["head_dim"],
+                    head_dim_v=kw["head_dim_v"], rope_style=style,
+                    rope_theta=kw["rope_theta"], n_tokens=0, pos0=0,
+                    k={"encoding": "f16"}, v={"encoding": "f16"})
+        got = splice_cli._xkv_spec_hash(desc)
+        if arch in golden:
+            assert got == golden[arch]
+        if (bridge / "xkv").is_dir():
+            out = subprocess.check_output(
+                [sys.executable, "-m", "xkv.swapgate", "hash"], cwd=bridge,
+                input=json.dumps(desc, allow_nan=False), text=True).strip()
+            assert got == out, f"{arch}: in-process {got} != swapgate {out}"
+
+
 def test_public_dense_draft_override_actually_starts_a_drafter(tmp_path, monkeypatch, capsys):
     from layersplice import splice_cli
     monkeypatch.delenv("LS_CUDA_VERIFY", raising=False)
@@ -625,10 +671,55 @@ def test_recurrent_models_are_told_apart_from_dense_ones(tmp_path):
                       ("rwkv7", "wkv.head_size"), ("lfm2", "shortconv.l_cache")):
         assert profile(f"{arch}.gguf", arch, [(f"{arch}.{key}", 4, 16)]).is_recurrent, arch
     assert ar.ModelProfile(path="", fmt="gguf", n_layers=8, attention_layers=2, recurrent_layers=6).is_recurrent
+    assert ar.ModelProfile(path="", fmt="hf", n_layers=8, recurrent_layers=8).is_recurrent
     # Sliding-window layers are still K/V caches, and a looped trunk counts its passes as layers.
     assert not ar.ModelProfile(path="", fmt="gguf", n_layers=8, attention_layers=2, sliding_layers=6).is_recurrent
     assert not ar.ModelProfile(path="", fmt="gguf", n_layers=12, attention_layers=8, loop_start=0, loop_end=4,
                                loop_count=2).is_recurrent
+
+
+@pytest.mark.parametrize("mask, recurrent", [
+    ([True, True, True, False] * 2, True),
+    ([True] * 8, True),  # no K/V layer left to compare with the layer count
+    ([True, True, True, False], True),  # shorter than the trunk, so it gives no layer count
+    ([False] * 8, False),
+    ([False] * 8 + [True], False),  # only the NextN block behind the trunk
+    (True, True),  # llama.cpp saves a mask that is the same for every layer as one bool
+    (False, False),
+])
+def test_a_layer_mask_with_a_recurrent_layer_rules_out_native_speculation(tmp_path, mask, recurrent):
+    """Read as dense, such a model is served with unchecked llama-server speculation at 240K tokens."""
+    _mk_gguf(tmp_path / "m.gguf", "qwen35", n_layers=8, extra=[("qwen35.attention.recurrent_layers", 7, mask)])
+    assert ar.profile_model(str(tmp_path / "m.gguf")).is_recurrent == recurrent
+
+
+@pytest.mark.parametrize("mask, recurrent", [
+    ([False] * 8 + [True], False),  # the NextN block is behind the trunk, however often the loop runs
+    ([False] * 7 + [True, False], True),
+])
+def test_a_looped_trunk_ends_where_its_physical_layers_do(tmp_path, mask, recurrent):
+    """n_layers counts the passes of a loop. The mask does not, so cutting it there took in the NextN block."""
+    _mk_gguf(tmp_path / "m.gguf", "qwen35", n_layers=9, extra=[
+        ("qwen35.nextn_predict_layers", 4, 1), ("qwen35.loop.start", 4, 2), ("qwen35.loop.end", 4, 4),
+        ("qwen35.loop.count", 4, 2), ("qwen35.attention.recurrent_layers", 7, mask)])
+    p = ar.profile_model(str(tmp_path / "m.gguf"))
+    assert (p.n_layers, p.physical_layers, p.is_recurrent) == (10, 8, recurrent)
+
+
+def test_one_bool_for_every_layer_overrides_the_default_interval(tmp_path):
+    """As in llama.cpp, where the interval is read only if there is no mask."""
+    def profile(mask):
+        _mk_gguf(tmp_path / "m.gguf", "qwen4exp", n_layers=8, extra=[("qwen4exp.attention.recurrent_layers", 7, mask)])
+        return ar.profile_model(str(tmp_path / "m.gguf"))
+    assert (profile(False).attention_layers, profile(False).is_recurrent) == (8, False)
+    assert (profile(True).attention_layers, profile(True).is_recurrent) == (0, True)
+
+
+def test_minimax_01_is_recurrent_without_saying_so(tmp_path):
+    """llama.cpp's converter writes no mask, no interval and no state size for it."""
+    _mk_gguf(tmp_path / "m.gguf", "minimax-01", n_layers=80)
+    p = ar.profile_model(str(tmp_path / "m.gguf"))
+    assert (p.attention_layers, p.is_recurrent) == (10, True)
 
 
 def test_public_gguf_plan_includes_native_spec_controls(tmp_path, monkeypatch, capsys):

@@ -77,6 +77,11 @@ def _align_up(value: int, align: int) -> int:
     return (value + (align - 1)) & ~(align - 1)
 
 
+def _os_page_bytes() -> int:
+    """Host VM page size for msync/mmap.flush (e.g. 16 KiB on Apple Silicon Linux/macOS)."""
+    return max(CXL_PAGE_BYTES, mmap.PAGESIZE)
+
+
 def is_cxl_shm_available() -> bool:
     """Return True iff POSIX mmap + 0600 file permissions are available on this host."""
     return os.name == "posix" and fcntl is not None
@@ -215,7 +220,8 @@ class CxlShmRegion:
             )
             hcrc = zlib.crc32(prefix) & 0xFFFFFFFF
             mm[0 : _HDR0_STRUCT.size] = prefix + struct.pack("<I", hcrc)
-            mm.flush(0, data_offset)
+            os_page = _os_page_bytes()
+            mm.flush(0, min(_align_up(data_offset, os_page), region_size))
         except BaseException:
             mm.close()
             os.close(fd)
@@ -327,9 +333,8 @@ class CxlShmRegion:
         mm = self._require_open()
         if length <= 0:
             return
-        page_start = offset & ~(CXL_PAGE_BYTES - 1)
-        page_end = min(_align_up(offset + length, CXL_PAGE_BYTES), self.region_size)
-        mm.flush(page_start, page_end - page_start)
+        page_start = offset - offset % _os_page_bytes()
+        mm.flush(page_start, offset + length - page_start)
 
     @contextlib.contextmanager
     def _fabric_flock(self):

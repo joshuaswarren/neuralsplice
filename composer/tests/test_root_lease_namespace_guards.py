@@ -44,6 +44,26 @@ def test_loop_depth_must_be_an_int():
             rt._root_digest([1], loop_depth=bad)
 
 
+@pytest.mark.parametrize("container", [list, tuple])
+def test_long_root_digest_keeps_legacy_little_endian_namespace(container):
+    roots = container((1, 0x01020304, 0x80000000, 0xFFFFFFFF) * 8192)
+    namespace = b"gr\xc3\xbcp\0m\x03\0\0\0m\xc3\xb6d\x02\0\0\0t\x01\0\0\0t"
+    words = bytes.fromhex("01000000 04030201 00000080 ffffffff") * 8192
+    want = hashlib.sha256(namespace + words).hexdigest()[:16]
+    assert rt._root_digest(roots, "grüp", model="mö", loop_depth=2, tenant_salt="t") == want
+
+
+def test_root_digest_treats_a_bytes_sequence_as_ids_not_prepacked_words():
+    roots = b"\x01\x02\x03\x04"
+    assert rt._root_digest(roots) == rt._root_digest(list(roots))
+
+
+@pytest.mark.parametrize("token", [-1, 2**32])
+def test_root_digest_rejects_values_outside_uint32(token):
+    with pytest.raises(OverflowError):
+        rt._root_digest([token])
+
+
 def test_loop_depth_zero_and_none_stay_unnamespaced():
     assert rt._root_digest([1], loop_depth=0) == rt._root_digest([1])
     assert rt._root_digest([1], loop_depth=None) == rt._root_digest([1])

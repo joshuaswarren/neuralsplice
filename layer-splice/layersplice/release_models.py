@@ -5,7 +5,6 @@ HF class names and the original model files are never rewritten.
 """
 import re
 
-
 NANO = {"mistral5", "nemochonk"}
 FAMILIES = NANO | {"muse_glimmer", "nemotron_cascade3"}
 NANO_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
@@ -15,7 +14,13 @@ CASCADE_PATTERN = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME"
 def canonical(model_type, name=""):
     if not isinstance(model_type, str):
         raise ValueError("expected a string model type")
-    key = model_type.lower().replace("-", "_").removesuffix("_text")
+    key = model_type.lower().replace("-", "_").replace(" ", "_").removesuffix("_text")
+    # Match architecture IDs, never a filename containing a family name:
+    # projectors and external drafts often carry the target's name too.
+    if re.fullmatch(r"nemo_?chonk(?:_?nano)?", key):
+        return "nemochonk"
+    if re.fullmatch(r"mistral_?5(?:_?nano)?", key):
+        return "mistral5"
     if key in FAMILIES or key in {"glm5_next", "glm_loop"}:
         return key
     # Hy4.1-Flash ships as hy_v4_flash everywhere (HF model_type, GGUF
@@ -111,7 +116,7 @@ def gguf_fields(family, fields, count, nextn):
             extra["moe_shared_expert_intermediate_size"] = fields["expert_shared_feed_forward_length"]
     elif family in NANO:
         pattern = fields.get("hybrid_layer_pattern", NANO_PATTERN)
-        dwarfstar = family == "mistral5" and "hybrid_layer_pattern" in fields
+        dwarfstar = family == "mistral5" and count == 44 and "hybrid_layer_pattern" in fields
         # DwarfStar counts four standalone dense blocks and excludes MTP;
         # llama.cpp folds dense FFNs into mixers and includes NextN.
         if not dwarfstar:
@@ -119,7 +124,20 @@ def gguf_fields(family, fields, count, nextn):
             masks = {"attention.head_count_kv": ["*" in b for b in blocks],
                      "feed_forward_length": ["-" in b for b in blocks],
                      "expert_feed_forward_length": ["E" in b for b in blocks]}
-        if dwarfstar:
+            recurrent = ["M" in b for b in blocks]
+            extra["attention_mask"] = tuple(masks["attention.head_count_kv"][:count - nextn])
+            if fields.get("attention.recurrent_layers", recurrent) != recurrent:
+                raise ValueError("inconsistent Nano recurrent layer mask")
+            # llama.cpp writes the GDP dimensions as SSM metadata.
+            groups = _positive(fields, "ssm.group_count", 24)
+            if fields.get("ssm.inner_size", 64 * groups) != 64 * groups:
+                raise ValueError("invalid Nano SSM inner size")
+            extra["gdp"] = {
+                "n_qk_heads": groups, "n_v_heads": fields.get("ssm.time_step_rank", groups),
+                "qk_head_dim": fields.get("ssm.state_size", 128),
+                "conv_kernel_size": fields.get("ssm.conv_kernel", 4),
+            }
+        else:
             extra["gdp"] = {
                 "n_qk_heads": fields.get("gdp.qk_head_count", 24),
                 "n_v_heads": fields.get("gdp.v_head_count", 24),
@@ -129,7 +147,8 @@ def gguf_fields(family, fields, count, nextn):
             }
         extra.update(dwarfstar=dwarfstar, hybrid_layer_pattern=pattern,
                      expert_latent_dim=fields.get("moe_latent_size", fields.get("expert_latent_dim", 768)),
-                     dsa={"topk": fields.get("attention.indexer.top_k", fields.get("dsa.top_k", 2048))})
+                     dsa={"topk": fields.get("attention.indexer.top_k", fields.get("dsa.top_k", 2048)),
+                          "head_dim": fields.get("attention.indexer.key_length", fields.get("dsa.head_dim", 128))})
     for key in ("attention.head_count", "attention.head_count_kv", "feed_forward_length",
                 "expert_feed_forward_length"):
         values = fields.get(key)
@@ -247,13 +266,19 @@ def _nano(cfg, layers, kv):
     topk = _positive(dsa, "topk", 2048)
     nq = _positive(gdp, "n_qk_heads", 24)
     nv = _positive(gdp, "n_v_heads", 24)
-    q = nq * _positive(gdp, "qk_head_dim", 128)
-    v = nv * _positive(gdp, "v_head_dim", 64)
+    q_dim = _positive(gdp, "qk_head_dim", 128)
+    v_dim = _positive(gdp, "v_head_dim", 64)
+    kernel = _positive(gdp, "conv_kernel_size", 4)
     r = _positive(gdp, "num_householder", 3)
-    if nq != nv or r != 3:
+    if nq != nv or nq > 256 or (q_dim, v_dim, kernel, r) != (128, 64, 4, 3):
         raise ValueError("invalid Nano GDP head or update count")
-    # Q, repeated K/V, output, output gate, alpha and beta projections.
-    return topk, q + r * (q + v) + 2 * v + nq * (1 + r)
+    # llama-hparams.cpp n_embd_{k,v}_s for the Householder update:
+    # convolution history and a square matrix per head, both f32.
+    q, v = nq * q_dim, nv * v_dim
+    conv = q + r * (q + v)
+    state_bytes = 4 * ((kernel - 1) * conv + nq * q_dim**2)
+    projections = conv + 2 * v + nq * (1 + r)
+    return topk, projections, state_bytes, _positive(dsa, "head_dim", 128)
 
 
 def estimate(cfg):
@@ -273,6 +298,7 @@ def estimate(cfg):
     attn = 2 * h * (heads + kv) * hd
     sliding = recurrent = moe = experts = top_k = width = shared = dsa = 0
     routed = 0
+    cache = {}
     if family == "muse_glimmer":
         _muse(cfg, layers)
         attention, sliding = layers, 39
@@ -287,8 +313,12 @@ def estimate(cfg):
         shared_count = _positive(cfg, "n_shared_experts", 1)
         shared = _positive(cfg, "moe_shared_expert_intermediate_size", width * shared_count)
         if family in NANO:
-            dsa, projections = _nano(cfg, layers, kv)
+            dsa, projections, state_bytes, index_dim = _nano(cfg, layers, kv)
             attention, recurrent, moe = (NANO_PATTERN.count(c) for c in "*ME")
+            # One MQA indexer key per attention block, not one per query
+            # head. Top-k bounds reads, not the resident token history.
+            cache = dict(indexer_kv=attention * index_dim, recurrent_bytes=recurrent * state_bytes,
+                         attention_mask=cfg.get("attention_mask", ()))
             latent = _positive(cfg, "expert_latent_dim", 768)
             if latent > h:
                 raise ValueError("Nano expert latent exceeds trunk width")
@@ -314,7 +344,7 @@ def estimate(cfg):
                 recurrent_layers=recurrent, moe_layers=moe, dsa_top_k=dsa, nextn_layers=nextn,
                 is_moe=bool(moe), num_experts=experts, top_k=top_k, moe_intermediate=width,
                 shared_intermediate=shared, params_total=(common + routed * experts) / 1e9,
-                params_active=(common + routed * top_k) / 1e9)
+                params_active=(common + routed * top_k) / 1e9, **cache)
 
 
 # Layouts engines serve whole even though no trunk estimate exists here yet:

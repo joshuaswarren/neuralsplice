@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import os
 import socket
 import stat
@@ -78,6 +79,86 @@ def test_header_encode_decode_and_bounds():
     with pytest.raises(OecpError) as exc:
         decode_header(hdr[:10])
     assert exc.value.code is OECP_ERR_INTEGRITY
+
+
+@pytest.mark.parametrize("as_view", [False, True], ids=["wide-array", "wide-view"])
+@pytest.mark.parametrize("short_write", [0, 1, UDS_HEADER_SIZE, UDS_HEADER_SIZE + 19, None])
+def test_large_frame_sends_original_buffer_and_completes_short_writes(short_write, as_view):
+    # The 19-byte partial body splits an element. Both the header length and
+    # the sendall tail offset must count bytes, including for a bare array.
+    source = array.array("I", range(16384))
+    payload = memoryview(source) if as_view else source
+    wire = bytearray()
+    calls = []
+
+    class Sender(socket.socket):
+        def sendmsg(self, parts, ancillary=(), flags=0, address=None):
+            calls.append(ancillary)
+            header, body = parts
+            assert memoryview(body).obj is source
+            data = header + bytes(body)
+            wire.extend(data[:short_write])
+            return len(wire)
+
+        def sendall(self, part, flags=0):
+            wire.extend(part)
+
+    with Sender() as sender:
+        if short_write == 0:
+            with pytest.raises(OSError, match="no progress"):
+                send_frame(sender, UdsOpcode.OP_PREFILL, 42, payload=payload)
+            assert not wire
+            return
+        send_frame(sender, UdsOpcode.OP_PREFILL, 42, payload=payload)
+    assert len(calls) == 1
+    expected = bytes(source)
+    assert wire == encode_header(UdsOpcode.OP_PREFILL, 42, 0, len(expected)) + expected
+
+
+@pytest.mark.parametrize("payload", [memoryview(b"abcdef")[::2], array.array("I", [1, 2, 3])])
+def test_buffer_payload_round_trips_with_following_frame(payload):
+    sender, receiver = socket.socketpair()
+    with sender, receiver:
+        send_frame(sender, UdsOpcode.OP_PREFILL, 42, payload=payload)
+        send_frame(sender, UdsOpcode.OP_PING, 43)
+        assert recv_frame(receiver).payload == bytes(payload)
+        assert recv_frame(receiver).req_id == 43
+
+
+def test_cross_family_parity_sends_wide_buffers_exactly_even_with_a_following_frame():
+    # Regression: a payload buffer wider than one byte per element used to be
+    # sent with its element count instead of its byte count, corrupting that
+    # frame and desynchronizing the next frame on the wire. Every buffer
+    # family must round-trip byte-exactly, through sendall and sendmsg.
+    small = [
+        b"\x01\x02\x03\x04\x05",
+        bytearray(b"wide-buffer"),
+        memoryview(b"contiguous-view"),
+        array.array("I", [1, 2, 3, 4]),
+        array.array("H", [258, 514]),
+        array.array("Q", [0x1122334455667788]),
+    ]
+    # 8192+ bytes forces the sendmsg path with a real socket.
+    wide = array.array("I", range(4096))
+    for payload in small + [wide]:
+        expected = bytes(payload)
+        sender, receiver = socket.socketpair()
+        with sender, receiver:
+            send_frame(sender, UdsOpcode.OP_PREFILL, 42, payload=payload)
+            send_frame(sender, UdsOpcode.OP_PING, 43)
+            assert recv_frame(receiver).payload == expected
+            assert recv_frame(receiver).req_id == 43
+
+
+def test_wide_buffer_limit_counts_bytes_before_sending():
+    payload = array.array("I", [1, 2, 3])
+    sender, receiver = socket.socketpair()
+    with sender, receiver:
+        with pytest.raises(OecpError) as exc:
+            send_frame(sender, UdsOpcode.OP_PREFILL, 42, payload=payload, max_payload=len(payload))
+        assert exc.value.code is OECP_ERR_CAPACITY
+        send_frame(sender, UdsOpcode.OP_PING, 43)
+        assert recv_frame(receiver).req_id == 43
 
 
 def test_uds_server_0600_permissions_even_under_permissive_umask(tmp_path: Path):
@@ -313,3 +394,13 @@ def test_discover_reflects_real_uds_bin_availability(tmp_path: Path, monkeypatch
         assert caps_live["transports"]["uds_bin"]["supported"] is True
         assert caps_live["transports"]["uds_bin"]["path"] == str(sock_path)
         assert caps_live["transports"]["uds_bin"]["live"] is True
+
+
+@pytest.mark.parametrize(("reply", "accepted"), [(b"", True), (b"corrupted", False)])
+def test_sandrune_ping_ack(tmp_path: Path, monkeypatch, reply, accepted):
+    """SandRunes acknowledges OP_PING with an empty payload instead of an echo."""
+    monkeypatch.chdir(tmp_path)
+    sock = Path("ping.sock")
+    with UdsBinServer(sock) as srv:
+        srv.register(UdsOpcode.OP_PING, lambda _frame: reply)
+        assert probe_uds_bin(sock) is accepted

@@ -16,15 +16,19 @@ layers_for() returns None and callers keep their legacy value.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from pathlib import Path
+
+from . import llama_kv
 
 # Compute buffers, the verify ring, CUDA graphs and allocator slack. The
 # wiktor RTX 3090 retest peaked at 22.9 GiB of 24 GiB before the snapshot
 # staging pushed it over — 2 GiB is the observed-safe margin.
 HEADROOM_BYTES = 2 << 30
+# The "240K" context: the longest prefix a 24 GB card is asked to hold.
+CONTEXT_240K = 245760
 
 # Bytes per stored element for each --cache-type-* value llama.cpp accepts
 # (ggml block formats: q4_0 18B/32, q4_1 20B/32, q5_0 22B/32, q5_1 24B/32,
@@ -84,9 +88,9 @@ def probe_vram_bytes() -> int | None:
         return env
     # One query: a second one for the used memory could fail and make a busy card look empty.
     gpus = _smi_mib("memory.total", "memory.used")
-    if gpus and gpus[0][0]:
+    if gpus and gpus[0][0] and gpus[0][1] is not None:
         total, used = gpus[0]
-        return max(0, total - (used or 0)) * _MIB
+        return max(0, total - used) * _MIB
     root = Path("/sys/class/drm")
     if not root.is_dir():
         return None
@@ -105,6 +109,18 @@ def probe_free_vram_bytes() -> int | None:
     if gpus and [None] not in gpus:
         return min(gpus)[0] * _MIB
     return _sysfs_vram_bytes(Path("/sys/class/drm"), free=True)
+
+
+def probe_unified_memory(compatible: Path = Path("/proc/device-tree/compatible"),
+                         meminfo: Path = Path("/proc/meminfo")) -> str | None:
+    """/proc/meminfo on Apple Silicon Linux, where the GPU has no memory of
+    its own and the VRAM probes above come back empty; else None."""
+    try:
+        if not any(c.startswith(b"apple,") for c in compatible.read_bytes().split(b"\0")):
+            return None
+        return meminfo.read_text()
+    except OSError:
+        return None
 
 
 def _sysfs_vram_bytes(root, free: bool = False) -> int | None:
@@ -207,7 +223,13 @@ def kv_ctx_bytes(p, n_ctx: int, kv_k: str = "f16", kv_v: str = "f16") -> int:
     per_token_layer = _kv_per_token_layer(p, kv_k, kv_v)
     if per_token_layer <= 0:
         return 0
-    return int(kv_layer_count(p) * n_ctx * per_token_layer)
+    index = getattr(p, "indexer_kv", 0) * _kv_elem(kv_k)
+    return int(n_ctx * (kv_layer_count(p) * per_token_layer + index))
+
+
+def snapshot_bytes(p, n_ctx: int, kv_k: str = "f16", kv_v: str = "f16") -> int:
+    """One sequence's cache payload: token planes plus fixed recurrent state."""
+    return kv_ctx_bytes(p, n_ctx, kv_k, kv_v) + getattr(p, "recurrent_bytes", 0)
 
 
 def _layer_geometry(p) -> tuple[float, float]:
@@ -242,25 +264,29 @@ def gpu_bytes_for(p, ngl: int, n_ctx: int,
     n_layers = getattr(p, "n_layers", 0) or 0
     if n_layers <= 0 or ngl <= 0:
         return 0
-    per_layer, _fixed = _layer_geometry(p)
-    size = float(getattr(p, "size_bytes", 0) or 0)
     if ngl >= n_layers:
-        weights = size
-    else:
-        weights = per_layer * ngl
+        return int(getattr(p, "size_bytes", 0) or 0) + snapshot_bytes(p, n_ctx, kv_k, kv_v)
+    layer_bytes = getattr(p, "layer_bytes", ())
+    weights = sum(layer_bytes[-ngl:]) if layer_bytes else _layer_geometry(p)[0] * ngl
     if getattr(p, "latent_kv", 0):
         kv = kv_ctx_bytes(p, n_ctx, kv_k, kv_v) * min(ngl, n_layers) // n_layers
         return int(weights) + kv
+    if mask := getattr(p, "attention_mask", ()):
+        # llama.cpp offloads a suffix. DSA follows the attention blocks,
+        # fixed state follows the GDP blocks; neither follows average BPW.
+        attn = sum(mask[-ngl:])
+        kv = kv_ctx_bytes(p, n_ctx, kv_k, kv_v) * attn // p.attention_layers
+        state = p.recurrent_bytes * (ngl - attn) // p.recurrent_layers
+        return int(weights) + kv + state
     kv_layers = min(ngl, kv_layer_count(p))
     per_token_layer = _kv_per_token_layer(p, kv_k, kv_v)
     kv = int(kv_layers * n_ctx * per_token_layer) if per_token_layer > 0 else 0
     return int(weights) + kv
 
 
-def context_for(p, *, free_bytes: int, floor: int, cap: int,
-                kv_k: str = "f16", kv_v: str = "f16") -> int:
-    """Largest context, halving from min(cap, trained length), whose full
-    offload fits free_bytes with HEADROOM_BYTES to spare; else `floor`.
+def _largest_context(p, fits, *, floor: int, cap: int, kv_k: str, kv_v: str) -> int:
+    """Largest context `fits` accepts, walking down from min(cap, trained
+    length) by halves plus the 240K step; else `floor`.
 
     An unknown KV size also gives the floor: a context is only raised on
     numbers. Looped trunks keep a cache per pass, which kv_ctx_bytes() does
@@ -270,10 +296,45 @@ def context_for(p, *, free_bytes: int, floor: int, cap: int,
     if kv_ctx_bytes(p, 1, kv_k, kv_v) <= 0 or getattr(p, "is_looped", False):
         return floor
     while n_ctx > floor:
-        if gpu_bytes_for(p, p.n_layers + 1, n_ctx, kv_k, kv_v) + HEADROOM_BYTES <= free_bytes:
+        if fits(n_ctx):
             return n_ctx
+        # Halving alone sends a card that holds 240K but not 256K to 128K.
+        if n_ctx > CONTEXT_240K > max(floor, n_ctx // 2) and fits(CONTEXT_240K):
+            return CONTEXT_240K
         n_ctx //= 2
     return floor
+
+
+def context_for(p, *, free_bytes: int, floor: int, cap: int,
+                kv_k: str = "f16", kv_v: str = "f16") -> int:
+    """The largest context whose full offload fits free_bytes of dedicated
+    GPU memory with HEADROOM_BYTES to spare; else `floor`."""
+    def fits(n_ctx: int) -> bool:
+        return gpu_bytes_for(p, p.n_layers + 1, n_ctx, kv_k, kv_v) + HEADROOM_BYTES <= free_bytes
+
+    return _largest_context(p, fits, floor=floor, cap=cap, kv_k=kv_k, kv_v=kv_v)
+
+
+def unified_context_for(p, *, meminfo: str, floor: int, cap: int,
+                        kv_k: str = "f16", kv_v: str = "f16") -> int:
+    """context_for() when GPU and host share one memory, from /proc/meminfo.
+
+    A parked root is a second copy of the KV cache in that same memory, so
+    the context must leave room for weights, live KV and a root of the whole
+    context, and the worker (which sizes its root limit after loading) must
+    still admit that root.
+    """
+    kb = {k: int(v) for k, v in re.findall(r"^(MemTotal|MemAvailable):\s+(\d+) kB$", meminfo, re.M)}
+    total_kb, available = kb.get("MemTotal", 0), kb.get("MemAvailable", 0) << 10
+
+    def fits(n_ctx: int) -> bool:
+        left = available - gpu_bytes_for(p, p.n_layers + 1, n_ctx, kv_k, kv_v)
+        root = snapshot_bytes(p, n_ctx, kv_k, kv_v)
+        limit = llama_kv.host_root_limit(
+            f"MemTotal: {total_kb} kB\nMemAvailable: {max(0, left) >> 10} kB\n")
+        return root <= limit and root + HEADROOM_BYTES <= left
+
+    return _largest_context(p, fits, floor=floor, cap=cap, kv_k=kv_k, kv_v=kv_v)
 
 
 def layers_for(p, *, n_ctx: int, kv_k: str = "f16", kv_v: str = "f16",

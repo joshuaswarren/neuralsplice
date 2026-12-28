@@ -52,6 +52,26 @@ def test_reparking_refreshes_the_boundary():
     assert len(cache) == 1 and cache.parks == 2
 
 
+def test_repark_refreshes_eviction_order_but_not_boundary_fallback_order():
+    cap = 3 * (ENTRY_OVERHEAD_BYTES + BYTES_PER_TOKEN)
+    cache = ConversationCache(cap)
+    cache.park("chat", "first", "apple", [1])
+    cache.park("chat", "second", "b60", [1])
+    cache.park("other", "third", "apple", [2])
+    cache.park("chat", "first", "new-engine", [1])
+
+    fallback = cache.lookup("chat", "rotated", [1])
+    assert fallback is not None and fallback.engine == "new-engine"
+    exact = cache.lookup("chat", "second")
+    assert exact is not None and exact.engine == "b60"
+    cache.park("long", "fourth", "apple", [3] * (ENTRY_OVERHEAD_BYTES // BYTES_PER_TOKEN + 2))
+
+    assert cache.peek("chat", "second") is None
+    assert cache.peek("other", "third") is None
+    assert cache.peek("chat", "first") is not None
+    assert (len(cache), cache.bytes, cache.evictions) == (2, cap, 2)
+
+
 def test_the_boundary_fallback_covers_a_group_rotation():
     """A rotated group_id changes the digest but not the conversation's root:
     the same-session same-boundary parked entry still recovers."""
@@ -73,12 +93,18 @@ def test_peek_is_advisory_and_counts_nothing():
 
 
 def test_drop_session_forgets_only_that_session():
-    cache = ConversationCache(4096)
+    cap = 3 * (ENTRY_OVERHEAD_BYTES + BYTES_PER_TOKEN)
+    cache = ConversationCache(cap)
     cache.park("sA", "d1", "apple", [1])
     cache.park("sA", "d2", "apple", [2])
     cache.park("sB", "d3", "apple", [3])
     assert cache.drop_session("sA") == 2
     assert len(cache) == 1 and cache.peek("sB", "d3") is not None
+
+    for i in range(3):
+        cache.park("sC", str(i), "apple", [4])
+    assert cache.peek("sB", "d3") is None
+    assert (len(cache), cache.bytes, cache.evictions) == (3, cap, 1)
 
 
 def test_byte_accounting_is_honest():

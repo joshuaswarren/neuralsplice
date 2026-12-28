@@ -38,7 +38,7 @@ def plane_bytes(n_attn_layers: int, n_kv_heads: int, head_dim: int, n_ctx: int, 
 
 
 def kv_total_bytes(p, n_ctx: int, kind_k: str = "f16", kind_v: str = "f16") -> int:
-    """K+V cache bytes for a ModelProfile at n_ctx; 0 when geometry is incomplete."""
+    """Parked K/V, indexer and fixed state bytes; 0 for incomplete geometry."""
     n_attn = getattr(p, "attention_layers", 0) or getattr(p, "n_layers", 0)
     n_kv = getattr(p, "n_kv", 0)
     hd_k = getattr(p, "head_dim", 0)
@@ -47,7 +47,11 @@ def kv_total_bytes(p, n_ctx: int, kind_k: str = "f16", kind_v: str = "f16") -> i
     vb = plane_bytes(n_attn, n_kv, hd_v, n_ctx, kind_v)
     if not kb or not vb:
         return 0
-    return kb + vb
+    index = getattr(p, "indexer_kv", 0)
+    ib = plane_bytes(n_attn, 1, index // n_attn, n_ctx, kind_k) if index else 0
+    if index and not ib:
+        return 0
+    return kb + vb + ib + getattr(p, "recurrent_bytes", 0)
 
 
 # Strata Q4Lite KV pool layout (mirror of native/ls_q4_kv.h): K and V are

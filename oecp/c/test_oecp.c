@@ -2,12 +2,16 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1  /* Expose O_NOFOLLOW and mkdtemp. */
+#endif
 
 #include "oecp.h"
 #include "oecp_shm.h"
 
 #include <assert.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -370,7 +374,9 @@ static void test_engine_and_session_lifecycle(void) {
 }
 
 static void test_cxl_shm_roundtrip_and_negative_controls(void) {
-    char path[128];
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], path[PATH_MAX];
+    int n, fd;
     oecp_cxl_region_t *writer = NULL;
     oecp_cxl_region_t *reader = NULL;
     oecp_cxl_slot_info_t wslot;
@@ -380,13 +386,20 @@ static void test_cxl_shm_roundtrip_and_negative_controls(void) {
     const uint8_t payload[] = "OECP-1 cxl_shm zero-copy KV block payload 0123456789";
     struct stat st;
 
-    snprintf(path, sizeof(path), "/tmp/oecp_cxl_test_%ld.shm", (long)getpid());
-    unlink(path);
+    n = snprintf(dir, sizeof(dir), "%s/oecp-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    assert(n > 0 && (size_t)n < sizeof(dir) && mkdtemp(dir));
+    n = snprintf(path, sizeof(path), "%s/test.shm", dir);
+    assert(n > 0 && (size_t)n < sizeof(path));
 
     /* Create 0600 region */
     assert(oecp_cxl_shm_create(path, 8192u, 8u, true, &writer) == OECP_OK);
-    assert(lstat(path, &st) == 0);
+    fd = open(path, O_RDWR | O_NOFOLLOW);
+    assert(fd >= 0 && fstat(fd, &st) == 0);
     assert((st.st_mode & 0777) == 0600);
+
+    assert(oecp_cxl_shm_create(path, 8192u, 8u, false, &reader) == OECP_ERR_BUSY);
+    assert(oecp_cxl_shm_create(path, INT64_MAX, 8u, true, &reader) == OECP_ERR_CAPACITY);
+    assert(fstat(fd, &st) == 0 && st.st_nlink == 1);
 
     /* Publish and verify 64-byte alignment + visibility barrier */
     assert(oecp_cxl_shm_publish(writer, 101u, 1u, 0xCAFEBABEULL, 3u, 128u,
@@ -432,14 +445,12 @@ static void test_cxl_shm_roundtrip_and_negative_controls(void) {
      * and oversized max_slots (> OECP_CXL_MAX_SLOTS) with VALID header CRC-32 must
      * fail closed with OECP_ERR_INTEGRITY. */
     {
-        int fd = open(path, O_RDWR);
         uint8_t hdr[52];
         uint32_t crc;
         uint64_t wrap_dir = UINT64_MAX - 2047ULL; /* 2^64 - 2048 (64-byte aligned) */
         uint32_t slots_32 = 32u;
         uint32_t slots_too_many = OECP_CXL_MAX_SLOTS + 1u;
         uint64_t orig_dir = OECP_CXL_DIR_OFFSET;
-        assert(fd >= 0);
         assert(pread(fd, hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr));
 
         /* Crafted wraparound dir_offset = 2^64 - 2048, max_slots = 32 */
@@ -495,7 +506,19 @@ static void test_cxl_shm_roundtrip_and_negative_controls(void) {
         close(fd);
     }
 
-    unlink(path);
+    assert(oecp_cxl_shm_create(path, 8192u, 8u, true, &writer) == OECP_OK);
+    assert(oecp_cxl_shm_open(path, true, &reader) == OECP_OK);
+    oecp_cxl_shm_close(reader);
+    oecp_cxl_shm_close(writer);
+    assert(unlink(path) == 0);
+    assert(symlink("absent", path) == 0);
+    assert(oecp_cxl_shm_create(path, 8192u, 8u, true, &writer) == OECP_ERR_INVALID_ARG);
+    {
+        char target[16];
+        assert(readlink(path, target, sizeof(target)) == 6 && memcmp(target, "absent", 6) == 0);
+    }
+    assert(unlink(path) == 0);
+    assert(rmdir(dir) == 0);
 }
 
 int main(void) {

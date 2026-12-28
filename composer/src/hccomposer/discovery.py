@@ -94,6 +94,11 @@ ENGINE_PORTS: dict[str, tuple[int, ...]] = {
     # llama.cpp — per-URL identity via /betelgeuse/telemetry, never the
     # port alone.
     "betelgeuse": (8080,),
+    # SandRunes (KyaniteLabs/SandRunes): llama.cpp fork with native OECP-1.0
+    # L0 discovery (/.well-known/oecp), native llama_ls_* C API, and in-engine
+    # MTP/DFlash2/DSpark speculation. Shares llama.cpp ports — per-URL identity
+    # comes from /props `sandrune_multipliers` or /.well-known/oecp, never the port.
+    "sandrune": (8080, 8081, 8090),
     # YASAKANI (yasakani-dev/yasakani, Apache-2.0, source builds only — its
     # prebuilt DLLs are never fetched): single-GPU CUDA/HIP/Vulkan engine for
     # Qwen3.8-27B / Qwen4-35B-A3B, OpenAI+Anthropic API on :8765. Per-URL
@@ -194,6 +199,48 @@ def probe_llamacpp_kv_types(props: Mapping[str, Any]) -> tuple[str, str]:
     return tk.strip().lower(), tv.strip().lower()
 
 
+def _is_sandrune_oecp(doc: Any) -> bool:
+    if not isinstance(doc, Mapping):
+        return False
+    engine = doc.get("engine")
+    return isinstance(engine, Mapping) and str(engine.get("name", "")).strip().lower() == "sandrune"
+
+
+def _probe_oecp_l0(base: str, *, get: GetJson, timeout_s: float) -> dict[str, Any] | None:
+    """Best-effort OECP-1.0 L0 discovery summary from GET /.well-known/oecp."""
+    try:
+        doc = get(f"{base}/.well-known/oecp", timeout_s)
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+    if not isinstance(doc, Mapping) or doc.get("oecp_version") != "1.0":
+        return None
+    engine = doc.get("engine")
+    levels = doc.get("supported_levels")
+    models_out = []
+    for entry in doc.get("models") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        mid = entry.get("model_id")
+        if not isinstance(mid, str) or not mid:
+            continue
+        topo = entry.get("state_topology") if isinstance(entry.get("state_topology"), Mapping) else {}
+        exact = entry.get("exactness") if isinstance(entry.get("exactness"), Mapping) else {}
+        models_out.append({
+            "model_id": mid,
+            "architecture": str(entry.get("architecture") or "unknown"),
+            "state_topology": str(topo.get("kind") or "unknown"),
+            "rollback_exact": bool(exact.get("rollback_exact", False)),
+            "rollback_strategy": str(exact.get("rollback_strategy") or "unknown"),
+        })
+    return {
+        "oecp_version": "1.0",
+        "engine": dict(engine) if isinstance(engine, Mapping) else {},
+        "supported_levels": [int(lvl) for lvl in levels if isinstance(lvl, int) and not isinstance(lvl, bool)]
+        if isinstance(levels, list) else [],
+        "models": models_out,
+    }
+
+
 def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _get_json,
                   get_headers: GetHeaders | None = None,
                   timeout_s: float = HEALTH_TIMEOUT_S) -> str:
@@ -207,6 +254,10 @@ def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _
     root = url.rstrip("/").removesuffix("/v1")
     try:
         props = get(f"{root}/props", timeout_s)
+        # SandRunes retains llama.cpp's default_generation_settings and
+        # owned_by. Only its own marker distinguishes the fork, not Vulkan.
+        if isinstance(props.get("sandrune_multipliers"), Mapping):
+            return "sandrune"
         if isinstance(props.get("default_generation_settings"), Mapping):
             # Betelgeuse is a llama.cpp fork with the same /props shape; its
             # /betelgeuse/telemetry endpoint is the distinguishing marker.
@@ -228,6 +279,11 @@ def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _
                 health = get(f"{root}/health", timeout_s)
                 if isinstance(health, Mapping) and str(health.get("service", "")).lower() == "strata":
                     return "strata"
+            except (OSError, ValueError, urllib.error.URLError):
+                pass
+            try:
+                if _is_sandrune_oecp(get(f"{root}/.well-known/oecp", timeout_s)):
+                    return "sandrune"
             except (OSError, ValueError, urllib.error.URLError):
                 pass
             return "llamacpp"
@@ -290,6 +346,11 @@ def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _
         for family in ("solospec", "fusespec"):
             if family in m.lower():
                 return family
+    try:
+        if _is_sandrune_oecp(get(f"{root}/.well-known/oecp", timeout_s)):
+            return "sandrune"
+    except (OSError, ValueError, urllib.error.URLError):
+        pass
     return "openai"
 
 
@@ -494,6 +555,12 @@ def probe_endpoint(url: str, *, get: GetJson = _get_json,
                     or nd_caps.draft_sources):
                 nd_deleg = native_draft.delegation_policy(nd_caps)
                 capabilities = {**nd_caps.as_dict(), "delegation": nd_deleg.as_dict()}
+            if family == "sandrune":
+                oecp_l0 = _probe_oecp_l0(
+                    base, get=get, timeout_s=min(timeout_s, HEALTH_TIMEOUT_S)
+                )
+                if oecp_l0 is not None:
+                    capabilities = {**(capabilities or {}), "oecp": oecp_l0}
         if groups := _parallelism_by_model(reply["data"]):
             capabilities = {**(capabilities or {}), "parallelism_by_model": groups}
         return DiscoveredEngine(base, family, models, True, latency, now().isoformat(),

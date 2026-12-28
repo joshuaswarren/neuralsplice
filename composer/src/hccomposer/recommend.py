@@ -27,7 +27,7 @@ import sys
 import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1007,6 +1007,33 @@ def _supports(info: EngineInfo, model_family: str) -> bool:
 # transfer, so the portable llama.cpp path leads instead.
 SMALL_DISCRETE_VRAM_GB = 12
 
+# Drivers reserve some memory: a nominal 16 GiB card can report 16311 MiB.
+# Use the same lower bound as the CUDA serving rows, not a product-name test.
+NATIVE_16_GIB_BACKENDS = {"nvidia-cuda": "CUDA", "amd-vulkan": "Vulkan", "intel-xe": "Vulkan"}
+
+
+def _native_16_gib(ranked: tuple[RankedEngine, ...], backend: str, note: str) -> tuple[RankedEngine, ...]:
+    """Prefer single-stream GGUF without promising a batched speedup on this card."""
+    reason = f"16 GiB: run native llama-server ({backend})"
+    if not note:
+        reason += " with a 7-8B Q4_K_M GGUF"
+    reason += "; keep all layers on GPU and leave room for the KV cache"
+    if backend == "CUDA":
+        reason += "; with a SandRunes worker installed, try splice up MODEL.gguf --gguf-backend sandrune"
+    if note:
+        reason += f" [{note}]"
+    lead = RankedEngine("llamacpp", reason, "tier1" if backend == "CUDA" else "upstream")
+    alternatives = []
+    for row in ranked:
+        if row.family == lead.family:
+            continue
+        if row.family == "vllm":
+            # Still eligible on Linux, but don't let hint_line advertise
+            # the generic ~2x concurrent-serving result for local decode.
+            row = replace(row, reason="CUDA batching if weights and concurrent KV fit", gain=None, gain_scope="")
+        alternatives.append(row)
+    return (lead, *alternatives)
+
 
 def _discrete_vram_gb(host: HostInventory, isas: Sequence[str] = ()) -> float | None:
     """Largest dedicated VRAM across the non-unified serving GPUs that can run `isas`, in GiB.
@@ -1144,6 +1171,9 @@ def recommendations(
         ranked = tuple(fmt_ranked) + tuple(ranked)
     if model_family in OWN_ROWS_ONLY:
         ranked = rows.get(model_family, ())
+    elif (vram_gb is not None and 15 <= vram_gb <= 16
+          and hw.cls in NATIVE_16_GIB_BACKENDS and fmt.fmt in {"unknown", "gguf"}):
+        ranked = _native_16_gib(ranked, NATIVE_16_GIB_BACKENDS[hw.cls], fmt.note if fmt.fmt == "gguf" else "")
 
     best_present = next((i for i, r in enumerate(ranked) if r.family in present), len(ranked))
     ram_gb = host.ram_bytes / (1 << 30) if host.ram_bytes else None
@@ -1253,6 +1283,7 @@ _TOOL_INSTALL_HINTS: dict[str, str] = {
 # corresponding LSP1 worker binary.
 MANAGED_WORKER_BINS: dict[str, str] = {
     "llamacpp": "ls-worker-llamacpp",
+    "sandrune": "ls-worker-sandrune",
     "strata": "ls-worker-strata-q4",
     "prism": "ls-worker-prismml",
 }

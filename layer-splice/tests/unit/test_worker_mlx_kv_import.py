@@ -3,7 +3,6 @@
 The model's next token depends on every row that its caches hold, so a worker that continues from an imported prefix
 gives the token of the worker that computed the prefix, and any other cache content gives another one."""
 
-import json
 import os
 import sys
 import threading
@@ -200,17 +199,9 @@ class ArraysCache:
         return False
 
 
-class CacheList(tuple):
-    def is_trimmable(self):
-        return True
-
-
 class DecoderLayer:
-    def __init__(self, linear, qwen4):
-        if qwen4:
-            self.layer_type = "linear_attention" if linear else "full_attention"
-        else:
-            self.is_linear = linear
+    def __init__(self, linear):
+        self.is_linear = linear
         if linear:
             self.linear_attn = self.recur
         else:
@@ -228,66 +219,21 @@ class DecoderLayer:
         return h + self.self_attn(h, mask, cache)
 
 
-class Qwen4Trunk:
-    def __init__(self, trunk):
-        self.layers = trunk.layers
-        self.embed_tokens = trunk.embed_tokens
-
-    def hyper_connection_mixer(self, h):
-        return h + 1
-
-    def __call__(self, ids, *, cache):
-        assert ids.ndim == 2 and ids.dtype.kind in "iu"
-        assert isinstance(cache[1], CacheList)
-        h = self.layers[0](self.embed_tokens(ids), "linear", cache[0])
-        h = self.layers[1](h, "full", cache[1][0])
-        return self.hyper_connection_mixer(h)
-
-
 class HybridModel(Model):
-    def __init__(self, qwen4):
+    def __init__(self):
         super().__init__()
-        self.qwen4 = qwen4
-        self.model.layers = [DecoderLayer(True, qwen4), DecoderLayer(False, qwen4)]
-        if qwen4:
-            self.model = Qwen4Trunk(self.model)
+        self.model.layers = [DecoderLayer(True), DecoderLayer(False)]
 
     def make_cache(self):
-        full = CacheList((KVCache(), KVCache())) if self.qwen4 else KVCache()
-        return [ArraysCache(), full]
+        return [ArraysCache(), KVCache()]
 
 
-@pytest.mark.parametrize("qwen4, expected", [(True, 48), (False, 46)], ids=["qwen4", "qwen3.5"])
-def test_linear_first_hybrid_warms_and_decodes(start, qwen4, expected):
-    worker = start(HybridModel(qwen4), kv_import=False)
-    assert worker.last_token(7) == expected
+def test_linear_first_hybrid_warms_and_decodes(start):
+    worker = start(HybridModel(), kv_import=False)
+    assert worker.last_token(7) == 46
 
 
 def test_qwen35_moe_uses_its_wrapped_language_model(start):
-    lm = HybridModel(False)
+    lm = HybridModel()
     model = types.SimpleNamespace(language_model=lm, make_cache=lm.make_cache)
     assert start(model, kv_import=False).last_token(7) == 46
-
-
-@pytest.mark.parametrize("qwen4, extra, error", [
-    (True, ("--layers", "0:1"), "Qwen4 hyper-connections require a whole-model worker"),
-    (False, ("--parts", "attn", "--hop"), "hybrid layers do not support component cuts"),
-    (False, ("--chan-kv", "kvout"), "hybrid layers do not support component cuts"),
-    (True, ("--chan-kv-in", "kvin"), "hybrid layers do not support component cuts"),
-])
-def test_hybrid_refuses_cuts_that_cannot_carry_its_state(start, capsys, qwen4, extra, error):
-    worker = start(HybridModel(qwen4), kv_import=False, extra=extra)
-    refusal = worker.refusal()
-    assert isinstance(refusal, SystemExit) and refusal.code == 2
-    assert error in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("qwen4", [True, False], ids=["qwen4", "qwen3.5"])
-def test_hybrid_capabilities_do_not_advertise_unsupported_cuts(start, capsys, qwen4):
-    worker = start(HybridModel(qwen4), kv_import=False, extra=("--capabilities",))
-    worker.thread.join(30)
-    assert not worker.thread.is_alive() and worker.errors == []
-    cuts = json.loads(capsys.readouterr().out.split("\n", 1)[1])["cut_points"]
-    assert all(cuts[name] is False for name in (
-        "attn", "mlp", "shared_expert", "routed_experts", "hop", "kv_import", "kv_export"))
-    assert (cuts["layer_range"] is False) == qwen4

@@ -20,13 +20,15 @@ from urllib.parse import urlparse
 
 from hccomposer import (
     autosplit,
+    coreai,
     devices,
     discovery,
     drafters,
+    fleet_mesh,
     hardware,
     host_profile,
-    llamacpp_sdk,
     linkprobe,
+    llamacpp_sdk,
     native_draft,
     onboard,
     policy_tune,
@@ -35,8 +37,8 @@ from hccomposer import (
     strata_sdk,
 )
 from hccomposer.engine import OpenAICompletions, bench, cost_from_bench, kv_handoff
-from hccomposer.mtp_bench import BONSAI_PTQ1, DEFAULT_WIDTHS, run_mtp_bench
 from hccomposer.hardware import probe_host
+from hccomposer.mtp_bench import BONSAI_PTQ1, DEFAULT_WIDTHS, run_mtp_bench
 from hccomposer.parity import ParityLedger, run_parity_gate
 from hccomposer.planfile import has_apple_gpu_routes, identity_fingerprint, load_plan
 from hccomposer.planner import LinkCost, Request, Single, choose, crossover_segments
@@ -85,6 +87,30 @@ def _seconds(text: str) -> float:
     if not 0 <= value < float("inf"):
         raise argparse.ArgumentTypeError(f"expected seconds, got {text!r}")
     return value
+
+
+def _coreai_plan(args: argparse.Namespace) -> int:
+    host = probe_host()
+    report: dict[str, Any] = {"profile": coreai.PROFILE}
+    try:
+        backend = coreai.discover(host, args.pack)
+    except (OSError, ValueError) as error:
+        backend = None
+        report["unavailable"] = str(error)
+    report["backend"] = asdict(backend) if backend else None
+    try:
+        memory = coreai.budget(backend, hardware.free_model_memory(), args.gpu_reserve_bytes)
+        report["budget"] = asdict(memory)
+        route = coreai.route(
+            backend, memory, Request(args.prompt_tokens, args.output_tokens),
+            gpu_available=any(a.kind == "gpu" for a in host.accelerators),
+            model=args.model, vision=args.vision,
+        )
+    except ValueError as error:
+        _emit({**report, "error": str(error)})
+        return 1
+    _emit({**report, "route": asdict(route)})
+    return 0
 
 
 def _auto_plan(args: argparse.Namespace) -> int:
@@ -169,7 +195,7 @@ def _vs_baseline(points: Sequence[Any], base_points: Sequence[Any]) -> list[dict
     """Per-length side-by-side of the bench and the baseline: >1 speedup means
     the engine under test is faster than the baseline on that leg."""
     rows = []
-    for p, b in zip(points, base_points):
+    for p, b in zip(points, base_points, strict=False):
         rows.append({
             "prompt_tokens": p.prompt_tokens,
             "prefill_s": p.prefill_s,
@@ -394,7 +420,8 @@ def _native_dflash2_running(weights: Path) -> str | None:
         ):
             continue
         caps = engine.capabilities or {}
-        if "dflash2" not in tuple(caps.get("spec_mechanisms") or ()):
+        mechs = {str(m).lower() for m in (caps.get("spec_mechanisms") or ())}
+        if not any(m in ("dflash2", "draft-dflash2") for m in mechs):
             continue
         if not (caps.get("delegation") or {}).get("delegate_speculation"):
             continue
@@ -872,7 +899,9 @@ def _engine_door() -> str:
 # Endpoint keys only the Router can serve: xkv handoffs, slot-file splits,
 # relays, prefix residency and offload proofs all need the plan modes, parity
 # gating and session root leases the engine door knows nothing about.
-_ROUTER_ONLY_KEYS = frozenset({"xkv", "prefill_node", "slot_dir", "relay", "prefix_tokens", "offload_proof"})
+_ROUTER_ONLY_KEYS = frozenset({
+    "xkv", "prefill_node", "slot_dir", "relay", "prefix_tokens", "offload_proof", "sandrunes_slots", "llamacpp_slots",
+})
 
 
 def _splice_needs_router(route: Any) -> bool:
@@ -916,6 +945,22 @@ def _splice_serve(args: argparse.Namespace) -> int:
         return _up_model([str(args.config), "--port", str(args.port)])
     try:
         route = json.loads(args.config.read_text(encoding="utf-8"))
+        if fleet_mesh.is_fleet_mesh_config(route):
+            mesh_cfg = fleet_mesh.FleetMeshConfig.from_dict(route)
+            mesh_router = fleet_mesh.FleetMeshRouter(mesh_cfg)
+            models_out = mesh_router.models_list()
+            with fleet_mesh.make_mesh_server(mesh_router, args.bind, args.port) as server:
+                port = server.server_address[1]
+                print(
+                    f"OpenAI base URL: http://{args.bind}:{port}/v1\n"
+                    f"Models: {', '.join(models_out)}\n"
+                    "Fleet Mesh routing (mode=fleet-mesh, spec_decode_active=false): "
+                    "multi-path TB4/10GbE health, prefix affinity, concurrent spillover and "
+                    "graceful peer fallback.",
+                    file=sys.stderr,
+                )
+                server.serve_forever()
+            return 0
         models = [e["model"] for e in route["engines"].values() if e.get("model") and e.get("url")]
         if not models:
             raise ValueError("No served model in the route. Start a model and run `splice up`.")
@@ -1019,7 +1064,11 @@ def _up_model(argv: Sequence[str]) -> int:
     """A model path gives us the decode loop; existing servers keep their own."""
     parser = argparse.ArgumentParser(prog="splice up")
     parser.add_argument("weights", type=Path, metavar="MODEL")
+    parser.add_argument("--gguf-backend", choices=("auto", "llamacpp", "sandrune"), default="auto",
+                        help="pin the upstream llama.cpp or SandRunes GGUF worker instead of racing servers")
     parser.add_argument("--port", type=_port, default=18092)
+    parser.add_argument("--splice-only", action="store_true",
+                        help="require the managed door instead of a direct native server")
     parser.add_argument("--meta-weights", help="Neural Reflex SPLM weights instead of online adaptation")
     parser.add_argument("--tier2-shm", help="fresh advisory page for a separate Neural Conductor worker")
     parser.add_argument("--strata-vision-url", metavar="LOCAL_URL",
@@ -1072,13 +1121,16 @@ def _up_model(argv: Sequence[str]) -> int:
         guidance = proxy_vs_managed_guidance(
             args.weights,
             has_worker=recommend.find_managed_worker("llamacpp") is not None,
-            live_http_url=_live_http_llamacpp_url() if args.weights.suffix.lower() == ".gguf" else None,
+            live_http_url=(_live_http_llamacpp_url() if args.weights.suffix.lower() == ".gguf"
+                           and args.gguf_backend != "sandrune" else None),
         )
         if guidance:
             print(guidance, file=sys.stderr)
         return 1
-    if not args.dry_run and args.weights.suffix.lower() == ".gguf":
+    if not args.dry_run and args.weights.suffix.lower() == ".gguf" and args.gguf_backend != "sandrune":
         has_worker = recommend.find_managed_worker("llamacpp") is not None
+        if not has_worker and args.gguf_backend == "auto":
+            has_worker = recommend.find_managed_worker("sandrune") is not None
         if not has_worker:
             guidance = proxy_vs_managed_guidance(
                 args.weights,
@@ -1088,6 +1140,8 @@ def _up_model(argv: Sequence[str]) -> int:
             if guidance:
                 print(guidance, file=sys.stderr)
     cmd = [binary, "serve", "--model", str(args.weights.absolute()), "--port", str(args.port)]
+    if args.gguf_backend != "auto":
+        cmd.extend(["--gguf-backend", args.gguf_backend])
     if args.strata_vision_url is not None:
         if args.weights.suffix != ".strata" or not args.strata_vision_url.strip():
             parser.error("--strata-vision-url requires a .strata pack and a nonempty local server URL")
@@ -1110,15 +1164,17 @@ def _up_model(argv: Sequence[str]) -> int:
         cmd.extend(managed)
     else:
         cmd.extend(["--metacontroller", "on" if args.meta_weights else "online"])
-        if not args.meta_weights and not args.tier2_shm:
+        if not args.splice_only and not args.meta_weights and not args.tier2_shm:
             native = _native_dflash2_running(args.weights)
             if native and not (args.draft_spec or args.draft_model):
                 print(f"splice: {native} natively drafts DFlash2 for this model; skipping local "
                       "drafter discovery — decoding delegates to its native speculation", file=sys.stderr)
             else:
                 cmd.extend(_draft_args(args.weights, args))
+    if args.splice_only or args.meta_weights:
+        cmd.append("--splice-only")
     if args.meta_weights:
-        cmd.extend(["--splice-only", "--meta-weights", args.meta_weights])
+        cmd.extend(["--meta-weights", args.meta_weights])
     if args.tier2_shm:
         cmd.extend(["--tier2-shm", args.tier2_shm])
     if args.kv_int8 and args.kv == "fp16":
@@ -1201,15 +1257,6 @@ def _managed_model(route: Any, bind: str) -> tuple[Path | None, str, list[str]]:
         return None, "free memory cannot be measured on this host", []
     whys = []
     for name, model in candidates:
-        # shortcut: 1.2x the file stands in for weights plus context; ask the supervisor's
-        # model profile instead once it reports a measured footprint.
-        need = model.stat().st_size * 6 // 5
-        if free < need:
-            whys.append(
-                f"a second copy of {model.name} needs {need / 2**30:.1f} GiB and "
-                f"{free / 2**30:.1f} GiB is free beside the running engine"
-            )
-            continue
         # The supervisor knows whether its binaries are built and an engine can load this model.
         try:
             plan = subprocess.run(
@@ -1223,8 +1270,23 @@ def _managed_model(route: Any, bind: str) -> tuple[Path | None, str, list[str]]:
             detail = said[-1] if said else f"exit {plan.returncode}"
             if recommend.find_managed_worker("llamacpp") is None:
                 worker_name = "ls-worker-llamacpp.exe" if sys.platform == "win32" else "ls-worker-llamacpp"
-                detail += f" (HTTP llama-server is proxy-only; build {worker_name} or set LS_LLAMACPP_BIN for managed decode)"
+                detail += (f" (HTTP llama-server is proxy-only; build {worker_name} "
+                           "or set LS_LLAMACPP_BIN for managed decode)")
             whys.append(f"splice-door has no plan for it: {detail}")
+            continue
+        # A Nano plan counts every shard, live state and compute slack.
+        # Keep the previous approximation for supervisors without a footprint.
+        try:
+            need = json.loads(plan.stdout)["memory"]["live_bytes"]
+            if type(need) is not int or need <= 0:
+                raise ValueError("invalid live footprint")
+        except (ValueError, TypeError, KeyError):
+            need = model.stat().st_size * 6 // 5
+        if free < need:
+            whys.append(
+                f"a second copy of {model.name} needs {need / 2**30:.1f} GiB and "
+                f"{free / 2**30:.1f} GiB is free beside the running engine"
+            )
             continue
         return model, "", [n for n, _ in served if n != name]
     return None, "; ".join(dict.fromkeys(whys)), []
@@ -1537,6 +1599,102 @@ def _port_or_any(text: str) -> int:
     return _port(text, 0)
 
 
+def _mesh_init(args: argparse.Namespace) -> int:
+    """Generate a validated M5 Max <-> M2 Max (TB4 + 10GbE) + RX 9070 eGPU Fleet Mesh config."""
+    try:
+        cfg = fleet_mesh.m5_m2_rx9070_topology(
+            m5_host=args.m5_host,
+            m5_port=args.m5_port,
+            m2_tb4_host=args.m2_tb4_host,
+            m2_10gbe_host=args.m2_10gbe_host,
+            m2_unified_port=args.m2_unified_port,
+            m2_rx9070_port=args.m2_rx9070_port,
+            m2_rx9070_draft_port=None if args.no_drafter else args.m2_rx9070_draft_port,
+            primary_model=args.primary_model,
+            primary_aliases=tuple(args.alias) if args.alias else ("splice/assistant",),
+            oversized_models=tuple(args.oversized_model),
+            rx9070_models=tuple(args.rx9070_model),
+            drafter_model=None if args.no_drafter else args.drafter_model,
+            vocab_fingerprint=args.vocab_fingerprint or None,
+        )
+    except ValueError as error:
+        print(f"splice mesh init: {error}", file=sys.stderr)
+        return 2
+    if args.out:
+        cfg.save(args.out)
+    _emit(cfg.as_dict())
+    return 0
+
+
+def _mesh_status(args: argparse.Namespace) -> int:
+    """Show node links, endpoint circuits, OECP L0 discovery, and drafter-offload readiness."""
+    try:
+        router = fleet_mesh.FleetMeshRouter.from_file(args.config)
+    except (OSError, ValueError) as error:
+        print(f"splice mesh status: {error}", file=sys.stderr)
+        return 1
+    if not args.no_probe:
+        router.health.probe_all(force=True)
+    status = router.status()
+    _emit(status)
+    ok, _ = router.ready()
+    return 0 if ok else 1
+
+
+def _mesh_plan(args: argparse.Namespace) -> int:
+    """Dry-run route selection and speculative drafter offloading for a Fleet Mesh config."""
+    try:
+        router = fleet_mesh.FleetMeshRouter.from_file(args.config)
+    except (OSError, ValueError) as error:
+        print(f"splice mesh plan: {error}", file=sys.stderr)
+        return 1
+    if not args.no_probe:
+        router.health.probe_all(force=True)
+    try:
+        route_plan = router.plan_route(
+            {"model": args.model},
+            prefix_hash=args.prefix_hash or "",
+            prompt_tokens=args.prompt_tokens,
+            priority=fleet_mesh.parse_priority(body={"priority": args.priority}),
+        )
+    except fleet_mesh.MeshError as error:
+        print(f"splice mesh plan: {error}", file=sys.stderr)
+        return 1
+    try:
+        drafter = router.plan_drafter_offload(
+            prompt_tokens=args.prompt_tokens,
+            output_tokens=args.output_tokens,
+            allow_unverified_vocab=args.allow_unverified_vocab,
+        ).as_dict()
+    except fleet_mesh.MeshError:
+        drafter = None
+    _emit({"route": route_plan.as_dict(), "drafter": drafter})
+    return 0
+
+
+def _mesh_serve(args: argparse.Namespace) -> int:
+    """Start the NeuralSplice Fleet Mesh OpenAI + OECP L0 front door."""
+    try:
+        router = fleet_mesh.FleetMeshRouter.from_file(args.config)
+    except (OSError, ValueError) as error:
+        print(f"splice mesh serve: {error}", file=sys.stderr)
+        return 1
+    if args.probe_on_start:
+        router.health.probe_all(force=True)
+    with fleet_mesh.make_mesh_server(router, args.bind, args.port) as server:
+        port = server.server_address[1]
+        print(
+            f"OpenAI base URL: http://{args.bind}:{port}/v1\n"
+            f"Models: {', '.join(router.models_list())}\n"
+            "Fleet Mesh routing (mode=fleet-mesh, spec_decode_active=false): "
+            "multi-path TB4/10GbE health, prefix affinity, concurrent spillover and "
+            "graceful peer fallback.",
+            file=sys.stderr,
+        )
+        server.serve_forever()
+    return 0
+
+
 def _bisect(args: argparse.Namespace) -> int:
     """Run xkv/bisect.py through admit.py. Composer does not import xkv."""
     from hccomposer.router import RouteError, _xkv_admit_cli
@@ -1602,6 +1760,20 @@ def _parser() -> argparse.ArgumentParser:
     )
     command.add_argument("--llama-bench", help="the llama-bench to ask (default: PATH, then the usual build folders)")
     command.set_defaults(run=_devices)
+
+    command = commands.add_parser(
+        "coreai-plan", help="discover local Tier-2 Gemma and plan ANE/GPU placement without launching a model",
+        description="Plan a co-resident Tier-2 decoder alongside GPU workloads. GPU placement is advisory; "
+                    "supply the additional GPU working set to check memory fit.",
+    )
+    command.add_argument("--pack", type=Path, help="local .litertlm file or directory (default: local HF cache)")
+    command.add_argument("--model", default="auto", help="auto, the exact Core AI repo id, or a primary GPU model id")
+    command.add_argument("--vision", action="store_true", help="require the GPU image encoder")
+    command.add_argument("--prompt-tokens", type=int, default=0, help="input tokens including image tokens")
+    command.add_argument("--output-tokens", type=int, default=256)
+    command.add_argument("--gpu-reserve-bytes", type=int, default=0,
+                         help="additional bytes to protect for vision or a primary GPU model, excluding resident loads")
+    command.set_defaults(run=_coreai_plan)
 
     command = commands.add_parser(
         "auto-plan", help="measure a model on every device here and plan which reads the prompt and which writes"
@@ -2050,6 +2222,56 @@ def _parser() -> argparse.ArgumentParser:
     command.add_argument("--state", type=Path, default=discovery.DEFAULT_STATE)
     command.add_argument("--out", type=Path, default=service.DEFAULT_SERVICE_STATE)
     command.set_defaults(run=_engines_install)
+
+    mesh = commands.add_parser(
+        "mesh",
+        help="multi-node Fleet Mesh (M5 Max <-> M2 Max TB4/10GbE + RX 9070 eGPU) config, planning and serving",
+    )
+    mesh_cmds = mesh.add_subparsers(required=True)
+
+    m_init = mesh_cmds.add_parser(
+        "init",
+        help="emit a validated M5 Max <-> M2 Max (TB4 + 10GbE) + RX 9070 eGPU Fleet Mesh topology JSON",
+    )
+    m_init.add_argument("--m5-host", default="127.0.0.1")
+    m_init.add_argument("--m5-port", type=_port, default=18082)
+    m_init.add_argument("--m2-tb4-host", default="m2-tb4.example", help="M2 Max direct Thunderbolt 4 IP/host")
+    m_init.add_argument("--m2-10gbe-host", default="m2-lan.example", help="M2 Max 10GbE LAN fallback IP/host (empty to disable)")
+    m_init.add_argument("--m2-unified-port", type=_port, default=18082)
+    m_init.add_argument("--m2-rx9070-port", type=_port, default=18084)
+    m_init.add_argument("--m2-rx9070-draft-port", type=_port, default=18085)
+    m_init.add_argument("--primary-model", default="Qwen4-35B-A3B-4bit")
+    m_init.add_argument("--alias", action="append", default=[], help="OpenAI model alias (repeatable; default splice/assistant)")
+    m_init.add_argument("--oversized-model", action="append", default=[], help="peer-only oversized model served on M2 Max unified RAM")
+    m_init.add_argument("--rx9070-model", action="append", default=[], help="model served for concurrent chat/spillover on RX 9070 eGPU")
+    m_init.add_argument("--drafter-model", default="Qwen4-1.7B-Q4_K_M", help="speculative drafter model on RX 9070 eGPU")
+    m_init.add_argument("--no-drafter", action="store_true", help="omit the RX 9070 drafter endpoint")
+    m_init.add_argument("--vocab-fingerprint", default="", help="OECP-1.0 SHA-256 vocab fingerprint shared by target & drafter")
+    m_init.add_argument("--out", type=Path, help="write the generated mesh config JSON to this path")
+    m_init.set_defaults(run=_mesh_init)
+
+    m_status = mesh_cmds.add_parser("status", help="probe and inspect Fleet Mesh link/endpoint health and OECP L0 state")
+    m_status.add_argument("config", type=Path, help="Fleet Mesh topology JSON (or route.json with a fleet_mesh block)")
+    m_status.add_argument("--no-probe", action="store_true", help="skip live HTTP probes and print configured state")
+    m_status.set_defaults(run=_mesh_status)
+
+    m_plan = mesh_cmds.add_parser("plan", help="dry-run route and speculative drafter-offload planning")
+    m_plan.add_argument("config", type=Path, help="Fleet Mesh topology JSON")
+    m_plan.add_argument("--model", default="splice", help="requested model ID or alias")
+    m_plan.add_argument("--prompt-tokens", type=int, default=2048)
+    m_plan.add_argument("--output-tokens", type=int, default=128)
+    m_plan.add_argument("--priority", default="p1", help="p0/interactive, p1/normal, p2/low, p3/background")
+    m_plan.add_argument("--prefix-hash", default="", help="optional 16-char prefix affinity hash")
+    m_plan.add_argument("--no-probe", action="store_true", help="skip live HTTP probes before planning")
+    m_plan.add_argument("--allow-unverified-vocab", action="store_true", help="allow drafter plan without OECP vocab_fingerprint")
+    m_plan.set_defaults(run=_mesh_plan)
+
+    m_serve = mesh_cmds.add_parser("serve", help="run the Fleet Mesh OpenAI + OECP L0 front door")
+    m_serve.add_argument("config", type=Path, help="Fleet Mesh topology JSON (or route.json with a fleet_mesh block)")
+    m_serve.add_argument("--bind", default="127.0.0.1")
+    m_serve.add_argument("--port", type=_port_or_any, default=18092)
+    m_serve.add_argument("--probe-on-start", action="store_true", help="probe all endpoints and links before serving")
+    m_serve.set_defaults(run=_mesh_serve)
     return parser
 
 

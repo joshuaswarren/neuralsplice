@@ -35,6 +35,7 @@ import json
 import math
 import mmap
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -80,16 +81,19 @@ class ModelProfile:
     quant_bits: float = 0.0
     quant_name: str = ""
     size_bytes: int = 0
+    layer_bytes: tuple[int, ...] = ()  # measured blk.N tensor extents, in physical order
     tokenizer_fp: str = ""         # hash for same-vocab draft matching
     head_dim_v: int = 0
     rope_theta: float = 0.0
     nextn_layers: int = 0
     attention_layers: int = 0
+    attention_mask: tuple[bool, ...] = ()  # physical trunk, True for full attention, False for GDP
     kv_layers: int = 0            # strata: layers that hold a K/V pool (QSA is_full); 0 = use attention_layers/n_layers
     kv_head_dim: int = 0          # strata: K/V element width (QSA 256); 0 = use head_dim
     sliding_layers: int = 0
     recurrent_layers: int = 0
-    recurrent_state: bool = False  # the GGUF sizes an SSM, RWKV or short-convolution state
+    recurrent_state: bool = False  # GGUF recurrent mask or SSM, RWKV or short-convolution state
+    recurrent_bytes: int = 0       # fixed state per sequence, independent of KV precision/context
     moe_layers: int = 0
     dsa_top_k: int = 0
     profile_only: str = ""
@@ -354,7 +358,7 @@ def _gguf_str(data: mmap.mmap, off: int) -> tuple[str, int]:
     return data[start:end].decode("utf-8", "replace"), end
 
 
-def read_gguf_meta(path: str, want_arrays: bool = False) -> dict:
+def read_gguf_meta(path: str, want_arrays: bool = False, *, directory: bool = False) -> dict:
     """Map the local GGUF read-only; touch metadata pages, not tensor data."""
     out = {}
     token_map = None
@@ -412,6 +416,8 @@ def read_gguf_meta(path: str, want_arrays: bool = False) -> dict:
                 out[key] = value
             else:
                 raise ValueError(f"unknown GGUF metadata type {ty}")
+        if directory:
+            out["_directory"] = off, _nt
     if token_map is not None:
         special = {k: v for k, v in out.items() if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
         token_map.update(json.dumps(special, sort_keys=True).encode())
@@ -420,14 +426,55 @@ def read_gguf_meta(path: str, want_arrays: bool = False) -> dict:
     return out
 
 
-# llama.cpp src/models/{qwen4exp,qwen3next}.cpp: hybrid linear-attention trunks
-# default full_attention_interval to 4 when the GGUF ships neither the
-# recurrent mask nor the interval key. Dense architectures have no default.
-_DEFAULT_FULL_ATTN_INTERVAL = {"qwen4exp": 4, "qwen3next": 4}
+def _nano_weights(files, meta, layers):
+    """Read only GGUF tensor directories. A partial offload takes the *last*
+    blocks, whose expert counts and quant mixes differ from the average.
+    Consecutive tensor offsets include ggml block overhead and alignment,
+    including when one layer's tensors span multiple files.
+    """
+    sizes = [0] * layers
+    params = 0
+    for i, path in enumerate(files):
+        shard = meta if not i else read_gguf_meta(path, directory=True)
+        if shard.get("split.no", i) != i or shard.get("split.count", len(files)) != len(files):
+            raise ValueError(f"{path}: inconsistent GGUF split metadata")
+        off, count = shard["_directory"]
+        alignment = shard.get("general.alignment", 32)
+        if type(alignment) is not int or alignment <= 0 or alignment & (alignment - 1):
+            raise ValueError(f"{path}: invalid tensor alignment")
+        entries = []
+        with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            for _ in range(count):
+                name, off = _gguf_str(data, off)
+                ndim, = _GGUF_U32.unpack_from(data, off)
+                if not 1 <= ndim <= 4:
+                    raise ValueError(f"{path}: invalid tensor rank")
+                dims = struct.unpack_from(f"<{ndim}Q", data, off + 4)
+                params += math.prod(dims)
+                off += 4 + 8 * ndim + 4  # rank, dimensions, ggml_type
+                start, = _GGUF_U64.unpack_from(data, off)
+                off += 8
+                entries.append((start, name))
+            end = len(data) - (off + alignment - 1) // alignment * alignment
+            for start, name in sorted(entries, reverse=True):
+                if start >= end:
+                    raise ValueError(f"{path}: invalid tensor offsets")
+                match = re.match(r"blk\.(\d+)\.", name)
+                if match and (layer := int(match[1])) < layers:
+                    sizes[layer] += end - start
+                end = start
+    # Metadata-only profiles have no placement evidence. Never count a
+    # missing block as free; fall back to the file-based estimate.
+    return (tuple(sizes) if all(sizes) else ()), params
+
+
+# Match llama.cpp's hybrid loaders when the GGUF omits the mask and
+# full_attention_interval. MiniMax-01's converter also omits state sizes.
+_DEFAULT_FULL_ATTN_INTERVAL = {"qwen4exp": 4, "qwen3next": 4, "minimax-01": 8}
 
 
 def profile_gguf(path: str) -> ModelProfile:
-    meta = read_gguf_meta(path)
+    meta = read_gguf_meta(path, directory=True)
     files = [path]
     if (count := int(meta.get("split.count") or 0)) > 1:
         # The worker loads every file, so every file counts against a memory budget.
@@ -493,20 +540,25 @@ def profile_gguf(path: str) -> ModelProfile:
         if arch == "glm_loop":
             for k, v in looped.items():
                 setattr(p, k, v)
+    # Masks describe physical trunk blocks, not loop passes or trailing NextN
+    # blocks. llama.cpp may encode a uniform mask as a single bool.
+    rec = fields.get("attention.recurrent_layers")
+    mask = rec[:p.physical_layers] if isinstance(rec, list) else []
+    # Even a short mask or an all-recurrent trunk (zero attention layers)
+    # is positive evidence against unchecked native speculation.
+    p.recurrent_state = (rec is True or any(mask)
+                         or any(k.startswith(("ssm.", "wkv.", "shortconv.")) for k in fields))
     if not p.is_looped:
-        # KV cache only exists on full-attention layers. The GGUF recurrent
-        # mask is authoritative (bool per block, NextN excluded by n_layers);
-        # full_attention_interval is the fallback when no mask shipped.
-        rec = fields.get("attention.recurrent_layers")
-        if isinstance(rec, list) and len(rec) >= p.n_layers:
-            p.attention_layers = sum(1 for v in rec[:p.n_layers] if not v)
+        if isinstance(rec, bool):
+            p.attention_layers = 0 if rec else p.n_layers
+        elif mask and len(mask) == p.n_layers:
+            p.attention_layers = mask.count(False)
         elif not p.attention_layers:
             interval = int(g("full_attention_interval")
                            or _DEFAULT_FULL_ATTN_INTERVAL.get(arch, 0))
             if interval > 1:
                 p.attention_layers = sum(
                     1 for i in range(p.n_layers) if (i + 1) % interval == 0)
-    p.recurrent_state = any(k.startswith(("ssm.", "wkv.", "shortconv.")) for k in fields)
     p.context_length = g("context_length")
     if arch == "hy_v4_flash":
         # kv_cmpr + k_pe per token per layer; DeepSeek-style GGUF keys.
@@ -541,6 +593,15 @@ def profile_gguf(path: str) -> ModelProfile:
         if "iq4_xs" in low_name or "iq4-xs" in low_name:
             p.quant_name = "IQ4_XS"
             p.quant_bits = 4.25
+    if arch in release_models.NANO and not p.profile_only:
+        p.layer_bytes, params = _nano_weights(files, meta, p.n_layers)
+        # Unsloth Dynamic is a mix, not the uniform four bits implied by
+        # general.file_type. Preserve that numeric type for loader gates.
+        labels = (os.path.basename(path), meta.get("general.name"), meta.get("general.quantization"))
+        if any(isinstance(s, str) and re.search(r"(?<![a-z0-9])ud[-_]q4_k_xl(?![a-z0-9])", s, re.I)
+               for s in labels):
+            p.quant_name = "UD-Q4_K_XL"
+            p.quant_bits = 8 * p.size_bytes / (params or p.params_total * 1e9)
     return p
 
 
@@ -758,7 +819,7 @@ def probe_engines() -> dict:
                  and os.path.isfile(worker))
         verify = bool(spec.get("verify"))
         kv_precisions: tuple[str, ...] = ("fp16", "int8") if eng in ("llamacpp", "llamacpp-cpu") else ("fp16",)
-        if bin_ok and spec.get("bin") == "ls-worker-llamacpp":
+        if bin_ok and spec.get("bin") in ("ls-worker-llamacpp", "ls-worker-sandrune"):
             kv_precisions = _probe_llama_kv(binp)
         if spec.get("probe_capabilities"):
             if bin_ok and binp:
@@ -895,6 +956,7 @@ def decide(p: ModelProfile, engines: dict, draft_path: str = "",
     if p.profile_only:
         r.reasons.append(p.profile_only)
         return r
+    nano = p.fmt == "gguf" and p.model_type in release_models.NANO
     whole_only = (p.model_type in release_models.FAMILIES
                   or p.model_type in release_models.ROUTED_WHOLE
                   or p.file_type in SPECIAL_GGUF_FILE_TYPES)
@@ -915,7 +977,10 @@ def decide(p: ModelProfile, engines: dict, draft_path: str = "",
                 f"{e} skipped: its worker only loads general.file_type "
                 f"{sorted(fts)}, this pack is {p.file_type}")
             continue
-        if whole_only and e not in adapters.WHOLE_MODEL_WORKERS.get(p.fmt, ()):
+        # SandRunes has the folded Nano loader, not blanket support for
+        # every whole-model family. Its worker's VERIFY capability is separate.
+        if (whole_only and e not in adapters.WHOLE_MODEL_WORKERS.get(p.fmt, ())
+                and not (nano and e == "sandrune")):
             r.reasons.append(f"{e} skipped: no whole-model adapter for {p.model_type} ({p.fmt})")
             continue
         mts = spec.get("model_types")
@@ -954,6 +1019,8 @@ def decide(p: ModelProfile, engines: dict, draft_path: str = "",
     # prefer a verify-capable engine for the target; llamacpp family first
     # (native worker, FLAG_VERIFY proven), then mlx workers, then the rest
     def rank(e):
+        if nano:
+            return ({"llamacpp": 0, "sandrune": 1, "llamacpp-cpu": 2}.get(e, 3), e)
         if e.startswith("llamacpp"):
             return (0, e)
         if engines[e]["verify"]:

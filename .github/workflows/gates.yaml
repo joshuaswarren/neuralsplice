@@ -186,12 +186,21 @@ jobs:
         run: |
           { echo ".venv/"; echo "squeal-parts/"; echo "*.pyc"; } >> .git/info/exclude
 
+      # Per-host runner service settings: CI_HOST_CPUS (default ceiling 24)
+      # and CI_RUNNER_SLOTS (default 3 concurrent jobs across the host).
+      - name: budget pytest workers for this job
+        id: cpu_budget
+        run: python3 tools/ci_pytest_budget.py >> "$GITHUB_OUTPUT"
+
       - name: impact-scoped pytest via squeal (pull_request)
         if: github.event_name == 'pull_request'
         id: squeal_gate
         env:
           BASE_REF: ${{ github.base_ref }}
-          PYTEST_ADDOPTS: -n auto
+          JOB_WORKERS: ${{ steps.cpu_budget.outputs.workers }}
+          # Squeal runs concurrent batches itself; never nest xdist pools.
+          PYTEST_ADDOPTS: -n 0
+          XDG_CONFIG_HOME: ${{ runner.temp }}/squeal-config
         run: |
           set -e
           if [ "${{ needs.scope.outputs.squeal_skip }}" = "true" ]; then
@@ -199,6 +208,8 @@ jobs:
             echo "docs/.github-only diff; skipping squeal impact selection"
             exit 0
           fi
+          mkdir -p "$XDG_CONFIG_HOME/squeal"
+          printf '{"capacity":{"hostSlots":%s}}\n' "$JOB_WORKERS" > "$XDG_CONFIG_HOME/squeal/config.json"
           node "$SQUEAL_CLI" start >/dev/null || true
           # Wait for the shared export (published on every main push) to be
           # imported by the local daemon; without one there is no baseline,
@@ -242,29 +253,37 @@ jobs:
         if: github.event_name == 'push' || steps.squeal_gate.outputs.fallback == 'true'
         env:
           LANES: ${{ needs.scope.outputs.lanes }}
+          JOB_WORKERS: ${{ steps.cpu_budget.outputs.workers }}
         run: |
           set -u
           logdir="$RUNNER_TEMP/ci-par"
           mkdir -p "$logdir"
-          python3 -m pytest tools formal -q -n auto > "$logdir/repo-gates.log" 2>&1 &
-          gates_pid=$!
+          run_lanes() {
+            local rc=0 lane
+            for lane in $LANES; do
+              echo "=== $lane"
+              (cd "$lane" && python3 -m pytest tests --ignore-glob='*_live.py' -q -n "$1") || rc=1
+            done
+            return "$rc"
+          }
+
+          fail=0
+          repo_workers=$JOB_WORKERS
           lanes_pid=""
-          if [ -n "${LANES:-}" ]; then
-            (
-              rc=0
-              for lane in $LANES; do
-                echo "=== $lane" >> "$logdir/lanes.log"
-                (cd "$lane" && python3 -m pytest tests --ignore-glob='*_live.py' -q -n auto) >> "$logdir/lanes.log" 2>&1 || rc=1
-              done
-              exit $rc
-            ) &
+          if [ -n "$LANES" ] && (( JOB_WORKERS > 1 )); then
+            repo_workers=$((JOB_WORKERS / 2))
+            run_lanes "$((JOB_WORKERS - repo_workers))" > "$logdir/lanes.log" 2>&1 &
             lanes_pid=$!
+          fi
+          python3 -m pytest tools formal -q -n "$repo_workers" > "$logdir/repo-gates.log" 2>&1 || fail=1
+          if [ -n "$lanes_pid" ]; then
+            wait "$lanes_pid" || fail=1
+          elif [ -n "$LANES" ]; then
+            # One worker: run both suites, but never at the same time.
+            run_lanes 1 > "$logdir/lanes.log" 2>&1 || fail=1
           else
             echo "no lane files in this diff; lane suites skipped"
           fi
-          fail=0
-          wait "$gates_pid" || fail=1
-          if [ -n "$lanes_pid" ]; then wait "$lanes_pid" || fail=1; fi
           cat "$logdir/repo-gates.log"
           [ -f "$logdir/lanes.log" ] && cat "$logdir/lanes.log"
           exit "$fail"
@@ -339,7 +358,7 @@ jobs:
         run: |
           PYTHONPATH=composer/src python3 -c 'from hccomposer.cli import _engine_door; print(_engine_door())'
           test -x layer-splice/native/splice-core/zig-out/bin/splice-engine-door
-          python3 -m pytest -q layer-splice/tests/unit/test_engine_door.py
+          python3 -m pytest -q layer-splice/tests/unit/test_engine_door.py layer-splice/tests/unit/test_mlx_admission.py layer-splice/tests/unit/test_engine_door_cross_family_parity.py
 
       - name: zig build + test splice-core (host + macOS arm64 cross)
         run: |
@@ -354,7 +373,7 @@ jobs:
           zig build test --summary all
           zig build -Doptimize=ReleaseFast
           test -x zig-out/bin/splice-engine-door
-          python3 -m pytest -q ../../tests/unit/test_engine_door.py
+          python3 -m pytest -q ../../tests/unit/test_engine_door.py ../../tests/unit/test_engine_door_affinity.py
           zig build test -Doptimize=ReleaseFast --summary all
           # cross artifacts go to a separate prefix — the shared zig-out/bin
           # would otherwise end up holding Mach-O binaries the next step

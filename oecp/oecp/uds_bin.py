@@ -170,29 +170,34 @@ def send_frame(
     opcode: int,
     req_id: int,
     status_or_flags: int = 0,
-    payload: bytes | memoryview = b"",
+    payload: bytes | memoryview | array.array = b"",
     *,
     fds: Sequence[int] = (),
     max_payload: int = UDS_MAX_PAYLOAD,
 ) -> None:
-    """Send one OECP-1 binary frame (with optional SCM_RIGHTS file descriptors)."""
-    payload_bytes = bytes(payload)
-    header = encode_header(
-        opcode,
-        req_id,
-        status_or_flags,
-        len(payload_bytes),
-        max_payload=max_payload,
-    )
-    wire = header + payload_bytes
-    if fds and hasattr(socket, "SCM_RIGHTS"):
-        fd_arr = array.array("i", [int(fd) for fd in fds])
-        ancdata = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fd_arr)]
-        sent = sock.sendmsg([wire], ancdata)
-        if sent < len(wire):
-            sock.sendall(wire[sent:])
-    else:
-        sock.sendall(wire)
+    """Send one OECP-1 binary frame. Keep mutable payloads stable until it returns."""
+    body = memoryview(payload)
+    size = body.nbytes
+    header = encode_header(opcode, req_id, status_or_flags, size, max_payload=max_payload)
+    if not body.c_contiguous:
+        body = memoryview(body.tobytes())
+    pass_fds = fds and hasattr(socket, "SCM_RIGHTS")
+    if not pass_fds and (size < 8192 or not hasattr(sock, "sendmsg")):
+        sock.sendall(header + body)
+        return
+
+    ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))] if pass_fds else []
+    sent = sock.sendmsg([header, body], ancillary)
+    if sent < len(header) + size:
+        _send_tail(sock, header, body.cast("B"), sent)
+
+
+def _send_tail(sock: socket.socket, header: bytes, body: memoryview, sent: int) -> None:
+    if sent <= 0:
+        raise OSError("OECP UDS sendmsg made no progress")
+    if sent < len(header):
+        sock.sendall(header[sent:])
+    sock.sendall(body[max(0, sent - len(header)):])
 
 
 def _recv_exact(
@@ -248,6 +253,8 @@ def _recv_exact(
             if not buf:
                 raise EOFError("peer closed connection cleanly")
             raise OecpError(OECP_ERR_INTEGRITY, f"truncated OECP UDS frame: got {len(buf)} of {n} bytes")
+        if len(chunk) == n:
+            return chunk, fds
         buf.extend(chunk)
     return bytes(buf), fds
 
@@ -642,11 +649,15 @@ class UdsBinClient:
 
 
 def probe_uds_bin(path: str | Path, *, timeout: float = 1.0) -> bool:
-    """Return True iff `path` is a live 0600 OECP-1 `uds_bin` endpoint answering OP_PING."""
+    """Return True iff `path` is a live 0600 OECP-1 `uds_bin` endpoint answering OP_PING.
+
+    Accepts either an echoed probe payload (NeuralSplice UdsBinServer) or an
+    empty OECP_OK ack payload (SandRunes native llama_oecp_uds_serve).
+    """
     if not is_uds_bin_available():
         return False
     try:
         with UdsBinClient(path, timeout=timeout, require_private_mode=True) as client:
-            return client.ping(b"probe") == b"probe"
+            return client.ping(b"probe") in (b"probe", b"")
     except (OecpError, OSError):
         return False

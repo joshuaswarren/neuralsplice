@@ -60,7 +60,8 @@ typedef struct oecp_cxl_header_info {
 } oecp_cxl_header_info_t;
 
 /* Create a new 0600-mode cxl_shm region file at `path`.
- * Unlinks any stale regular file at `path` first if unlink_existing is true. */
+ * Publishes the initialized region atomically, replacing a stale regular file
+ * at `path` only if unlink_existing is true. */
 oecp_status_t oecp_cxl_shm_create(const char *path,
                                   uint64_t data_capacity,
                                   uint32_t max_slots,

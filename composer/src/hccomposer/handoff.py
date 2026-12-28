@@ -11,11 +11,12 @@ from __future__ import annotations
 import json
 import math
 import time
-import urllib.request
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from urllib.parse import urlsplit
+
+from .router_pool import DEFAULT_HTTP_POOL
 
 HANDOFF_MODEL = "handoff"
 
@@ -47,19 +48,16 @@ class Node:
             raise ValueError("invalid usd_per_million")
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 MAX_REPLY = 4 * 1024 * 1024
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
-def open_post(url, body, timeout_s):
+def open_post(url, body, timeout_s, *, headers: Mapping[str, str] | None = None):
     """POST JSON and return the open response. Never forward caller headers or follow redirects."""
-    data = json.dumps(body, allow_nan=False).encode()
-    return _OPENER.open(urllib.request.Request(url, data, {"Content-Type": "application/json"}), timeout=timeout_s)
+    data = body if isinstance(body, (bytes, bytearray)) else json.dumps(body, allow_nan=False).encode()
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    return DEFAULT_HTTP_POOL.request("POST", url, body=bytes(data), headers=req_headers, timeout_s=timeout_s)
 
 
 def http_node(*, url, model, timeout_s=120, **options):

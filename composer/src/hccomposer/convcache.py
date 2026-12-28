@@ -30,6 +30,7 @@ Contract:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -85,6 +86,8 @@ class ConversationCache:
             raise ValueError("cap_bytes must be positive (0 disables the cache instead)")
         self._cap = cap_bytes
         self._entries: dict[tuple[str, str], ParkedRoot] = {}
+        # Boundary fallback keeps first-insertion order even after a re-park.
+        self._park_order: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._counter = 0
         self._bytes = 0
         self.parks = 0
@@ -126,9 +129,12 @@ class ConversationCache:
         if old is not None:
             self._bytes -= old.size
         self._entries[key] = entry
+        self._park_order[key] = None
+        self._park_order.move_to_end(key)
         self._bytes += entry.size
         while self._bytes > self._cap:
-            self._evict_oldest()
+            self._remove(next(iter(self._park_order)))
+            self.evictions += 1
 
     def lookup(self, session: str, digest: str,
                root_ids: Sequence[int] = ()) -> ParkedRoot | None:
@@ -163,16 +169,12 @@ class ConversationCache:
         context; an explicit *forget* is the opposite and must erase it)."""
         keys = [k for k in self._entries if k[0] == session]
         for k in keys:
-            self._bytes -= self._entries.pop(k).size
+            self._remove(k)
         return len(keys)
 
-    def _evict_oldest(self) -> bool:
-        if not self._entries:
-            return False
-        key = min(self._entries, key=lambda k: self._entries[k].parked_at)
+    def _remove(self, key: tuple[str, str]) -> None:
+        del self._park_order[key]
         self._bytes -= self._entries.pop(key).size
-        self.evictions += 1
-        return True
 
     def stats(self) -> dict[str, Any]:
         lookups = self.hits + self.misses
