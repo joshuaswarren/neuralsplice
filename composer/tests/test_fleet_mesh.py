@@ -17,16 +17,19 @@ AMD RX 9070 eGPU topology:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 import threading
 import time
 import urllib.error
 import urllib.request
+from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -394,6 +397,19 @@ def test_link_selection_circuit_breaker_and_half_open_recovery():
     assert tracker.effective_link_rtt_ms("m2max", cfg.node("m2max").link_by_name("tb4-direct")) == pytest.approx(0.19)  # type: ignore[arg-type]
 
 
+def test_single_link_still_obeys_offline_and_circuit_state():
+    clock = FakeClock()
+    cfg = m5_m2_rx9070_topology(policy=MeshPolicy(circuit_fail_threshold=1))
+    tracker = PeerHealthTracker(cfg, clock=clock)
+    tracker.set_link_offline("m5max", "loopback", True)
+    assert tracker.candidate_links("m5max") == []
+    tracker.set_link_offline("m5max", "loopback", False)
+    tracker.record_link_failure("m5max", "loopback", "timeout")
+    assert tracker.best_link("m5max") is None
+    clock.advance(cfg.policy.circuit_base_ttl_s + 1)
+    assert tracker.candidate_links("m5max") == list(cfg.node("m5max").links)
+
+
 def test_oecp_l0_probe_captures_vocab_topology_and_native_spec():
     clock = FakeClock()
     cfg = m5_m2_rx9070_topology()
@@ -489,6 +505,82 @@ def test_prefix_hash_stable_across_multiturn_chat_and_priority_parsing():
     assert parse_priority({"X-Darkhorse-Priority": "p2"}) == 2
     assert parse_priority({"X-Darkhorse-Priority": "background"}) == 3
     assert parse_priority(None, {"priority": "batch"}) == 3
+
+
+def _anchor(*parts: str) -> str:
+    return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()[:16]
+
+
+def test_chat_route_shares_serialization_but_preserves_distinct_bounds():
+    router = FleetMeshRouter(m5_m2_rx9070_topology())
+    system = "s" * 8200
+    user = [{"type": "text", "text": "é" * 5000}]
+    tools = [{"name": "lookup", "description": "x" * (1 << 19)}]
+    body = {
+        "messages": [
+            UserDict(role=" SYSTEM ", content=system),
+            {"role": "user", "content": user},
+            None,
+            {"role": "user", "content": "ignored by affinity"},
+            {"role": "developer", "content": "late"},
+            {"role": "assistant", "content": "a" * ((1 << 20) + 32)},
+        ],
+        "tools": tools,
+    }
+    text = json.dumps(user, sort_keys=True, separators=(",", ":"))
+    schema = json.dumps(tools, sort_keys=True, separators=(",", ":"))
+    expected = _anchor(f"sys:{system[:8192]}", f"u0:{text[:4096]}", "sys:late", f"tools:{schema[:16384]}")
+    chars = len(system) + len(text) + len("ignored by affinity") + 4 + (1 << 20) + 5 * 16 + (1 << 19)
+    with patch.object(fleet_mesh.json, "dumps", wraps=json.dumps) as dumps:
+        plan = router.plan_route(body)
+    assert dumps.call_count == 2  # one encoding each for the user content and tool schema
+    assert plan.prefix_hash == compute_prefix_hash(body) == expected
+    assert plan.prompt_tokens == estimate_prompt_tokens(body) == (chars + 3) // 4
+
+
+def test_completion_affinity_is_bounded_but_admission_checks_the_entire_list():
+    class Token(int):
+        pass
+
+    router = FleetMeshRouter(m5_m2_rx9070_topology())
+    ids = [Token(7)] * 1024
+    expected = _anchor("ids:" + ",".join(["7"] * 1024))
+    for tail, tokens in [([8], 1025), ([False], 1), (["8"], 1)]:
+        body = {"prompt": ids + tail}
+        plan = router.plan_route(body)
+        assert plan.prefix_hash == compute_prefix_hash(body) == expected
+        assert plan.prompt_tokens == estimate_prompt_tokens(body) == tokens
+    assert router.plan_route({"prompt": [True, -2, 3.5, 0]}).prefix_hash == _anchor("ids:-2,0")
+    assert router.plan_route({"prompt": []}).prompt_tokens == 0
+
+
+def test_route_metadata_mixed_inputs_fallbacks_and_overrides():
+    router = FleetMeshRouter(m5_m2_rx9070_topology())
+    body = {"messages": [{"role": "assistant", "content": {"b": 2, "a": 1}}], "prompt": [1, 2]}
+    with patch.object(fleet_mesh.json, "dumps", wraps=json.dumps) as dumps:
+        fallback = router.plan_route({"messages": body["messages"]})
+    assert dumps.call_count == 1
+    plan = router.plan_route(body)
+    assert plan.prefix_hash == fallback.prefix_hash == _anchor('m0:{"a":1,"b":2}')
+    assert plan.prompt_tokens == 2
+    assert fallback.prompt_tokens == 8
+    assert router.plan_route(body, prefix_hash="").prefix_hash == ""
+    assert router.plan_route(body, prompt_tokens=0).prompt_tokens == 1
+    empty = router.plan_route({"messages": [], "tools": "x" * 40}, headers={"X-Session-ID": " abc "})
+    assert empty.prefix_hash == _anchor("sess:abc")
+    assert empty.prompt_tokens == 10
+    chat = {"messages": [{"role": "user", "content": "abc"}, {"role": "assistant", "content": [1]}]}
+    with patch.object(fleet_mesh.json, "dumps", side_effect=AssertionError("unexpected history encoding")):
+        assert router.plan_route(chat, prompt_tokens=42).prefix_hash == _anchor("u0:abc")
+        assert compute_prefix_hash(chat) == _anchor("u0:abc")
+
+
+def test_route_role_filter_keeps_draft_only_endpoints_out_of_chat():
+    router = FleetMeshRouter(m5_m2_rx9070_topology())
+    assert [ep.id for ep in router._matching_endpoints("auto")] == ["m5-primary", "m2-unified"]
+    assert [ep.id for ep in router._matching_endpoints("auto", include_drafters=True)] == [
+        "m5-primary", "m2-unified", "m2-rx9070-draft"
+    ]
 
 
 def test_routing_local_solo_spillover_priority_and_oversized_peer():

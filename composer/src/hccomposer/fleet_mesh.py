@@ -63,6 +63,8 @@ AUTO_MODELS = frozenset({"splice", "composer", "auto"})
 VALID_LINK_KINDS = frozenset({"loopback", "thunderbolt", "10gbe", "ethernet", "wifi", "tailnet", "unknown"})
 VALID_NODE_ROLES = frozenset({"primary", "peer"})
 VALID_ENDPOINT_ROLES = frozenset({"chat", "spillover", "drafter", "oversized", "prefill", "decode"})
+_CHAT_ROLES = frozenset({"chat", "spillover", "oversized"})
+_INFERENCE_ROLES = _CHAT_ROLES | {"prefill", "decode"}
 VALID_SCHEMES = frozenset({"http", "https"})
 
 # Default transport precedence when links are equally healthy (lower wins).
@@ -945,27 +947,98 @@ def compute_prefix_hash(
     Completion requests anchor on the leading prompt prefix (or leading token
     IDs). Multi-turn follow-ups share the same anchor and stick to the warm node.
     """
+    return _prompt_metadata(body, headers, need_prefix=True, need_tokens=False)[0]
+
+
+def estimate_prompt_tokens(body: Mapping[str, Any]) -> int:
+    """Conservative prompt token estimate for KV-budget admission & spillover."""
+    return _prompt_metadata(body, None, need_prefix=False, need_tokens=True)[1]
+
+
+def _completion_tokens(prompt: Any) -> int | None:
+    if isinstance(prompt, str):
+        return max(1, (len(prompt) + 3) // 4)
+    if isinstance(prompt, list):
+        # JSON token IDs are plain ints. Keep the subclass and bool rules for
+        # Python callers, without two isinstance calls and a yield per token.
+        for token in prompt:
+            if type(token) is not int and (isinstance(token, bool) or not isinstance(token, int)):
+                return None
+        return len(prompt)
+    return None
+
+
+def _chat_metadata(
+    messages: list[Any], tools: Any, *, need_prefix: bool, need_tokens: bool
+) -> tuple[list[str], int]:
+    """Use the same bounded canonical JSON for admission and the shorter affinity anchor."""
     parts: list[str] = []
+    chars = 0
+    seen_user = False
+    first = None
+    for index, msg in enumerate(messages):
+        if not isinstance(msg, dict) and not isinstance(msg, Mapping):
+            continue
+        content = None
+        if need_tokens:
+            content = _stringify_bounded(msg.get("content"), 1 << 20)
+            chars += len(content) + 16
+        if not need_prefix:
+            continue
+        if index == 0 and content is not None:
+            first = content[:4096]
+        role = str(msg.get("role") or "").strip().lower()
+        if role in ("system", "developer"):
+            text = content[:8192] if content is not None else _stringify_bounded(msg.get("content"), 8192)
+            parts.append(f"sys:{text}")
+        elif role == "user" and not seen_user:
+            text = content[:4096] if content is not None else _stringify_bounded(msg.get("content"), 4096)
+            parts.append(f"u0:{text}")
+            seen_user = True
+    if need_prefix and not parts and messages and isinstance(messages[0], Mapping):
+        if first is None:
+            first = _stringify_bounded(messages[0].get("content"), 4096)
+        parts.append(f"m0:{first}")
+    if tools:
+        schema = _stringify_bounded(tools, (1 << 19) if need_tokens else 16384)
+        chars += len(schema)
+        if need_prefix:
+            parts.append(f"tools:{schema[:16384]}")
+    return parts, max(1, (chars + 3) // 4)
+
+
+def _prompt_metadata(
+    body: Mapping[str, Any],
+    headers: Mapping[str, str] | None,
+    *,
+    need_prefix: bool,
+    need_tokens: bool,
+) -> tuple[str, int]:
+    """Share the message walk without computing fields supplied by the caller."""
+    prompt = body.get("prompt")
     messages = body.get("messages")
-    if isinstance(messages, list) and messages:
-        seen_user = False
-        for msg in messages:
-            if not isinstance(msg, Mapping):
-                continue
-            role = str(msg.get("role") or "").strip().lower()
-            if role in ("system", "developer"):
-                parts.append(f"sys:{_stringify_bounded(msg.get('content'), 8192)}")
-            elif role == "user" and not seen_user:
-                parts.append(f"u0:{_stringify_bounded(msg.get('content'), 4096)}")
-                seen_user = True
-        if not parts and isinstance(messages[0], Mapping):
-            parts.append(f"m0:{_stringify_bounded(messages[0].get('content'), 4096)}")
-        if body.get("tools"):
-            parts.append(f"tools:{_stringify_bounded(body.get('tools'), 16384)}")
-    elif isinstance(body.get("prompt"), str):
-        parts.append(f"p:{body['prompt'][:4096]}")
-    elif isinstance(body.get("prompt"), list):
-        ids = [str(t) for t in body["prompt"][:1024] if isinstance(t, int) and not isinstance(t, bool)]
+    # Mixed requests use the completion for admission but the chat for affinity.
+    completion_tokens = _completion_tokens(prompt) if need_tokens else None
+    count_chat = need_tokens and completion_tokens is None
+    hash_chat = need_prefix and isinstance(messages, list) and bool(messages)
+    parts: list[str] = []
+    tokens = completion_tokens if completion_tokens is not None else 1
+    if isinstance(messages, list) and (count_chat or hash_chat):
+        parts, chat_tokens = _chat_metadata(
+            messages, body.get("tools"), need_prefix=hash_chat, need_tokens=count_chat
+        )
+        if count_chat:
+            tokens = chat_tokens
+
+    if not need_prefix:
+        return "", tokens
+    if not hash_chat and isinstance(prompt, str):
+        parts.append(f"p:{prompt[:4096]}")
+    elif not hash_chat and isinstance(prompt, list):
+        if completion_tokens is not None:  # already validated the whole list
+            ids = [str(t) for t in prompt[:1024]]
+        else:
+            ids = [str(t) for t in prompt[:1024] if isinstance(t, int) and not isinstance(t, bool)]
         parts.append("ids:" + ",".join(ids))
 
     if not parts:
@@ -978,28 +1051,8 @@ def compute_prefix_hash(
         if session:
             parts.append(f"sess:{str(session)[:128]}")
 
-    if not parts:
-        return ""
-    return hashlib.sha256("\x1f".join(parts).encode("utf-8", "replace")).hexdigest()[:16]
-
-
-def estimate_prompt_tokens(body: Mapping[str, Any]) -> int:
-    """Conservative prompt token estimate for KV-budget admission & spillover."""
-    prompt = body.get("prompt")
-    if isinstance(prompt, list) and all(isinstance(t, int) and not isinstance(t, bool) for t in prompt):
-        return len(prompt)
-    if isinstance(prompt, str):
-        return max(1, (len(prompt) + 3) // 4)
-    messages = body.get("messages")
-    if isinstance(messages, list):
-        chars = 0
-        for msg in messages:
-            if isinstance(msg, Mapping):
-                chars += len(_stringify_bounded(msg.get("content"), 1 << 20)) + 16
-        if body.get("tools"):
-            chars += len(_stringify_bounded(body.get("tools"), 1 << 19))
-        return max(1, (chars + 3) // 4)
-    return 1
+    digest = hashlib.sha256("\x1f".join(parts).encode("utf-8", "replace")).hexdigest()[:16] if parts else ""
+    return digest, tokens
 
 
 # ----------------------------------------------------------- health / links --
@@ -1189,6 +1242,8 @@ class PeerHealthTracker:
                 state = cs.state(now)
                 if state == "open":
                     continue
+                if len(node.links) == 1:
+                    return [link]  # e.g. local loopback: eligible, nothing to rank
                 half_open_rank = 1 if state == "half_open" else 0
                 rtt = cs.measured_rtt_ms if cs.measured_rtt_ms is not None else link.rtt_ms
                 ranked.append((half_open_rank, link.effective_priority, rtt, -link.effective_Bps, link))
@@ -1587,18 +1642,11 @@ class FleetMeshRouter:
 
     def _matching_endpoints(self, requested_model: str, *, include_drafters: bool = False) -> list[MeshEndpoint]:
         auto = not requested_model or requested_model in AUTO_MODELS
-        chat_roles = {"chat", "spillover", "oversized", "decode", "prefill"}
-        matched: list[MeshEndpoint] = []
-        for ep in self.config.endpoints:
-            if not include_drafters and ep.roles == frozenset({"drafter"}) or (
-                not include_drafters and not (ep.roles & {"chat", "spillover", "oversized"})
-            ):
-                continue
-            if not (ep.roles & chat_roles):
-                continue
-            if auto or ep.serves_model(requested_model):
-                matched.append(ep)
-        return matched
+        roles = _INFERENCE_ROLES if include_drafters else _CHAT_ROLES
+        return [
+            ep for ep in self.config.endpoints
+            if not roles.isdisjoint(ep.roles) and (auto or ep.serves_model(requested_model))
+        ]
 
     def _local_busy_for_model(self, matched: Sequence[MeshEndpoint], prompt_tokens: int) -> tuple[bool, bool]:
         """Return (any_local_serving, local_should_spillover, local_has_interactive_pressure)."""
@@ -1635,8 +1683,13 @@ class FleetMeshRouter:
         if not matched:
             raise MeshError(404, f"no mesh endpoint serves model {requested_model!r}")
 
-        p_hash = compute_prefix_hash(body, headers=headers) if prefix_hash is None else prefix_hash
-        p_tokens = estimate_prompt_tokens(body) if prompt_tokens is None else max(1, int(prompt_tokens))
+        p_hash, p_tokens = _prompt_metadata(
+            body, headers, need_prefix=prefix_hash is None, need_tokens=prompt_tokens is None
+        )
+        if prefix_hash is not None:
+            p_hash = prefix_hash
+        if prompt_tokens is not None:
+            p_tokens = max(1, int(prompt_tokens))
         prio = parse_priority(headers, body) if priority is None else max(0, min(3, int(priority)))
         model_key = "auto" if requested_model in AUTO_MODELS else requested_model
         warm_ep_id = self._lookup_prefix_endpoint(p_hash, model_key)
