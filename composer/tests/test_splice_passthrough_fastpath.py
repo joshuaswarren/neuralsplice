@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import http.server
 import json
+import socket
 import threading
 import time
 from io import BytesIO
@@ -15,7 +16,7 @@ import pytest
 from hccomposer import chat_stream
 from hccomposer.http_limits import LimitedHandler
 from hccomposer.router import RouteError, load_router
-from hccomposer.splice_server import Splice
+from hccomposer.splice_server import Splice, _UpstreamPool
 from test_router import serving
 
 
@@ -259,6 +260,7 @@ def test_chat_stream_fast_events_exact_parity():
     relayed = b"".join(chat_stream.relay(_FakeResp(stream), "mlx"))
     assert relayed == stream
 
+
 def test_cross_family_parity_fast_sse_frame_only_choice_zero():
     """The zero-reencode fast path must accept exactly the frames the
     legacy relay would emit: one choice, at index 0. Multi-choice or
@@ -272,7 +274,7 @@ def test_cross_family_parity_fast_sse_frame_only_choice_zero():
         b'"model":"m","choices":[{"index":0,'
         b'"delta":{"content":"hi"},"finish_reason":null}]}'
     )
-    assert _fast_sse_delta_frame(clean)
+    assert _fast_sse_delta_frame(json.loads(clean))
 
     multi = (
         b'{"id":"c1","object":"chat.completion.chunk","created":1,'
@@ -280,22 +282,21 @@ def test_cross_family_parity_fast_sse_frame_only_choice_zero():
         b'{"index":0,"delta":{"content":"hi"},"finish_reason":null},'
         b'{"index":1,"delta":{"content":"there"},"finish_reason":null}]}'
     )
-    assert not _fast_sse_delta_frame(multi)
+    assert not _fast_sse_delta_frame(json.loads(multi))
 
     index_one = (
         b'{"id":"c1","object":"chat.completion.chunk","created":1,'
         b'"model":"m","choices":[{"index":1,'
         b'"delta":{"content":"hi"},"finish_reason":null}]}'
     )
-    assert not _fast_sse_delta_frame(index_one)
+    assert not _fast_sse_delta_frame(json.loads(index_one))
 
 
-def test_cross_family_parity_stream_multi_choice_normalizes_to_choice_zero(tmp_path: Path):
+@pytest.mark.parametrize("second_index", [b'"index":1,', b'"\\u0069ndex":1,', b""])
+def test_cross_family_parity_stream_multi_choice_normalizes_to_choice_zero(tmp_path: Path, second_index: bytes):
     """End-to-end regression: a multi-choice delta chunk takes the
     re-encoding path so the relayed stream matches what the legacy
     relay emits — choices[0] only, index forced to 0."""
-    from hccomposer.splice_server import Splice
-
     chunks: list[str] = []
 
     class MultiChoiceEngine(http.server.BaseHTTPRequestHandler):
@@ -309,7 +310,7 @@ def test_cross_family_parity_stream_multi_choice_normalizes_to_choice_zero(tmp_p
                 b'data: {"id":"c1","object":"chat.completion.chunk","created":1,'
                 b'"model":"Qwen4-35B-A3B-4bit","choices":['
                 b'{"index":0,"delta":{"content":"hi"},"finish_reason":null},'
-                b'{"index":1,"delta":{"content":"there"},"finish_reason":null}]}\n\n'
+                b'{' + second_index + b'"delta":{"content":"there"},"finish_reason":null}]}\n\n'
                 b'data: {"id":"c1","object":"chat.completion.chunk","created":1,'
                 b'"model":"Qwen4-35B-A3B-4bit","choices":[{"index":0,'
                 b'"delta":{},"finish_reason":"stop"}]}\n\n'
@@ -339,27 +340,22 @@ def test_cross_family_parity_stream_multi_choice_normalizes_to_choice_zero(tmp_p
             {"model": "Qwen4-35B-A3B-4bit", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 8},
             chunks.append,
         )
-    body = "".join(chunks)
-    assert body.count('"delta"') == 2  # multi-choice frame was re-encoded, not forwarded verbatim
-    assert '"index":1' not in body and '"index": 1' not in body
-    assert "hi" in body
-    assert "there" not in body
+    assert len(chunks) == 3
+    assert json.loads(chunks[0][5:])["choices"] == [
+        {"index": 0, "delta": {"content": "hi"}, "finish_reason": None}
+    ]
     assert chunks[-1] == "data: [DONE]\n\n"
 
 
-def test_cross_family_parity_pool_fresh_connect_refusal_maps_to_route_error(tmp_path: Path):
+def test_cross_family_parity_pool_fresh_connect_refusal_maps_to_route_error(tmp_path: Path, request):
     """A refused fresh-socket connect during pool acquisition must surface
     as RouteError(502) and invalidate the health cache, same as any other
     request failure — never a bare ConnectionRefusedError."""
-    import socket as _socket
-
-    from hccomposer.splice_server import Splice, _UpstreamPool
-    from hccomposer.router import RouteError
-
-    probe = _socket.socket()
+    # Reserve the port without listening so another test cannot claim it.
+    probe = socket.socket()
+    request.addfinalizer(probe.close)
     probe.bind(("127.0.0.1", 0))
     refused_port = probe.getsockname()[1]
-    probe.close()
 
     pool = _UpstreamPool()
     with pytest.raises(RouteError) as caught:

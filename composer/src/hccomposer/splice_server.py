@@ -740,22 +740,19 @@ class _PassthroughGate:
             self._promote(now)
 
 
-def _fast_sse_delta_frame(payload: bytes) -> bool:
-    """True when `payload` is a clean single-choice OpenAI delta chunk that can
-    be forwarded verbatim without `json.loads` + `json.dumps` re-encoding."""
+def _fast_sse_delta_frame(frame: dict[str, Any]) -> bool:
+    """Only skip re-encoding when the relay would keep this choice unchanged."""
+    choices = frame.get("choices")
+    if "error" in frame or "usage" in frame or not isinstance(choices, list) or len(choices) != 1:
+        return False
+    choice = choices[0]
     return (
-        len(payload) >= 24
-        and payload[0] == 123  # '{'
-        and payload[-1] == 125  # '}'
-        and b'"error"' not in payload
-        and b'"usage"' not in payload
-        and (b'"choices":[' in payload or b'"choices": [' in payload)
-        and (b'"finish_reason":null' in payload or b'"finish_reason": null' in payload)
-        # The legacy relay normalizes each frame to a single choice at
-        # index 0 (choices[0]); any other choice shape must take the
-        # re-encoding path so both paths stay byte-identical.
-        and payload.count(b'"index"') == 1
-        and (b'"index":0' in payload or b'"index": 0' in payload)
+        isinstance(choice, dict)
+        and type(choice.get("index")) is int
+        and choice["index"] == 0
+        and isinstance(choice.get("delta"), dict)
+        and "finish_reason" in choice
+        and choice["finish_reason"] is None
     )
 
 
@@ -1119,14 +1116,17 @@ class Splice:
                                     retry_overload = True
                                     break
                                 gate.on_first_byte(lease)
-                            if same_model and _fast_sse_delta_frame(data_bytes):
-                                send("data: " + data_bytes.decode("utf-8", "replace") + "\n\n")
-                                emitted_any = True
-                                continue
                             try:
-                                frame = json.loads(data_bytes)
+                                data = data_bytes.decode("utf-8")
+                                frame = json.loads(data)
                             except ValueError as error:
                                 raise RouteError(502, "malformed upstream SSE") from error
+                            if not isinstance(frame, dict):
+                                raise RouteError(502, "malformed upstream SSE")
+                            if same_model and _fast_sse_delta_frame(frame):
+                                send("data: " + data + "\n\n")
+                                emitted_any = True
+                                continue
                             if frame.get("error"):
                                 raise RouteError(502, str(frame["error"]))
                             if frame.get("usage"):
