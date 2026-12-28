@@ -158,8 +158,10 @@ def test_cross_family_parity_head_timeout_holds_the_slot_until_the_late_worker_e
                 conn.close()
 
         # r1: head deadline abandons the relay with a 502 while the engine is silent.
-        assert served.wait(5), "r1 never reached the engine"
+        # The request itself is synchronous: it must be in flight before we can
+        # require the fake engine to have seen it.
         assert post()[0] == 502
+        assert served.is_set(), "r1 never reached the engine"
         deadline = time.monotonic() + 5
         while _stats(port, "active") != 1 and time.monotonic() < deadline:
             time.sleep(0.02)
