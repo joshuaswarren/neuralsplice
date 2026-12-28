@@ -49,10 +49,11 @@ def test_lcp_first_mismatch(stored, request_ids, cap, expected):
 
 
 @pytest.mark.parametrize("at", [
-    0, 254, 255, 256, 257, 1279, 1280, 5375, 5376, 16383, 21759, 21760, 65535, 131071, None,
+    0, 254, 255, 256, 257, 1279, 1280, 5375, 5376, 21759, 21760, 65535, 87295, 87296,
+    152831, 152832, 239999, None,
 ])
 def test_lcp_long_prefix_is_exact_across_probe_boundaries(at):
-    size = 131_072
+    size = 240_000
     ids = (np.arange(size, dtype="<u4") | np.uint32(0xFEDC0000)).astype("<u4", copy=False)
     stored = ids.copy()
     if at is not None:

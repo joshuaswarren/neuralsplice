@@ -309,13 +309,13 @@ def _lcp_tokens(a: bytes, ids: np.ndarray, cap: int) -> int:
     if n > leaf:
         # Compare nonoverlapping windows in C without copying bytes or
         # allocating a bool mask. Start small for unrelated sessions, then
-        # grow to 64 KiB windows for long matching prefixes.
+        # grow to 256 KiB windows for long matching prefixes.
         req = memoryview(ids).cast("B")
         hi = leaf
         while a.startswith(req[lo * 4 : hi * 4], lo * 4):
             if hi == n:
                 return n
-            step = min((hi - lo) * 4, 16_384)
+            step = min((hi - lo) * 4, 65_536)
             lo, hi = hi, min(n, hi + step)
 
         # [lo, hi) contains the first differing token. Skip runs proven
