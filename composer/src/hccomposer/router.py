@@ -77,6 +77,21 @@ ERASE_TIMEOUT_S = 5.0  # an erase moves no data, so a slower one counts as faile
 _NATIVE_UINT_BYTES = array("I").itemsize
 
 
+def _valid_token_ids(ids: list[int]) -> bool:
+    for token in ids:
+        if not isinstance(token, int) or isinstance(token, bool) or not 0 <= token < 2**32:
+            return False
+    return bool(ids)
+
+
+class _RootPrefix:
+    """One request's prefix snapshot, shared by owner lookup, admission and fallback."""
+
+    def __init__(self, session: str, ids: Sequence[int], group_id: str | None = None):
+        self.ids = tuple(ids)
+        self.key = (session, _root_digest(self.ids, group_id))
+
+
 @dataclass
 class _RootLease:
     """A session-owned causal-prefix root retained on one engine.
@@ -779,9 +794,7 @@ class Router:
         if self._convcache is not None:
             self._convcache.park(lease.session, key[1], lease.engine, lease.root_ids)
 
-    def _root_lease(
-        self, session: str, root_ids: Sequence[int], engine: str, group_id: str | None = None
-    ) -> tuple[_RootLease | None, int, bool]:
+    def _root_lease(self, root: _RootPrefix, engine: str) -> tuple[_RootLease | None, int, bool]:
         """Acquire the session's root lease on `engine`; returns (lease, lease_new, parked).
 
         lease_new is 1 when this call creates or re-creates the lease, 0 when
@@ -794,12 +807,11 @@ class Router:
         A changed prefix digest is a different lease; an expired or dropped
         lease re-fills with a new generation.
         """
-        digest = _root_digest(root_ids, group_id)
-        key = (session, digest)
+        key, ids = root.key, root.ids
+        session, digest = key
         with self._retry_lock:
             now = time.monotonic()
             self._root_counter += 1
-            ids = tuple(root_ids)
             # Dead-suffix marking (rule 1): another root of the same
             # session that the new root does not extend is an orphaned
             # branch - the context was rewritten or compacted past it. An
@@ -963,17 +975,16 @@ class Router:
             case _:
                 return None
 
-    def _root_owner(self, session: str, root_ids: Sequence[int], group_id: str | None = None) -> str | None:
-        digest = _root_digest(root_ids, group_id)
+    def _root_owner(self, root: _RootPrefix) -> str | None:
         with self._retry_lock:
-            lease = self._roots.get((session, digest))
+            lease = self._roots.get(root.key)
             if lease is not None and lease.expires_at > time.monotonic():
                 return lease.engine
             # No live lease: a parked root still knows which engine last held
             # the boundary. Advisory only - the peek counts no hit; admission
             # in _root_lease counts the recovery once.
             if self._convcache is not None:
-                parked = self._convcache.peek(session, digest)
+                parked = self._convcache.peek(*root.key)
                 if parked is not None:
                     return parked.engine
             return None
@@ -1065,14 +1076,8 @@ class Router:
         prompt, max_tokens, model = body.get("prompt"), body.get("max_tokens", 16), body.get("model", AUTO)
         if self.uses_handoff(model):
             raise RouteError(400, "handoff requires /v1/chat/completions")
-        prompt_ids: list[int] | None = None
-        if isinstance(prompt, str):
-            pass
-        elif isinstance(prompt, list) and prompt and all(
-            isinstance(t, int) and not isinstance(t, bool) and 0 <= t < 2**32 for t in prompt
-        ):
-            prompt_ids = list(prompt)
-        else:
+        prompt_ids = list(prompt) if isinstance(prompt, list) else None
+        if not isinstance(prompt, str) and (prompt_ids is None or not _valid_token_ids(prompt_ids)):
             raise RouteError(400, "prompt must be one string or a non-empty array of token ids")
         if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1:
             raise RouteError(400, "max_tokens must be a positive integer")
@@ -1115,8 +1120,9 @@ class Router:
             prompt_tokens = len(prompt_ids)
         else:
             prompt_tokens = self._prompt_tokens(prompt, self._tokenizers(model, healthy))
-        owner = self._root_owner(session, prompt_ids[:root_prefix], group_id) \
+        root = _RootPrefix(session, prompt_ids[:root_prefix], group_id) \
             if session and prompt_ids is not None else None
+        owner = self._root_owner(root) if root is not None else None
         decision = self.decide(prompt_tokens, max_tokens, model, healthy, retained_engine=owner)
         if body.get("decide_only"):
             # Decision-only query for an external executor (the spec-fabric
@@ -1141,7 +1147,7 @@ class Router:
                 }
             return out
         start, stages = time.perf_counter(), {}
-        body = {**body, "max_tokens": max_tokens}
+        body = {**body, "max_tokens": max_tokens, "prompt": prompt_ids if prompt_ids is not None else prompt}
         used, fallback = decision.mode, None
         # The lease is taken before the engine call: its refcount marks it
         # in-flight for the whole request so eviction under a concurrent
@@ -1150,10 +1156,10 @@ class Router:
         lease: _RootLease | None = None
         fills = 1
         parked = False
-        if session and prompt_ids is not None:
+        if root is not None:
             eng = self._root_engine(self.modes[used][0])
             if eng is not None:
-                lease, fills, parked = self._root_lease(session, prompt_ids[:root_prefix], eng, group_id)
+                lease, fills, parked = self._root_lease(root, eng)
         # A held lease means the engine should cache the root: set
         # cache_prompt unless the caller pinned it (a cold arm with an
         # explicit false stays cold - the lease fields stay honest either
@@ -1174,10 +1180,10 @@ class Router:
                     self._release_root(lease)
                     lease = None
                 used, stages = self._best_single(Request(decision.prompt_tokens, max_tokens), model, used), {}
-                if session and prompt_ids is not None:
+                if root is not None:
                     eng = self._root_engine(self.modes[used][0])
                     if eng is not None:
-                        lease, fills, parked = self._root_lease(session, prompt_ids[:root_prefix], eng, group_id)
+                        lease, fills, parked = self._root_lease(root, eng)
                 run_overrides = {"cache_prompt": True} if lease is not None and "cache_prompt" not in body else {}
                 if lease is not None:
                     run_overrides["root_epoch"] = lease.generation
@@ -1257,7 +1263,7 @@ class Router:
             timings["root_n"] = root_prefix
             # root_restore_ms stays ABSENT until the worker measures it;
             # a fabricated 0 is worse than no field.
-        elif session and prompt_ids is not None:
+        elif root is not None:
             timings["root_n"] = root_prefix  # requested boundary, no retention
         if parked:
             # The admission was cold but the conversation cache had parked
