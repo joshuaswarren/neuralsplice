@@ -240,6 +240,21 @@ def test_q8_0_bytes_round_trip_the_peak_code():
     assert llama_q8_0_dequantize(blob) == pytest.approx([127.0 * scale] * 32)
 
 
+def test_strata_empty_scales_match_scalar_and_still_validate_length():
+    assert strata_int8_dequantize([], []) == iq4xs_int8kv._strata_int8_dequantize_ref([], []) == []
+    with pytest.raises(ValueError, match="one scale"):
+        strata_int8_dequantize([0], [])
+
+
+def test_q8_0_subnormal_scale_inverse_overflow_matches_scalar():
+    # The zero entries would produce NaNs if multiplied by an infinite inverse.
+    values = [1.0] * 32 + [1e-38] + [0.0] * 31
+    with pytest.raises(OverflowError):
+        iq4xs_int8kv._llama_q8_0_quantize_ref(values)
+    with pytest.raises(OverflowError):
+        llama_q8_0_quantize(values)
+
+
 def test_vectorized_codecs_match_scalar_reference_twins():
     numpy = pytest.importorskip("numpy")
     rng = numpy.random.default_rng(7331)

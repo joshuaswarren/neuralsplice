@@ -110,7 +110,11 @@ def llama_q8_0_quantize(values: list[float]) -> bytes:
         live = scale != 0.0
         s64 = scale.astype(np.float64)
         # inverse = _f32(1.0 / scale) if scale else 0.0
-        inv = np.divide(1.0, s64, out=np.zeros(nv), where=live).astype(np.float32)
+        with np.errstate(over="ignore"):
+            inv = np.divide(1.0, s64, out=np.zeros(nv), where=live).astype(np.float32)
+        if not np.isfinite(inv).all():
+            # Preserve scalar _f32 overflow before 0 * inf can poison the code range check.
+            return _llama_q8_0_quantize_ref(values)
         # codes = round_half_away(_f32(item * inverse))
         q = (group.astype(np.float64) * inv[:, None].astype(np.float64)).astype(np.float32)
         codes = np.sign(q.astype(np.float64)) * np.floor(np.abs(q.astype(np.float64)) + 0.5)
@@ -232,6 +236,8 @@ def _strata_int8_quantize_ref(values: list[float]) -> tuple[list[int], list[int]
 def strata_int8_dequantize(codes: list[int], scales: list[int]) -> list[float]:
     if len(codes) != len(scales) * STRATA_GROUP:
         raise ValueError("strata int8 codes do not match one scale per 64 values")
+    if len(scales) == 0:
+        return []
     import numpy as np
 
     try:
