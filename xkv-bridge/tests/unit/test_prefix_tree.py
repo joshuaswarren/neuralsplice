@@ -165,6 +165,29 @@ def test_append_grows_through_the_tail_then_takes_blocks():
     assert b.block_table[:2] == a.block_table[:2]  # the decode-grown prefix is indexed
 
 
+def test_append_exhaustion_leaves_private_tail_unchanged():
+    tree = prefix_tree.PrefixTree(block_size=BS, num_blocks=1)
+    seq = tree.allocate([1, 2, 3])
+    tail = seq.tail_block
+    before = tree.stats()
+
+    with pytest.raises(prefix_tree.BlockPoolExhausted):
+        tree.append(seq, [4, 5])  # 4 fits the tail, but 5 needs another block
+
+    assert seq.n_tokens == 3
+    assert seq.block_table == [tail]
+    assert seq._nodes == []
+    assert seq.tail_block == tail
+    assert seq._tail_tokens == [1, 2, 3]
+    assert seq.write_plan() == [(0, tail, 0, 3)]
+    assert tree.stats() == before
+
+    # An exact fill can still reuse the tail and publish the intended prefix.
+    tree.append(seq, [4])
+    tree.commit(seq)
+    assert tree.allocate([1, 2, 3, 4]).write_plan() == []
+
+
 def test_dead_sequences_are_refused():
     tree = prefix_tree.PrefixTree(block_size=BS)
     a = tree.allocate(range(8))

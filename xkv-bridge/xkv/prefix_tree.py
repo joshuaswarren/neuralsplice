@@ -224,11 +224,15 @@ class PrefixTree:
             if not len(ids):
                 return
             bs = self.block_size
-            pos = 0
-            if seq._tail is not None:
-                take = min(bs - len(seq._tail_tokens), len(ids))
+            # Only tokens beyond the private tail need new blocks. Fail before staging it.
+            take = min(bs - len(seq._tail_tokens), len(ids)) if seq._tail is not None else 0
+            rest = ids[take:]
+            n_full, tail = divmod(len(rest), bs)
+            if not self._room(n_full + (1 if tail else 0)):
+                raise BlockPoolExhausted(self._exhausted_message())
+
+            if take:
                 seq._tail_tokens.extend(int(t) for t in ids[:take])
-                pos = take
                 if len(seq._tail_tokens) == bs:
                     # Full and therefore immutable: stage it for the index.
                     parent = seq._nodes[-1] if seq._nodes else self._root
@@ -238,10 +242,6 @@ class PrefixTree:
                     seq._nodes.append(node)
                     seq._tail = None
                     seq._tail_tokens = []
-            rest = ids[pos:]
-            n_full, tail = divmod(len(rest), bs)
-            if not self._room(n_full + (1 if tail else 0)):
-                raise BlockPoolExhausted(self._exhausted_message())
             for i in range(n_full):
                 parent = seq._nodes[-1] if seq._nodes else self._root
                 chunk = rest[i * bs:(i + 1) * bs]
