@@ -32,6 +32,6 @@ jobs:
       - name: Check sharing, publication and release
         working-directory: xkv-bridge
         run: python -m pytest -q tests/unit/test_prefix_tree.py
-      - name: Four agents, one shared system prompt: 30% fewer unique blocks
+      - name: 'Four agents, one shared system prompt: 30% fewer unique blocks'
         working-directory: xkv-bridge
         run: python tools/bench_prefix_tree.py | tee -a "$GITHUB_STEP_SUMMARY"
