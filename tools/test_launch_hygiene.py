@@ -112,6 +112,13 @@ def test_network_ranges():
         assert not PRIVATE.search(subnet + ".0.1")
 
 
+def test_receipt_heading_rejects_internal_ticket_but_allows_public_pr():
+    heading = "# XKV aligned-tail spill and restore"
+    ticket = "#" + "12345"
+    assert INTERNAL.search(f"{heading} ({ticket})")
+    assert not INTERNAL.search(f"{heading} (#534)")
+
+
 def test_personal_paths_and_patch_headers():
     for root in ("home", "Users"):
         assert PRIVATE.search(f"/{root}/example/project")
