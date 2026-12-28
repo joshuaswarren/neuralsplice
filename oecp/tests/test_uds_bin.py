@@ -81,9 +81,13 @@ def test_header_encode_decode_and_bounds():
     assert exc.value.code is OECP_ERR_INTEGRITY
 
 
+@pytest.mark.parametrize("as_view", [False, True], ids=["wide-array", "wide-view"])
 @pytest.mark.parametrize("short_write", [0, 1, UDS_HEADER_SIZE, UDS_HEADER_SIZE + 19, None])
-def test_large_frame_sends_original_buffer_and_completes_short_writes(short_write):
-    payload = memoryview(bytearray(range(256)) * 256).cast("I")
+def test_large_frame_sends_original_buffer_and_completes_short_writes(short_write, as_view):
+    # The 19-byte partial body splits an element. Both the header length and
+    # the sendall tail offset must count bytes, including for a bare array.
+    source = array.array("I", range(16384))
+    payload = memoryview(source) if as_view else source
     wire = bytearray()
     calls = []
 
@@ -91,7 +95,7 @@ def test_large_frame_sends_original_buffer_and_completes_short_writes(short_writ
         def sendmsg(self, parts, ancillary=(), flags=0, address=None):
             calls.append(ancillary)
             header, body = parts
-            assert memoryview(body).obj is payload.obj
+            assert memoryview(body).obj is source
             data = header + bytes(body)
             wire.extend(data[:short_write])
             return len(wire)
@@ -107,7 +111,8 @@ def test_large_frame_sends_original_buffer_and_completes_short_writes(short_writ
             return
         send_frame(sender, UdsOpcode.OP_PREFILL, 42, payload=payload)
     assert len(calls) == 1
-    assert wire == encode_header(UdsOpcode.OP_PREFILL, 42, 0, payload.nbytes) + bytes(payload)
+    expected = bytes(source)
+    assert wire == encode_header(UdsOpcode.OP_PREFILL, 42, 0, len(expected)) + expected
 
 
 @pytest.mark.parametrize("payload", [memoryview(b"abcdef")[::2], array.array("I", [1, 2, 3])])
