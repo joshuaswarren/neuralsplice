@@ -144,7 +144,8 @@ def test_cross_family_parity_missing_response_head_does_not_repost(tmp_path):
         engine.server_close()
 
 
-def test_cross_family_parity_head_timeout_holds_the_slot_until_the_late_worker_ends(tmp_path):
+@pytest.mark.parametrize("late_close", [False, True], ids=["late-head", "late-eof"])
+def test_cross_family_parity_head_timeout_holds_the_slot_until_the_late_worker_ends(tmp_path, late_close):
     """The finding, end to end: a head timeout abandons the relay, the worker
     keeps the admission slot held while the silent upstream still holds the
     request, releases exactly once when the late exchange ends, and a follow-up
@@ -159,9 +160,13 @@ def test_cross_family_parity_head_timeout_holds_the_slot_until_the_late_worker_e
         protocol_version = "HTTP/1.1"
 
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
-            served.set()
-            answer.wait(10)
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if body["prompt"] == "slow":
+                served.set()
+                answer.wait(10)
+                if late_close:
+                    self.close_connection = True
+                    return
             sse = b'data: {"choices":[{"delta":{"content":"late"}}]}\n\ndata: [DONE]\n\n'
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -210,11 +215,12 @@ def test_cross_family_parity_head_timeout_holds_the_slot_until_the_late_worker_e
         assert post()[0] == 503
         assert _stats(port, "admitted_total") == 1, "the timed-out r2 must not have been admitted"
 
-        # The engine finally answers r1's detached worker: exactly one release.
+        # A late response and a transport failure must both release the slot.
         answer.set()
         deadline = time.monotonic() + 5
         while _stats(port, "active") != 0 and time.monotonic() < deadline:
             time.sleep(0.02)
+        assert _stats(port, "active") == 0
         assert _stats(port, "admitted_total") == 1
         assert _stats(port, "prefilling") == 0
 
@@ -229,6 +235,7 @@ def test_cross_family_parity_head_timeout_holds_the_slot_until_the_late_worker_e
         deadline = time.monotonic() + 5
         while _stats(port, "active") != 0 and time.monotonic() < deadline:
             time.sleep(0.02)
+        assert _stats(port, "active") == 0
         assert _stats(port, "admitted_total") == 2
     finally:
         answer.set()
