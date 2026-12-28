@@ -5,6 +5,9 @@ name: RTX 3090 external retest
 # retest has not landed and this check fails. Nothing open carries the
 # label: it passes.
 #
+# The same suite runs locally, from origin/main, with a receipt per check:
+#   python3 tools/rtx3090_retest_local.py
+#
 # tools/ci_rtx3090_retest.py asks two independent sources (the REST issue
 # list, which is immediate, and the search index, which can be ahead of
 # it) and fails closed — exit 2 — whenever it cannot prove the answer, so
