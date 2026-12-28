@@ -984,21 +984,55 @@ def test_12gb_boundary_still_small_vram():
     assert "vllm" not in {r.engine for r in recs}
 
 
-def test_16gb_card_restores_vllm_lead():
-    recs = recommend.recommendations(small_cuda_host(16), [], "*")
-    assert recs[0].engine == "vllm"
+@pytest.mark.parametrize("mib,name", [
+    (16384, "RTX 4060 Ti"),
+    (16311, "RTX 5060 Ti"),  # driver-reserved memory
+])
+def test_16gb_cuda_prefers_native_decode_but_keeps_batch_options(mib, name):
+    inv = host(os="linux", machine="x86_64",
+               accels=(gpu("nvidia", name, dedicated_memory_bytes=mib << 20),))
+    recs = recommend.recommendations(inv, [])
+    engines = [r.engine for r in recs]
+    assert engines[0] == "llamacpp" and engines.count("llamacpp") == 1
+    assert "ollama" not in engines
+    assert {"vllm", "sglang"} <= set(engines)
+    assert "llama-server (CUDA)" in recs[0].reason and "SandRunes" in recs[0].reason
+    assert recommend.hint_line(recs) is None
+    assert not recommend.recommendations(inv, ["llamacpp"])
 
 
-def test_real_16gb_card_16311_mib_restores_vllm_lead():
-    # nvidia-smi reports real 16 GB cards as 16311-16380 MiB, not 16384:
-    # 16311 MiB = 15.996 GiB must clear the 15 GiB floor, not be filtered.
-    inv = host(os="linux", machine="x86_64", cpu="x86",
-               accels=(gpu("nvidia", "NVIDIA GeForce RTX 5060 Ti",
-                           dedicated_memory_bytes=16311 * 2**20),))
-    recs = recommend.recommendations(inv, [], "*")
+@pytest.mark.parametrize("vendor,name", [("amd", "Radeon RX 7600 XT"), ("intel", "Arc A770")])
+def test_16gb_vulkan_names_native_backend(vendor, name):
+    inv = host(os="linux", machine="x86_64",
+               accels=(gpu(vendor, name, dedicated_memory_bytes=16 << 30),))
+    recs = recommend.recommendations(inv, [])
+    assert [r.engine for r in recs] == ["llamacpp"]
+    assert "16 GiB" in recs[0].reason and "llama-server (Vulkan)" in recs[0].reason
+    assert "CUDA" not in recs[0].reason
+
+
+def test_16gb_windows_keeps_os_gate_and_family_fallback():
+    recs = recommend.recommendations(win_cuda_host(16), [], "qwen4")
+    assert recs[0].engine == "llamacpp"
+    assert not {"ollama", "vllm", "sglang"} & {r.engine for r in recs}
+
+
+def test_16gb_respects_format_and_family_gates(tmp_path):
+    inv = small_cuda_host(16)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"GGUF")
+    recs = recommend.recommendations(inv, [], model_path=gguf)
+    assert [r.engine for r in recs] == ["llamacpp", "ik-llamacpp"]
+    assert "llama-server (CUDA)" in recs[0].reason and "GGUF container" in recs[0].reason
+    hf = _safetensors_dir(tmp_path)
+    assert recommend.recommendations(inv, [], model_path=hf)[0].engine == "vllm"
+    assert not recommend.recommendations(inv, [], "glm_loop")
+
+
+def test_larger_cuda_card_keeps_batched_lead():
+    recs = recommend.recommendations(small_cuda_host(24), [])
     assert recs[0].engine == "vllm"
-    # the sglang rows share the same floor: a real 16 GB card keeps them
-    assert "sglang" in {r.engine for r in recs}
+    assert recommend.hint_line(recs) is not None
 
 
 def test_zero_vram_probe_never_gates():
