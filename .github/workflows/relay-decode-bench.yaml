@@ -37,7 +37,7 @@ jobs:
       - name: Current multi-GPU gap, from the newest committed receipt
         run: |
           set -o pipefail
-          newest=$(ls -d receipts/*relay-decode-gap*/result.json 2>/dev/null | sort | tail -1)
+          newest=$(find receipts -path '*relay-decode-gap*/result.json' | sort | tail -1)
           if [ -n "$newest" ]; then
             { python3 tools/relay_decode_bench.py --render "$newest"; echo "Source: \`$newest\`"; } | tee -a "$GITHUB_STEP_SUMMARY"
           else
