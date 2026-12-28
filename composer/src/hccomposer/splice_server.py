@@ -496,7 +496,10 @@ class _UpstreamPool:
         req_headers.setdefault("Connection", "keep-alive")
 
         for attempt in range(2):
-            conn, reused = self._acquire(scheme, host, port, timeout)
+            try:
+                conn, reused = self._acquire(scheme, host, port, timeout)
+            except (OSError, http.client.HTTPException) as err:
+                raise RouteError(502, f"{url}: {err}") from None
             try:
                 conn.request("POST", path, body=payload, headers=req_headers)
                 resp = conn.getresponse()
@@ -748,6 +751,11 @@ def _fast_sse_delta_frame(payload: bytes) -> bool:
         and b'"usage"' not in payload
         and (b'"choices":[' in payload or b'"choices": [' in payload)
         and (b'"finish_reason":null' in payload or b'"finish_reason": null' in payload)
+        # The legacy relay normalizes each frame to a single choice at
+        # index 0 (choices[0]); any other choice shape must take the
+        # re-encoding path so both paths stay byte-identical.
+        and payload.count(b'"index"') == 1
+        and (b'"index":0' in payload or b'"index": 0' in payload)
     )
 
 
