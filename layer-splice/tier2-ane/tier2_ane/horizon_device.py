@@ -15,7 +15,7 @@ import numpy as np
 
 from .ane_compiler import make_blobfile
 from .ane_runtime import _LibANEBinding, _PreparedStage, find_libane_python
-from .backend import ProjectFn, _check_weights
+from .backend import ProjectFn, _check_query, _check_weights
 from .horizon import WIDTH
 
 MIL = '''program(1.3)
@@ -59,15 +59,6 @@ def emit(root: Path, weights: np.ndarray, target: str, compiler: Path) -> Path:
     if not program.is_file():
         raise RuntimeError(f'compiler did not produce {program}')
     return program
-
-
-def _check_query(x: np.ndarray) -> None:
-    if x.shape != (WIDTH,):
-        raise ValueError(f'query must be ({WIDTH},), got {x.shape}')
-    if x.dtype != np.float16:
-        raise ValueError(f'query must be float16, got {x.dtype}')
-    if not np.isfinite(x).all():
-        raise ValueError('query must be finite')
 
 
 class AppleConductorBackend:

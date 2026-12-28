@@ -33,6 +33,15 @@ def _check_weights(weights: np.ndarray) -> None:
         raise ValueError("weights must be finite")
 
 
+def _check_query(x: np.ndarray) -> None:
+    if x.shape != (WIDTH,):
+        raise ValueError(f'query must be ({WIDTH},), got {x.shape}')
+    if x.dtype != np.float16:
+        raise ValueError(f'query must be float16, got {x.dtype}')
+    if not np.isfinite(x).all():
+        raise ValueError('query must be finite')
+
+
 @contextmanager
 def bind_banks(
     backend: NpuConductorBackend,

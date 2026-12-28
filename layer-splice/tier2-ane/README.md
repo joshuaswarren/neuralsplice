@@ -15,6 +15,62 @@ took [24 µs on CPU](../receipts/2026-12-13-conductor-replay.json). A
 weights recorded two vetoes and 192 matching generated tokens. Neither
 measurement establishes faster generation.
 
+## Hailo-10H USB policy tile (experimental)
+
+This is the `NpuConductorBackend` for `conductor.Policy`, **not** the
+temporal alarm worker below. It does not set an ANE flag, publish seqlock
+advisories or change serving defaults. One HailoRT device holds one
+compiled 256×256 tile. A different prompt-derived matrix needs a new pack;
+do not compile in a decode loop. Only the target commits tokens.
+
+From this directory, with Python 3.11+ and NumPy:
+
+```sh
+python3 hailo_policy.py                         # CPU INT8 estimate only
+# On a compiler host with Hailo Dataflow Compiler for hailo10h and ONNX:
+python3 hailo_policy.py --compile /tmp/policy   # new directory
+# Copy tile.hef and tile.json together to /tmp/policy on the Spark.
+python3 hailo_spark.py                          # read-only preflight
+python3 hailo_spark.py --benchmark /tmp/policy
+```
+
+Install matching vendor **AArch64** HailoRT 5.3.x or 5.5.x CLI, library,
+Python wheel and USB loader/firmware bundle on Ubuntu. Check the vendor
+[USB setup](https://github.com/hailo-ai/hailort/blob/v5.5.0/hailort/scripts/install_usb.sh)
+and `51-hailo-usb-udev.rules`; reconnect after installation. Run as the
+intended user. Check `lsusb -t` for **10000M** on the dongle itself, not
+just the 10/20 Gbps root hub. A missing device, driver, permission or
+slow negotiated link blocks the benchmark (exit 2); a failed inference,
+pack mismatch or parity failure exits 1. No CPU fallback. DFC compilation,
+USB enumeration, on-device parity and timings are **pending hardware/SDK
+validation**. The pack hashes catch stale files, not untrusted artifacts.
+
+The fixture uses the first calibration generation as a fixed policy prompt.
+It replays pre-round token prefixes, acceptance, entropy, prior commit length
+and context position from the recorded captures. Missing fields retain
+`LiveStats` defaults. This compares projections, not closed-loop decoding.
+The CPU estimate fits signed INT8 input and per-output weight scales on
+calibration rows only, with INT32 accumulation. DFC separately optimizes a
+1×1 convolution on those rows; HailoRT applies the HEF's own quantization.
+Both paths compare FP16 score rows and all four `Policy.decide` choices
+against the same FP16 tile on disjoint evaluation captures. The gate allows
+at most 0.10 absolute score error and requires at least 99% complete decision
+agreement, **not** exact equivalence. Timing covers synchronous host projection
+including USB after 16 warmups, not setup, GPU overlap or token throughput.
+
+For an already compiled policy, keep `Conductor` inside the residency
+context so its scoring thread drains before the device closes:
+
+```python
+from tier2_ane.conductor import Conductor
+from tier2_ane.hailo import HailoConductorBackend
+
+with HailoConductorBackend(pack).resident(policy.weights, 0, 0) as project:
+    with Conductor(policy, project) as worker:
+        worker.begin(history)
+        # Run the target verifier before worker.commit(committed, entropy).
+```
+
 ## Architecture
 
 1. **Lock-free Shared-Memory Control Plane (`tier2_shm.h` / `tier2_bridge.zig` / `tier2_ane/shm_bridge.py`):**
