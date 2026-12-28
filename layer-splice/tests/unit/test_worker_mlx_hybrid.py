@@ -148,16 +148,15 @@ def run_worker(monkeypatch):
         if qwen4:
             model.model.hc = 2
             model.model.hyper_connection_mixer = lambda h: h.sum(axis=-1, keepdims=True)
-            model.lm_head = lambda h: h
+            model.lm_head = lambda h: -np.abs(np.arange(512) - h)
             cache.make_prompt_cache = lambda _: [CacheList((KVCache(), KVCache())), ArraysCache()]
-            monkeypatch.setattr(worker_mlx, "_greedy_top", lambda h, head, **_: (head(h).astype(np.float32), None))
         base.create_attention_mask = lambda h, c: ("causal", c.offset, h.shape[1])
         if has_ssm_helper:
             base.create_ssm_mask = lambda h, c: c.make_mask(h.shape[1])
         for module in (lm, models, cache, base):
             monkeypatch.setitem(sys.modules, module.__name__, module)
         monkeypatch.setattr(worker_mlx, "mx", SimpleNamespace(
-            array=np.array, eval=lambda *_: None, float32=np.float32, stack=np.stack, tile=np.tile))
+            array=np.array, eval=lambda *_: None, float32=np.float32, stack=np.stack, tile=np.tile, argmax=np.argmax))
 
         def reader(dtype, *records):
             frames = iter((arr.tobytes(), arr.shape, flags, bool(flags & worker_mlx.END_OF_SESSION))
@@ -176,7 +175,8 @@ def run_worker(monkeypatch):
 
         def send_frame(data, shape, flags):
             if not flags & (worker_mlx.COMMIT | worker_mlx.RESET):
-                outputs.append(np.frombuffer(data, np.float32).reshape(shape))
+                dtype = np.uint32 if "--last" in extra_args else np.float32
+                outputs.append(np.frombuffer(data, dtype).reshape(shape))
 
         monkeypatch.setattr(mailbox.ChannelReader, "open", lambda _s, name, **_: readers[name])
         monkeypatch.setattr(mailbox.ChannelWriter, "attach", lambda *_a, **_kw: SimpleNamespace(send_frame=send_frame))
@@ -251,6 +251,10 @@ def test_qwen4_ple_refuses_hidden_only_input(run_worker, capsys):
 
 def test_qwen4_full_only_uses_paired_cache_and_final_mixer(run_worker):
     assert run_worker(qwen4=True, span="0:1", extra_args=["--last"]) == [[22], [33]]
+
+
+def test_qwen4_monolith_uses_token_ids_and_both_cache_masks(run_worker):
+    assert run_worker(qwen4=True, extra_args=["--last"]) == [[176], [276]]
 
 
 @pytest.mark.parametrize("qwen4", [False, True])

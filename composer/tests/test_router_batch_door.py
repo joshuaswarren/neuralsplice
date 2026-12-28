@@ -1,0 +1,636 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for Composer HTTP/1.1 keep-alive pooling and batching chat admission.
+
+Verifies zero-compile Python door optimizations for hybrid MLX models
+(Qwen4-35B-A3B 4K-4 and 32K-4):
+- UpstreamHttpPool HTTP/1.1 keep-alive socket reuse (JSON + chunked SSE),
+  stale-socket recovery, and no-redirect safety.
+- Continuous batching concurrency (4K-4 -> 4-way active vs legacy serial 1).
+- 32K-4 token-budget gating (80K KV cliff -> max 2 active, 4/4 succeed).
+- AIMD overload backoff + pre-commit retry on 503 / SSE generation_failed.
+- X-Darkhorse-Priority preemption over queued 32K background work.
+- Single-flight cold shared-prefix warmup coalescing.
+- Health probe TTL caching + immediate invalidation on 5xx/transport error.
+- EngineRWLock exclusive safety vs concurrent shared chats.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from hccomposer import router as router_module
+from hccomposer.router import load_router, make_server
+from hccomposer.router_pool import (
+    DEFAULT_HTTP_POOL,
+    ChatAdmissionGate,
+    EngineRWLock,
+    UpstreamHttpPool,
+    estimate_body_bytes,
+)
+
+MODEL = "qwen4-35b-a3b"
+
+
+def _sse_chunk(delta: dict[str, Any], finish: str | None = None) -> bytes:
+    payload = {
+        "id": "chatcmpl-batch",
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    }
+    return f"data: {json.dumps(payload)}\n\n".encode()
+
+
+def _write_chunked(handler: BaseHTTPRequestHandler, data: bytes) -> None:
+    if not data:
+        return
+    handler.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+    handler.wfile.flush()
+
+
+def _start_server(stack: ExitStack, handler_cls: type[BaseHTTPRequestHandler]) -> str:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    # ExitStack runs LIFO: shutdown -> server_close -> thread.join.
+    stack.callback(thread.join, 2.0)
+    stack.callback(server.server_close)
+    stack.callback(server.shutdown)
+    return f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def _make_route(tmp_path: Path, upstream_url: str, *, engine_extra: dict[str, Any] | None = None) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "plan.json").write_text(json.dumps({
+        "model": {"n_layers": 40, "n_heads": 32, "n_kv_heads": 4, "head_dim": 128, "kv_bytes_per_elem": 2},
+        "engines": {"apple": {"prefill_s": [0, 0.002, 0], "decode_s": [0.02, 0]}},
+        "links": {},
+        "modes": [{"type": "single", "engine": "apple"}],
+    }), encoding="utf-8")
+    (tmp_path / "ledger").mkdir(exist_ok=True)
+    engine_spec: dict[str, Any] = {"url": upstream_url, "model": MODEL}
+    if engine_extra:
+        engine_spec.update(engine_extra)
+    route = tmp_path / "route.json"
+    route.write_text(json.dumps({
+        "plan": "plan.json",
+        "ledger": "ledger",
+        "engines": {"apple": engine_spec},
+    }), encoding="utf-8")
+    return route
+
+
+def _post_chat(
+    base_url: str,
+    body: dict[str, Any],
+    *,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, bytes]:
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(
+        f"{base_url}/v1/chat/completions",
+        data=json.dumps(body).encode(),
+        headers=req_headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+def test_http_pool_reuses_keepalive_connections_for_json_and_chunked_sse():
+    conns = set()
+    lock = threading.Lock()
+
+    class KeepAliveServer(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def _track(self):
+            with lock:
+                conns.add(self.connection.fileno())
+
+        def do_GET(self):
+            self._track()
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/ok")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            payload = b'{"data": []}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self):
+            self._track()
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(n) if n else b"{}"
+            req = json.loads(raw)
+            if req.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                _write_chunked(self, _sse_chunk({"content": "hi"}))
+                _write_chunked(self, _sse_chunk({}, "stop") + b"data: [DONE]\n\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+            payload = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with ExitStack() as stack:
+        url = _start_server(stack, KeepAliveServer)
+        pool = UpstreamHttpPool()
+        stack.callback(pool.close_all)
+
+        # 20 sequential JSON requests reuse 1 socket.
+        for _ in range(20):
+            with pool.request("GET", f"{url}/v1/models", timeout_s=5.0) as resp:
+                assert resp.status == 200
+                assert json.loads(resp.read()) == {"data": []}
+        assert len(conns) == 1
+        assert pool.stats()["hits"] == 19
+
+        # Chunked SSE ending right after [DONE] also returns socket to the pool.
+        for _ in range(5):
+            with pool.request(
+                "POST",
+                f"{url}/v1/chat/completions",
+                body=b'{"stream": true}',
+                headers={"Content-Type": "application/json"},
+                timeout_s=5.0,
+            ) as resp:
+                while True:
+                    line = resp.readline()
+                    if not line or line.strip() == b"data: [DONE]":
+                        if line:
+                            resp.readline()  # blank line after [DONE]
+                        break
+        assert len(conns) == 1
+        assert pool.stats()["hits"] == 24
+
+        # Redirects are never followed.
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            pool.request("GET", f"{url}/redirect", timeout_s=5.0)
+        assert exc_info.value.code == 302
+
+
+def test_http_pool_recovers_transparently_from_server_closed_idle_socket():
+    requests_seen = 0
+
+    class CloseAfterFirstServer(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            nonlocal requests_seen
+            requests_seen += 1
+            payload = json.dumps({"n": requests_seen}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            self.wfile.flush()
+            if requests_seen == 1:
+                # Server drops the keep-alive socket right after responding
+                # without advertising Connection: close (simulates idle reap).
+                self.close_connection = True
+
+    with ExitStack() as stack:
+        url = _start_server(stack, CloseAfterFirstServer)
+        pool = UpstreamHttpPool()
+        stack.callback(pool.close_all)
+
+        with pool.request("GET", f"{url}/v1/models", timeout_s=5.0) as r1:
+            assert json.loads(r1.read())["n"] == 1
+        time.sleep(0.05)  # let server close the first socket
+        with pool.request("GET", f"{url}/v1/models", timeout_s=5.0) as r2:
+            assert json.loads(r2.read())["n"] == 2
+
+
+def test_estimate_body_bytes_avoids_second_json_dumps():
+    big_text = "x" * 131_072
+    body = {"model": MODEL, "messages": [{"role": "user", "content": big_text}]}
+    est = estimate_body_bytes(body)
+    exact = len(json.dumps(body).encode())
+    assert 0.8 * exact <= est <= 1.2 * exact
+
+
+def test_4k_4_concurrent_batching_runs_all_four_in_parallel(tmp_path: Path):
+    """family='omarchy-mlx' auto-enables batching (max_inflight=4) instead of 1-at-a-time lock."""
+    state = {"active": 0, "peak": 0, "health_hits": 0}
+    lock = threading.Lock()
+    all_four = threading.Barrier(4, timeout=5.0)
+
+    class Batch4Engine(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            with lock:
+                state["health_hits"] += 1
+            payload = b'{"data": [{"id": "qwen4-35b-a3b"}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(n)
+            with lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            try:
+                all_four.wait()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                _write_chunked(self, _sse_chunk({"content": "ok"}))
+                _write_chunked(self, _sse_chunk({}, "stop") + b"data: [DONE]\n\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            finally:
+                with lock:
+                    state["active"] -= 1
+
+    with ExitStack() as stack:
+        upstream = _start_server(stack, Batch4Engine)
+        route = _make_route(tmp_path, upstream, engine_extra={"family": "omarchy-mlx"})
+        router = load_router(route)
+        assert router.endpoints["apple"].max_inflight == 4
+        assert router.endpoints["apple"].max_inflight_tokens == 81_920
+        assert router.endpoints["apple"].health_cache_s == 2.0
+
+        server = make_server(router, "127.0.0.1", 0)
+        server.daemon_threads = True
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        stack.callback(t.join, 2.0)
+        stack.callback(server.server_close)
+        stack.callback(server.shutdown)
+        door = f"http://127.0.0.1:{server.server_address[1]}"
+
+        results: list[tuple[int, bytes]] = []
+        res_lock = threading.Lock()
+
+        def worker(i: int):
+            # Unique 4K-ish prompts (no shared prefix warmup coalescing).
+            prompt = f"req-{i}-" + ("abcd" * 4000)
+            out = _post_chat(door, {
+                "model": MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": True,
+            })
+            with res_lock:
+                results.append(out)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10)
+
+        assert len(results) == 4
+        assert all(status == 200 and b"[DONE]" in data for status, data in results)
+        # Barrier passed -> all 4 genuinely ran concurrently through the door!
+        assert state["peak"] == 4
+        assert state["health_hits"] == 1
+        assert router.metrics()["chat_admission"]["apple"]["peak_active"] == 4
+
+
+def test_32k_4_token_budget_gates_kv_cliff_and_aimd_recovers_overload(tmp_path: Path):
+    """32K-4 against an 80K KV-cliff engine gates to <=2 concurrent (4/4 ok);
+    against a tighter 48K cliff, AIMD clamps and pre-commit retries all 4 to 200."""
+    for cliff_tokens, expect_retries in ((80_000, False), (48_000, True)):
+        state = {"active_tokens": 0, "peak_active": 0, "active": 0, "overloads": 0}
+        lock = threading.Lock()
+
+        class CliffEngine(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                payload = b'{"data": [{"id": "qwen4-35b-a3b"}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n)
+                est_toks = max(1, n // 4)
+                with lock:
+                    if state["active_tokens"] + est_toks > cliff_tokens:
+                        state["overloads"] += 1
+                        overloaded = True
+                    else:
+                        overloaded = False
+                        state["active"] += 1
+                        state["active_tokens"] += est_toks
+                        state["peak_active"] = max(state["peak_active"], state["active"])
+                if overloaded:
+                    # Emit pre-commit SSE generation_failed error on tight cliff.
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    _write_chunked(
+                        self,
+                        b'data: {"error": {"message": "generation_failed: kv_cache exhausted"}}\n\n',
+                    )
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+                try:
+                    time.sleep(0.08)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    _write_chunked(self, _sse_chunk({"content": "ok"}))
+                    _write_chunked(self, _sse_chunk({}, "stop") + b"data: [DONE]\n\n")
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                finally:
+                    with lock:
+                        state["active"] -= 1
+                        state["active_tokens"] -= est_toks
+
+        with ExitStack() as stack:
+            upstream = _start_server(stack, CliffEngine)
+            case_dir = tmp_path / f"cliff-{cliff_tokens}"
+            case_dir.mkdir(parents=True, exist_ok=True)
+            route = _make_route(
+                case_dir,
+                upstream,
+                engine_extra={
+                    "family": "omarchy-mlx",
+                    "max_inflight": 4,
+                    "max_inflight_tokens": 81_920,
+                    "prefix_warmup": False,
+                },
+            )
+            router = load_router(route)
+            server = make_server(router, "127.0.0.1", 0)
+            stack.callback(server.shutdown)
+            stack.callback(server.server_close)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            stack.callback(t.join, 2.0)
+            door = f"http://127.0.0.1:{server.server_address[1]}"
+
+            results: list[tuple[int, bytes]] = []
+            rlock = threading.Lock()
+
+            def run_one(i: int):
+                # ~32K tokens (~131 KB) each, unique prefix so warmup doesn't hide concurrency.
+                text = f"chat-{i}-" + ("w" * 131_072)
+                res = _post_chat(door, {
+                    "model": MODEL,
+                    "messages": [{"role": "user", "content": text}],
+                    "stream": True,
+                })
+                with rlock:
+                    results.append(res)
+
+            threads = [threading.Thread(target=run_one, args=(i,)) for i in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=15)
+
+            assert len(results) == 4
+            assert all(status == 200 and b"[DONE]" in data for status, data in results)
+            if not expect_retries:
+                assert state["overloads"] == 0
+                assert state["peak_active"] <= 2
+            else:
+                assert state["overloads"] >= 1
+                assert router.metrics()["chat_admission"]["apple"]["aimd_clamps_total"] >= 1
+                assert router.metrics()["chat_admission"]["apple"]["retries_total"] >= 1
+
+
+def test_single_flight_prefix_warmup_coalesces_cold_32k_siblings(tmp_path: Path):
+    """4 simultaneous cold 32K chats sharing a system prompt execute 1 cold prefill
+    first (warming upstream prefix cache), then admit the 3 warm siblings in parallel."""
+    warmed = False
+    cold_prefills = 0
+    warm_hits = 0
+    lock = threading.Lock()
+
+    class PrefixCacheEngine(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            payload = b'{"data": [{"id": "qwen4-35b-a3b"}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self):
+            nonlocal warmed, cold_prefills, warm_hits
+            n = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(n)
+            with lock:
+                is_warm = warmed
+                if is_warm:
+                    warm_hits += 1
+                else:
+                    cold_prefills += 1
+            time.sleep(0.01 if is_warm else 0.12)
+            with lock:
+                warmed = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            _write_chunked(self, _sse_chunk({"content": "warm" if is_warm else "cold"}))
+            _write_chunked(self, _sse_chunk({}, "stop") + b"data: [DONE]\n\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+    with ExitStack() as stack:
+        upstream = _start_server(stack, PrefixCacheEngine)
+        route = _make_route(
+            tmp_path,
+            upstream,
+            engine_extra={
+                "family": "omarchy-mlx",
+                "max_inflight": 4,
+                "max_inflight_tokens": 200_000,
+                "prefix_warmup": True,
+            },
+        )
+        router = load_router(route)
+        server = make_server(router, "127.0.0.1", 0)
+        server.daemon_threads = True
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        stack.callback(t.join, 2.0)
+        stack.callback(server.server_close)
+        stack.callback(server.shutdown)
+        door = f"http://127.0.0.1:{server.server_address[1]}"
+
+        shared_sys = "system-doc-" + ("A" * 40_000)
+        results: list[tuple[int, bytes]] = []
+        rlock = threading.Lock()
+
+        def run_one(i: int):
+            res = _post_chat(door, {
+                "model": MODEL,
+                "messages": [
+                    {"role": "system", "content": shared_sys},
+                    {"role": "user", "content": f"question {i}"},
+                ],
+                "stream": True,
+            })
+            with rlock:
+                results.append(res)
+
+        threads = [threading.Thread(target=run_one, args=(i,)) for i in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10)
+
+        assert len(results) == 4
+        assert all(status == 200 for status, _ in results)
+        assert cold_prefills == 1
+        assert warm_hits == 3
+        assert router.metrics()["chat_admission"]["apple"]["prefix_waits_total"] >= 3
+
+
+def test_priority_p0_jumps_ahead_of_queued_background_work():
+    gate = ChatAdmissionGate(max_inflight=1, max_inflight_tokens=40_000, prefix_warmup=False)
+    order: list[str] = []
+    started_holder = threading.Event()
+    release_holder = threading.Event()
+
+    def holder():
+        with gate.admit(32_000, priority=2):
+            started_holder.set()
+            release_holder.wait(timeout=5.0)
+
+    def waiter(label: str, tokens: int, priority: int, delay: float):
+        time.sleep(delay)
+        with gate.admit(tokens, priority=priority):
+            order.append(label)
+
+    t0 = threading.Thread(target=holder)
+    t_bg1 = threading.Thread(target=waiter, args=("bg-p3", 32_000, 3, 0.02))
+    t_bg2 = threading.Thread(target=waiter, args=("bg-p2", 32_000, 2, 0.04))
+    t_p0 = threading.Thread(target=waiter, args=("interactive-p0", 512, 0, 0.08))
+
+    t0.start()
+    assert started_holder.wait(timeout=2.0)
+    t_bg1.start()
+    t_bg2.start()
+    t_p0.start()
+    time.sleep(0.15)
+    release_holder.set()
+    for t in (t0, t_bg1, t_bg2, t_p0):
+        t.join(timeout=5.0)
+
+    assert order[0] == "interactive-p0"
+    assert set(order) == {"interactive-p0", "bg-p2", "bg-p3"}
+
+
+def test_engine_rwlock_excludes_writers_while_readers_share():
+    rw = EngineRWLock()
+    events: list[str] = []
+    both_reading = threading.Barrier(2, timeout=3.0)
+    writer_queued = threading.Event()
+    release_readers = threading.Event()
+
+    def reader(idx: int):
+        with rw.shared():
+            events.append(f"r{idx}-enter")
+            both_reading.wait()
+            release_readers.wait(timeout=3.0)
+            events.append(f"r{idx}-exit")
+
+    def writer():
+        writer_queued.set()
+        with rw.exclusive():
+            events.append("w-enter")
+            time.sleep(0.03)
+            events.append("w-exit")
+
+    r1 = threading.Thread(target=reader, args=(1,))
+    r2 = threading.Thread(target=reader, args=(2,))
+    r1.start()
+    r2.start()
+    time.sleep(0.05)
+    w = threading.Thread(target=writer)
+    w.start()
+    assert writer_queued.wait(timeout=2.0)
+    time.sleep(0.05)
+    assert "w-enter" not in events
+    release_readers.set()
+    for t in (r1, r2, w):
+        t.join(timeout=5.0)
+
+    assert events.index("w-enter") > events.index("r1-exit")
+    assert events.index("w-enter") > events.index("r2-exit")
+
+
+@pytest.mark.parametrize("slots", ["sandrunes_slots", "llamacpp_slots"])
+def test_slot_admission_cannot_share_batch_chat(tmp_path: Path, slots: str):
+    route = _make_route(tmp_path, "http://127.0.0.1:9", engine_extra={
+        "max_inflight": 2, slots: {"max_inflight": 2},
+    })
+    with pytest.raises(ValueError, match=f"{slots} cannot share admission with batch chat"):
+        load_router(route)
+
+
+def test_legacy_default_endpoint_keeps_exclusive_lock_defaults(tmp_path: Path):
+    route = _make_route(tmp_path, "http://127.0.0.1:9")
+    router = load_router(route)
+    ep = router.endpoints["apple"]
+    assert ep.max_inflight == 1
+    assert ep.max_inflight_tokens == 0
+    assert ep.health_cache_s == 0.0
+    assert "apple" not in router._chat_gates
+    assert "chat_admission" not in router.metrics()

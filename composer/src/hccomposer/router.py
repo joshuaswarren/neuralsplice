@@ -62,6 +62,23 @@ from hccomposer.handoff import (
 from hccomposer.parity import ParityLedger
 from hccomposer.planfile import load_plan
 from hccomposer.planner import Estimate, Mode, Request, Single, SpecFabric, UnifiedMemoryKV, XKVBridge, choose, estimate
+from hccomposer.router_pool import (
+    BATCHING_CHAT_FAMILIES,
+    DEFAULT_BATCH_HEALTH_CACHE_S,
+    DEFAULT_BATCH_MAX_INFLIGHT,
+    DEFAULT_BATCH_MAX_INFLIGHT_TOKENS,
+    DEFAULT_HTTP_POOL,
+    ChatAdmissionGate,
+    EngineRWLock,
+    ReplayPrefixResponse,
+    estimate_body_bytes,
+    estimate_prompt_tokens,
+    is_overload_error,
+    parse_priority,
+    peek_first_sse_event,
+    prefix_fingerprint,
+    tune_socket,
+)
 
 from . import sandrunes
 from .http_limits import LimitedHandler, LimitedServer
@@ -225,6 +242,11 @@ class Endpoint:
     # wire model stays the canonical `model` (same contract the native door
     # gives route.json "aliases").
     aliases: tuple[str, ...] = ()
+    # Batching chat passthrough controls (0/1 = legacy exclusive lock).
+    max_inflight: int = 1
+    max_inflight_tokens: int = 0
+    prefix_warmup: bool = False
+    health_cache_s: float = 0.0
 
 
 class RouteError(Exception):
@@ -382,27 +404,51 @@ def _fetch(url: str, path: Path, size: int) -> None:
         raise OSError(f"the slot relay {url} sent {size - left} of the {size} bytes saved")
 
 
+def _read_health_json(response) -> Any:
+    """Read a health-probe JSON body, avoiding an EOF hang if an HTTP/1.0
+    handler omits Content-Length on a keep-alive connection."""
+    raw_resp = getattr(response, "_resp", response)
+    if (
+        getattr(raw_resp, "version", 11) == 10
+        and getattr(raw_resp, "length", None) is None
+        and not getattr(raw_resp, "chunked", False)
+        and hasattr(response, "read1")
+    ):
+        buf = bytearray()
+        while len(buf) < 1_048_576:
+            chunk = response.read1(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            try:
+                return json.loads(buf)
+            except json.JSONDecodeError:
+                continue
+        return json.loads(buf)
+    return json.loads(response.read())
+
+
 def _healthy(endpoint: Endpoint, timeout_s: float) -> bool:
     if "://" not in endpoint.url:
         # an in-process engine (e.g. an mlx verify model directory): healthy iff the model exists
         return Path(endpoint.url).exists()
     try:
         if endpoint.xkv:
-            with urllib.request.urlopen(f"{endpoint.url}/v1/health", timeout=timeout_s) as response:
-                health = json_object(json.loads(response.read()))
+            with DEFAULT_HTTP_POOL.request("GET", f"{endpoint.url}/v1/health", timeout_s=timeout_s) as response:
+                health = json_object(_read_health_json(response))
                 return response.status == 200 and bool(health.get("engine") and health.get("model"))
         # the same health contract discovery uses — /v1/models answering a data list —
         # because not every OpenAI surface serves /health (Ollama 404s it)
-        with urllib.request.urlopen(f"{endpoint.url}/v1/models", timeout=timeout_s) as response:
-            return response.status == 200 and isinstance(json.loads(response.read()).get("data"), list)
-    except (OSError, ValueError):
+        with DEFAULT_HTTP_POOL.request("GET", f"{endpoint.url}/v1/models", timeout_s=timeout_s) as response:
+            return response.status == 200 and isinstance(_read_health_json(response).get("data"), list)
+    except (OSError, ValueError, http.client.HTTPException):
         return False
 
 
 def _answer_timeout(body: Mapping[str, Any] | bytes) -> float:
     """Seconds to wait for an answer to `body`. A buffered engine is silent until its last token, so a wait cannot
     tell a long prompt from a dead engine. It grows with the request, and a short one still fails as soon as before."""
-    size = len(body) if isinstance(body, bytes) else len(json.dumps(body))
+    size = len(body) if isinstance(body, bytes) else estimate_body_bytes(body)
     return min(TIMEOUT_S + size / PROMPT_BYTES_PER_S, MAX_TIMEOUT_S)
 
 
@@ -431,6 +477,18 @@ class Router:
         self._specfabric_executor = specfabric_executor
         self._locks = {name: threading.Lock() for name in self.endpoints}
         self._slots: dict[str, sandrunes.SlotPool] = {}
+        self._chat_gates: dict[str, ChatAdmissionGate] = {
+            name: ChatAdmissionGate(
+                max_inflight=ep.max_inflight,
+                max_inflight_tokens=ep.max_inflight_tokens,
+                prefix_warmup=ep.prefix_warmup,
+            )
+            for name, ep in self.endpoints.items()
+            if ep.max_inflight > 1
+        }
+        self._rwlocks = {name: EngineRWLock() for name in self._chat_gates}
+        self._health_locks = {name: threading.Lock() for name, ep in self.endpoints.items() if ep.health_cache_s > 0}
+        self._health_cache: dict[str, float] = {}
         # Engines whose slot may still hold KV state that another engine computed, because its erase failed.
         self._quarantined: set[str] = set()
         self._retries: dict[str, threading.Thread] = {}
@@ -530,6 +588,17 @@ class Router:
         except HandoffError as error:
             raise RouteError(502, str(error)) from error
 
+    def _endpoint_healthy(self, name: str, endpoint: Endpoint) -> bool:
+        if name not in self._health_locks:
+            return _healthy(endpoint, HEALTH_TIMEOUT_S)
+        with self._health_locks[name]:
+            if self._health_cache.get(name, 0.0) > time.monotonic():
+                return True
+            if not _healthy(endpoint, HEALTH_TIMEOUT_S):
+                return False
+            self._health_cache[name] = time.monotonic() + endpoint.health_cache_s
+            return True
+
     @contextmanager
     def _chat_engine(
         self, body: Mapping[str, Any], *, stream: bool = False,
@@ -551,7 +620,7 @@ class Router:
         if pool:
             healthy = pool.healthy(lambda: _healthy(endpoint, HEALTH_TIMEOUT_S))
         else:
-            healthy = _healthy(endpoint, HEALTH_TIMEOUT_S)
+            healthy = self._endpoint_healthy(engine, endpoint)
         if not healthy:
             raise RouteError(503, f"{engine} not healthy")
         ready = None
@@ -562,9 +631,11 @@ class Router:
                 if (pool and body.get("id_slot", -1) == -1 and body.get("n", 1) == 1
                         and not body.get("parity")):
                     ready = held.enter_context(pool.chat(body, stream=stream))
-                    self._check_quarantine(engine)
+                elif engine in self._rwlocks:
+                    held.enter_context(self._rwlocks[engine].shared())
                 else:
-                    held.enter_context(self._holding(engine))
+                    held.enter_context(self._exclusive(engine))
+                self._check_quarantine(engine)
             except ValueError as error:
                 raise RouteError(503, str(error)) from error
             try:
@@ -572,6 +643,9 @@ class Router:
             except RouteError:
                 if pool:
                     pool.invalidate_health()
+                elif engine in self._health_locks:
+                    with self._health_locks[engine]:
+                        self._health_cache.pop(engine, None)
                 raise
 
     def _chat_body(self, engine: str, body: Mapping[str, Any], *, stream: bool) -> dict[str, Any]:
@@ -583,37 +657,155 @@ class Router:
             forward.setdefault("cache_prompt", True)
         return forward
 
-    def complete_chat(self, body: Mapping[str, Any]) -> dict[str, Any]:
+    def _chat_headers(self, priority: str | None) -> dict[str, str] | None:
+        if priority and priority.strip():
+            return {"X-Darkhorse-Priority": priority.strip()}
+        return None
+
+    def complete_chat(self, body: Mapping[str, Any], *, priority: str | None = None) -> dict[str, Any]:
         """Forward a chat request to its engine, using that engine's native chat template."""
         with self._chat_engine(body) as (engine, endpoint, _):
-            node = http_node(url=f"{endpoint.url}/v1/chat/completions", model=endpoint.model,
-                             timeout_s=_answer_timeout(body))
-            try:
-                return chat_stream.checked_answer(node.call(self._chat_body(engine, body, stream=False)))
-            except chat_stream.BROKEN as error:
-                # A refused, timed-out, 5xx or unreadable engine is not the caller's fault.
-                raise RouteError(502, f"{engine} failed: {error}") from error
+            gate = self._chat_gates.get(engine)
+            forward = self._chat_body(engine, body, stream=False)
+            timeout_s = _answer_timeout(forward)
+            if gate is None:
+                node = http_node(url=f"{endpoint.url}/v1/chat/completions", model=endpoint.model,
+                                 timeout_s=timeout_s)
+                try:
+                    return chat_stream.checked_answer(node.call(forward))
+                except chat_stream.BROKEN as error:
+                    # A refused, timed-out, 5xx or unreadable engine is not the caller's fault.
+                    raise RouteError(502, f"{engine} failed: {error}") from error
+            tokens = estimate_prompt_tokens(forward)
+            prio = parse_priority(priority)
+            pkey = prefix_fingerprint(forward) if gate.prefix_warmup else None
+            payload = json.dumps(forward, allow_nan=False).encode()
+            extra_headers = self._chat_headers(priority)
+            last_error: Exception | None = None
+            for attempt in range(3):
+                lease = gate.acquire(tokens, priority=prio, prefix_key=pkey, timeout_s=timeout_s)
+                overload = False
+                ok = False
+                try:
+                    with open_post(
+                        f"{endpoint.url}/v1/chat/completions", payload, timeout_s, headers=extra_headers
+                    ) as response:
+                        raw = response.read(4 * 1024 * 1024 + 1)
+                    if len(raw) > 4 * 1024 * 1024:
+                        raise ValueError("oversized reply")
+                    answer = chat_stream.checked_answer(json.loads(raw))
+                    lease.mark_warm()
+                    ok = True
+                    return answer
+                except urllib.error.HTTPError as error:
+                    last_error = error
+                    detail = ""
+                    try:
+                        detail = error.read()[:300].decode(errors="replace")
+                    except Exception:
+                        pass
+                    if is_overload_error(error.code, detail) and attempt < 2:
+                        overload = True
+                        gate.retries_total += 1
+                    else:
+                        raise RouteError(502, f"{engine} failed: {error}") from error
+                except chat_stream.BROKEN as error:
+                    last_error = error
+                    if is_overload_error(None, str(error)) and attempt < 2:
+                        overload = True
+                        gate.retries_total += 1
+                    else:
+                        raise RouteError(502, f"{engine} failed: {error}") from error
+                finally:
+                    lease.release(overload=overload, ok=ok)
+            raise RouteError(502, f"{engine} failed: {last_error}")
 
-    def stream_chat(self, body: Mapping[str, Any]) -> Generator[bytes]:
+    def stream_chat(self, body: Mapping[str, Any], *, priority: str | None = None) -> Generator[bytes]:
         """The same request as the engine's own SSE events, as they arrive. Failures before the first event raise
         RouteError. Close the generator to drop the engine call and free the engine."""
         with self._chat_engine(body, stream=True) as (engine, endpoint, ready):
+            gate = self._chat_gates.get(engine)
             forward = self._chat_body(engine, body, stream=True)
-            try:
-                data = json.dumps(forward, allow_nan=False).encode()
-                response = open_post(f"{endpoint.url}/v1/chat/completions", data, _answer_timeout(data))
-                with response, closing(chat_stream.relay(response, engine)) as events:
-                    while ready is not None:
-                        event = next(events, None)
-                        if event is None:
-                            return
-                        if sandrunes.generating(event):
-                            ready()
-                            ready = None
-                        yield event
-                    yield from events
-            except chat_stream.BROKEN as error:
-                raise RouteError(502, f"{engine} failed: {error}") from error
+            payload = json.dumps(forward, allow_nan=False).encode()
+            timeout_s = _answer_timeout(payload)
+            if gate is None:
+                try:
+                    response = open_post(f"{endpoint.url}/v1/chat/completions", payload, timeout_s)
+                    with response, closing(chat_stream.relay(response, engine)) as events:
+                        while ready is not None:
+                            event = next(events, None)
+                            if event is None:
+                                return
+                            if sandrunes.generating(event):
+                                ready()
+                                ready = None
+                            yield event
+                        yield from events
+                except chat_stream.BROKEN as error:
+                    raise RouteError(502, f"{engine} failed: {error}") from error
+                return
+            extra_headers = self._chat_headers(priority)
+            tokens = estimate_prompt_tokens(forward)
+            prio = parse_priority(priority)
+            pkey = prefix_fingerprint(forward) if gate.prefix_warmup else None
+            last_error: Exception | None = None
+            for attempt in range(3):
+                lease = gate.acquire(tokens, priority=prio, prefix_key=pkey, timeout_s=timeout_s)
+                overload = False
+                ok = False
+                committed = False
+                try:
+                    response = open_post(
+                        f"{endpoint.url}/v1/chat/completions", payload, timeout_s, headers=extra_headers
+                    )
+                    with response:
+                        stream_source: Any = response
+                        if response.headers.get_content_type() == "text/event-stream":
+                            raw_first, first_lines = peek_first_sse_event(response, chat_stream.MAX_REPLY)
+                            if (
+                                raw_first
+                                and is_overload_error(None, raw_first.decode("utf-8", "replace"))
+                                and attempt < 2
+                            ):
+                                overload = True
+                                gate.retries_total += 1
+                                last_error = ValueError(raw_first.decode("utf-8", "replace").strip())
+                                response._tainted = True
+                                continue
+                            stream_source = ReplayPrefixResponse(response, first_lines)
+                        with closing(chat_stream.relay(stream_source, engine)) as events:
+                            first = next(events)
+                            lease.mark_warm()
+                            committed = True
+                            yield first
+                            for event in events:
+                                yield event
+                    ok = True
+                    return
+                except StopIteration:
+                    raise RouteError(502, f"{engine} failed: closed the stream without an event") from None
+                except urllib.error.HTTPError as error:
+                    last_error = error
+                    detail = ""
+                    try:
+                        detail = error.read()[:300].decode(errors="replace")
+                    except Exception:
+                        pass
+                    if not committed and is_overload_error(error.code, detail) and attempt < 2:
+                        overload = True
+                        gate.retries_total += 1
+                    else:
+                        raise RouteError(502, f"{engine} failed: {error}") from error
+                except chat_stream.BROKEN as error:
+                    last_error = error
+                    if not committed and is_overload_error(None, str(error)) and attempt < 2:
+                        overload = True
+                        gate.retries_total += 1
+                    else:
+                        raise RouteError(502, f"{engine} failed: {error}") from error
+                finally:
+                    lease.release(overload=overload, ok=ok)
+            raise RouteError(502, f"{engine} failed: {last_error}")
 
     def _engine_gap(self, mode: Mode, healthy: set[str]) -> str | None:
         with self._retry_lock:
@@ -1021,11 +1213,16 @@ class Router:
         if parking is not None:
             cap = parking["cap_bytes"]
             parking["occupancy_ratio"] = round(parking["bytes"] / cap, 6) if cap else None
-        return {
+        result: dict[str, Any] = {
             "schema": "composer-metrics/1",
             "kv_prefix_cache": kv,
             "conversation_parking": parking,
         }
+        if self._chat_gates:
+            result["chat_admission"] = {
+                name: gate.stats() for name, gate in sorted(self._chat_gates.items())
+            }
+        return result
 
     def prometheus_metrics(self) -> str:
         """Prometheus exposition of metrics(). Gauges with no honest reading
@@ -1329,6 +1526,8 @@ class Router:
         return max(1, len(prompt) // 4)
 
     def _exclusive(self, name: str):
+        if name in self._rwlocks:
+            return self._rwlocks[name].exclusive()
         pool = self._slots.get(name)
         return pool.exclusive() if pool else self._locks[name]
 
@@ -1609,20 +1808,54 @@ def _endpoint(spec: Mapping[str, Any], base: Path | None = None) -> Endpoint:
     model = spec["model"]
     if model in aliases:
         raise ValueError(f"aliases must not repeat the canonical model id {model!r}")
+    family = str(spec.get("family", ""))
+    xkv_flag = bool(spec.get("xkv"))
+    batch_default = (
+        family in BATCHING_CHAT_FAMILIES
+        and not xkv_flag
+        and not slot_dir
+        and not relay
+    ) or bool(spec.get("batch_chat"))
+    raw_inflight = spec.get("max_inflight")
+    if raw_inflight is not None:
+        if type(raw_inflight) is not int or raw_inflight < 1:
+            raise ValueError(f"max_inflight must be a positive integer, got {raw_inflight!r}")
+        max_inflight = raw_inflight
+    else:
+        max_inflight = DEFAULT_BATCH_MAX_INFLIGHT if batch_default else 1
+    raw_tokens = spec.get("max_inflight_tokens")
+    if raw_tokens is not None:
+        if type(raw_tokens) is not int or raw_tokens < 0:
+            raise ValueError(f"max_inflight_tokens must be a non-negative integer, got {raw_tokens!r}")
+        max_inflight_tokens = raw_tokens
+    else:
+        max_inflight_tokens = DEFAULT_BATCH_MAX_INFLIGHT_TOKENS if max_inflight > 1 else 0
+    prefix_warmup = bool(spec.get("prefix_warmup", max_inflight > 1))
+    raw_health_ttl = spec.get("health_cache_s")
+    if raw_health_ttl is not None:
+        if isinstance(raw_health_ttl, bool) or not isinstance(raw_health_ttl, (int, float)) or raw_health_ttl < 0:
+            raise ValueError(f"health_cache_s must be a non-negative number, got {raw_health_ttl!r}")
+        health_cache_s = float(raw_health_ttl)
+    else:
+        health_cache_s = DEFAULT_BATCH_HEALTH_CACHE_S if max_inflight > 1 else 0.0
     return Endpoint(
         spec["url"].rstrip("/"),
         model,
         Path(slot_dir) if slot_dir else None,
         relay.rstrip("/") if relay else None,
         frozenset(roles),
-        xkv=bool(spec.get("xkv")),
+        xkv=xkv_flag,
         prefill_node=str(prefill_node) if prefill_node else None,
         prefix_tokens=prefix_tokens,
         offload_proof=_offload_proof(spec, base),
         managed=bool(spec.get("managed")),
-        family=str(spec.get("family", "")),
+        family=family,
         capabilities=dict(spec["capabilities"]) if isinstance(spec.get("capabilities"), Mapping) else None,
         aliases=tuple(dict.fromkeys(aliases)),
+        max_inflight=max_inflight,
+        max_inflight_tokens=max_inflight_tokens,
+        prefix_warmup=prefix_warmup,
+        health_cache_s=health_cache_s,
     )
 
 
@@ -1666,6 +1899,8 @@ def load_router(path: Path, conversation_cache_mib: float | None = None) -> Rout
             if len(slot_keys) > 1:
                 raise ValueError("choose only one of sandrunes_slots and llamacpp_slots")
             key = slot_keys.pop()
+            if name in router._chat_gates:
+                raise ValueError(f"{key} cannot share admission with batch chat")
             if ep.xkv or ep.managed or sum(other.url == ep.url for other in router.endpoints.values()) != 1:
                 raise ValueError(f"{key} needs a dedicated HTTP engine; use aliases for extra model ids")
             router._slots[name] = sandrunes.probe(ep.url, ep.model, spec[key], HEALTH_TIMEOUT_S,
@@ -1683,8 +1918,11 @@ def make_server(router: Router, bind: str, port: int) -> ThreadingHTTPServer:
     block, the chat path accepts only the explicit 'handoff' model instead."""
 
     class Handler(LimitedHandler):
-        # Don't hold a small first delta behind the ACK for the response headers.
         disable_nagle_algorithm = True
+
+        def setup(self) -> None:
+            super().setup()
+            tune_socket(self.connection)
 
         def do_GET(self) -> None:
             if self.path == "/health":
@@ -1730,9 +1968,10 @@ def make_server(router: Router, bind: str, port: int) -> ThreadingHTTPServer:
                     if body.get("stream"):
                         return self._stream(frame.encode() for frame in stream_frames(answer))
                     return self._reply(200, answer)
+                priority = self.headers.get("X-Darkhorse-Priority")
                 if not body.get("stream"):
-                    return self._reply(200, router.complete_chat(body))
-                with closing(router.stream_chat(body)) as events:
+                    return self._reply(200, router.complete_chat(body, priority=priority))
+                with closing(router.stream_chat(body, priority=priority)) as events:
                     self._stream(events)
             except json.JSONDecodeError as error:
                 self._reply(502, {"error": {"code": 502, "message": f"an engine returned unparseable JSON: {error}"}})
