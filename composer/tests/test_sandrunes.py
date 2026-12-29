@@ -106,9 +106,10 @@ def test_discovered_main_uses_its_worker_and_its_tokenizer(tmp_path, monkeypatch
     monkeypatch.setattr(cli.hardware, "free_model_memory", lambda: 1_000_000)
     calls = []
     monkeypatch.setattr(cli.subprocess, "run", lambda argv, **_: calls.append(argv) or CompletedProcess(argv, 0))
-    model, why, uncovered, engine_args = cli._managed_model(route, "127.0.0.1")
+    model, why, uncovered, engine_args = cli._managed_model(route, "127.0.0.1", n_ctx=246784)
     assert (model, why, uncovered) == (weights, "", [])
-    assert engine_args == ["--gguf-backend", "sandrune", "--require-sandrunes-abi", "--tokenizer-url", URL]
+    assert engine_args == ["--gguf-backend", "sandrune", "--require-sandrunes-abi", "--tokenizer-url", URL,
+                           "--n-ctx", "246784"]
     assert calls == [["splice-door", "serve", "--model", str(weights), *engine_args, "--dry-run"]]
 
 

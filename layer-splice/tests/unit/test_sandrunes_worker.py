@@ -16,8 +16,8 @@ def test_sandrunes_requires_native_worker_abi(abi, spawnable, monkeypatch, tmp_p
     assert worker_report["sandrunes_abi"] is spawnable
 
 
-@pytest.mark.parametrize("root", [32 * 1024, 240 * 1024])
-def test_long_prefix_plan_uses_native_worker_and_preserves_context(root, monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize(("root", "abi_ok"), [(32 * 1024, True), (240 * 1024, True), (32 * 1024, False)])
+def test_long_prefix_plan_uses_native_worker_and_preserves_context(root, abi_ok, monkeypatch, capsys, tmp_path):
     import json
 
     from layersplice import splice_cli
@@ -31,13 +31,17 @@ def test_long_prefix_plan_uses_native_worker_and_preserves_context(root, monkeyp
     monkeypatch.setattr(auto_router, "discover_draft", lambda *_: "")
     monkeypatch.setattr(auto_router, "probe_engines", lambda: {
         "llamacpp": {"spawnable": True, "verify": True},
-        "sandrune": {"spawnable": True, "verify": True, "sandrunes_abi": True},
+        "sandrune": {"spawnable": True, "verify": abi_ok, "sandrunes_abi": abi_ok},
     })
     monkeypatch.setattr(splice_cli.gpu_budget, "probe_vram_bytes", lambda: None)
     monkeypatch.delenv("LS_SANDRUNE_BIN", raising=False)
-    assert splice_cli.main(["serve", "--model", str(model), "--gguf-backend", "sandrune", "--require-sandrunes-abi",
-                            "--n-ctx", str(ctx),
-                            "--no-tokenizer", "--dry-run"]) == 0
+    status = splice_cli.main(["serve", "--model", str(model), "--gguf-backend", "sandrune",
+                              "--require-sandrunes-abi", "--n-ctx", str(ctx), "--no-tokenizer", "--dry-run"])
+    if not abi_ok:
+        output = capsys.readouterr()
+        assert status == 2 and "ABI 1" in output.err and not output.out
+        return
+    assert status == 0
     report = json.loads(capsys.readouterr().out)
     stage, = report["plan"]["stages"]
     assert stage["engine"] == "sandrune"
