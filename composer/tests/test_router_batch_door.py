@@ -23,7 +23,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -681,6 +681,49 @@ def test_thermal_limit_refreshes_before_dispatching_queued_chats(thermal_probe, 
             gate.acquire(1, timeout_s=0)
         assert gate.stats()["active_inflight"] == 2
         waiting.result(timeout=1).release()
+
+
+def test_thermal_tick_survives_arrival_at_idle_unlock(thermal_probe, monkeypatch):
+    monkeypatch.setattr(router_pool, "THERMAL_TICK_S", 0.01)
+    gate = ChatAdmissionGate(max_inflight=4)
+    lock = gate._lock
+    with ExitStack() as chats:
+        @contextmanager
+        def admit_on_unlock():
+            with lock:
+                yield
+            gate._lock = lock
+            assert gate._ticker is None
+            chats.enter_context(gate.admit(1))
+            thermal_probe.return_value = host_profile.ThermalState.throttled
+
+        # Run the retiring ticker inline so the chat arrives at its first unlock.
+        gate._ticker = threading.current_thread()
+        gate._lock = admit_on_unlock()
+        gate._run_ticker()
+
+        assert gate._ticker is not None
+        deadline = time.monotonic() + 2
+        while gate.stats()["effective_max_inflight"] != 2 and time.monotonic() < deadline:
+            time.sleep(0.002)
+        assert gate.stats()["effective_max_inflight"] == 2
+
+
+def test_thermal_tick_restarts_after_probe_error_while_busy(thermal_probe, monkeypatch):
+    monkeypatch.setattr(router_pool, "THERMAL_TICK_S", 0.01)
+    gate = ChatAdmissionGate(max_inflight=4)
+    gate._ticker = threading.current_thread()
+
+    def fail_once(**kwargs):
+        thermal_probe.side_effect = None
+        raise RuntimeError("probe failed")
+
+    with gate.admit(1):
+        thermal_probe.side_effect = fail_once
+        with pytest.raises(RuntimeError, match="probe failed"):
+            gate._run_ticker()
+        assert gate._ticker is not None and gate._ticker is not threading.current_thread()
+        assert gate._ticker.is_alive()
 
 
 def test_thermal_tick_probes_while_busy_stops_once_idle_and_restarts(thermal_probe, monkeypatch):

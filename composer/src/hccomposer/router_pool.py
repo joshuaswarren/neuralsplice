@@ -812,11 +812,15 @@ class ChatAdmissionGate:
                 self._ticker_wake.wait(THERMAL_TICK_S)
                 with self._lock:
                     if self._active_inflight == 0 and not self._waiters:
+                        self._ticker = None  # the next acquire must see the vacancy at unlock
                         return
                 self.tick()
-        finally:
+        except BaseException:
             with self._lock:
-                self._ticker = None  # the next busy moment starts a fresh tick
+                self._ticker = None
+                if self._active_inflight or self._waiters:
+                    self._start_ticker_locked()
+            raise
 
     def _can_admit(self, tokens: int) -> bool:
         if self._active_inflight >= self._slot_limit:
