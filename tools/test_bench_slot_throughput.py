@@ -181,7 +181,10 @@ def test_no_cpu_sensor_never_invents_a_wait():
     assert slept == []
 
 
-def test_slot_count_waits_once_before_capturing_thermal_state(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("cooldown, waits", [(0.5, [call.sleep(0.5)]), (0, [])])
+def test_slot_count_waits_once_before_capturing_thermal_state(
+    monkeypatch: pytest.MonkeyPatch, cooldown: float, waits: list,
+):
     timeline = Mock()
     timeline.cooled_to.return_value = "no-sensor"
     timeline.throttle_state.return_value = "nominal"
@@ -193,10 +196,12 @@ def test_slot_count_waits_once_before_capturing_thermal_state(monkeypatch: pytes
     def sensor() -> bench.Reading:
         return bench.Reading(None, "unavailable")
 
-    step = bench.run_slot_count("http://127.0.0.1", "model", slots=1, requests=1,
-                                max_tokens=2, timeout=1, cooldown=3.0, cpu=sensor, gpu=sensor)
+    step = bench.run_slot_count(
+        "http://127.0.0.1", "model", slots=1, requests=1,
+        max_tokens=2, timeout=1, cooldown=cooldown, cpu=sensor, gpu=sensor,
+    )
 
-    assert timeline.mock_calls == [call.sleep(3.0), call.cooled_to(None, sensor), call.throttle_state()]
+    assert timeline.mock_calls == [*waits, call.cooled_to(None, sensor), call.throttle_state()]
     assert (step["cooling"], step["thermal_state_at_start"]) == ("no-sensor", "nominal")
 
 
