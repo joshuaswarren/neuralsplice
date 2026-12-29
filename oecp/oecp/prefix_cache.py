@@ -14,9 +14,11 @@ import re
 import shutil
 import stat
 import struct
+import sys
 import tempfile
 import time
 import zlib
+from array import array
 from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -25,6 +27,17 @@ _FORMAT = (b"OECPKV01", 1)
 _HEADER = struct.Struct("<8sI32s32sQI")  # magic, version, state fingerprint, token SHA-256, size, CRC-32
 _FREE_FLOOR = 2 << 30  # Same free-space reserve as XKV's SSD tier.
 _COMPARE_BYTES = 64 << 10
+_NATIVE_LE_U32 = sys.byteorder == "little" and array("I").itemsize == 4
+
+
+def _token_bytes(tokens: Sequence[int]) -> bytes | array:
+    # Avoid expanding long prefixes into arguments. array() treats bytes as raw storage, not IDs.
+    if _NATIVE_LE_U32 and type(tokens) in (list, tuple):
+        try:
+            return array("I", tokens)
+        except (TypeError, OverflowError) as exc:
+            raise struct.error(str(exc)) from exc
+    return struct.pack(f"<{len(tokens)}I", *tokens)
 
 
 def _key(descriptor: dict, quant: str, tokens: Sequence[int]) -> tuple[bytes, bytes]:
@@ -39,8 +52,7 @@ def _key(descriptor: dict, quant: str, tokens: Sequence[int]) -> tuple[bytes, by
         descriptor["layers"],
     )
     state = json.dumps(identity + layout, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    ids = struct.pack(f"<{len(tokens)}I", *tokens)
-    return hashlib.sha256(state.encode()).digest(), hashlib.sha256(ids).digest()
+    return hashlib.sha256(state.encode()).digest(), hashlib.sha256(_token_bytes(tokens)).digest()
 
 
 def _record_size(path: Path) -> int | None:
