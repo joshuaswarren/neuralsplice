@@ -23,7 +23,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -681,6 +681,273 @@ def test_thermal_limit_refreshes_before_dispatching_queued_chats(thermal_probe, 
             gate.acquire(1, timeout_s=0)
         assert gate.stats()["active_inflight"] == 2
         waiting.result(timeout=1).release()
+
+
+def test_thermal_tick_survives_arrival_at_idle_unlock(thermal_probe, monkeypatch):
+    monkeypatch.setattr(router_pool, "THERMAL_TICK_S", 0.01)
+    gate = ChatAdmissionGate(max_inflight=4)
+    lock = gate._lock
+    with ExitStack() as chats:
+        @contextmanager
+        def admit_on_unlock():
+            with lock:
+                yield
+            gate._lock = lock
+            assert gate._ticker is None
+            chats.enter_context(gate.admit(1))
+            thermal_probe.return_value = host_profile.ThermalState.throttled
+
+        # Run the retiring ticker inline so the chat arrives at its first unlock.
+        gate._ticker = threading.current_thread()
+        gate._lock = admit_on_unlock()
+        gate._run_ticker()
+
+        assert gate._ticker is not None
+        deadline = time.monotonic() + 2
+        while gate.stats()["effective_max_inflight"] != 2 and time.monotonic() < deadline:
+            time.sleep(0.002)
+        assert gate.stats()["effective_max_inflight"] == 2
+
+
+def test_thermal_tick_restarts_after_probe_error_while_busy(thermal_probe, monkeypatch):
+    monkeypatch.setattr(router_pool, "THERMAL_TICK_S", 0.01)
+    gate = ChatAdmissionGate(max_inflight=4)
+    gate._ticker = threading.current_thread()
+
+    def fail_once(**kwargs):
+        thermal_probe.side_effect = None
+        raise RuntimeError("probe failed")
+
+    with gate.admit(1):
+        thermal_probe.side_effect = fail_once
+        with pytest.raises(RuntimeError, match="probe failed"):
+            gate._run_ticker()
+        assert gate._ticker is not None and gate._ticker is not threading.current_thread()
+        assert gate._ticker.is_alive()
+
+
+def test_thermal_tick_probes_while_busy_stops_once_idle_and_restarts(thermal_probe, monkeypatch):
+    tick = 0.02
+    monkeypatch.setattr(router_pool, "THERMAL_TICK_S", tick)
+    gate = ChatAdmissionGate(max_inflight=4)
+    assert thermal_probe.call_count == 0  # an unused gate has no tick
+
+    def within(seconds: float, reached) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and not reached():
+            time.sleep(0.002)
+        return reached()
+
+    with gate.admit(1):
+        assert within(2, lambda: thermal_probe.call_count >= 3)  # probed every tick while busy
+    time.sleep(0.2)  # long enough for the tick to find the gate idle and exit
+    idle = thermal_probe.call_count
+    time.sleep(0.2)
+    assert thermal_probe.call_count == idle  # an idle gate is not probed
+
+    with gate.admit(1):
+        assert within(2, lambda: thermal_probe.call_count >= idle + 3)  # a fresh tick on the next busy moment
+
+
+def test_thermal_drop_reaches_a_busy_gate_within_one_tick_and_keeps_inflight_chats(
+    tmp_path, thermal_probe, monkeypatch, caplog
+):
+    """Through the serving door: a thermal drop with no new arrival halves the ceiling within
+    one tick, the four chats in flight finish whole, a chat that arrives later waits for the
+    lower ceiling instead of being refused, the pool drains to that ceiling and holds there,
+    and a recovery lifts it within one tick."""
+    tick = 0.1
+    monkeypatch.setattr(router_pool, "THERMAL_TICK_S", tick)
+    lock = threading.Lock()
+    holds = [threading.Event() for _ in range(6)]
+    arrivals: list[tuple[int, bool]] = []
+    state = {"active": 0, "hot": False}
+
+    class HoldingEngine(BaseHTTPRequestHandler):
+        """Streams a chat's first event, then holds the chat open until the test lets it finish."""
+
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            payload = b'{"data": [{"id": "qwen4-35b-a3b"}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            chat = json.loads(self.rfile.read(n))["messages"][0]["content"]
+            i = int(chat.removeprefix("chat-"))
+            with lock:
+                state["active"] += 1
+                arrivals.append((i, state["hot"]))
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                # Two events before the hold: the relay forwards the first with the block
+                # that carries the second.
+                _write_chunked(self, _sse_chunk({"content": f"chat-{i} first"}))
+                _write_chunked(self, _sse_chunk({"content": f"chat-{i} second"}))
+                holds[i].wait(timeout=10)
+                _write_chunked(self, _sse_chunk({"content": f"chat-{i} last"}))
+                _write_chunked(self, _sse_chunk({}, "stop") + b"data: [DONE]\n\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            finally:
+                with lock:
+                    state["active"] -= 1
+
+    with ExitStack() as stack:
+        upstream = _start_server(stack, HoldingEngine)
+        route = _make_route(tmp_path, upstream, engine_extra={"max_inflight": 4, "prefix_warmup": False})
+        router = load_router(route)
+        server = make_server(router, "127.0.0.1", 0)
+        server.daemon_threads = True
+        served = threading.Thread(target=server.serve_forever, daemon=True)
+        served.start()
+        stack.callback(served.join, 2.0)
+        stack.callback(server.server_close)
+        stack.callback(server.shutdown)
+        door = f"http://127.0.0.1:{server.server_address[1]}"
+
+        def admission() -> dict[str, int]:
+            with urllib.request.urlopen(f"{door}/metrics.json", timeout=5) as resp:
+                return json.load(resp)["chat_admission"]["apple"]
+
+        def within_one_tick(reached, what: str) -> None:
+            """`reached` holds on the gate's published state before one thermal tick has passed."""
+            deadline = time.monotonic() + tick + 0.5  # the tick, the probe's own bound, scheduling slack
+            seen: dict[str, int] = {}
+            while time.monotonic() < deadline:
+                seen = admission()
+                if reached(seen):
+                    return
+                time.sleep(0.005)
+            pytest.fail(f"{what} within one tick: {seen}")
+
+        def settled(reached, what: str) -> dict[str, int]:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                seen = admission()
+                if reached(seen):
+                    return seen
+                time.sleep(0.005)
+            pytest.fail(f"{what}: {admission()}")
+
+        results: dict[int, dict[str, Any]] = {}
+        first_event = [threading.Event() for _ in range(6)]
+        finished = [threading.Event() for _ in range(6)]
+
+        def chat(i: int) -> None:
+            def run() -> None:
+                out: dict[str, Any] = {}
+                try:
+                    req = urllib.request.Request(
+                        f"{door}/v1/chat/completions",
+                        data=json.dumps({
+                            "model": MODEL,
+                            "messages": [{"role": "user", "content": f"chat-{i}"}],
+                            "stream": True,
+                        }).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        out["status"] = resp.status
+                        out["first"] = resp.readline()
+                        first_event[i].set()
+                        out["rest"] = resp.read()
+                except Exception as error:  # a dropped chat is the finding, not an error to raise
+                    out["error"] = repr(error)
+                finally:
+                    results[i] = out
+                    finished[i].set()
+
+            threading.Thread(target=run, daemon=True).start()
+
+        def wait_for(events: list[threading.Event], what: str) -> None:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not all(event.is_set() for event in events):
+                time.sleep(0.005)
+            assert all(event.is_set() for event in events), what
+
+        # Four chats are mid-stream: the gate is busy and nothing else arrives.
+        for i in range(4):
+            chat(i)
+        wait_for([first_event[i] for i in range(4)], "four chats did not stream a first event")
+        assert settled(lambda s: s["active_inflight"] == 4, "four chats in flight")["effective_max_inflight"] == 4
+        assert state["active"] == 4
+
+        # The machine starts throttling. No chat arrives to notice it: four are only in flight.
+        thermal_probe.return_value = host_profile.ThermalState.throttled
+        state["hot"] = True
+        within_one_tick(lambda s: s["effective_max_inflight"] == 2, "the ceiling did not drop")
+        assert state["active"] == 4  # no lease was revoked
+        assert not any(finished[i].is_set() for i in range(4))
+
+        # A chat that arrives now waits for the lower ceiling: neither refused nor admitted.
+        chat(4)
+        within_one_tick(lambda s: s["queued"] == 1, "the fifth chat was not held")
+        time.sleep(3 * tick)
+        held = admission()
+        assert (held["active_inflight"], held["queued"], held["effective_max_inflight"]) == (4, 1, 2)
+        assert not finished[4].is_set()
+
+        # Two chats finish: the pool drains to the new ceiling and holds there.
+        holds[0].set()
+        holds[1].set()
+        wait_for([finished[0], finished[1]], "the finished chats did not complete")
+        time.sleep(3 * tick)
+        assert (admission()["active_inflight"], admission()["queued"]) == (2, 1)
+        assert not finished[4].is_set()
+
+        # A third finishes: the waiting chat takes the one freed slot, and no more than that.
+        holds[2].set()
+        wait_for([first_event[4]], "the waiting chat was not admitted")
+        assert (admission()["active_inflight"], admission()["queued"]) == (2, 0)
+        chat(5)
+        within_one_tick(lambda s: s["queued"] == 1, "the sixth chat was not held")
+        time.sleep(3 * tick)
+        assert (admission()["active_inflight"], admission()["queued"]) == (2, 1)
+        assert not finished[5].is_set()
+        # Only the fifth chat reached the engine while throttled, after the pool had drained.
+        assert [i for i, hot in arrivals if hot] == [4]
+
+        # The machine cools: the ceiling is back within one tick and the waiting chat goes through.
+        thermal_probe.return_value = host_profile.ThermalState.nominal
+        state["hot"] = False
+        within_one_tick(lambda s: s["effective_max_inflight"] == 4 and s["queued"] == 0, "the ceiling did not recover")
+        wait_for([first_event[5]], "the sixth chat was not admitted after the recovery")
+        assert admission()["active_inflight"] == 3
+
+        # Every chat that was in flight at the drop finished with its whole answer.
+        for i in (3, 4, 5):
+            holds[i].set()
+        wait_for([finished[i] for i in range(6)], "every chat did not finish")
+        assert admission()["active_inflight"] == 0
+        for i in range(6):
+            expected = (
+                _sse_chunk({"content": f"chat-{i} first"})
+                + _sse_chunk({"content": f"chat-{i} second"})
+                + _sse_chunk({"content": f"chat-{i} last"})
+                + _sse_chunk({}, "stop")
+                + b"data: [DONE]\n\n"
+            )
+            assert results[i].get("status") == 200, results[i]
+            assert results[i]["first"] + results[i]["rest"] == expected
+        assert caplog.messages.count("Thermal throttling: reducing chat slots from 4 to 2") == 1
+
+        # An idle gate is not probed: the tick stops within one tick of the last chat.
+        probes = thermal_probe.call_count
+        time.sleep(3 * tick)
+        assert thermal_probe.call_count - probes <= 1
 
 
 def test_priority_p0_jumps_ahead_of_queued_background_work():
