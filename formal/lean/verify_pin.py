@@ -41,7 +41,9 @@ PINS = {
     # Compact retry publishes one settled submit to the drafter; the target's verdict and trim are unchanged.
     # NaN and Inf logits keep their value in the fp16 record. No model covers logit values, and VERIFY compares token IDs.
     # Reporting progress during COMMIT replay affects the lease, not the committed rows.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "6b27bdfa74335e4014c2318e2a767d78521c726590ab0df0d6988568995a311f",
+    # The SandRunes ABI probe and width-one OECP server exit before the LSP1
+    # submit loop. Neither changes Ring's pending rows, replay, or commit.
+    "layer-splice/native/ls_worker_llamacpp.cpp": "656bedcb07213a67297f65f364a6946948faebfdd1d8d26e3178a4b1af1a3aa0",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     # The startup calibration's submit batching (scalar continuation row) is likewise below the

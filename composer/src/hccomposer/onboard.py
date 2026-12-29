@@ -21,6 +21,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from hccomposer import discovery, drafters, recommend
@@ -214,18 +215,24 @@ def _which(name: str) -> str | None:
     return shutil.which(name)  # looked up per call so a test (or a PATH change) is seen
 
 
+def _launcher(directory: str | Path, names: Sequence[str]) -> str | None:
+    suffixes = (".exe", ".cmd", ".bat") if sys.platform == "win32" else ("",)
+    for name in names:
+        for suffix in suffixes:
+            candidate = os.path.join(directory, name + suffix)
+            if os.path.isfile(candidate) and (suffix or os.access(candidate, os.X_OK)):
+                return candidate
+    return None
+
+
 def _off_path(family: str, build_dirs: Sequence[str]) -> str | None:
     """An executable of `family` in a conventional build directory (llama.cpp only), else None."""
     if family != PORTABLE:
         return None
-    suffixes = (".exe", ".cmd", ".bat") if sys.platform == "win32" else ("",)
     for pattern in build_dirs:
         for directory in sorted(glob.glob(os.path.expanduser(pattern))):
-            for name in BINARIES[family]:
-                for suffix in suffixes:
-                    candidate = os.path.join(directory, name + suffix)
-                    if os.path.isfile(candidate) and (suffix or os.access(candidate, os.X_OK)):
-                        return candidate
+            if found := _launcher(directory, BINARIES[family]):
+                return found
     return None
 
 
@@ -237,6 +244,20 @@ def _locate(family: str, which: Which, build_dirs: Sequence[str]) -> tuple[str |
     return _off_path(family, build_dirs), False
 
 
+def _sandrunes_install(which: Which, env: Mapping[str, str]) -> bool:
+    if which("sandrunes"):
+        return True
+    configured = env.get("SANDRUNES_ROOT")
+    roots = [Path(configured).expanduser()] if configured else [Path.home() / "src" / name
+                                                              for name in ("SandRunes", "sandrunes")]
+    dirs = [root / sub for root in roots for sub in ("bin", "build/bin", "lib")]
+    if bin_dir := env.get("SANDRUNES_BIN_DIR"):
+        dirs.insert(0, Path(bin_dir).expanduser())
+    return any((directory / "libllama-server-impl.so").is_file()
+               or _launcher(directory, ("sandrunes", "llama-server"))
+               for directory in dirs)
+
+
 def detect_installed(which: Which = _which, env: Mapping[str, str] | None = None,
                      build_dirs: Sequence[str] | None = None) -> tuple[str, ...]:
     """Families whose binary exists regardless of any running server — the
@@ -244,11 +265,12 @@ def detect_installed(which: Which = _which, env: Mapping[str, str] | None = None
     are probed, so callers that already know the ports are silent use this."""
     env = os.environ if env is None else env
     build_dirs = BUILD_DIRS if build_dirs is None else build_dirs
-    return tuple(
+    installed = tuple(
         family for family, names in BINARIES.items()
         if any(which(n) for n in names) or _off_path(family, build_dirs)
         or (family == PORTABLE and env.get("LS_LLAMA_SERVER_BIN"))
     )
+    return (*installed, "sandrune") if _sandrunes_install(which, env) else installed
 
 
 def detect_engines(which: Which = _which, probe: Probe | None = None,
@@ -258,7 +280,7 @@ def detect_engines(which: Which = _which, probe: Probe | None = None,
     probe = probe or (lambda url: discovery.probe_endpoint(
         url, clock=time.perf_counter, now=lambda: datetime.now(UTC)))
     for engine in discovery.probe_all(discovery.default_endpoint_urls(), probe):
-        if engine.healthy and engine.family in recommend.ENGINE_CATALOG:
+        if engine.healthy and (engine.family in recommend.ENGINE_CATALOG or engine.family == "sandrune"):
             found[engine.family] = "running"
     return found
 

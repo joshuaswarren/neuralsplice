@@ -876,7 +876,7 @@ def test_managed_model_never_asks_an_engine_on_another_host():
 
     route = {"engines": {"spark": {"url": "http://spark.example:8080", "model": "m"},
                          "down": {"url": "http://127.0.0.1:1", "model": ""}}}
-    assert _managed_model(route, "127.0.0.1") == (None, "the engine is on another host (spark.example)", [])
+    assert _managed_model(route, "127.0.0.1") == (None, "the engine is on another host (spark.example)", [], [])
 
 
 @pytest.mark.parametrize("family", ["strata", "omlx", "mlx-serve", "engine"])
@@ -886,7 +886,7 @@ def test_managed_model_names_the_engine_it_cannot_manage_and_the_command_that_ca
 
     for url in _llama_server(None):
         port = url.rsplit(":", 1)[1]
-        model, why, _ = _managed_model({"engines": {f"{family}-127.0.0.1-{port}": {"url": url, "model": "m"}}},
+        model, why, _, _ = _managed_model({"engines": {f"{family}-127.0.0.1-{port}": {"url": url, "model": "m"}}},
                                         "127.0.0.1")
     assert model is None
     assert why == (f"{family} on :{port} does not report its model file (only llama.cpp's /props does): "
@@ -898,7 +898,7 @@ def test_managed_model_leaves_router_only_routes_alone():
 
     route = {"engines": {"a": {"url": "http://127.0.0.1:1", "model": "m", "slot_dir": "/s"}}}
     assert _managed_model(route, "127.0.0.1") == (
-        None, "the route needs the Router executor (stateful or xkv keys)", [])
+        None, "the route needs the Router executor (stateful or xkv keys)", [], [])
 
 
 @pytest.mark.parametrize("argv", [

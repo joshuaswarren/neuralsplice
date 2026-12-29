@@ -692,6 +692,8 @@ def _engine_hint(state: Path) -> None:
 
 def _launch_hint(family: str) -> str:
     """The catalog's serve command for an installed-but-idle engine, or ""."""
+    if family == "sandrune":
+        return "sandrunes serve MODEL.gguf --foreground"
     spec = recommend.ENGINE_CATALOG.get(family)
     return spec.install.launch if spec and spec.install else ""
 
@@ -786,6 +788,13 @@ def _prepare(args: argparse.Namespace, *, prior_route=None, prior_plan=None) -> 
                 file=sys.stderr,
             )
         return None, 1
+    selected = getattr(args, "gguf_backend", None) if getattr(args, "run", None) is _up else None
+    if selected not in (None, "auto"):
+        snapshot = replace(snapshot, engines=tuple(e for e in snapshot.engines if e.family == selected))
+        if not snapshot.healthy_engines():
+            print(f"splice: no {selected} server discovered; start it or use "
+                  f"`splice up MODEL --gguf-backend {selected}`", file=sys.stderr)
+            return None, 1
     costs = {(e.url, e.models): e.cost for e in stored.engines if e.cost} if stored else {}
     engines = []
     for engine in snapshot.engines:
@@ -1066,6 +1075,8 @@ def _up_model(argv: Sequence[str]) -> int:
     parser.add_argument("weights", type=Path, metavar="MODEL")
     parser.add_argument("--gguf-backend", choices=("auto", "llamacpp", "sandrune"), default="auto",
                         help="pin the upstream llama.cpp or SandRunes GGUF worker instead of racing servers")
+    parser.add_argument("--require-sandrunes-abi", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--tokenizer-url", help="tokenizer service on this host instead of a sidecar")
     parser.add_argument("--port", type=_port, default=18092)
     parser.add_argument("--splice-only", action="store_true",
                         help="require the managed door instead of a direct native server")
@@ -1142,6 +1153,10 @@ def _up_model(argv: Sequence[str]) -> int:
     cmd = [binary, "serve", "--model", str(args.weights.absolute()), "--port", str(args.port)]
     if args.gguf_backend != "auto":
         cmd.extend(["--gguf-backend", args.gguf_backend])
+    if args.require_sandrunes_abi:
+        cmd.append("--require-sandrunes-abi")
+    if args.tokenizer_url:
+        cmd.extend(["--tokenizer-url", args.tokenizer_url])
     if args.strata_vision_url is not None:
         if args.weights.suffix != ".strata" or not args.strata_vision_url.strip():
             parser.error("--strata-vision-url requires a .strata pack and a nonempty local server URL")
@@ -1205,6 +1220,9 @@ def _managed_engine(name: str, engine: dict[str, Any]) -> tuple[Path | None, str
     the engine already serving it: that is only safe when the engine is a
     local llama.cpp whose /props names an absolute GGUF on this host.
     """
+    if engine.get("family") == "sandrune" and not discovery.is_sandrune_l0(
+            (engine.get("capabilities") or {}).get("oecp")):
+        return None, "SandRunes has no OECP L0; use the HTTP route (slot save/restore when configured)"
     url = urlparse(engine["url"])
     host = url.hostname
     if host not in ("127.0.0.1", "localhost", "::1"):
@@ -1227,9 +1245,9 @@ def _managed_engine(name: str, engine: dict[str, Any]) -> tuple[Path | None, str
     return model, ""
 
 
-def _managed_model(route: Any, bind: str) -> tuple[Path | None, str, list[str]]:
+def _managed_model(route: Any, bind: str, *, n_ctx: int | None = None) -> tuple[Path | None, str, list[str], list[str]]:
     """The model managed decode can serve for this route, why it cannot, and
-    the served engines it does not cover.
+    the served engines it does not cover, and any engine-specific launcher arguments.
 
     A second discovery engine must not disable managed decode: the first
     served engine it can honestly accelerate — local llama.cpp, GGUF on disk,
@@ -1239,28 +1257,37 @@ def _managed_model(route: Any, bind: str) -> tuple[Path | None, str, list[str]]:
     still fronts them.
     """
     if _splice_needs_router(route):
-        return None, "the route needs the Router executor (stateful or xkv keys)", []
+        return None, "the route needs the Router executor (stateful or xkv keys)", [], []
     served = [(name, e) for name, e in route["engines"].items() if e.get("model") and e.get("url")]
     if not served:
-        return None, "no engine is serving a model", []
+        return None, "no engine is serving a model", [], []
     resolved = [(name, *_managed_engine(name, engine)) for name, engine in served]
+    endpoints = dict(served)
     candidates = [(name, model) for name, model, _ in resolved if model is not None]
     if not candidates:
-        return None, "; ".join(dict.fromkeys(why for _, _, why in resolved)), []
+        return None, "; ".join(dict.fromkeys(why for _, _, why in resolved)), [], []
     if bind != "127.0.0.1":
-        return None, "managed decode listens on 127.0.0.1 only", []
+        return None, "managed decode listens on 127.0.0.1 only", [], []
     door = shutil.which("splice-door")
     if not door:
-        return None, "splice-door is not installed (python -m pip install -e ./layer-splice)", []
+        return None, "splice-door is not installed (python -m pip install -e ./layer-splice)", [], []
     free = hardware.free_model_memory()
     if free is None:
-        return None, "free memory cannot be measured on this host", []
+        return None, "free memory cannot be measured on this host", [], []
     whys = []
     for name, model in candidates:
         # The supervisor knows whether its binaries are built and an engine can load this model.
+        engine_args = []
+        sandrune = endpoints[name].get("family") == "sandrune"
+        if sandrune:
+            engine_args = ["--gguf-backend", "sandrune", "--require-sandrunes-abi",
+                           "--tokenizer-url", endpoints[name]["url"]]
+        if n_ctx:
+            engine_args.extend(["--n-ctx", str(n_ctx)])
         try:
             plan = subprocess.run(
-                [door, "serve", "--model", str(model), "--dry-run"], capture_output=True, text=True, timeout=120
+                [door, "serve", "--model", str(model), *engine_args, "--dry-run"],
+                capture_output=True, text=True, timeout=120,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             whys.append(f"splice-door has no plan for it: {error}")
@@ -1268,7 +1295,7 @@ def _managed_model(route: Any, bind: str) -> tuple[Path | None, str, list[str]]:
         if plan.returncode != 0:
             said = plan.stderr.strip().splitlines()
             detail = said[-1] if said else f"exit {plan.returncode}"
-            if recommend.find_managed_worker("llamacpp") is None:
+            if not sandrune and recommend.find_managed_worker("llamacpp") is None:
                 worker_name = "ls-worker-llamacpp.exe" if sys.platform == "win32" else "ls-worker-llamacpp"
                 detail += (f" (HTTP llama-server is proxy-only; build {worker_name} "
                            "or set LS_LLAMACPP_BIN for managed decode)")
@@ -1288,8 +1315,8 @@ def _managed_model(route: Any, bind: str) -> tuple[Path | None, str, list[str]]:
                 f"{free / 2**30:.1f} GiB is free beside the running engine"
             )
             continue
-        return model, "", [n for n, _ in served if n != name]
-    return None, "; ".join(dict.fromkeys(whys)), []
+        return model, "", [n for n, _ in served if n != name], engine_args
+    return None, "; ".join(dict.fromkeys(whys)), [], []
 
 
 def _up(args: argparse.Namespace) -> int:
@@ -1301,9 +1328,10 @@ def _up(args: argparse.Namespace) -> int:
     if rc != 0:
         return rc
     try:
-        model, why_not, uncovered = _managed_model(json.loads(written["route"].read_text(encoding="utf-8")), args.bind)
+        route = json.loads(written["route"].read_text(encoding="utf-8"))
+        model, why_not, uncovered, engine_args = _managed_model(route, args.bind, n_ctx=args.n_ctx)
     except (OSError, ValueError, KeyError, AttributeError, TypeError) as error:
-        model, why_not, uncovered = None, f"unreadable route: {error}", []
+        model, why_not, uncovered, engine_args = None, f"unreadable route: {error}", [], []
     if model and _splice_core() is None:
         why_not = ("managed decode needs the splice-core binary: build it with `zig build` in "
                    "layer-splice/native/splice-core (zig 0.17.1) or set SPLICE_CORE_BIN")
@@ -1325,7 +1353,7 @@ def _up(args: argparse.Namespace) -> int:
             print(f"splice: managed decode covers {model.name} only; "
                   f"{', '.join(uncovered)} keep running at their own URLs "
                   "(the route file still fronts them via `splice serve`)", file=sys.stderr)
-        return _up_model([str(model), "--port", str(args.port)])
+        return _up_model([str(model), "--port", str(args.port), *engine_args])
     print(f"splice: managed decode not started: {why_not}", file=sys.stderr)
     args.config = written["route"]
     return _splice_serve(args)
@@ -2090,6 +2118,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     command.add_argument("--bind", default="127.0.0.1")
     command.add_argument("--port", type=_port, default=18092)
+    command.add_argument("--gguf-backend", choices=("auto", "llamacpp", "sandrune"), default="auto")
+    command.add_argument("--n-ctx", type=_context, help="context size when launching a native worker")
     _prepare_args(command)
     command.set_defaults(run=_up, lengths=[32, 64, 128], decode_tokens=8)
 

@@ -1967,6 +1967,11 @@ def serve(args) -> int:
         return 2
     engines = auto_router.probe_engines()
     backend = getattr(args, "gguf_backend", "auto")
+    if getattr(args, "require_sandrunes_abi", False):
+        if backend != "sandrune" or not engines.get(backend, {}).get("sandrunes_abi"):
+            print("[splice] SandRunes OECP needs --gguf-backend sandrune and ABI 1; "
+                  "build ls-worker-sandrune against SandRunes main or set LS_SANDRUNE_BIN", file=sys.stderr)
+            return 2
     if backend != "auto":
         if p.fmt != "gguf" or args.hot_experts or args.alt_target:
             print("[splice] --gguf-backend needs a GGUF and no --hot-experts/--alt-target", file=sys.stderr)
@@ -2112,7 +2117,9 @@ def serve(args) -> int:
             ceiling=native_ngl)
         if budgeted is not None:
             native_ngl = budgeted
-    commands = native_commands(args, draft, embedded_mtp=embedded_mtp,
+    # Do not replace a SandRunes worker with a stock server arm.
+    commands = [] if r.engine == "sandrune" else native_commands(
+                               args, draft, embedded_mtp=embedded_mtp,
                                candidates=candidates, kv_flags=kv_native_flags,
                                stock_gguf=(backend == "auto" and r.engine != "sandrune"
                                            and getattr(p, "file_type", -1) not in adapters.SPECIAL_GGUF_FILE_TYPES),
@@ -2469,6 +2476,7 @@ def main(argv=None) -> int:
                     help="compiled Neural Conductor package dir; supervises the advisory worker beside the door")
     sv.add_argument("--tier2-backend", default="auto", choices=["auto", "ane", "cpu"],
                     help="advisory worker backend: ANE library when it resolves, else the CPU reference")
+    sv.add_argument("--require-sandrunes-abi", action="store_true", help=argparse.SUPPRESS)
     sv.add_argument("--alt-target", default="", choices=LLAMA_TARGETS,
                     help="spawn another full target for the same GGUF (not a draft)")
     sv.add_argument("--meta-weights", default="",

@@ -17,7 +17,7 @@
 // chained blocks. Off by default: on the GB10 it measured slower than one block
 // (receipts/2026-12-16-gb10-dflash2-base-quiet).
 //
-// Requires the layersplice partial-decode patch (llama_ls_set_layer_range).
+// Partial decode needs llama_ls_set_layer_range (native on SandRunes main).
 
 #include "lsp1.h"
 #include "cuda_verify.h"
@@ -40,6 +40,17 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+#ifdef BUILD_SANDRUNES
+#if !defined(HAVE_LLAMA_LS) || !defined(HAVE_LLAMA_LS_ARCH) || !defined(HAVE_LLAMA_STATE_SEQ)
+#error SandRunes main with native LayerSplice and OECP is required
+#endif
+#include "oecp.h"
+#include <cerrno>
+#include <climits>
+#include <csignal>
+#include <sys/socket.h>
+#include <sys/un.h>
 #endif
 #include <fstream>
 
@@ -318,7 +329,49 @@ static bool read_top2(llama_context * ctx, int row, int vocab, uint32_t & token,
 }
 #endif
 
+#ifdef BUILD_SANDRUNES
+static int connected_unix_fd(const char * value) {
+    char * end = nullptr;
+    errno = 0;
+    const long n = strtol(value, &end, 10);
+    if (end == value || *end || errno || n < 3 || n > INT_MAX) die("invalid --oecp-fd");
+    const int fd = static_cast<int>(n);
+    int type = 0;
+    socklen_t len = sizeof(type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_STREAM)
+        die("--oecp-fd requires a stream socket");
+    sockaddr_storage peer = {};
+    len = sizeof(peer);
+    if (getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &len) || peer.ss_family != AF_UNIX)
+        die("--oecp-fd requires a connected UNIX socket");
+    return fd;
+}
+
+static int serve_oecp(llama_model * model, llama_context * ctx, int fd) {
+    std::signal(SIGPIPE, SIG_IGN);
+    oecp_engine_t * eng = nullptr;
+    // Use exact width 1 until this backend has a batched parity receipt.
+    if (llama_oecp_engine_create(model, ctx, 1, &eng) != OECP_OK) die("OECP engine creation failed");
+    const oecp_status_t status = llama_oecp_uds_handle_client_fd(eng, fd);
+    oecp_engine_destroy(eng);
+    close(fd);
+    llama_free(ctx);
+    llama_model_free(model);
+    llama_backend_free();
+    if (status != OECP_OK) die(oecp_status_name(status));
+    return 0;
+}
+#endif
+
 int main(int argc, char ** argv) {
+#ifdef BUILD_SANDRUNES
+    static_assert(OECP_ABI_VERSION == 1, "unsupported OECP ABI");
+    if (argc == 2 && !strcmp(argv[1], "--sandrunes-abi")) {
+        printf("%u\n", OECP_ABI_VERSION);
+        return 0;
+    }
+    int oecp_fd = -1;
+#endif
     std::string model_path, session, chan_in, chan_out, ready_file, report;
     int lo = -1, hi = -1;
     bool first = false, last = false;
@@ -371,6 +424,9 @@ int main(int argc, char ** argv) {
         else if (a == "--chan-in")    chan_in = need("--chan-in");
         else if (a == "--chan-out")   chan_out = need("--chan-out");
         else if (a == "--ready-file") ready_file = need("--ready-file");
+#ifdef BUILD_SANDRUNES
+        else if (a == "--oecp-fd")    oecp_fd = connected_unix_fd(need("--oecp-fd"));
+#endif
         else if (a == "--report")     report = need("--report");
         else if (a == "--n-ctx")      n_ctx = atoi(need("--n-ctx"));
         else if (a == "--n-rs-seq")   n_rs_seq = atoi(need("--n-rs-seq"));
@@ -397,6 +453,15 @@ int main(int argc, char ** argv) {
         }
         else die("unknown arg");
     }
+#ifdef BUILD_SANDRUNES
+    if (oecp_fd >= 0) {
+        if (model_path.empty() || !session.empty() || lo != -1 || hi != -1 || first || last || parts || hop_mode ||
+            !chan_in.empty() || !chan_out.empty() || !chan_tok.empty() || !chan_out2.empty() ||
+            !chan_kv.empty() || !chan_kv_in.empty() ||
+            !draft_spec.empty() || !draft_model.empty() || draft_chain || chonk_cache || expert_heat)
+            die("--oecp-fd requires --model and is exclusive of LSP1, layer cuts and drafters");
+    } else
+#endif
     if (model_path.empty() || session.empty() || lo < 0)
         die("required: --model --session --layers lo:hi");
     if (!ls_llama_kv_wire_compatible(kv_type_k, kv_type_v, !chan_kv.empty(), !chan_kv_in.empty()))
@@ -617,6 +682,9 @@ int main(int argc, char ** argv) {
 #endif
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) die("ctx init failed");
+#ifdef BUILD_SANDRUNES
+    if (oecp_fd >= 0) return serve_oecp(model, ctx, oecp_fd);
+#endif
 
     const int32_t n_layers = llama_model_n_layer(model);
     const int32_t n_embd = llama_model_n_embd(model);
