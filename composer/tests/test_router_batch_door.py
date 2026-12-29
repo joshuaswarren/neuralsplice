@@ -535,9 +535,20 @@ def test_32k_4_token_budget_gates_kv_cliff_and_aimd_recovers_overload(tmp_path: 
                 assert router.metrics()["chat_admission"]["apple"]["retries_total"] >= 1
 
 
+def _wait_for_admission(stats, *, queued, prefix_waits=0):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        state = stats()
+        if state["queued"] == queued and state["prefix_waits_total"] == prefix_waits:
+            return
+        time.sleep(0.001)
+    pytest.fail(f"expected {queued} queued and {prefix_waits} prefix waits: {stats()}")
+
+
 def test_single_flight_prefix_warmup_coalesces_cold_32k_siblings(tmp_path: Path):
     """4 simultaneous cold 32K chats sharing a system prompt execute 1 cold prefill
     first (warming upstream prefix cache), then admit the 3 warm siblings in parallel."""
+    finish_prefill = threading.Event()
     warmed = False
     cold_prefills = 0
     warm_hits = 0
@@ -567,7 +578,8 @@ def test_single_flight_prefix_warmup_coalesces_cold_32k_siblings(tmp_path: Path)
                     warm_hits += 1
                 else:
                     cold_prefills += 1
-            time.sleep(0.01 if is_warm else 0.12)
+            if not is_warm:
+                finish_prefill.wait(timeout=10)
             with lock:
                 warmed = True
             self.send_response(200)
@@ -620,8 +632,12 @@ def test_single_flight_prefix_warmup_coalesces_cold_32k_siblings(tmp_path: Path)
         threads = [threading.Thread(target=run_one, args=(i,)) for i in range(4)]
         for th in threads:
             th.start()
-        for th in threads:
-            th.join(timeout=10)
+        try:
+            _wait_for_admission(lambda: router.metrics()["chat_admission"]["apple"], queued=0, prefix_waits=3)
+        finally:
+            finish_prefill.set()
+            for th in threads:
+                th.join(timeout=10)
 
         assert len(results) == 4
         assert all(status == 200 for status, _ in results)
@@ -711,10 +727,7 @@ def test_thermal_limit_refreshes_before_dispatching_queued_chats(macos_clock, mo
     gate = ChatAdmissionGate(max_inflight=2)
     with ThreadPoolExecutor(1) as pool, gate.admit(1), gate.admit(1) as second:
         waiting = pool.submit(gate.acquire, 1, timeout_s=5)
-        deadline = time.monotonic() + 2
-        while not gate.stats()["queued"] and time.monotonic() < deadline:
-            time.sleep(0.001)
-        assert gate.stats()["queued"] == 1
+        _wait_for_admission(gate.stats, queued=1)
 
         pressure = "2"
         macos_clock.monotonic.return_value += 2
@@ -1014,16 +1027,6 @@ def test_thermal_drop_reaches_a_busy_gate_within_one_tick_and_keeps_inflight_cha
         assert thermal_probe.call_count - probes <= 1
 
 
-def _wait_for_queued_chat(gate, *, prefix_waits=0):
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        stats = gate.stats()
-        if stats["queued"] == 1 and stats["prefix_waits_total"] == prefix_waits:
-            return
-        time.sleep(0.001)
-    pytest.fail(f"expected one queued chat and {prefix_waits} prefix waits: {gate.stats()}")
-
-
 def test_warmed_follower_backfills_behind_a_token_blocked_chat():
     gate = ChatAdmissionGate(max_inflight=4, max_inflight_tokens=81_920)
     with (
@@ -1033,7 +1036,7 @@ def test_warmed_follower_backfills_behind_a_token_blocked_chat():
     ):
         large = pool.submit(gate.acquire, 32_768, priority=3, timeout_s=10)
         short = pool.submit(gate.acquire, 4096, priority=0, prefix_key="shared", timeout_s=0)
-        _wait_for_queued_chat(gate, prefix_waits=1)
+        _wait_for_admission(gate.stats, queued=1, prefix_waits=1)
 
         # First byte frees no tokens. Only the follower fits in the remaining 16K.
         assert not short.done()
@@ -1055,7 +1058,7 @@ def test_backfill_does_not_bypass_an_eligible_priority_waiter(monkeypatch):
     gate = ChatAdmissionGate(max_inflight=2)
     with ThreadPoolExecutor(1) as pool, gate.admit(1), gate.admit(1) as second:
         interactive = pool.submit(gate.acquire, 4096, priority=0, timeout_s=10)
-        _wait_for_queued_chat(gate)
+        _wait_for_admission(gate.stats, queued=1)
 
         # A fourth chat arrives after release frees a slot but before it dispatches.
         refresh = gate._refresh_thermal_limit
