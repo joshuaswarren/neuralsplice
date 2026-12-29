@@ -241,16 +241,17 @@ def main():
     if args.device == "cpu":
         mx.set_default_device(mx.cpu)
     model, tok = mlx_lm.load(args.model)
+    lm = model if hasattr(model, "model") else model.language_model
     eog_ids = getattr(tok, "eos_token_ids", None) or {tok.eos_token_id}
     if not args.capabilities:
         print("model loaded", flush=True)
-    layers = model.model.layers
+    layers = lm.model.layers
     assert 0 <= lo < hi <= len(layers)
     owned = layers[lo:hi]
     linear_layers = [_is_linear_layer(layer) for layer in owned]
     ssm_idx = next((i for i, linear in enumerate(linear_layers) if linear), None)
     fa_idx = next((i for i, linear in enumerate(linear_layers) if not linear), None)
-    qwen4 = hasattr(model.model, "hyper_connection_mixer")
+    qwen4 = hasattr(lm.model, "hyper_connection_mixer")
     hybrid = qwen4 or ssm_idx is not None or any(hasattr(layer, "is_linear") for layer in owned)
     kv_only = not qwen4 and ssm_idx is None
     if args.draft_spec and (hybrid or not (args.first and args.last) or len(owned) != len(layers)
@@ -339,9 +340,9 @@ def main():
     # caches that can't trim (hybrid GDN ArraysCache) get per-position
     # state snapshots so COMMIT trims roll them back cleanly
     untrim = _UntrimLedger(caches)
-    lm_head = getattr(model, "lm_head", None)
+    lm_head = getattr(lm, "lm_head", None)
     if args.last and lm_head is None:
-        emb = model.model.embed_tokens
+        emb = lm.model.embed_tokens
         if hasattr(emb, "as_linear"):
             lm_head = emb.as_linear
         else:
@@ -360,12 +361,12 @@ def main():
              "layers": [lo, hi], "parts": args.parts, "chunks": []}
 
     # model's native activation dtype (bf16 here); channel payloads are fp32
-    h_dtype = model.model.embed_tokens(mx.array([[1]])).dtype
+    h_dtype = lm.model.embed_tokens(mx.array([[1]])).dtype
     print("channels open, h_dtype", h_dtype, flush=True)
 
     def embed(ids):
-        h = model.model.embed_tokens(ids)
-        return mx.tile(h, (1, 1, model.model.hc)) if qwen4 else h
+        h = lm.model.embed_tokens(ids)
+        return mx.tile(h, (1, 1, lm.model.hc)) if qwen4 else h
 
     def stage_input(arr):
         if args.first:
@@ -374,7 +375,7 @@ def main():
         return mx.array(arr).astype(h_dtype), None
 
     def normalize(h):
-        return model.model.hyper_connection_mixer(h) if qwen4 else model.model.norm(h)
+        return lm.model.hyper_connection_mixer(h) if qwen4 else lm.model.norm(h)
 
     def _step(layer, c, h, mask, linear, ids, conv_mask, comp_x=None):
         """One layer's contribution for this stage's parts.
@@ -461,9 +462,9 @@ def main():
     managed = None
     if args.draft_spec:
         def target(ids):
-            h = model.model.embed_tokens(mx.array([ids]))
+            h = lm.model.embed_tokens(mx.array([ids]))
             h, _ = fwd(h, caches)
-            logits = lm_head(model.model.norm(h))
+            logits = lm_head(lm.model.norm(h))
             top = mx.argmax(logits, axis=-1, keepdims=True)
             others = mx.put_along_axis(logits, top, mx.array(-mx.inf, dtype=logits.dtype), axis=-1)
             margin = mx.take_along_axis(logits, top, axis=-1).squeeze(-1) - others.max(axis=-1)
@@ -695,7 +696,13 @@ def main():
         h, ids = stage_input(arr)
         if managed:
             managed.feed(arr.reshape(-1))
-        untrim.note(int(h.shape[1]))
+        # A COMMIT can land on any verified row, and a recurrent state cannot drop rows:
+        # one forward per row leaves a checkpoint at each of them.
+        by_row = bool(flags & VERIFY and untrim.caches)
+        if by_row:
+            untrim.max_recent_snaps = max(untrim.max_recent_snaps, int(h.shape[1]))
+        else:
+            untrim.note(int(h.shape[1]))
         export_q = None
         if kv_ch is not None and flags & EXPORT_KV:
             # KV readback on B60 (~50 MB/s) serializes against its own compute
@@ -731,7 +738,18 @@ def main():
                 ex_t = threading.Thread(target=exporter, args=(export_q,), daemon=True)
                 ex_t.start()
 
-        h, comps = fwd(h, caches, comp, ids=ids, export_q=export_q)
+        if by_row:
+            steps = []
+            for i in range(int(h.shape[1])):
+                untrim.note(1)
+                steps.append(fwd(h[:, i:i + 1], caches, None if comp is None else comp[..., i:i + 1, :],
+                                 ids=None if ids is None else ids[:, i:i + 1]))
+                mx.eval(steps[-1][0])
+            h = mx.concatenate([row for row, _ in steps], axis=1)
+            comps = [None if c[0] is None else mx.concatenate(c, axis=1)
+                     for c in zip(*(c for _, c in steps), strict=True)]
+        else:
+            h, comps = fwd(h, caches, comp, ids=ids, export_q=export_q)
         mx.eval(h)
         stats["chunks"].append(
             {"S": int(h.shape[1]), "ms": round((time.perf_counter() - t0) * 1e3, 2)})

@@ -1,4 +1,4 @@
-"""--chan-kv-in of worker_mlx: the real main() over real mailboxes, with a small numpy model in place of mlx.
+"""worker_mlx main() over real mailboxes, with small numpy models in place of MLX.
 
 The model's next token depends on every row that its caches hold, so a worker that continues from an imported prefix
 gives the token of the worker that computed the prefix, and any other cache content gives another one."""
@@ -37,6 +37,9 @@ class KVCache:
     def is_trimmable(self):
         return True
 
+    def trim(self, n):
+        self.offset -= n
+
 
 class Layer:
     def __init__(self, scale):
@@ -49,7 +52,8 @@ class Layer:
 
     def self_attn(self, x, mask, cache):
         keys, values = cache.update_and_fetch(x[:, None], self.scale * x[:, None])
-        return np.full_like(x, (keys.sum() + values.sum()) % 31)
+        rows = (keys + values).sum(axis=(0, 1, 3)).cumsum()[-x.shape[1]:]  # causal: a row sees itself and the past
+        return np.broadcast_to(rows[None, :, None] % 31, x.shape).astype(x.dtype)
 
     def mlp(self, x):
         return np.zeros_like(x)
@@ -115,6 +119,10 @@ class Worker:
         assert not self.thread.is_alive()
         return int(np.frombuffer(self.out.recv_frame(WAIT_NS)[0], "<u4")[0])
 
+    def exchange(self, tokens, flags=0, *, reply=True):
+        self.inp.send_frame(np.array([tokens], "<u4").tobytes(), (1, len(tokens)), flags, WAIT_NS)
+        return np.frombuffer(self.out.recv_frame(WAIT_NS)[0], "<u4").tolist() if reply else None
+
     def refusal(self):
         self.thread.join(30)
         assert not self.thread.is_alive() and len(self.errors) == 1 and not self.ready.exists()
@@ -125,8 +133,9 @@ class Worker:
 def start(monkeypatch, tmp_path):
     session = f"kvimport{os.getpid()}-{time.monotonic_ns()}"
 
-    def run(model, cache_class=KVCache):
+    def run(model, cache_class=KVCache, *, kv_import=True, extra=()):
         fake_mx = types.SimpleNamespace(array=np.array, argmax=np.argmax, eval=lambda *_: None,
+                                        concatenate=np.concatenate,
                                         float16=np.float16, float32=np.float32, uint16=np.uint16)
         monkeypatch.setattr(worker_mlx, "mx", fake_mx)
         monkeypatch.setattr(worker_mlx.mlx_sushi_ports, "mx", fake_mx)
@@ -135,13 +144,16 @@ def start(monkeypatch, tmp_path):
         lm.load = lambda _path: (model, types.SimpleNamespace(eos_token_ids={VOCAB}))
         lm.models, models.cache, models.base = models, cache, base
         cache.KVCache = cache_class
-        base.create_attention_mask = lambda _h, _cache: None
+        cache.__dict__["make_prompt_cache"] = lambda m: m.make_cache()
+        base.create_attention_mask = lambda _h, _cache: "full"
+        base.__dict__["create_ssm_mask"] = lambda _h, _cache: "linear"
         for module in (lm, models, cache, base):
             monkeypatch.setitem(sys.modules, module.__name__, module)
         ready = tmp_path / "ready"
         monkeypatch.setattr(sys, "argv", [
             "worker_mlx", "--model", "toy", "--layers", "0:2", "--first", "--last", "--session", session,
-            "--chan-in", "in", "--chan-out", "out", "--chan-kv-in", "kvin", "--ready-file", str(ready)])
+            "--chan-in", "in", "--chan-out", "out", "--ready-file", str(ready),
+            *(["--chan-kv-in", "kvin"] if kv_import else []), *extra])
         return Worker(session, ready)
 
     yield run
@@ -185,3 +197,78 @@ def test_a_cache_that_is_not_a_plain_one_is_refused(start):
     worker.send_kv(exported(model, [3, 5, 2])[1])
     error = worker.refusal()
     assert isinstance(error, ValueError) and "RotatingKVCache" in str(error), repr(error)
+
+
+class ArraysCache:
+    def __init__(self):
+        self.cache = [0]
+        self.left_padding = self.lengths = None
+
+    def is_trimmable(self):
+        return False
+
+
+class DecoderLayer:
+    def __init__(self, linear):
+        self.is_linear = linear
+        if linear:
+            self.linear_attn = self.recur
+        else:
+            self.self_attn = Layer(2).self_attn
+
+    def recur(self, h, mask, cache):
+        assert mask == "linear" and isinstance(cache, ArraysCache)
+        # Order-dependent state: a wrong rewind changes every later token.
+        out = np.empty_like(h)
+        for i in range(h.shape[1]):
+            cache.cache[0] = (3 * cache.cache[0] + 2 * h[:, i]) % 31
+            out[:, i] = cache.cache[0]
+        return out
+
+    def __call__(self, h, mask, cache):
+        if hasattr(self, "linear_attn"):
+            return h + self.linear_attn(h, mask, cache)
+        assert mask == "full" and isinstance(cache, KVCache)
+        return h + self.self_attn(h, mask, cache)
+
+
+class HybridModel(Model):
+    def __init__(self):
+        super().__init__()
+        self.model.layers = [DecoderLayer(True), DecoderLayer(False)]
+
+    def make_cache(self):
+        return [ArraysCache(), KVCache()]
+
+
+def test_linear_first_hybrid_warms_and_decodes(start):
+    worker = start(HybridModel(), kv_import=False)
+    assert worker.last_token(7) == 46
+
+
+def test_qwen35_moe_uses_its_wrapped_language_model(start):
+    lm = HybridModel()
+    model = types.SimpleNamespace(language_model=lm, make_cache=lm.make_cache)
+    assert start(model, kv_import=False).last_token(7) == 46
+
+
+@pytest.mark.parametrize("n_trim", [0, 1, 2, 3])
+def test_a_recurrent_verify_is_serial_decode_at_every_commit(start, n_trim):
+    draft = [8, 9, 10]
+    lm = HybridModel()
+
+    def serial(tokens):
+        caches, out = lm.make_cache(), []
+        for t in tokens:
+            h = lm.model.embed_tokens(np.array([[t]]))
+            for layer, cache in zip(lm.model.layers, caches, strict=True):
+                h = layer(h, "linear" if hasattr(layer, "linear_attn") else "full", cache)
+            out.append(int(lm.lm_head(h).argmax()))
+        return out
+
+    worker = start(lm, kv_import=False, extra=["--untrim-window", "1"])
+    assert worker.exchange([7]) == serial([7])
+    assert worker.exchange(draft, mb.FLAG_VERIFY) == serial([7, *draft])[1:]
+    worker.exchange([n_trim], mb.FLAG_COMMIT, reply=False)
+    kept = [7, *draft[:len(draft) - n_trim]]
+    assert worker.last_token(11) == serial([*kept, 11])[-1]
