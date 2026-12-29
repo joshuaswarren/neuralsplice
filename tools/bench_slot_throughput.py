@@ -266,9 +266,6 @@ def run_slot_count(
     body = {"messages": [{"role": "user", "content": "Write one sentence about the sea."}],
             "max_tokens": max_tokens, "temperature": 0}
 
-    if cooldown > 0:
-        time.sleep(cooldown)
-
     thread = threading.Thread(target=watcher, daemon=True)
     thread.start()
     started = time.perf_counter()

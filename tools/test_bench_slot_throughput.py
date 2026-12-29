@@ -16,6 +16,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -178,6 +179,25 @@ def test_no_cpu_sensor_never_invents_a_wait():
     assert bench.cooled_to(None, lambda: bench.Reading(None, "unavailable"),
                            sleep=slept.append) == "no-sensor"
     assert slept == []
+
+
+def test_slot_count_waits_once_before_capturing_thermal_state(monkeypatch: pytest.MonkeyPatch):
+    timeline = Mock()
+    timeline.cooled_to.return_value = "no-sensor"
+    timeline.throttle_state.return_value = "nominal"
+    monkeypatch.setattr(bench.time, "sleep", timeline.sleep)
+    monkeypatch.setattr(bench, "cooled_to", timeline.cooled_to)
+    monkeypatch.setattr(bench, "throttle_state", timeline.throttle_state)
+    monkeypatch.setattr(bench, "_post", Mock(return_value={"usage": {"completion_tokens": 2}}))
+
+    def sensor() -> bench.Reading:
+        return bench.Reading(None, "unavailable")
+
+    step = bench.run_slot_count("http://127.0.0.1", "model", slots=1, requests=1,
+                                max_tokens=2, timeout=1, cooldown=3.0, cpu=sensor, gpu=sensor)
+
+    assert timeline.mock_calls == [call.sleep(3.0), call.cooled_to(None, sensor), call.throttle_state()]
+    assert (step["cooling"], step["thermal_state_at_start"]) == ("no-sensor", "nominal")
 
 
 def test_each_step_records_the_thermal_state_it_actually_began_in(engine: str, tmp_path: Path,
