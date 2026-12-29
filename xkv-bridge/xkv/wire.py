@@ -43,7 +43,9 @@ def chunk_frame_bytes(fmt: TensorFormat, h: int, t: int, d: int) -> int:
 
 
 def _rows(a: np.ndarray, dtype=None) -> list[np.ndarray]:
-    """One contiguous buffer per head: a token slice of [H, T, ...] needs no copy."""
+    """Keep adjacent heads together; token slices may leave gaps between heads."""
+    if a.flags.c_contiguous:
+        return [np.ascontiguousarray(a, dtype=dtype)]
     return [np.ascontiguousarray(r, dtype=dtype) for r in a]
 
 
