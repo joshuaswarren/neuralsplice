@@ -62,6 +62,17 @@ def test_proxy_passthrough_and_stats(stack):
     assert stats["shim"]["generation_requests"] == 1
 
 
+def test_cache_stats_use_only_reported_json_usage(stack, monkeypatch):
+    for n in (16, 0, -1, 33, True, "16", None):
+        usage = {"prompt_tokens": 32, "prompt_tokens_details": {"cached_tokens": n}}
+        monkeypatch.setattr(FakeUpstream, "do_POST", lambda self, usage=usage: self._json({"usage": usage}))
+        status, _ = http_json(stack + "/v1/chat/completions", {"messages": []})
+        assert status == 200
+    _, stats = http_json(stack + "/v1/oecp/stats")
+    assert stats["cache"] == {"prefix_hits": 1, "prefix_tokens_reused": 16, "state_exports": 0, "state_imports": 0}
+    assert stats["spec_decode_active"] is False
+
+
 def test_proxy_health(stack):
     with urllib.request.urlopen(stack + "/health", timeout=10) as resp:
         assert resp.status == 200

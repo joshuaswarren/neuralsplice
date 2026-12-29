@@ -29,6 +29,25 @@ DESC = {
 KEY = (DESC, "q4", [1, 2, 3])
 
 
+def test_prefix_stats_count_verified_reads_not_writes(tmp_path):
+    cache = PrefixCache(tmp_path, max_bytes=128)
+    q8 = DESC | {"default_kv_format": {"encoding": "q8_0"}}
+    assert cache.put(q8, "q4", KEY[2], b"snapshot")
+    assert cache.put(q8, "q4", KEY[2], b"snapshot")
+    assert cache.get(*KEY) is None  # same weights and tokens, different KV storage
+    assert cache.get(q8, "q4", KEY[2]) == b"snapshot"
+    assert cache.put(*KEY, b"replacement")
+    (record,) = tmp_path.glob("*.kv")
+    record.write_bytes(b"damaged")
+    assert cache.get(*KEY) is None
+    expected = {"prefix_hits": 1, "prefix_misses": 2, "prefix_bytes_read": 8,
+                "prefix_writes": 2, "prefix_write_reuses": 1, "prefix_evictions": 1, "prefix_corruptions": 1}
+    assert cache.stats() == expected
+    cache.stats().clear()
+    assert cache.stats() == expected
+    assert not any(PrefixCache(tmp_path, max_bytes=128).stats().values())
+
+
 def test_restart_and_lazy_load(tmp_path):
     subprocess.run(
         [

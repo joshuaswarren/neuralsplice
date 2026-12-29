@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import http.client
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -60,8 +61,25 @@ class Stats:
         self.prefill_tokens_total = 0
         self.decode_tokens_total = 0
         self.errors_total = 0
+        self._lock = threading.Lock()
+        self._cache = {"prefix_hits": 0, "prefix_tokens_reused": 0, "state_exports": 0, "state_imports": 0}
+
+    def observe_usage(self, payload: bytes) -> None:
+        """Count reported reuse, never a prompt match or request for caching."""
+        try:
+            usage = json.loads(payload)["usage"]
+            cached = usage["prompt_tokens_details"]["cached_tokens"]
+            total = usage["prompt_tokens"]
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return
+        if type(cached) is int and type(total) is int and 0 < cached <= total:
+            with self._lock:
+                self._cache["prefix_hits"] += 1
+                self._cache["prefix_tokens_reused"] += cached
 
     def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            cache = self._cache.copy()
         return {
             "oecp_version": OECP_VERSION,
             "mode": "shim",
@@ -78,13 +96,13 @@ class Stats:
                 "verify_us_total": 0,
                 "commit_us_total": 0,
             },
-            "cache": {"prefix_hits": 0, "prefix_tokens_reused": 0, "state_exports": 0, "state_imports": 0},
+            "cache": cache,
             "shim": {
                 "uptime_s": round(time.time() - self.started, 3),
                 "generation_requests": self.generation_requests,
                 "upstream_errors": self.errors_total,
-                "note": "L0 shim counters only; token totals are not observable "
-                "through the proxied OpenAI surface and stay 0.",
+                "note": "L0 shim; cache counts only reported cached_tokens in non-streaming JSON usage. "
+                "Prefill and decode totals stay 0.",
             },
         }
 
@@ -167,7 +185,8 @@ class OecpHandler(BaseHTTPRequestHandler):
         st = self.state.stats
         st.requests_total += 1
         path = self.path
-        if any(m in path for m in _GENERATION_MARKERS):
+        generation = self.command == "POST" and self._path().endswith(_GENERATION_MARKERS)
+        if generation:
             st.generation_requests += 1
         raw_len = self.headers.get("Content-Length")
         try:
@@ -192,6 +211,8 @@ class OecpHandler(BaseHTTPRequestHandler):
             with urllib.request.urlopen(req, timeout=600) as resp:
                 payload = resp.read()
                 ctype = resp.headers.get("Content-Type", "application/json")
+                if generation and resp.headers.get_content_type() == "application/json":
+                    st.observe_usage(payload)
                 self.send_response(resp.status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(payload)))
