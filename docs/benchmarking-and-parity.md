@@ -27,6 +27,12 @@ On GB10 (DGX Spark, kept distinct from the RTX 5060 Ti rows above), the held-out
 
 With a neural drafter in the worker the same GB10 path does clear that bar on the held-out set: the public Qwen4-35B-A3B DFlash2 drafter behind managed decode measured **1.304x** and **1.298x** plain on two Q4_K_M targets (one ABBA pair each, slowest prompt 1.078x), 40 of 40 prompt-legs each matching stock token for token, so the worker turns split VERIFY on by itself when a drafter is attached. On a new 12-prompt panel, run twice on a GPU shared with an uncontrolled co-tenant, all **264 of 264** prompt-legs matched stock; pooled speed was **1.188x** and **1.083x** plain in the same session (1.128x and 0.946x against stock legs timed at the two ends of each session), reasoning gained **1.388x** and **1.314x**, and one prose prompt was slower than plain in both runs. See the [DFlash2 managed-decode receipt](../receipts/2026-12-15-gb10-dflash2-managed-decode/README.md).
 
+## Relay decode against one GPU
+
+The slot relay lets one GPU prefill and another decode. Its current gap to the best single GPU is **+79.3%** (0.207x), measured with an RTX 3090 prefilling for an Apple M1 over 2.5 GbE. The 3090 alone wins at every prompt length, and the relay beats the M1 alone by 1.06x at 261 prompt tokens and 2.92x at 7126. 9 of 12 prompts match the M1 token for token. Two similar GPUs in one machine have not been measured. [Receipt and limits](../receipts/2026-12-28-relay-decode-gap/README.md).
+
+`tools/relay_decode_bench.py` measures any pair; `--help` has the commands. The `relay-decode-bench` CI job prints the newest committed receipt, then runs the relay on two CPU servers to check the path.
+
 ## Formal proofs
 
 The rollback rules are machine-checked, not just tested:
