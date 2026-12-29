@@ -1,0 +1,64 @@
+name: airgap-smoke
+
+# Runs `splice init`, the router door and the native door with no network and
+# fails if any process tries to leave the machine. tools/airgap_smoke.py exits
+# 3 on an outbound attempt, and 2 (also red) when it cannot count them.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'composer/src/**'
+      - 'composer/pyproject.toml'
+      - 'layer-splice/layersplice/**'
+      - 'layer-splice/native/splice-core/**'
+      - 'oecp/c/**'
+      - 'tools/airgap_smoke.py'
+      - 'tools/test_airgap_smoke.py'
+      - '.github/workflows/airgap-smoke.yaml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pytest
+        run: python -m pip install 'pytest>=8,<9'
+      - name: Fetch pinned zig 0.17.1
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://ziglang.org/download/index.json -o index.json
+          release=$(jq -ce '."0.17.1"."x86_64-linux"' index.json)
+          curl -fsSL "$(jq -r .tarball <<< "$release")" -o zig.tar.xz
+          echo "$(jq -r .shasum <<< "$release")  zig.tar.xz" | sha256sum -c -
+          mkdir zig
+          tar -C zig --strip-components=1 -xf zig.tar.xz
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - name: Build the native door while there is still a network
+        run: PYTHONPATH=composer/src python -c 'from hccomposer.cli import _engine_door; print(_engine_door())'
+      - name: Allow unprivileged network namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Air-gapped smoke
+        run: python tools/airgap_smoke.py --require-native-door --json airgap-report.json
+      - name: Outbound counter tests
+        run: python -m pytest -q tools/test_airgap_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: airgap-report
+          path: airgap-report.json
+          if-no-files-found: ignore

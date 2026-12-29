@@ -115,6 +115,11 @@ local metadata. For a loose GGUF or a missing offline card, add
 `--hf-repo OWNER/MODEL` to specify the base. Use `--no-auto-draft` to skip
 Hugging Face discovery.
 
+On Linux, `python tools/airgap_smoke.py` checks the offline path: it runs
+`splice init` and both doors in a network namespace and exits non-zero if any
+process tries to open an outbound connection. Add `-- CMD ...` to check a
+command of your own.
+
 `splice up MODEL.gguf` compares the local DFlash2, DSpark and EAGLE3 candidates
 against the native server. A candidate must match the reference output,
 including all 128 token IDs on the holdout, and beat the reference timings.
