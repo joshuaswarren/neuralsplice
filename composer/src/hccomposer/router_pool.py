@@ -20,10 +20,9 @@ import time
 import urllib.error
 import urllib.parse
 from collections import OrderedDict, deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
 from typing import Any
 
 from hccomposer import host_profile
@@ -779,7 +778,13 @@ class ChatAdmissionGate:
         with self._thermal_lock:
             if self.max_inflight == 1 or (not force and time.monotonic() < self._thermal_until):
                 return
-            state = host_profile.thermal_state(run=partial(run_command, timeout=0.25))
+            deadline = time.monotonic() + 0.25
+
+            def run(argv: Sequence[str]) -> str:
+                remaining = deadline - time.monotonic()
+                return run_command(argv, timeout=remaining) if remaining > 0 else ""
+
+            state = host_profile.thermal_state(run=run)
             self._thermal_until = time.monotonic() + THERMAL_TICK_S
             slots = self.max_inflight // 2 if state == host_profile.ThermalState.throttled else self.max_inflight
             with self._lock:

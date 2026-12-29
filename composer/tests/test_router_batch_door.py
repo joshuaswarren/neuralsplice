@@ -33,6 +33,7 @@ import pytest
 
 from hccomposer import chat_stream, host_profile, router_pool
 from hccomposer import router as router_module
+from hccomposer.host_profile import thermal_state
 from hccomposer.router import load_router, make_server
 from hccomposer.router_pool import (
     DEFAULT_HTTP_POOL,
@@ -652,10 +653,29 @@ def test_thermal_throttling_never_blocks_the_only_slot(thermal_probe, caplog):
     assert not caplog.messages
 
 
-def test_thermal_limit_refreshes_before_dispatching_queued_chats(thermal_probe, monkeypatch, caplog):
+@pytest.fixture
+def macos_clock(thermal_probe, monkeypatch):
+    thermal_probe.side_effect = lambda **kwargs: thermal_state("darwin", **kwargs)
     clock = Mock()
     clock.monotonic.return_value = 1
     monkeypatch.setattr(router_pool, "time", clock)
+    return clock
+
+
+def test_thermal_limit_refreshes_before_dispatching_queued_chats(macos_clock, monkeypatch, caplog):
+    # The macOS governor can change pressure without ever reporting a CPU speed cap.
+    pressure = "0"
+
+    def run(argv, *, timeout):
+        if argv == ("pmset", "-g", "therm"):
+            assert timeout == 0.25
+            macos_clock.monotonic.return_value += 0.125
+            return "Note: No CPU power status has been recorded"
+        assert argv == host_profile.MACOS_THERMAL
+        assert timeout == 0.125
+        return pressure
+
+    monkeypatch.setattr(router_pool, "run_command", run)
     gate = ChatAdmissionGate(max_inflight=2)
     with ThreadPoolExecutor(1) as pool, gate.admit(1), gate.admit(1) as second:
         waiting = pool.submit(gate.acquire, 1, timeout_s=5)
@@ -664,23 +684,35 @@ def test_thermal_limit_refreshes_before_dispatching_queued_chats(thermal_probe, 
             time.sleep(0.001)
         assert gate.stats()["queued"] == 1
 
-        thermal_probe.return_value = host_profile.ThermalState.throttled
-        clock.monotonic.return_value += 2
+        pressure = "2"
+        macos_clock.monotonic.return_value += 2
         second.release()
         assert gate.stats()["effective_max_inflight"] == 1
         assert gate.stats()["queued"] == 1
         assert gate.stats()["active_inflight"] == 1
-        clock.monotonic.return_value += 2
+        macos_clock.monotonic.return_value += 2
         with pytest.raises(TimeoutError):
             gate.acquire(1, timeout_s=0)
         assert len(caplog.messages) == 1
 
-        thermal_probe.return_value = host_profile.ThermalState.nominal
-        clock.monotonic.return_value += 2
+        pressure = "0"
+        macos_clock.monotonic.return_value += 2
         with pytest.raises(TimeoutError):
             gate.acquire(1, timeout_s=0)
         assert gate.stats()["active_inflight"] == 2
         waiting.result(timeout=1).release()
+
+
+def test_thermal_probe_does_not_launch_another_command_after_deadline(macos_clock, monkeypatch):
+    def slow_pmset(argv, *, timeout):
+        assert argv == ("pmset", "-g", "therm")
+        macos_clock.monotonic.return_value += timeout
+        raise TimeoutError
+
+    monkeypatch.setattr(router_pool, "run_command", slow_pmset)
+    gate = ChatAdmissionGate(max_inflight=4)
+    gate.tick()
+    assert gate.stats()["effective_max_inflight"] == 4
 
 
 def test_thermal_tick_survives_arrival_at_idle_unlock(thermal_probe, monkeypatch):

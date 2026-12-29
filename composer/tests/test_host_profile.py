@@ -12,6 +12,7 @@ import pytest
 from hccomposer import host_profile
 from hccomposer.hardware import Accelerator, HostInventory, hardware_signature
 from hccomposer.host_profile import (
+    MACOS_THERMAL,
     PowerMode,
     SmeState,
     ThermalState,
@@ -277,6 +278,13 @@ NVIDIA_THERMAL = ("nvidia-smi", *host_profile.NVIDIA_THERMAL)
          ThermalState.nominal),
         ("darwin", {("pmset", "-g", "therm"): "CPU_Scheduler_Limit \t= 100\nCPU_Speed_Limit \t= 63\n"},
          ThermalState.throttled),
+        ("darwin", {MACOS_THERMAL: "0\n"}, ThermalState.nominal),
+        ("darwin", {MACOS_THERMAL: "1\n"}, ThermalState.nominal),
+        ("darwin", {MACOS_THERMAL: "2\n"}, ThermalState.throttled),
+        ("darwin", {MACOS_THERMAL: "3\n"}, ThermalState.throttled),
+        ("darwin", {MACOS_THERMAL: "4\n"}, ThermalState.unknown),
+        ("darwin", {MACOS_THERMAL: "2\n", ("pmset", "-g", "therm"): "CPU_Speed_Limit = 100"}, ThermalState.throttled),
+        ("darwin", {MACOS_THERMAL: "0\n", ("pmset", "-g", "therm"): "CPU_Speed_Limit = 63"}, ThermalState.throttled),
         ("linux", {NVIDIA_THERMAL: "Not Active, Not Active\n"}, ThermalState.nominal),
         ("linux", {NVIDIA_THERMAL: "Not Active, Not Active\nNot Active, Active\n"}, ThermalState.throttled),
         ("linux", {NVIDIA_THERMAL: "[N/A], [N/A]\n"}, ThermalState.unknown),

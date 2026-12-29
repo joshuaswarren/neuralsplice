@@ -27,7 +27,7 @@ import platform
 import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -276,29 +276,42 @@ NVIDIA_THERMAL = (
 )
 
 
-def thermal_state(system: str | None = None, *, run: CommandRunner = run_command) -> ThermalState:
-    """Thermal throttling by the OS's own answer.
+MACOS_THERMAL = (
+    "osascript", "-l", "JavaScript", "-e", 'ObjC.import("Foundation"); $.NSProcessInfo.processInfo.thermalState',
+)
 
-    macOS: `pmset -g therm` prints `CPU_Speed_Limit = N` once the OS has limited
-    the CPU; below 100 is throttled, and "No CPU power status has been recorded"
-    means it never has. Linux: an NVIDIA GPU reports hardware and software
-    thermal slowdown as Active or Not Active. Anything else is unknown.
-    """
+
+def _macos_thermal_state(read: CommandRunner) -> ThermalState:
+    text = read(("pmset", "-g", "therm"))
+    limit = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", text)
+    if limit and int(limit[1]) < 100:
+        return ThermalState.throttled
+
+    # System-wide pressure can be serious or critical without a CPU speed cap.
+    pressure = read(MACOS_THERMAL)
+    if pressure in ("2", "3"):
+        return ThermalState.throttled
+    if pressure in ("0", "1") or limit or "No CPU power status has been recorded" in text:
+        return ThermalState.nominal
+    return ThermalState.unknown
+
+
+def thermal_state(system: str | None = None, *, run: CommandRunner = run_command) -> ThermalState:
+    """Read OS thermal pressure or CPU/GPU throttling, ignoring unavailable signals."""
+
+    def read(argv: Sequence[str]) -> str:
+        try:
+            return run(argv).strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
     system = system or platform.system().lower()
-    try:
-        if system == "darwin":
-            text = run(("pmset", "-g", "therm"))
-            limit = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", text)
-            if limit:
-                return ThermalState.throttled if int(limit[1]) < 100 else ThermalState.nominal
-            if "No CPU power status has been recorded" in text:
-                return ThermalState.nominal
-        elif system == "linux":
-            fields = [f.strip() for line in run(("nvidia-smi", *NVIDIA_THERMAL)).splitlines() for f in line.split(",")]
-            if fields and all(f in ("Active", "Not Active") for f in fields):
-                return ThermalState.throttled if "Active" in fields else ThermalState.nominal
-    except (OSError, subprocess.SubprocessError):
-        pass
+    if system == "darwin":
+        return _macos_thermal_state(read)
+    if system == "linux":
+        fields = [f.strip() for line in read(("nvidia-smi", *NVIDIA_THERMAL)).splitlines() for f in line.split(",")]
+        if fields and all(f in ("Active", "Not Active") for f in fields):
+            return ThermalState.throttled if "Active" in fields else ThermalState.nominal
     return ThermalState.unknown
 
 
