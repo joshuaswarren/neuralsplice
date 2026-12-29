@@ -1014,6 +1014,64 @@ def test_thermal_drop_reaches_a_busy_gate_within_one_tick_and_keeps_inflight_cha
         assert thermal_probe.call_count - probes <= 1
 
 
+def _wait_for_queued_chat(gate, *, prefix_waits=0):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        stats = gate.stats()
+        if stats["queued"] == 1 and stats["prefix_waits_total"] == prefix_waits:
+            return
+        time.sleep(0.001)
+    pytest.fail(f"expected one queued chat and {prefix_waits} prefix waits: {gate.stats()}")
+
+
+def test_warmed_follower_backfills_behind_a_token_blocked_chat():
+    gate = ChatAdmissionGate(max_inflight=4, max_inflight_tokens=81_920)
+    with (
+        ThreadPoolExecutor(2) as pool,
+        gate.admit(32_768, prefix_key="shared") as leader,
+        gate.admit(32_768) as other,
+    ):
+        large = pool.submit(gate.acquire, 32_768, priority=3, timeout_s=10)
+        short = pool.submit(gate.acquire, 4096, priority=0, prefix_key="shared", timeout_s=0)
+        _wait_for_queued_chat(gate, prefix_waits=1)
+
+        # First byte frees no tokens. Only the follower fits in the remaining 16K.
+        assert not short.done()
+        leader.mark_warm()
+        follower = short.result(timeout=2)
+        assert gate.stats()["active_tokens"] == 69_632
+        assert gate.stats()["queued"] == 1
+        follower.release()
+        assert not large.done()
+        other.release()
+        large.result(timeout=2).release()
+
+    stats = gate.stats()
+    assert stats["admitted_total"] == 4
+    assert stats["active_inflight"] == stats["active_tokens"] == stats["queued"] == 0
+
+
+def test_backfill_does_not_bypass_an_eligible_priority_waiter(monkeypatch):
+    gate = ChatAdmissionGate(max_inflight=2)
+    with ThreadPoolExecutor(1) as pool, gate.admit(1), gate.admit(1) as second:
+        interactive = pool.submit(gate.acquire, 4096, priority=0, timeout_s=10)
+        _wait_for_queued_chat(gate)
+
+        # A fourth chat arrives after release frees a slot but before it dispatches.
+        refresh = gate._refresh_thermal_limit
+
+        def arrive_during_refresh():
+            monkeypatch.setattr(gate, "_refresh_thermal_limit", refresh)
+            with pytest.raises(TimeoutError):
+                gate.acquire(1, priority=3, timeout_s=0)
+
+        monkeypatch.setattr(gate, "_refresh_thermal_limit", arrive_during_refresh)
+        second.release()
+        interactive.result(timeout=2).release()
+
+    assert gate.stats()["admitted_total"] == 3
+
+
 def test_priority_p0_jumps_ahead_of_queued_background_work():
     gate = ChatAdmissionGate(max_inflight=1, max_inflight_tokens=40_000, prefix_warmup=False)
     order: list[str] = []
