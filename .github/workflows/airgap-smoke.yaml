@@ -52,7 +52,7 @@ jobs:
         run: PYTHONPATH=composer/src python -c 'from hccomposer.cli import _engine_door; print(_engine_door())'
       - name: Allow unprivileged network namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Air-gapped smoke
+      - name: airgap_audit_neuralsplice
         run: python tools/airgap_smoke.py --require-native-door --json airgap-report.json
       - name: Outbound counter tests
         run: python -m pytest -q tools/test_airgap_smoke.py

@@ -466,16 +466,19 @@ def inside(args: argparse.Namespace) -> int:
         counter = OutboundCounter()
         self_check(counter)
         if args.command:
+            env = clean_env()
             code, report = run_steps(counter, [("command", lambda: run_command(args.command))])
         else:
             engine = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StubEngine)
             threading.Thread(target=engine.serve_forever, daemon=True).start()
             smoke = Smoke(scratch, engine.server_port)
+            env = smoke.env
             code, report = run_steps(
                 counter,
                 [("init", smoke.init), ("router door", smoke.router_door), ("native door", smoke.native_door)],
                 frozenset({"native door"} if args.require_native_door else ()))
             engine.shutdown()
+    report["hf_hub_offline"] = env.get("HF_HUB_OFFLINE")
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n")
     return code

@@ -118,7 +118,9 @@ Hugging Face discovery.
 On Linux, `python tools/airgap_smoke.py` checks the offline path: it runs
 `splice init` and both doors in a network namespace and exits non-zero if any
 process tries to open an outbound connection. Add `-- CMD ...` to check a
-command of your own.
+command of your own. `--json FILE` writes a receipt with the
+`HF_HUB_OFFLINE` value used and every outbound attempt; CI does this in the
+`airgap_audit_neuralsplice` step.
 
 `splice up MODEL.gguf` compares the local DFlash2, DSpark and EAGLE3 candidates
 against the native server. A candidate must match the reference output,

@@ -91,6 +91,7 @@ def test_smoke_passes_with_no_outbound_attempt(tmp_path):
     done, report = _run(tmp_path)
     assert done.returncode == airgap_smoke.OK, done.stdout + done.stderr
     assert report["outbound_attempts"] == 0
+    assert report["hf_hub_offline"] == "1"
     assert [row["step"] for row in report["steps"]] == ["init", "router door", "native door"]
 
 
@@ -144,5 +145,7 @@ def test_drafter_discovery_without_the_offline_flag_is_caught(tmp_path):
     done, report = _python(tmp_path, code, env={**env, "HF_HUB_OFFLINE": "0"})
     assert done.returncode == airgap_smoke.OUTBOUND, done.stdout + done.stderr
     assert report["steps"][0]["outbound"] == ["udp DNS lookup of huggingface.co"]
-    done, _report = _python(tmp_path, code, env={**env, "HF_HUB_OFFLINE": "1"})
+    assert report["hf_hub_offline"] == "0"
+    done, report = _python(tmp_path, code, env={**env, "HF_HUB_OFFLINE": "1"})
     assert done.returncode == airgap_smoke.OK, done.stdout + done.stderr
+    assert report["hf_hub_offline"] == "1"
