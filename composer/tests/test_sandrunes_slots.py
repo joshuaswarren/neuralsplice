@@ -5,6 +5,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,7 +18,7 @@ from test_router import serving
 WAIT = 5
 CONFIG = {"max_inflight": 2, "unified_kv": True}
 PROPS = {"total_slots": 2, "sandrune_multipliers": {"enabled_flags": {"radix_prefix": True}}}
-L0 = {"oecp_version": "1.0", "engine": {"name": "sandrune"}, "supported_levels": [0],
+L0 = {"oecp_version": "1.0", "engine": {"name": "sandrune", "version": "1.0.0"}, "supported_levels": [0],
       "models": [{"model_id": "coder", "exactness": {"rollback_strategy": "native_truncate",
                                                      "concurrency_exact": False}}]}
 PING = b": keep-alive\n\n"
@@ -26,10 +27,10 @@ DELTA = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
 DONE = b"data: [DONE]\n\n"
 
 
-def chat(tail, word=" foo"):
-    # Exactly 32,768 units under the fixture's whitespace tokenizer.
+def chat(tail, word=" foo", tokens=32768):
+    # Count units under the fixture's whitespace tokenizer.
     return {"model": "alias-coder", "stream": True,
-            "messages": [{"role": "user", "content": word * 32767 + " " + tail}]}
+            "messages": [{"role": "user", "content": word * (tokens - 1) + " " + tail}]}
 
 
 @pytest.mark.parametrize("config", [True, {}, {"max_inflight": False}, {"max_inflight": 0},
@@ -114,14 +115,69 @@ def test_cancel_before_delta_promotes_follower_without_blocking_other_prefixes(m
         assert warm is None
 
 
-def test_two_independent_chats_overlap_but_third_waits_for_release(monkeypatch):
-    pool = sandrunes.SlotPool(2, share=False)
+def test_uncacheable_chat_displaces_only_the_oldest_hint():
+    pool = sandrunes.SlotPool(2, share=True)
+    older, newer = chat("one"), chat("two", " other")
+    for body in (older, newer):
+        with pool.chat(body, stream=True) as ready:
+            ready()
+    with pool.chat({"cache_prompt": False}, stream=True) as uncached:
+        assert uncached is None
+    with pool.chat(newer, stream=True) as warm, pool.chat(older, stream=True) as cold:
+        assert warm is None and cold is not None
+
+
+@pytest.mark.parametrize("count", [4, 8])
+@pytest.mark.parametrize("tokens", [4096, 32768])
+def test_late_chat_cannot_overtake_ready_prefix_followers(monkeypatch, count, tokens):
+    pool = sandrunes.SlotPool(2, share=True)
+    waiting = observe_wait(pool, monkeypatch)
+    order = []
+
+    def follower(i):
+        with pool.chat(chat(str(i), " shared", tokens), stream=True) as ready:
+            assert ready is None
+            order.append(i)
+
+    with ThreadPoolExecutor(count - 2) as threads:
+        with pool.chat(chat("leader", " shared", tokens), stream=True) as generate:
+            followers = []
+            for i in range(1, count - 1):
+                waiting.clear()
+                followers.append(threads.submit(follower, i))
+                assert waiting.wait(WAIT)
+            # Force a late arrival before notified followers can reacquire the lock.
+            with pool._changed:
+                generate()
+                with pool.chat(chat("late", " unrelated", 4096), stream=True):
+                    order.append(count - 1)
+        for future in followers:
+            future.result(WAIT)
+    assert order == list(range(1, count))
+
+
+def test_interrupted_wait_drops_ticket(monkeypatch):
+    pool = sandrunes.SlotPool(1, share=False)
+
+    def interrupt(timeout=None):
+        raise InterruptedError
+
+    monkeypatch.setattr(pool._changed, "wait", interrupt)
+    with pool.chat({}, stream=False), pytest.raises(InterruptedError), pool.chat({}, stream=False):
+        pytest.fail("no slot was available")
+    with pool.chat({}, stream=False):
+        assert pool._active == 1
+
+
+@pytest.mark.parametrize(("share", "stream"), [(False, True), (True, False)])
+def test_two_independent_chats_overlap_but_third_waits_for_release(monkeypatch, share, stream):
+    pool = sandrunes.SlotPool(2, share=share)
     waiting = observe_wait(pool, monkeypatch)
     barrier = threading.Barrier(3, timeout=WAIT)
     release = threading.Event()
 
     def request(i):
-        with pool.chat(chat(str(i)), stream=i != 1) as ready:
+        with pool.chat(chat(str(i)), stream=stream) as ready:
             assert ready is None
             if i < 2:
                 barrier.wait()
@@ -281,14 +337,20 @@ def test_cannot_declare_both_servers_on_one_route(tmp_path):
             load_router(path)
 
 
-def test_32k_pair_through_door_waits_for_prefill_not_done(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("count", "tokens"), [(2, 32768), (4, 4096), (8, 32768)])
+def test_chats_through_door_wait_for_prefill_not_done(tmp_path, monkeypatch, count, tokens):
+    # Keep the burst in one health-cache window even on a slow test runner.
+    monkeypatch.setattr(sandrunes, "time", SimpleNamespace(monotonic=lambda: 0.0))
     gets, calls = [], []
     generate, finish = threading.Event(), threading.Event()
+    followers = threading.Barrier(count - 1, timeout=WAIT)
+    bodies = [chat(str(i), " shared", tokens) for i in range(count)]
 
     class Engine(BaseHTTPRequestHandler):
         def do_GET(self):
             gets.append(self.path)
-            reply = {"/props": PROPS, "/.well-known/oecp": L0, "/v1/models": {"data": [{"id": "coder"}]}}
+            reply = {"/props": {**PROPS, "total_slots": count}, "/.well-known/oecp": L0,
+                     "/v1/models": {"data": [{"id": "coder"}]}}
             self.send_response(200)
             self.end_headers()
             self.wfile.write(json.dumps(reply[self.path]).encode())
@@ -303,39 +365,45 @@ def test_32k_pair_through_door_waits_for_prefill_not_done(tmp_path, monkeypatch)
             if leader:
                 self.wfile.write(PING + ROLE)
                 assert generate.wait(WAIT)
+            else:
+                followers.wait()  # All slots must fill before any stream finishes.
             self.wfile.write(DELTA)
             if leader:
                 assert finish.wait(WAIT)
             self.wfile.write(DONE)
 
-    with ExitStack() as stack, ThreadPoolExecutor(1) as threads:
+    with ExitStack() as stack, ThreadPoolExecutor(count - 1) as threads:
         path, _, _ = configure(tmp_path, stack, engine=Engine)
         route = json.loads(path.read_text())
-        route["engines"]["apple"]["sandrunes_slots"] = CONFIG
+        route["engines"]["apple"]["sandrunes_slots"] = {**CONFIG, "max_inflight": count}
         assert _splice_needs_router(route)
         path.write_text(json.dumps(route))
         router = load_router(path)
         waiting = observe_wait(router._slots["apple"], monkeypatch)
         door = stack.enter_context(serving(make_server(router, "127.0.0.1", 0)))
 
-        def send(tail):
-            req = urllib.request.Request(door + "/v1/chat/completions", json.dumps(chat(tail)).encode(),
+        def send(body):
+            req = urllib.request.Request(door + "/v1/chat/completions", json.dumps(body).encode(),
                                          {"Content-Type": "application/json"})
             return urllib.request.urlopen(req, timeout=WAIT)
 
         try:
-            first = stack.enter_context(send("one"))
+            first = stack.enter_context(send(bodies[0]))
             assert first.read(len(PING + ROLE)) == PING + ROLE
-            other = threads.submit(send, "two")
-            assert waiting.wait(WAIT) and len(calls) == 1
+            others = []
+            for body in bodies[1:]:
+                waiting.clear()
+                others.append(threads.submit(send, body))
+                assert waiting.wait(WAIT) and len(calls) == 1
             generate.set()
             assert first.read(len(DELTA)) == DELTA
-            with other.result(WAIT) as second:
-                assert second.read() == DELTA + DONE
+            for other in others:
+                with other.result(WAIT) as response:
+                    assert response.read() == DELTA + DONE
         finally:
             generate.set()
             finish.set()
         assert first.read() == DONE
-        assert calls == [{**chat(tail), "model": "coder"} for tail in ("one", "two")]
-        assert all(len(call["messages"][0]["content"].split()) == 32768 for call in calls)
+        assert len(calls) == count and all({**body, "model": "coder"} in calls for body in bodies)
+        assert all(len(call["messages"][0]["content"].split()) == tokens for call in calls)
         assert gets == ["/props", "/.well-known/oecp", "/v1/models"]
