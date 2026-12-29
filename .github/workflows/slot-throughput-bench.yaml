@@ -1,0 +1,117 @@
+name: slot-throughput-bench
+
+# G29: baseline concurrent agent-slot throughput at a cool thermal state.
+#
+# Two jobs. `contract` runs the tool's unit and loopback tests on every change
+# and needs nothing but a Python interpreter. `sweep` runs the 4/8/16 slot
+# measurement against a live door on a self-hosted runner, and only when that
+# runner has one configured: a machine with no engine cannot measure an
+# engine's slots, and a green job that swept nothing would be worse than a
+# skipped one. The report is uploaded either way, so a skipped sweep leaves an
+# artifact that says so.
+#
+# The point of the run is the thermal condition, not the hardware: the tool
+# refuses to start on a host the OS already reports as throttled, so a figure
+# from this job is a cool-state figure or no figure at all. See
+# tools/bench_slot_throughput.py for the sources it reads and what it reports
+# when a host has no temperature sensor.
+on:
+  workflow_dispatch:
+    inputs:
+      slots:
+        description: "slot counts to sweep"
+        required: false
+        type: string
+        default: "4,8,16"
+  pull_request:
+    paths:
+      - tools/bench_slot_throughput.py
+      - tools/test_bench_slot_throughput.py
+      - .github/workflows/slot-throughput-bench.yaml
+  push:
+    branches: [main]
+    paths:
+      - tools/bench_slot_throughput.py
+      - tools/test_bench_slot_throughput.py
+      - .github/workflows/slot-throughput-bench.yaml
+  schedule:
+    # A cool baseline is only comparable against another one taken on an idle
+    # machine, so this also runs nightly while nothing else is using the fleet.
+    - cron: "41 4 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install pytest ruff
+      - name: the tool's arithmetic, sensors and loopback sweep
+        run: python3 -m pytest -q tools/test_bench_slot_throughput.py
+      - run: python3 -m ruff check tools/bench_slot_throughput.py tools/test_bench_slot_throughput.py
+
+  sweep:
+    # Not on pull_request: like tier1-smoke, the live job needs a self-hosted runner
+    # with a door, and a PR would queue for one just to discover there is none. The
+    # contract job above covers every change; this one measures the fleet.
+    if: github.event_name != 'pull_request'
+    runs-on: [self-hosted]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: sweep 4, 8 and 16 concurrent slots at a cool thermal state
+        env:
+          # The door this runner serves, e.g. http://127.0.0.1:18092. Set as a
+          # repository variable; the door and the model are fleet configuration,
+          # not secrets, but the job is inert until someone sets it.
+          SLOT_BENCH_DOOR: ${{ vars.SLOT_BENCH_DOOR }}
+          SLOT_BENCH_MODEL: ${{ vars.SLOT_BENCH_MODEL }}
+          SLOTS: ${{ github.event.inputs.slots || '4,8,16' }}
+        run: |
+          set -o pipefail
+          mkdir -p bench
+          if [ -z "${SLOT_BENCH_DOOR:-}" ]; then
+            echo "**Slot throughput: not measured.** No \`SLOT_BENCH_DOOR\` variable is set on this runner, so there is no door to sweep." \
+              | tee bench/SKIPPED.md | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          args=(--door "$SLOT_BENCH_DOOR" --slots "$SLOTS" --requests 16 --max-tokens 128
+                --cooldown 5 --note "CI sweep on ${{ github.ref_name }}")
+          if [ -n "${SLOT_BENCH_MODEL:-}" ]; then
+            args+=(--model "$SLOT_BENCH_MODEL")
+          fi
+          status=0
+          python3 tools/bench_slot_throughput.py "${args[@]}" --out bench/slot-throughput.json \
+            | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          # 2 is the tool's "this host is too warm to call it a cool baseline".
+          # That is a real answer about the machine, not a broken harness, so it
+          # is reported and uploaded instead of failing the job.
+          if [ "$status" -eq 2 ]; then
+            echo "**Slot throughput: not measured this run.** The host was already thermally throttled at start; a cool-state baseline needs an idle machine." \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          exit "$status"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: slot-throughput-report
+          path: bench/
+          if-no-files-found: warn
