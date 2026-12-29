@@ -56,7 +56,8 @@ def _is_linear_layer(layer):
     marked = getattr(layer, "is_linear", None)
     if marked is not None:
         return bool(marked)
-    return (getattr(layer, "linear_attn", None) is not None
+    return (getattr(layer, "layer_type", None) == "linear_attention"
+            or getattr(layer, "linear_attn", None) is not None
             or getattr(layer, "gated_delta_net", None) is not None)
 
 

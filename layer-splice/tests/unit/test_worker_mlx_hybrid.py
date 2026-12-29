@@ -85,18 +85,22 @@ class CacheList(tuple):
 
 
 class Qwen4Layer:
-    def __init__(self, linear):
+    def __init__(self, linear, mixer_name="linear_attn"):
         self.layer_type = "linear_attention" if linear else "full_attention"
         self.ple = self.lookup if linear else None
         if linear:
-            self.linear_attn = LinearLayer("linear_attn", marked=False).mix
+            setattr(self, mixer_name, self.mix)
+        else:
+            self.self_attn = self.full_attention
+
+    mix = LinearLayer.mix
 
     def lookup(self, h, ids, cache, *, mask):
         assert mask == cache.make_mask(h.shape[1])
         assert ids.shape == h.shape[:2]
         return ids[..., None]
 
-    def self_attn(self, x, mask, cache):
+    def full_attention(self, x, mask, cache):
         assert isinstance(cache, CacheList) and len(cache) == 2
         return FullLayer().self_attn(x, mask, cache[0])
 
@@ -111,7 +115,7 @@ class Qwen4Layer:
         assert h.shape[-1] == 2
         if self.ple:
             h = h + self.ple(h, ids, cache, mask=conv_mask)
-            x = self.linear_attn(h[..., :1], conv_mask, cache)
+            x = self.mix(h[..., :1], conv_mask, cache)
         else:
             x = self.self_attn(h[..., :1], mask, cache)
         h = h + x * [1, 2]
@@ -133,7 +137,7 @@ def run_worker(monkeypatch):
             mlp.switch_mlp = object()
             rec.mlp = mlp
         if qwen4:
-            full, rec = Qwen4Layer(False), Qwen4Layer(True)
+            full, rec = Qwen4Layer(False), Qwen4Layer(True, mixer_name)
         layers = [full, rec]
         lo, hi = (int(n) for n in span.split(":"))
 
@@ -238,8 +242,9 @@ def test_qwen4_keyword_layers_and_split_streams(run_worker, parts, expected):
     assert run_worker(qwen4=True, parts=parts) == expected
 
 
-def test_qwen4_attention_hop_keeps_ids_for_ple(run_worker):
-    assert run_worker(qwen4=True, parts="attn", hop=True) == [
+@pytest.mark.parametrize("mixer_name", ["linear_attn", "gated_delta_net"])
+def test_qwen4_attention_hop_keeps_ids_for_ple(run_worker, mixer_name):
+    assert run_worker(qwen4=True, mixer_name=mixer_name, parts="attn", hop=True) == [
         [2, 3, 4, 6], [33, 55, 66, 110], [6, 9], [101, 169]]
 
 
@@ -253,8 +258,14 @@ def test_qwen4_full_only_uses_paired_cache_and_final_mixer(run_worker):
     assert run_worker(qwen4=True, span="0:1", extra_args=["--last"]) == [[22], [33]]
 
 
-def test_qwen4_monolith_uses_token_ids_and_both_cache_masks(run_worker):
-    assert run_worker(qwen4=True, extra_args=["--last"]) == [[176], [276]]
+@pytest.mark.parametrize("mixer_name", ["linear_attn", "mix"])
+def test_qwen4_monolith_uses_token_ids_and_both_cache_masks(run_worker, mixer_name):
+    assert run_worker(qwen4=True, mixer_name=mixer_name, extra_args=["--last"]) == [[176], [276]]
+
+
+def test_qwen4_native_only_linear_layer_refuses_split_attention(run_worker):
+    with pytest.raises(RuntimeError, match="split linear attention requires linear_attn or gated_delta_net"):
+        run_worker(qwen4=True, mixer_name="mix", parts="attn")
 
 
 @pytest.mark.parametrize("qwen4", [False, True])
