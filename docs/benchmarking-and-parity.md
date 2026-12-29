@@ -31,7 +31,7 @@ With a neural drafter in the worker the same GB10 path does clear that bar on th
 
 The slot relay lets one GPU prefill and another decode. Its current gap to the best single GPU is **+79.3%** (0.207x), measured with an RTX 3090 prefilling for an Apple M1 over 2.5 GbE. The 3090 alone wins at every prompt length, and the relay beats the M1 alone by 1.06x at 261 prompt tokens and 2.92x at 7126. 9 of 12 prompts match the M1 token for token. Two similar GPUs in one machine have not been measured. [Receipt and limits](../receipts/2026-12-28-relay-decode-gap/README.md).
 
-`tools/relay_decode_bench.py` measures any pair; `--help` has the commands. The `relay-decode-bench` CI job prints the newest committed receipt, then runs the relay on two CPU servers to check the path.
+`tools/relay_decode_bench.py` measures any pair; `--help` has the commands. The `relay-decode-bench` CI job prints the newest committed receipt, then runs the relay on two CPU servers for Qwen3, Llama, Gemma 3 and LFM2 models and fails unless every token equals the decode server's own.
 
 ## Formal proofs
 

@@ -170,11 +170,14 @@ engine computed.
 
 A greedy request (`temperature` 0) keeps the prefill server's first token, and the decode server resumes after it.
 Asked for the bare prompt, llama-server would recompute the last prompt token in a batch of its own. That rounds
-differently from the prompt's batch, so even two identical servers could diverge from one. Sliding-window and
-recurrent models cannot drop a single token at all, so there the split failed. A greedy request with a field that
-carries state between tokens (`stop`, a grammar, a penalty), and any sampled request, still sends the bare prompt
-and has those limits. A one-token answer is the prefill server's token, so a parity run with
-`--max-new-tokens 1` does not test the decode server.
+differently from the prompt's batch, so even two identical servers could diverge from one. A recurrent model cannot
+drop a single token at all, so there the split failed. A greedy request with a field that carries state between
+tokens (`stop`, a grammar, a penalty), and any sampled request, still sends the bare prompt and has those limits. A
+one-token answer is the prefill server's token, so a parity run with `--max-new-tokens 1` does not test the decode
+server.
+
+Start both servers of a sliding-window model (Gemma 3) with `--swa-full`. Without it, llama-server b13001 goes back
+to an earlier checkpoint when the prompt fits in the window, so the router refuses the split and one engine answers.
 
 The split counts only when the decode server reports that it reused the restored slot, all but at most one token of
 what it was sent (`timings.cache_n`): a decode server that recomputed the

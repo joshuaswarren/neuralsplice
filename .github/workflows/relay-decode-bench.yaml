@@ -40,7 +40,8 @@ jobs:
             repo: bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c
             model: SmolLM2-135M-Instruct-Q8_0.gguf
             sha256: 5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83
-          - family: gemma3  # sliding-window attention, and a BOS token
+          - family: gemma3  # sliding-window attention (which needs --swa-full, see composer/README.md), and a BOS token
+            flags: --swa-full
             repo: ggml-org/gemma-3-270m-it-GGUF/resolve/e7647be17ae1108f2f605ed061ca0608b171afff
             model: gemma-3-270m-it-Q8_0.gguf
             sha256: 0ef57d2c838458a1952664260dcba38e5bdda37494f3af732f06e4add24068e3
@@ -91,7 +92,7 @@ jobs:
               mkdir -p "$out" "$prefill_dir" "$decode_dir"
               serve() {
                 "$server" --model "$MODEL" --alias "$MODEL" --host 127.0.0.1 --port "$2" --ctx-size 4096 --parallel 1 \
-                  --threads 4 --flash-attn on --cache-type-k "$kv" --cache-type-v "$kv" \
+                  --threads 4 --flash-attn on --cache-type-k "$kv" --cache-type-v "$kv" ${{ matrix.flags }} \
                   --slots --slot-save-path "$3" > "$out/$1-server.log" 2>&1 &
               }
               serve prefill 18081 "$prefill_dir"
