@@ -72,7 +72,7 @@ class _Node:
 class PrefixSequence:
     """One request's block table over the pool, plus what it still owes the pool."""
 
-    __slots__ = ("_nodes", "_released", "_tail", "_tail_tokens", "block_size", "block_table",
+    __slots__ = ("_nodes", "_planned", "_released", "_tail", "_tail_tokens", "block_size", "block_table",
                  "n_tokens", "seq_id")
 
     def __init__(self, seq_id: int, block_size: int):
@@ -80,6 +80,7 @@ class PrefixSequence:
         self.block_size = block_size
         self.block_table: list[int] = []
         self.n_tokens = 0
+        self._planned = 0  # tokens the last write_plan() covered
         self._nodes: list[_Node] = []
         self._tail: int | None = None
         self._tail_tokens: list[int] = []
@@ -107,6 +108,7 @@ class PrefixSequence:
         if self._tail is not None:
             start = len(self._nodes) * self.block_size
             plan.append((len(self._nodes), self._tail, start, self.n_tokens))
+        self._planned = self.n_tokens
         return plan
 
 
@@ -257,9 +259,13 @@ class PrefixTree:
 
     def commit(self, seq: PrefixSequence) -> None:
         """Advertise the blocks `seq` has written. Blocks another request published
-        in the meantime are adopted and this request's duplicate is returned."""
+        in the meantime are adopted and this request's duplicate is returned.
+        Refuses, unchanged, when a block to publish has rows no write plan named."""
         with self._lock:
             self._check_live(seq)
+            for column, node in enumerate(seq._nodes):
+                if not node.published and (column + 1) * self.block_size > seq._planned:
+                    raise ValueError(f"seq {seq.seq_id}: block {column} has rows no write_plan() has named")
             prev = self._root
             for column, node in enumerate(seq._nodes):
                 if node.published:
