@@ -695,7 +695,13 @@ def main():
         h, ids = stage_input(arr)
         if managed:
             managed.feed(arr.reshape(-1))
-        untrim.note(int(h.shape[1]))
+        # A COMMIT can land on any verified row, and a recurrent state cannot drop rows:
+        # one forward per row leaves a checkpoint at each of them.
+        by_row = bool(flags & VERIFY and untrim.caches)
+        if by_row:
+            untrim.max_recent_snaps = max(untrim.max_recent_snaps, int(h.shape[1]))
+        else:
+            untrim.note(int(h.shape[1]))
         export_q = None
         if kv_ch is not None and flags & EXPORT_KV:
             # KV readback on B60 (~50 MB/s) serializes against its own compute
@@ -731,7 +737,18 @@ def main():
                 ex_t = threading.Thread(target=exporter, args=(export_q,), daemon=True)
                 ex_t.start()
 
-        h, comps = fwd(h, caches, comp, ids=ids, export_q=export_q)
+        if by_row:
+            steps = []
+            for i in range(int(h.shape[1])):
+                untrim.note(1)
+                steps.append(fwd(h[:, i:i + 1], caches, None if comp is None else comp[..., i:i + 1, :],
+                                 ids=None if ids is None else ids[:, i:i + 1]))
+                mx.eval(steps[-1][0])
+            h = mx.concatenate([row for row, _ in steps], axis=1)
+            comps = [None if c[0] is None else mx.concatenate(c, axis=1)
+                     for c in zip(*(c for _, c in steps), strict=True)]
+        else:
+            h, comps = fwd(h, caches, comp, ids=ids, export_q=export_q)
         mx.eval(h)
         stats["chunks"].append(
             {"S": int(h.shape[1]), "ms": round((time.perf_counter() - t0) * 1e3, 2)})
