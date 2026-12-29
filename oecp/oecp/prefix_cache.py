@@ -24,6 +24,7 @@ from pathlib import Path
 _FORMAT = (b"OECPKV01", 1)
 _HEADER = struct.Struct("<8sI32s32sQI")  # magic, version, state fingerprint, token SHA-256, size, CRC-32
 _FREE_FLOOR = 2 << 30  # Same free-space reserve as XKV's SSD tier.
+_COMPARE_BYTES = 64 << 10
 
 
 def _key(descriptor: dict, quant: str, tokens: Sequence[int]) -> tuple[bytes, bytes]:
@@ -40,6 +41,29 @@ def _key(descriptor: dict, quant: str, tokens: Sequence[int]) -> tuple[bytes, by
     state = json.dumps(identity + layout, sort_keys=True, separators=(",", ":"), allow_nan=False)
     ids = struct.pack(f"<{len(tokens)}I", *tokens)
     return hashlib.sha256(state.encode()).digest(), hashlib.sha256(ids).digest()
+
+
+def _record_size(path: Path) -> int | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_size if stat.S_ISREG(info.st_mode) else None
+
+
+def _matches(path: Path, header: bytes, payload: bytes) -> bool:
+    with path.open("rb") as src:
+        if src.read(len(header)) != header:
+            return False
+        # A matching CRC cannot prove byte equality. Compare without a second snapshot in memory.
+        block = memoryview(bytearray(min(len(payload), _COMPARE_BYTES)))
+        offset = 0
+        while offset < len(payload):
+            n = src.readinto(block)
+            if not n or not payload.startswith(block[:n], offset):
+                return False
+            offset += n
+        return True
 
 
 def _read(path: Path, key: tuple[bytes, bytes], size: int) -> bytes | None:
@@ -120,6 +144,9 @@ class PrefixCache:
         with self._locked() as fd:
             if shutil.disk_usage(self._root).free < _FREE_FLOOR + size:
                 return False
+            if _record_size(path) == size and _matches(path, header, payload):
+                _touch(path)
+                return True
             with tempfile.NamedTemporaryFile(dir=self._root, prefix=".oecp-", suffix=".tmp", delete=False) as tmp:
                 try:
                     tmp.write(header)
@@ -139,13 +166,10 @@ class PrefixCache:
         key = _key(descriptor, quant, tokens)
         path = self._path(key)
         with self._locked():
-            try:
-                info = path.lstat()
-            except FileNotFoundError:
+            size = _record_size(path)
+            if size is None:
                 return None
-            if not stat.S_ISREG(info.st_mode):
-                return None
-            payload = _read(path, key, info.st_size) if info.st_size <= self._limit else None
+            payload = _read(path, key, size) if size <= self._limit else None
             if payload is None:
                 path.unlink()
             else:

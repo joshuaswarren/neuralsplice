@@ -43,13 +43,17 @@ assert cache.put(*{KEY!r}, bytes(range(256)) * 8192)
         cwd=Path(__file__).parents[1],
         check=True,
     )
+    payload = bytes(range(256)) * 8192
     tracemalloc.start()
     try:
         before = tracemalloc.get_traced_memory()[0]
         cache = PrefixCache(tmp_path, max_bytes=2**22)
         assert tracemalloc.get_traced_memory()[1] - before < 256 * 1024
-        assert cache.get(*KEY) == bytes(range(256)) * 8192
+        assert cache.get(*KEY) == payload
         assert tracemalloc.get_traced_memory()[0] - before < 256 * 1024
+        tracemalloc.reset_peak()
+        assert cache.put(*KEY, payload)
+        assert tracemalloc.get_traced_memory()[1] - before < 256 * 1024
     finally:
         tracemalloc.stop()
 
@@ -172,6 +176,44 @@ def test_byte_lru_survives_restart_and_budget_shrink(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("size", [0, 65536, 2 * 65536 + 1])
+def test_identical_put_refreshes_lru_without_replacing_file(tmp_path, size):
+    payload = b"a" * size
+    cache = PrefixCache(tmp_path, max_bytes=1 << 20)
+    tick = 1_700_000_000_000_000_000
+    with patch("time.time_ns", side_effect=[tick + i * 10**9 for i in range(4)]):
+        assert cache.put(*KEY, payload)
+        (first,) = tmp_path.glob("*.kv")
+        original = first.stat()
+        cache = PrefixCache(tmp_path, max_bytes=2 * original.st_size)
+        assert cache.put(DESC, "q4", [4], payload)
+        assert cache.put(*KEY, payload)
+        assert os.path.samestat(original, first.stat())
+        assert cache.put(DESC, "q4", [5], payload)
+    assert cache.get(DESC, "q4", [4]) is None
+    assert cache.get(*KEY) == payload
+    assert cache.get(DESC, "q4", [5]) == payload
+
+
+@pytest.mark.parametrize("damage", ["header", "last_byte", "truncated", "extra"])
+def test_put_repairs_damaged_record_before_reuse(tmp_path, damage):
+    cache = PrefixCache(tmp_path, max_bytes=1 << 20)
+    payload = bytes(range(256)) * 512 + b"!"
+    assert cache.put(*KEY, payload)
+    (path,) = tmp_path.glob("*.kv")
+    data = bytearray(path.read_bytes())
+    if damage == "truncated":
+        data.pop()
+    elif damage == "extra":
+        data.extend(b"!")
+    else:
+        # A damaged last byte leaves the original length and CRC in the header.
+        data[0 if damage == "header" else -1] ^= 1
+    path.write_bytes(data)
+    assert cache.put(*KEY, payload)
+    assert cache.get(*KEY) == payload
+
+
 def test_refusal_and_failed_replace_preserve_old_record(tmp_path):
     cache = PrefixCache(tmp_path, max_bytes=512)
     assert cache.put(*KEY, b"old")
@@ -179,6 +221,7 @@ def test_refusal_and_failed_replace_preserve_old_record(tmp_path):
     with patch("shutil.disk_usage") as usage:
         usage.return_value.free = 2 << 30
         assert not cache.put(*KEY, b"new")
+        assert not cache.put(*KEY, b"old")
     for operation in ("os.fsync", "os.replace"):
         with patch(operation, side_effect=OSError("interrupted")), pytest.raises(OSError, match="interrupted"):
             cache.put(*KEY, b"new")
@@ -209,6 +252,10 @@ def test_symlink_is_not_a_snapshot(tmp_path):
     other = path.rename(tmp_path / "other")
     path.symlink_to(other)
     assert cache.get(*KEY) is None
+    assert other.exists()
+    assert cache.put(*KEY, b"data")
+    assert not path.is_symlink()
+    assert cache.get(*KEY) == b"data"
     assert other.exists()
 
 
