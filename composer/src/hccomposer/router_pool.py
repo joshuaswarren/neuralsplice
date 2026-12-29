@@ -914,7 +914,8 @@ class ChatAdmissionGate:
             self._refresh_thermal_limit()
             with self._lock:
                 self._start_ticker_locked()
-                if not self._waiters and self._can_admit(tokens):
+                fits = self._can_admit(tokens)
+                if fits and not self._waiters:
                     self._active_inflight += 1
                     self._active_tokens += tokens
                     self.peak_active = max(self.peak_active, self._active_inflight)
@@ -929,6 +930,9 @@ class ChatAdmissionGate:
                     enqueued_at=time.monotonic(),
                 )
                 self._waiters.append(waiter)
+                if fits:
+                    # Backfill spare tokens in priority order without waiting for a release.
+                    self._dispatch_waiters_locked()
             ok = waiter.event.wait(timeout=timeout_s)
             with self._lock:
                 if waiter.admitted:
