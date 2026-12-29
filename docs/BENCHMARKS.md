@@ -553,9 +553,10 @@ python3 tools/bench_slot_throughput.py --render slot-throughput.json   # job sum
 
 The result records the peak, and `saturates_at` names the first slot count
 whose aggregate throughput fell below a smaller one — the ceiling this sweep
-exists to find. The `slot-throughput-bench` workflow runs the tests
-unconditionally and the live sweep when a runner sets `SLOT_BENCH_DOOR`, and
-uploads `slot-throughput.json` as an artifact either way.
+exists to find. The `slot-throughput-bench` workflow runs the tests on every
+pull request and the live sweep on `main`, a schedule or by hand, when a
+self-hosted runner sets `SLOT_BENCH_DOOR`; it uploads `slot-throughput.json` as
+an artifact either way, and a runner with no door leaves an artifact saying so.
 
 ## Model draft on dense Qwen3, DGX Spark GB10
 

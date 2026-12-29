@@ -23,7 +23,8 @@ on:
         required: false
         type: string
         default: "4,8,16"
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - tools/bench_slot_throughput.py
       - tools/test_bench_slot_throughput.py
@@ -55,6 +56,10 @@ jobs:
       - run: python3 -m ruff check tools/bench_slot_throughput.py tools/test_bench_slot_throughput.py
 
   sweep:
+    # Not on pull_request: like tier1-smoke, the live job needs a self-hosted runner
+    # with a door, and a PR would queue for one just to discover there is none. The
+    # contract job above covers every change; this one measures the fleet.
+    if: github.event_name != 'pull_request'
     runs-on: [self-hosted]
     timeout-minutes: 60
     steps:
