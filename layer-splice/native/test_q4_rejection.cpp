@@ -3,6 +3,21 @@
 #include <cmath>
 #include <cstdio>
 
+static void exhaustive_half_decode() {
+    for (uint32_t bits = 0; bits < 65536; ++bits) {
+        const unsigned exponent = (bits >> 10) & 31, fraction = bits & 1023;
+        const double got = ls_q4::half_logit(static_cast<uint16_t>(bits));
+        if (exponent == 31 && fraction != 0) {
+            assert(std::isnan(got));
+            continue;
+        }
+        double want = exponent == 31 ? INFINITY :
+            std::ldexp(fraction + (exponent ? 1024.0 : 0.0), exponent ? int(exponent) - 25 : -24);
+        if (bits & 0x8000) want = -want;
+        assert(got == want && std::signbit(got) == std::signbit(want));
+    }
+}
+
 static void frequencies_and_repeatability() {
     const uint16_t logits[] = {0x0000, 0x0000};
     LsQ4Sampling s{1.0, 1.0, 71, 2};
@@ -52,8 +67,12 @@ static void nucleus_validation_and_padded_vocab() {
     s = {1, 1, 1, 1};
     assert(!ls_q4::distribution(nan, s, d));
     const uint16_t neg_inf[] = {0x3c00, 0xfc00};
+    const uint16_t all_neg_inf[] = {0xfc00, 0xfc00};
+    const uint16_t pos_inf[] = {0x3c00, 0x7c00};
     s = {1, 1, 1, 2};
     assert(ls_q4::distribution(neg_inf, s, d) && d.p[0] == d.sum && d.p[1] == 0);
+    assert(!ls_q4::distribution(all_neg_inf, s, d));
+    assert(!ls_q4::distribution(pos_inf, s, d));
 }
 
 static void conditional_rounds_reject_suffix() {
@@ -106,6 +125,7 @@ static void joint_distribution() {
 }
 
 int main() {
+    exhaustive_half_decode();
     joint_distribution();
     frequencies_and_repeatability();
     residual_and_point_mass();

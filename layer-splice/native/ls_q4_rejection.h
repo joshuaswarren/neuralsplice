@@ -26,6 +26,20 @@ inline bool valid(const LsQ4Sampling &s) {
            std::isfinite(s.top_p) && s.top_p > 0 && s.top_p <= 1;
 }
 
+inline double half_logit(uint16_t bits) {
+    // The fp16 significand is at most 11 bits, so this power-of-two
+    // multiply is exact in double for all finite inputs, even subnormals.
+    static constexpr double scale[] = {
+        0x1p-24, 0x1p-24, 0x1p-23, 0x1p-22, 0x1p-21, 0x1p-20, 0x1p-19, 0x1p-18,
+        0x1p-17, 0x1p-16, 0x1p-15, 0x1p-14, 0x1p-13, 0x1p-12, 0x1p-11, 0x1p-10,
+        0x1p-9,  0x1p-8,  0x1p-7,  0x1p-6,  0x1p-5,  0x1p-4,  0x1p-3,  0x1p-2,
+        0x1p-1,  0x1p0,   0x1p1,   0x1p2,   0x1p3,   0x1p4,   0x1p5,
+    };
+    const uint32_t e = (bits >> 10) & 31, m = bits & 1023;
+    const double x = e == 31 ? (m ? NAN : INFINITY) : (m + (e ? 1024 : 0)) * scale[e];
+    return bits & 0x8000 ? -x : x;
+}
+
 // Input logits are IEEE fp16 bit patterns already rounded by the worker. `p`
 // and `order` are retained scratch across rows; only the unpadded vocab counts.
 inline bool distribution(const uint16_t *bits, const LsQ4Sampling &s, Distribution &d) {
@@ -33,15 +47,10 @@ inline bool distribution(const uint16_t *bits, const LsQ4Sampling &s, Distributi
     d.p.resize(s.vocab);
     double max = -INFINITY;
     for (uint32_t i = 0; i < s.vocab; ++i) {
-        const uint16_t b = bits[i];
-        const uint32_t sign = b >> 15, e = (b >> 10) & 31, m = b & 1023;
-        double x;
-        if (e == 31) x = m ? NAN : INFINITY;
-        else if (e == 0) x = std::ldexp(static_cast<double>(m), -24);
-        else x = std::ldexp(static_cast<double>(1024 + m), static_cast<int>(e) - 25);
-        d.p[i] = sign ? -x : x; // also preserves negative infinity
-        if (std::isnan(d.p[i])) return false;
-        max = std::max(max, d.p[i]);
+        const double x = half_logit(bits[i]);
+        d.p[i] = x;
+        if (std::isnan(x)) return false;
+        max = std::max(max, x);
     }
     if (!std::isfinite(max)) return false;
     d.sum = 0;
