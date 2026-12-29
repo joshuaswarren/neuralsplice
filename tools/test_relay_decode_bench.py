@@ -17,14 +17,14 @@ SINGLES, RELAY = ("single:a", "single:b"), "xkv:a->b via relay"
 GPUS = [{"name": "a", "kind": "gpu", "description": "A"}, {"name": "b", "kind": "gpu", "description": "B"}]
 
 
-def row(arm, elapsed, tokens=(1, 2, 3), *, prompt=0, **stages):
+def row(arm, elapsed, tokens=(1, 2, 3), *, prompt=0, tok_s=None, **stages):
     return {"records": 4, "prompt": prompt, "round": 0, "arm": arm, "elapsed_s": elapsed, "prompt_tokens": 60,
-            "stages": stages, "decode_tok_s": None, "token_ids": list(tokens)}
+            "stages": stages, "decode_tok_s": tok_s, "token_ids": list(tokens)}
 
 
-def relayed(elapsed, tokens=(1, 2, 3), *, prompt=0):
-    return row(RELAY, elapsed, tokens, prompt=prompt, prefill_s=0.5, export_s=0.25, transfer_s=0.5, import_s=0.25,
-               decode_s=elapsed - 1.5, erase_s=0.0, kv_bytes=2**20)
+def relayed(elapsed, tokens=(1, 2, 3), *, prompt=0, tok_s=None):
+    return row(RELAY, elapsed, tokens, prompt=prompt, tok_s=tok_s, prefill_s=0.5, export_s=0.25, transfer_s=0.5,
+               import_s=0.25, decode_s=elapsed - 1.5, erase_s=0.0, kv_bytes=2**20)
 
 
 def test_the_gap_is_against_the_faster_single_device():
@@ -52,6 +52,55 @@ def test_parity_is_judged_against_the_decode_device():
 @pytest.mark.parametrize("a, b, at", [([1, 2], [1, 2], None), ([1, 2], [1, 3], 1), ([1, 2], [1], 1), ([], [4], 0)])
 def test_first_difference(a, b, at):
     assert bench.first_difference(a, b) == at
+
+
+def test_decode_throughput_is_judged_against_the_decode_device():
+    cells = bench.summarize([row("single:a", 1.0, tok_s=50.0), row("single:b", 1.0, tok_s=100.0),
+                             relayed(2.0, tok_s=98.0)], SINGLES, RELAY)
+    rate = cells[0]["decode_throughput"]
+    assert rate["decode_device_tok_s"] == 100.0 and rate["relay_tok_s"] == 98.0
+    assert rate["ratio"] == pytest.approx(0.98) and rate["gap_percent"] == pytest.approx(2.0)
+    total = bench.verdict(cells, GPUS)
+    assert total["decode_gap_percent"] == pytest.approx(2.0) and total["decode_within_5pct"]
+
+
+def test_a_decode_throughput_gap_over_five_percent_is_flagged():
+    cells = bench.summarize([row("single:a", 1.0, tok_s=100.0), row("single:b", 1.0, tok_s=100.0),
+                             relayed(2.0, tok_s=90.0)], SINGLES, RELAY)
+    total = bench.verdict(cells, GPUS)
+    assert total["decode_gap_percent"] == pytest.approx(10.0) and not total["decode_within_5pct"]
+
+
+def test_missing_server_rates_leave_the_decode_metric_empty():
+    cells = bench.summarize([row("single:a", 1.0), row("single:b", 1.0), relayed(2.0)], SINGLES, RELAY)
+    assert cells[0]["decode_throughput"] is None
+    total = bench.verdict(cells, GPUS)
+    assert total["decode_gap_percent"] is None and total["decode_within_5pct"] is None
+
+
+def result_of(runs):
+    cells = bench.summarize(runs, SINGLES, RELAY)
+    return {"schema": bench.SCHEMA, "created_at": "2026-01-01T00:00:00+00:00", "commit": "c" * 40,
+            "router_host": "test", "model": "m", "max_tokens": 4, "devices": GPUS, "notes": [],
+            "arms": {"singles": list(SINGLES), "relay": RELAY}, "summary": bench.verdict(cells, GPUS),
+            "cells": cells, "runs": runs}
+
+
+def test_render_reports_the_decode_throughput_bar():
+    runs = [row("single:a", 1.0, tok_s=100.0), row("single:b", 1.0, tok_s=100.0), relayed(2.0, tok_s=99.0)]
+    printed = bench.render(result_of(runs))
+    assert "Relay decode throughput: 0.990x the decode device alone" in printed
+    assert "within the 5% bar" in printed
+
+
+def test_render_rebuilds_the_decode_throughput_of_a_receipt_saved_before_it():
+    runs = [row("single:a", 1.0, tok_s=100.0), row("single:b", 1.0, tok_s=100.0), relayed(2.0, tok_s=90.0)]
+    result = result_of(runs)
+    result["summary"] = {k: v for k, v in result["summary"].items() if not k.startswith("decode")}
+    result["cells"][0] = {k: v for k, v in result["cells"][0].items() if k != "decode_throughput"}
+    printed = bench.render(result)
+    assert "Relay decode throughput: 0.900x the decode device alone" in printed
+    assert "OUTSIDE the 5% bar" in printed
 
 
 def test_only_two_gpus_make_a_gpu_gap():
