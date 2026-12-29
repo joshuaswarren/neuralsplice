@@ -27,6 +27,7 @@ Read them in order the first time. Each page links to the next.
 | Speed up long prompts with a second GPU | [xkv-bridge long context](xkv-bridge-long-context.md) |
 | Reproduce a number | [Benchmarking and parity](benchmarking-and-parity.md#reproduce) |
 | Close an RTX 3090 retest report | [RTX 3090 retest workflow](rtx3090-retest.md) |
+| Escalate an external RTX 3090 regression | [P0 tracker](rtx3090-retest.md#escalation-ci-opens-the-tracker-and-assigns-p0) |
 | Fix something | [Troubleshooting](troubleshooting.md) |
 
 ## Reference
