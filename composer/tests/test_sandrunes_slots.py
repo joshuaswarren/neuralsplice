@@ -19,7 +19,7 @@ CONFIG = {"max_inflight": 2, "unified_kv": True}
 PROPS = {"total_slots": 2, "sandrune_multipliers": {"enabled_flags": {"radix_prefix": True}}}
 L0 = {"oecp_version": "1.0", "engine": {"name": "sandrune"}, "supported_levels": [0],
       "models": [{"model_id": "coder", "exactness": {"rollback_strategy": "native_truncate",
-                                                     "concurrency_exact": False}}]}
+                                                     "rollback_exact": True, "concurrency_exact": False}}]}
 PING = b": keep-alive\n\n"
 ROLE = b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
 DELTA = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
@@ -56,6 +56,15 @@ def test_slot_count_is_not_an_oecp_level(monkeypatch):
         replies["/props"] = props
         with pytest.raises(ValueError, match="/props"):
             sandrunes.probe("", "coder", CONFIG, 1)
+
+
+@pytest.mark.parametrize("exact", [False, "true", 1, None])
+def test_reject_inexact_prefix_donor(monkeypatch, exact):
+    caps = {**L0, "models": [{"model_id": "coder", "exactness": {
+        "rollback_strategy": "native_truncate", "rollback_exact": exact,
+    }}]}
+    monkeypatch.setattr(sandrunes, "_get_json", lambda url, _: PROPS if url == "/props" else caps)
+    assert not sandrunes.probe("", "coder", CONFIG, 1).share
 
 
 def test_legacy_http_slots_do_not_require_oecp(monkeypatch):

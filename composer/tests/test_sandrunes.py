@@ -47,6 +47,37 @@ def test_discovery_distinguishes_main_legacy_and_stock(native, legacy, expected)
         assert not (engine.capabilities or {}).get("oecp")
 
 
+@pytest.mark.parametrize("location", ["props", "models", "entry"])
+def test_release_engine_marker_does_not_require_oecp(location):
+    entry = {"id": "fixture", "owned_by": "llamacpp"}
+    models = {"data": [entry]}
+    props = {"default_generation_settings": {}}
+    {"models": models, "entry": entry, "props": props}[location]["engine"] = {
+        "name": "sandrune", "version": "1.0.0",
+    }
+
+    def get(path, _timeout):
+        if path == "/props":
+            return props
+        raise OSError
+
+    assert discovery.detect_family("", models, get=get) == "sandrune"
+
+
+def test_release_l0_keeps_per_model_kv_and_strict_exactness():
+    models = [
+        {"model_id": "dense", "state_topology": {"kind": "dense_kv", "kv_dtype": "q8_0"},
+         "exactness": {"rollback_exact": True, "rollback_strategy": "native_truncate"}},
+        {"model_id": "mixed", "state_topology": {"kv_dtype": "q8_0/f16"},
+         "exactness": {"rollback_exact": "false", "rollback_strategy": "checkpoint_replay"}},
+        {"model_id": "unknown"},
+    ]
+    caps = discovery._probe_oecp_l0("", get=lambda *_: {**L0, "models": models}, timeout_s=1)
+    assert [m["kv_dtype"] for m in caps["models"]] == ["q8_0", "q8_0/f16", "undeclared"]
+    assert [m["rollback_exact"] for m in caps["models"]] == [True, False, False]
+    assert caps["supported_levels"] == [0]
+
+
 def test_up_model_passes_sandrunes_and_long_context_to_supervisor(tmp_path, monkeypatch):
     weights = tmp_path / "model.gguf"
     weights.touch()
@@ -55,10 +86,20 @@ def test_up_model_passes_sandrunes_and_long_context_to_supervisor(tmp_path, monk
     monkeypatch.setattr(cli, "_draft_args", lambda *_args: [])
     commands = []
     monkeypatch.setattr(cli, "_launch_door", lambda cmd: commands.append(cmd) or 0)
-    assert cli.main(["up", "--gguf-backend", "sandrune", str(weights), "--n-ctx", "245760", "--dry-run"]) == 0
+    assert cli.main(["up", "--gguf-backend", "sandrune", str(weights), "--n-ctx", "245760",
+                     "--load-mode", "dio", "--dry-run"]) == 0
+    assert commands[0][commands[0].index("--load-mode") + 1] == "dio"
     assert commands[0][:4] == ["splice-door", "serve", "--model", str(weights)]
     assert commands[0][commands[0].index("--gguf-backend") + 1] == "sandrune"
     assert commands[0][commands[0].index("--n-ctx") + 1] == "245760"
+
+
+def test_load_mode_rejects_other_workers(tmp_path, monkeypatch):
+    weights = tmp_path / "fixture.gguf"
+    weights.touch()
+    monkeypatch.setattr(cli, "_launch_door", lambda *_: pytest.fail("must reject before launch"))
+    with pytest.raises(SystemExit, match="2"):
+        cli.main(["up", str(weights), "--gguf-backend", "llamacpp", "--load-mode", "dio", "--dry-run"])
 
 
 def test_installed_from_sandrunes_layout_not_generic_llama_server(tmp_path, monkeypatch):

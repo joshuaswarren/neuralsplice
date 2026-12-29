@@ -97,7 +97,7 @@ ENGINE_PORTS: dict[str, tuple[int, ...]] = {
     # SandRunes (KyaniteLabs/SandRunes): llama.cpp fork with native OECP-1.0
     # L0 discovery (/.well-known/oecp), native llama_ls_* C API, and in-engine
     # MTP/DFlash2/DSpark speculation. Shares llama.cpp ports — per-URL identity
-    # comes from /props `sandrune_multipliers` or /.well-known/oecp, never the port.
+    # comes from engine.name, legacy sandrune_multipliers or OECP, never the port.
     "sandrune": (8080, 8081, 8090),
     # YASAKANI (yasakani-dev/yasakani, Apache-2.0, source builds only — its
     # prebuilt DLLs are never fetched): single-GPU CUDA/HIP/Vulkan engine for
@@ -199,13 +199,16 @@ def probe_llamacpp_kv_types(props: Mapping[str, Any]) -> tuple[str, str]:
     return tk.strip().lower(), tv.strip().lower()
 
 
+def _sandrune_marker(doc: Any) -> bool:
+    engine = doc.get("engine") if isinstance(doc, Mapping) else None
+    return isinstance(engine, Mapping) and str(engine.get("name", "")).strip().lower() == "sandrune"
+
+
 def is_sandrune_l0(doc: Any) -> bool:
     if not isinstance(doc, Mapping) or doc.get("oecp_version") != "1.0":
         return False
-    engine = doc.get("engine")
     levels = doc.get("supported_levels")
-    return (isinstance(engine, Mapping) and str(engine.get("name", "")).strip().lower() == "sandrune"
-            and isinstance(levels, list) and any(type(lvl) is int and lvl == 0 for lvl in levels))
+    return _sandrune_marker(doc) and isinstance(levels, list) and any(type(lvl) is int and lvl == 0 for lvl in levels)
 
 
 def _probe_oecp_l0(base: str, *, get: GetJson, timeout_s: float) -> dict[str, Any] | None:
@@ -229,13 +232,14 @@ def _probe_oecp_l0(base: str, *, get: GetJson, timeout_s: float) -> dict[str, An
         mid = entry.get("model_id")
         if not isinstance(mid, str) or not mid:
             continue
-        topo = entry.get("state_topology") if isinstance(entry.get("state_topology"), Mapping) else {}
-        exact = entry.get("exactness") if isinstance(entry.get("exactness"), Mapping) else {}
+        topo = entry["state_topology"] if isinstance(entry.get("state_topology"), Mapping) else {}
+        exact = entry["exactness"] if isinstance(entry.get("exactness"), Mapping) else {}
         models_out.append({
             "model_id": mid,
             "architecture": str(entry.get("architecture") or "unknown"),
             "state_topology": str(topo.get("kind") or "unknown"),
-            "rollback_exact": bool(exact.get("rollback_exact", False)),
+            "kv_dtype": topo["kv_dtype"] if isinstance(topo.get("kv_dtype"), str) else "undeclared",
+            "rollback_exact": exact.get("rollback_exact") is True,
             "rollback_strategy": str(exact.get("rollback_strategy") or "unknown"),
         })
     return {
@@ -259,11 +263,13 @@ def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _
     stays "openai" rather than guessed wrong.
     """
     root = url.rstrip("/").removesuffix("/v1")
+    # SandRunes 1.0 retains owned_by=llamacpp. Its identity is not an OECP capability.
+    entries = models_reply.get("data")
+    if _sandrune_marker(models_reply) or (isinstance(entries, list) and any(map(_sandrune_marker, entries))):
+        return "sandrune"
     try:
         props = get(f"{root}/props", timeout_s)
-        # SandRunes retains llama.cpp's default_generation_settings and
-        # owned_by. Only its own marker distinguishes the fork, not Vulkan.
-        if isinstance(props.get("sandrune_multipliers"), Mapping):
+        if _sandrune_marker(props) or isinstance(props.get("sandrune_multipliers"), Mapping):
             return "sandrune"
         if isinstance(props.get("default_generation_settings"), Mapping):
             # Betelgeuse is a llama.cpp fork with the same /props shape; its
