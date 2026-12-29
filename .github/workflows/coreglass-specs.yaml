@@ -8,8 +8,8 @@ name: Coreglass spec v1
 # plants a violation of each kind on every run and requires the runner to reject it, so the log
 # shows the pipeline failing on a spec violation, not only passing on a clean bundle.
 #
-# Offline and small (Python standard library, about ten seconds): it runs on every pull request,
-# where gates.yaml skips the suites a docs-only change cannot affect.
+# Compile the registered kernels from the PR checkout and judge their outputs, not just the
+# pinned bundle. No GPU or path filter: even a docs-only PR gets this check.
 on:
   push:
     branches: [main]
@@ -29,7 +29,7 @@ env:
   COREGLASS_PIN_SHA: 39ecda635054f77ac95ae20d3bc1b8136989382a
 
 jobs:
-  spec-v1:
+  coreglass-spec-gate:
     runs-on: [self-hosted]
     timeout-minutes: 10
     steps:
@@ -52,7 +52,7 @@ jobs:
           git -C "$coreglass" fetch -q --depth 1 https://github.com/joshuaswarren/coreglass.git "$COREGLASS_PIN_SHA"
           git -C "$coreglass" checkout -q --detach FETCH_HEAD
 
-      - name: Coreglass spec runner (kernel numerics, anti-hang, GPU register ceilings); fails on a spec violation
+      - name: Coreglass spec runner (registered kernels and pinned bundle)
         run: |
           set -euo pipefail
           python3 tools/ci_coreglass_specs.py \

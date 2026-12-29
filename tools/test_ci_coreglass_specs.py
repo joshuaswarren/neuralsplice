@@ -81,6 +81,7 @@ INVARIANTS = sum(len(pack["invariants"]) for pack in STAND_IN_FILES.values())
 #   EXIT0_WITH_VIOLATION lists the violation and still exits 0
 #   LIES_ABOUT_BUNDLE    reports one pack of a three-pack bundle
 #   MISCOUNTS            reports too few valid invariants
+#   DROPS_RESULT         silently omits the last kernel verdict
 STAND_IN = '''
 """A stand-in for coreglass check-specs: the same command and report, six of its kinds."""
 import argparse
@@ -96,7 +97,10 @@ FORMS = {"f16": (">e", ">H"), "f32": (">f", ">I")}
 
 def stored(value, fmt):
     pack, unpack = FORMS[fmt]
-    return struct.unpack(unpack, struct.pack(pack, value))[0]
+    try:
+        return struct.unpack(unpack, struct.pack(pack, value))[0]
+    except OverflowError:
+        return stored(float("inf") if value > 0 else -float("inf"), fmt)
 
 
 def against_itself(inv):
@@ -126,6 +130,9 @@ def against_the_code(inv):
 
 
 def against_evidence(inv, obs):
+    if inv["kind"] == "rounding":
+        expected = stored(float.fromhex(obs["input"]), inv["format"])
+        return [] if int(obs["bits"], 16) == expected else [f"nearest-even gives {expected:#x}"]
     if inv["kind"] == "limits":
         out = [f"{name}: not measured" for name in inv["metrics"] if name not in obs["values"]]
         for name, bounds in inv["metrics"].items():
@@ -190,17 +197,23 @@ def main():
             if not problems:
                 invariants[inv["id"]] = inv
                 packs[-1]["invariants"] += 1
-    if args.evidence and not blind:
+    results = []
+    if args.evidence:
         for i, obs in enumerate(json.loads(Path(args.evidence).read_text())["observations"]):
             inv = invariants.get(obs.get("invariant"))
             problems = ["it names no invariant of the pack"] if inv is None else against_evidence(inv, obs)
+            if blind:
+                problems = []
+            results.append({"observation": i, "invariant": obs["invariant"], "ok": not problems})
             violations += [{"kind": evidence_kind, "invariant": obs.get("invariant"), "where": f"observations[{i}]",
                             "detail": p} for p in problems]
     if (PACKAGE / "LIES_ABOUT_BUNDLE").exists():
         packs = packs[:1]
+    if (PACKAGE / "DROPS_RESULT").exists():
+        results = results[:-1]
     report = {"schema": "coreglass/spec-check/v1", "specs": args.specs, "packs": packs,
               "invariants": 1 if (PACKAGE / "MISCOUNTS").exists() else len(invariants),
-              "evidence": args.evidence, "observations": [], "violations": violations, "ok": not violations}
+              "evidence": args.evidence, "observations": results, "violations": violations, "ok": not violations}
     print(json.dumps(report))
     sys.exit(0 if report["ok"] or (PACKAGE / "EXIT0_WITH_VIOLATION").exists() else 1)
 
@@ -215,7 +228,7 @@ def write_spec(checkout, name, doc):
 
 
 @pytest.fixture
-def checkout(tmp_path):
+def runner_checkout(tmp_path):
     """A stand-in coreglass checkout: a git commit that holds a small v1 bundle and the stand-in runner."""
     root = tmp_path / "coreglass"
     pkg = root / "coreglass"
@@ -231,6 +244,14 @@ def checkout(tmp_path):
     git(root, "add", ".")
     git(root, "-c", "user.name=stand-in", "-c", "user.email=stand-in@example.org", "commit", "-qm", "stand-in")
     return root
+
+
+@pytest.fixture
+def checkout(runner_checkout, monkeypatch):
+    # Don't compile C++ for each runner fault. The kernel regression test uses the real registry.
+    sample = {"invariant": "NUM-ULP-ACCURACY", "dtype": "f16", "candidate": [1.0], "reference": [1.0]}
+    monkeypatch.setattr(gate, "REGISTERED_KERNELS", {"sample": lambda folder: [sample]})
+    return runner_checkout
 
 
 def git(checkout, *args):
@@ -288,7 +309,6 @@ def test_a_runner_that_exits_zero_without_a_report_cannot_pass(checkout):
 
 @pytest.mark.parametrize("marker, how", [
     ("BLIND", "it exited 0"),
-    ("EVIDENCE_CRASHES", "it exited 2: usage: coreglass check-specs"),
     ("WRONG_KIND", "it failed for another reason"),
     ("EXIT0_WITH_VIOLATION", "it exited 0"),
 ])
@@ -296,6 +316,47 @@ def test_a_runner_that_passes_or_dodges_a_planted_violation_is_a_vacuous_gate(ch
     (checkout / "coreglass" / marker).touch()
     code, log = attempt(checkout)
     assert code is None and "the gate is vacuous" in log and how in log
+
+
+@pytest.mark.parametrize("marker, why", [
+    ("EVIDENCE_CRASHES", "check-specs did not run (exit 2)"),
+    ("DROPS_RESULT", "did not confirm every registered kernel observation"),
+])
+def test_kernel_evidence_must_be_judged(checkout, marker, why):
+    (checkout / "coreglass" / marker).touch()
+    code, log = attempt(checkout)
+    assert code is None and why in log and "PASS" not in log
+
+
+def test_empty_registry_or_probe_cannot_pass(checkout, monkeypatch):
+    monkeypatch.setattr(gate, "REGISTERED_KERNELS", {})
+    assert "no registered kernels" in attempt(checkout)[1]
+    gate.REGISTERED_KERNELS["silent"] = lambda folder: []
+    assert "silent produced no observations" in attempt(checkout)[1]
+
+
+def test_registered_kernel_violation_fails_ci(runner_checkout, tmp_path, monkeypatch, capsys):
+    """Change the production kernel in a private copy, not the runner, pack or evidence."""
+    args = ["--coreglass", str(runner_checkout), "--report", str(tmp_path / "report.json")]
+    assert gate.main(args) == 0
+    assert "registered kernels: ls_q4_f16_row" in capsys.readouterr().out
+    native = tmp_path / "native"
+    native.mkdir()
+    for header in gate.NATIVE.glob("*.h"):
+        shutil.copyfile(header, native / header.name)
+    monkeypatch.setattr(gate, "NATIVE", native)
+    header = native / "ls_strata_q4_loop.h"
+    source = header.read_text()
+    # Round halfway cases up instead of to even in the scalar tail.
+    bias = "0xfffu + ((m >> 13) & 1u)"
+    assert source.count(bias) == 1
+    header.write_text(source.replace(bias, "0x1000u"))
+    assert gate.main(args) == 1
+    log = capsys.readouterr().out
+    assert "[evidence] RND-F16-NEAREST-EVEN (ls_q4_f16_row," in log
+    assert "PASS" not in log
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert not report["ok"] and any(not row["ok"] for row in report["observations"])
 
 
 def test_a_planted_violation_counts_as_rejected_only_when_the_runner_says_so():
@@ -422,7 +483,9 @@ def test_the_workflow_runs_the_gate_on_the_commit_it_pins():
     gate_step = text.split("- name: Coreglass spec runner", 1)[1].split("\n      - uses:", 1)[0]
     assert "tools/ci_coreglass_specs.py" in gate_step and '--pin "$COREGLASS_PIN_SHA"' in gate_step
     assert "continue-on-error" not in gate_step, "a spec violation must fail the check"
-    assert re.search(r"^on:\n  push:\n    branches: \[main\]\n  pull_request:\n", text, re.M)
+    assert re.search(r"^on:\n  push:\n    branches: \[main\]\n  pull_request:\n  workflow_dispatch:", text, re.M)
+    assert "\n  coreglass-spec-gate:\n" in text
+    assert "if:" not in text.split("- uses: actions/upload-artifact", 1)[0]
 
 
 def test_the_real_runner_rejects_what_the_gate_plants():

@@ -127,14 +127,17 @@ every pull request, and by hand (`workflow_dispatch`). The bundle is three spec 
 `coreglass/spec-pack/v1`: the kernel numerics contracts (`specs/numerics.json`: bit determinism,
 ULP tolerances, the top-k KL ceiling, fp16/fp32 rounding), the GPU register ceilings
 (`specs/gpu-registers.json`) and the Neural Engine anti-hang bounds (`specs/ane-safety.json`:
-timeouts, watchdog, recovery). A violation fails the `Coreglass spec v1` check. It needs no GPU
-and takes seconds.
+timeouts, watchdog, recovery). A violation fails `coreglass-spec-gate`. The job needs Python 3
+and a C++17 compiler (`c++`), not a GPU.
 
 `tools/ci_coreglass_specs.py` runs the runner and refuses the ways the check could pass without
 having checked anything: another commit, a `coreglass` package that is not the checkout's own, a
 bundle without the numerics, anti-hang or GPU register pack, or a runner that passes a planted
-violation of any of the three. It judges the bundle, not this repo's kernels: no NeuralSplice
-measurement is fed to it as evidence yet.
+violation of any of the three. It also runs each probe in `REGISTERED_KERNELS` against the PR
+checkout. The first, `tools/coreglass_q4_f16.cpp`, measures `ls_q4_f16_row` in the Strata Q4
+worker. Coreglass checks its output bits against `RND-F16-NEAREST-EVEN`. To register another
+kernel, add a probe returning `coreglass/spec-evidence/v1` observations to that mapping. Empty
+probes and missing verdicts fail the job. Unregistered kernels are not measured.
 
 ```sh
 python3 tools/ci_coreglass_specs.py --coreglass ../coreglass --pin "$COREGLASS_PIN_SHA"
