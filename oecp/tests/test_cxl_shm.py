@@ -282,6 +282,7 @@ def test_cxl_shm_visibility_flush_aligns_to_16k_host_pages(tmp_path: Path, monke
     not host-page-aligned; msync/mmap.flush must align down to mmap.PAGESIZE
     to avoid EINVAL."""
     import mmap as std_mmap
+
     import oecp.cxl_shm as cxl_mod
 
     flushes: list[tuple[int, int]] = []

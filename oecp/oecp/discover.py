@@ -100,19 +100,21 @@ def _gpu_summary() -> dict[str, Any]:
     return hardware
 
 
-def probe_tokenize(base: str, text: str) -> list[int] | None:
+def probe_tokenize(base: str, text: str, timeout: float = TIMEOUT_S) -> list[int] | None:
     """Best-effort probe-string tokenization via the engine's own endpoints."""
     for path, payload in (
-        ("/tokenize", {"content": text, "add_special": False}),
+        ("/tokenize", {"content": text, "add_special": False, "parse_special": True}),
         ("/v1/tokenize", {"prompt": text}),
     ):
         try:
-            data = http_json(base + path, payload)
-        except (urllib.error.URLError, OSError, json.JSONDecodeError):
+            data = http_json(base + path, payload, timeout)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
             continue
         tokens = data.get("tokens") or data.get("input_ids") or data.get("token_ids")
-        if isinstance(tokens, list) and tokens and all(isinstance(t, int) for t in tokens):
-            return [int(t) for t in tokens]
+        if isinstance(tokens, list) and tokens and all(type(t) is int and 0 <= t < 2**32 for t in tokens):
+            return tokens
     return None
 
 

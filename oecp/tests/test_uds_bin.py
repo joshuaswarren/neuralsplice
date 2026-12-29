@@ -140,7 +140,7 @@ def test_cross_family_parity_sends_wide_buffers_exactly_even_with_a_following_fr
     ]
     # 8192+ bytes forces the sendmsg path with a real socket.
     wide = array.array("I", range(4096))
-    for payload in small + [wide]:
+    for payload in [*small, wide]:
         expected = bytes(payload)
         sender, receiver = socket.socketpair()
         with sender, receiver:
