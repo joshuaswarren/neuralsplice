@@ -178,6 +178,9 @@ server.
 
 Start both servers of a sliding-window model (Gemma 3) with `--swa-full`. Without it, llama-server b13001 goes back
 to an earlier checkpoint when the prompt fits in the window, so the router refuses the split and one engine answers.
+Once a prompt is longer than the window, the output can still differ from one server's with f16 KV: llama.cpp saves
+no cell behind the window, the others restore at new indices, and its CPU attention splits the sum by index (1 of 4
+such prompts differed). With `--cache-type-k q8_0 --cache-type-v q8_0` all 4 were exact.
 
 The split counts only when the decode server reports that it reused the restored slot, all but at most one token of
 what it was sent (`timings.cache_n`): a decode server that recomputed the
