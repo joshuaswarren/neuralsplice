@@ -1,0 +1,39 @@
+name: DFlash2 internal repair
+
+on:
+  pull_request:
+    paths:
+      - 'layer-splice/native/ls_q4_repair.h'
+      - 'layer-splice/native/ls_q4_sample_window.h'
+      - 'layer-splice/native/ls_worker_strata_q4.cpp'
+      - 'layer-splice/native/ls_strata_q4_loop.h'
+      - 'layer-splice/native/lsp1.h'
+      - 'layer-splice/native/test_q4_repair.cpp'
+      - 'layer-splice/native/test_strata_q4_worker.cpp'
+      - 'layer-splice/native/splice-core/src/driver.zig'
+      - 'tools/bench_dflash_repair.py'
+      - '.github/workflows/dflash-internal-repair.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  exact-repair-and-abba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build SDK-independent native tests
+        working-directory: layer-splice/native
+        run: |
+          cc -O2 -std=c11 -c lsp1.c -o "$RUNNER_TEMP/lsp1.o"
+          c++ -O2 -std=c++17 -Wall -Wextra -Werror test_q4_repair.cpp -o "$RUNNER_TEMP/test_q4_repair"
+          c++ -O2 -std=c++17 test_strata_q4_worker.cpp "$RUNNER_TEMP/lsp1.o" -pthread -o "$RUNNER_TEMP/test_strata_q4_worker"
+      - name: Native mailbox contract and exact greedy/top-p oracle
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/test_strata_q4_worker"
+          "$RUNNER_TEMP/test_q4_repair" --bench | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -m py_compile tools/bench_dflash_repair.py

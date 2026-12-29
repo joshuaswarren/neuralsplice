@@ -46,13 +46,18 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
-          git show "$BASE_SHA:layer-splice/native/splice-core/src/driver.zig" | awk '
-            BEGIN { print "const std = @import(\"std\");" }
-            /^fn (ngramDraft|historyContinuation|promptContinuation)\(/ { printing = 1; found++; sub(/^fn /, "pub fn ") }
-            printing { print }
-            printing && /^}$/ { printing = 0 }
-            END { if (found != 3 || printing) exit 1 }
-          ' > "$RUNNER_TEMP/base_suffix.zig"
+          base_module="$BASE_SHA:layer-splice/native/splice-core/src/suffix_lookup.zig"
+          if git cat-file -e "$base_module" 2>/dev/null; then
+            git show "$base_module" > "$RUNNER_TEMP/base_suffix.zig"
+          else
+            git show "$BASE_SHA:layer-splice/native/splice-core/src/driver.zig" | awk '
+              BEGIN { print "const std = @import(\"std\");" }
+              /^fn (ngramDraft|historyContinuation|promptContinuation)\(/ { printing = 1; found++; sub(/^fn /, "pub fn ") }
+              printing { print }
+              printing && /^}$/ { printing = 0 }
+              END { if (found != 3 || printing) exit 1 }
+            ' > "$RUNNER_TEMP/base_suffix.zig"
+          fi
           printf 'Base: `%s`\nCandidate: `%s`\n\n' "$BASE_SHA" "$(git rev-parse HEAD)" | tee "$RUNNER_TEMP/suffix-abba.txt"
           zig run -lc -O ReleaseFast --dep base_suffix -Mroot=src/bench_suffix_lookup.zig \
             -O ReleaseFast -Mbase_suffix="$RUNNER_TEMP/base_suffix.zig" 2>&1 | tee -a "$RUNNER_TEMP/suffix-abba.txt"
