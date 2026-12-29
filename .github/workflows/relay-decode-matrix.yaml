@@ -1,0 +1,85 @@
+name: relay-decode-matrix
+
+# G10 cross-family parity matrix probe. This workflow exists only on the g10-matrix/* measurement branches,
+# grafted onto pull-request head snapshots so the canonical four-family relay-decode parity harness
+# (tools/relay_decode_family_parity.py from the g10/relay-decode-throughput branch) can measure that snapshot's
+# composer relay decode path on hosted CPU runners. The harness and this workflow are byte-identical to the
+# relay-decode-bench driver validated in relay-decode-bench runs on g10/relay-decode-throughput.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["g10-matrix/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    name: bench (${{ matrix.family }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - family: qwen3
+            repo: Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a
+            model: Qwen3-0.6B-Q8_0.gguf
+            sha256: 9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031
+          - family: llama
+            repo: bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c
+            model: SmolLM2-135M-Instruct-Q8_0.gguf
+            sha256: 5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83
+          - family: gemma3  # sliding-window attention (the parity test starts it with --swa-full), and a BOS token
+            repo: ggml-org/gemma-3-270m-it-GGUF/resolve/e7647be17ae1108f2f605ed061ca0608b171afff
+            model: gemma-3-270m-it-Q8_0.gguf
+            sha256: 0ef57d2c838458a1952664260dcba38e5bdda37494f3af732f06e4add24068e3
+          - family: lfm2  # recurrent layers beside attention, and a BOS token
+            repo: LiquidAI/LFM2-350M-GGUF/resolve/8fdc9d526b7ed346b19257551b05816c7912ecc2
+            model: LFM2-350M-Q8_0.gguf
+            sha256: b7bfeab6495a1ae3ae78811c1297df9f301b35261ff9580d42fb30dc4dc9034b
+    env:
+      MODEL: ${{ matrix.model }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch llama.cpp b13791 and the model
+        run: |
+          fetch() { curl -fsSL --retry 3 -O "$1" && echo "$2  $(basename "$1")" | sha256sum -c -; }
+          fetch https://github.com/ggml-org/llama.cpp/releases/download/b13791/llama-b13791-bin-ubuntu-x64.tar.gz \
+            231c2c3a7c6390f41f88a6de35aaa21fc6e6fc969e66981aeb3eecc79ab25884
+          mkdir llama && tar -xzf llama-b13791-bin-ubuntu-x64.tar.gz -C llama
+          fetch "https://huggingface.co/${{ matrix.repo }}/$MODEL" ${{ matrix.sha256 }}
+      - name: Live relay on two CPU servers, token for token
+        run: |
+          set -o pipefail
+          python3 -m pip install pytest
+          server=$(find "$PWD/llama" -name llama-server -type f -print -quit)
+          test -x "$server"
+          export LLAMA_SERVER="$server"
+          export RELAY_DECODE_FAMILY="${{ matrix.family }}"
+          export RELAY_DECODE_MODEL="$PWD/$MODEL"
+          export RELAY_DECODE_OUT="$PWD/bench"
+          export PYTHONPATH=composer/src
+          # b13791 keeps every SWA cell under --swa-full, so Gemma 3 f16 past the window is exact too.
+          # The parity file asserts token ids for both KV types and both transports. It skips nothing.
+          python3 -m pytest -q tools/relay_decode_family_parity.py --tb=short
+      - name: Record parity in the job summary
+        if: always()
+        run: |
+          shopt -s nullglob
+          for result in bench/*/*/result.json bench/*/result.json; do
+            echo "## $(basename "$(dirname "$result")")" >> "$GITHUB_STEP_SUMMARY"
+            python3 tools/relay_decode_bench.py --render "$result" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: relay-decode-bench-${{ matrix.family }}
+          path: bench/
