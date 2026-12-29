@@ -17,6 +17,9 @@ NeuralSplice works with an engine in one of two ways. Any engine with an OpenAI-
 - **Tier 1.** Covered by the live smoke workflow. llama.cpp and omarchy-mlx are required to pass. mlx-serve, vLLM and SGLang must pass when configured.
 - **Experimental.** A one-off receipt on named hardware. The adapter exists; that is the whole claim.
 
+See the [SandRunes guide](sandrunes.md) for the HTTP fallback and the native worker.
+The experimental split receipt covers the patched CPU build, not the native worker.
+
 ## The matrix
 
 | Engine | Platforms | Status | Tier | Verified |
@@ -31,7 +34,7 @@ NeuralSplice works with an engine in one of two ways. Any engine with an OpenAI-
 | Strata | CUDA | Done | Experimental | RTX 3090 managed decode (`ls-worker-strata-q4` + DFlash2, zero opt-in env vars, warm RAM-locked PLE-Q8): 303.79 vs 138.27 tok/s decode (2.20x) and 280.35 vs 133.22 tok/s pooled HTTP wall (2.10x), 48/48 ABBA legs bit-identical + 12/12 cross-binary FNV-64, live positive-temperature `SEND_LOGITS` fallback verified; GB10 16/16 two-way split and managed NextN decode |
 | Betelgeuse | Linux, CUDA (sm_86; sm_120 via source build) | In progress | Experimental | OECP-1 discovery and engine target; own DFlash2 decode 0.94x on an RTX 5060 Ti (byte-identical); the earlier RTX 3090 headline was withdrawn as a cold-paging artifact |
 | splash | macOS Metal | Done | Experimental | Qwen3.8-27B split token-identical 8 of 8 on M1 Ultra |
-| [SandRunes](sandrunes.md) | Apple Silicon Linux/Vulkan; CPU split reference | HTTP supported; native worker in review | Supported backend (not Tier 1) | Legacy R8: 8/8 greedy on each of three split arms |
+| sandrune | Apple Silicon Linux, Vulkan | Done | Experimental | Layer-range and component splits, 8 of 8 greedy |
 | Phosphene | macOS Apple Silicon | Done | Experimental | Layer-range and component splits, 8 of 8 greedy |
 | emmy | Linux, CUDA | Done | Experimental | Bitwise-equal hidden states 12 of 12 |
 | mlx and mlx-lm | macOS Metal, Linux | In progress | Experimental | |

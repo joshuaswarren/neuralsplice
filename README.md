@@ -171,8 +171,9 @@ All CLI entrypoints (`splice`, `neuralsplice`, `hc-composer`) share the exact sa
 **Run any of 20+ engines completely unmodified today:**
 
 - **Tier-1 live-tested:** `llama.cpp`, `omarchy-mlx`, `mlx-serve`, `vLLM`, `SGLang`
-- **[SandRunes](docs/sandrunes.md):** supported GGUF backend with a `v0.10.3` HTTP fallback. Newer upstream builds add native `llama_ls_*`, OECP-1.0 and XKV1 tooling; the NeuralSplice native worker is not yet released.
-- **Additional & capability-delegated adapters:** `Strata`, `TensorFold` (v1.4.7+ auto-delegates via `/v1/myelin/status` and `/metrics` with zero double-speculation), `Ollama`, `ik_llama.cpp`, `Betelgeuse`, `Phosphene`, `splash`, `emmy`, `Sushi`, `YASAKANI`, `oMLX`, `omarchy-ane`
+- **Additional & capability-delegated adapters:** `Strata`, `TensorFold` (v1.4.7+ auto-delegates via `/v1/myelin/status` and `/metrics` with zero double-speculation), `Ollama`, `ik_llama.cpp`, `Betelgeuse`, `Phosphene`, `sandrune`, `splash`, `emmy`, `Sushi`, `YASAKANI`, `oMLX`, `omarchy-ane`
+
+For [SandRunes](docs/sandrunes.md), use HTTP with `v0.10.3` or build the native worker against a compatible OECP ABI.
 
 **For Engine Authors - Support `OECP-1`:**
 
