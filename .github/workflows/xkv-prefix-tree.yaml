@@ -34,4 +34,5 @@ jobs:
         run: python -m pytest -q tests/unit/test_prefix_tree.py
       - name: 'Four agents, one shared system prompt: 30% fewer unique blocks'
         working-directory: xkv-bridge
+        shell: bash
         run: python tools/bench_prefix_tree.py | tee -a "$GITHUB_STEP_SUMMARY"
