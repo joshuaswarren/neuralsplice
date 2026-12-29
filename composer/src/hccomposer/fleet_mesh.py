@@ -40,8 +40,8 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
-from contextlib import closing
-from dataclasses import asdict, dataclass, field, replace
+from contextlib import closing, suppress
+from dataclasses import asdict, dataclass, field
 from http.server import ThreadingHTTPServer
 from itertools import chain
 from pathlib import Path
@@ -430,7 +430,8 @@ class MeshEndpoint:
         _pos_int(self.max_inflight_tokens, f"endpoint {self.id!r} max_inflight_tokens")
         _pos_int(self.spillover_tokens, f"endpoint {self.id!r} spillover_tokens")
         _pos_int(self.max_context_tokens, f"endpoint {self.id!r} max_context_tokens")
-        if not isinstance(self.weight_preference, (int, float)) or isinstance(self.weight_preference, bool) or not math.isfinite(self.weight_preference):
+        if (not isinstance(self.weight_preference, (int, float)) or isinstance(self.weight_preference, bool)
+                or not math.isfinite(self.weight_preference)):
             raise ValueError(f"endpoint {self.id!r} weight_preference must be finite")
 
     @property
@@ -522,7 +523,10 @@ class MeshEndpoint:
         raw_acc = data.get("accelerator")
         accel = AcceleratorSlot.from_dict(raw_acc) if isinstance(raw_acc, Mapping) else None
         raw_mechs = data.get("spec_mechanisms", ())
-        mechs = tuple(str(m) for m in raw_mechs) if isinstance(raw_mechs, Sequence) and not isinstance(raw_mechs, (str, bytes)) else ()
+        mechs = (
+            tuple(str(m) for m in raw_mechs)
+            if isinstance(raw_mechs, Sequence) and not isinstance(raw_mechs, (str, bytes)) else ()
+        )
         return cls(
             id=str(data["id"]),
             node_id=str(data["node_id"]),
@@ -1309,7 +1313,8 @@ class PeerHealthTracker:
                 if mid and ep.models and mid not in ep.models and mid not in ep.aliases and len(models) > 1:
                     continue
                 tok = entry.get("tokenizer")
-                if isinstance(tok, Mapping) and isinstance(tok.get("vocab_fingerprint"), str) and tok["vocab_fingerprint"]:
+                if (isinstance(tok, Mapping) and isinstance(tok.get("vocab_fingerprint"), str)
+                        and tok["vocab_fingerprint"]):
                     rt.vocab_fingerprint = tok["vocab_fingerprint"]
                 topo = entry.get("state_topology")
                 if isinstance(topo, Mapping) and isinstance(topo.get("kind"), str):
@@ -1908,7 +1913,8 @@ class FleetMeshRouter:
         if not target_ok or target_link is None:
             return _fallback(f"target {target.id} unavailable: {target_reason}")
 
-        if target.native_speculation or target_rt.native_speculation or target.spec_mechanisms or target_rt.spec_mechanisms:
+        if (target.native_speculation or target_rt.native_speculation
+                or target.spec_mechanisms or target_rt.spec_mechanisms):
             mechs = "/".join(dict.fromkeys((*target.spec_mechanisms, *target_rt.spec_mechanisms))) or "native"
             return _fallback(f"delegate_native_speculation: target {target.id} runs native {mechs}")
 
@@ -1947,7 +1953,8 @@ class FleetMeshRouter:
             rtt_ms = self.health.effective_link_rtt_ms(node.id, link)
             if rtt_ms > policy.max_draft_rtt_ms:
                 rejected.append(
-                    f"{draft.id}: link {link.name} rtt {rtt_ms:.2f}ms exceeds max_draft_rtt_ms {policy.max_draft_rtt_ms:.2f}ms"
+                    f"{draft.id}: link {link.name} rtt {rtt_ms:.2f}ms exceeds "
+                    f"max_draft_rtt_ms {policy.max_draft_rtt_ms:.2f}ms"
                 )
                 continue
             if link.effective_Bps < policy.min_draft_bandwidth_Bps:
@@ -2054,10 +2061,8 @@ class FleetMeshRouter:
         try:
             conn.connect()
             if conn.sock is not None:
-                try:
+                with suppress(OSError):
                     conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError:
-                    pass
             path = parsed.path or "/"
             if parsed.query:
                 path = f"{path}?{parsed.query}"
@@ -2513,7 +2518,9 @@ def make_mesh_server(router: FleetMeshRouter, bind: str = "127.0.0.1", port: int
     class MeshHandler(LimitedHandler):
         disable_nagle_algorithm = True
 
-        def _reply(self, status: int, payload: Mapping[str, Any], extra_headers: Mapping[str, str] | None = None) -> None:
+        def _reply(
+            self, status: int, payload: Mapping[str, Any], extra_headers: Mapping[str, str] | None = None
+        ) -> None:
             data = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")

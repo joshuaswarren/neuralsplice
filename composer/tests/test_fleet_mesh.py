@@ -21,7 +21,6 @@ import hashlib
 import json
 import socket
 import threading
-import time
 import urllib.error
 import urllib.request
 from collections import UserDict
@@ -44,7 +43,6 @@ from hccomposer.fleet_mesh import (
     MeshEndpoint,
     MeshError,
     MeshLink,
-    MeshNode,
     MeshPolicy,
     PeerHealthTracker,
     compute_prefix_hash,
@@ -189,14 +187,16 @@ class StubEngineServer:
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
-                    if self.path == "/v1/chat/completions":
-                        c1 = {"id": f"cmpl-{stub.tag}", "choices": [{"index": 0, "delta": {"content": f"[{stub.tag}] "}}]}
-                        c2 = {"id": f"cmpl-{stub.tag}", "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}
-                    else:
-                        c1 = {"id": f"cmpl-{stub.tag}", "choices": [{"index": 0, "text": f"[{stub.tag}] "}]}
-                        c2 = {"id": f"cmpl-{stub.tag}", "choices": [{"index": 0, "text": "ok", "finish_reason": "stop"}]}
-                    for chunk in (c1, c2):
-                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                    for text, last in ((f"[{stub.tag}] ", False), ("ok", True)):
+                        choice: dict[str, Any] = {"index": 0}
+                        if self.path == "/v1/chat/completions":
+                            choice["delta"] = {"content": text}
+                        else:
+                            choice["text"] = text
+                        if last:
+                            choice["finish_reason"] = "stop"
+                        chunk = {"id": f"cmpl-{stub.tag}", "choices": [choice]}
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                         self.wfile.flush()
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
@@ -205,7 +205,10 @@ class StubEngineServer:
                     reply = {
                         "id": f"chat-{stub.tag}",
                         "model": body.get("model"),
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": f"from:{stub.tag}"}, "finish_reason": "stop"}],
+                        "choices": [{
+                            "index": 0, "message": {"role": "assistant", "content": f"from:{stub.tag}"},
+                            "finish_reason": "stop",
+                        }],
                     }
                 else:
                     reply = {
@@ -245,7 +248,9 @@ class StubEngineServer:
         self._running = False
 
 
-def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = None, headers: dict[str, str] | None = None):
+def _http_json(
+    url: str, *, method: str = "GET", body: dict[str, Any] | None = None, headers: dict[str, str] | None = None
+):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req_hdrs = dict(headers or {})
     if data is not None:
@@ -322,7 +327,9 @@ def test_mesh_link_from_measurement_classifies_tb4_and_10gbe():
         up_streams=4,
         down_Bps=810_000_000.0,
         down_streams=4,
-        interface=InterfaceInfo(name="thunderbolt0", kind="thunderbolt", driver="thunderbolt_net", negotiated_mbps=40000),
+        interface=InterfaceInfo(
+            name="thunderbolt0", kind="thunderbolt", driver="thunderbolt_net", negotiated_mbps=40000
+        ),
         link_class="thunderbolt",
         measured_at="2026-12-26T00:00:00Z",
     )
@@ -365,7 +372,7 @@ def test_config_validation_rejects_bad_configs():
     with pytest.raises(ValueError, match="unknown mesh policy keys"):
         FleetMeshConfig.from_dict(bad_policy)
 
-    with pytest.raises(ValueError, match="link.kind"):
+    with pytest.raises(ValueError, match=r"link\.kind"):
         MeshLink("bad", "pigeon", "127.0.0.1", 1.0, 1e6, 1e6)  # type: ignore[arg-type]
 
 
@@ -802,9 +809,15 @@ def test_drafter_offload_prefers_rx9070_egpu_and_gates_safely():
     eps = []
     for ep in base.endpoints:
         if ep.id == "m5-primary":
-            eps.append(MeshEndpoint.from_dict({**ep.as_dict(), "cost": {"name": target_cost.name, "prefill_s": target_cost.prefill_s, "decode_s": target_cost.decode_s}}))
+            eps.append(MeshEndpoint.from_dict({**ep.as_dict(), "cost": {
+                "name": target_cost.name, "prefill_s": target_cost.prefill_s, "decode_s": target_cost.decode_s,
+            }}))
         elif ep.id == "m2-rx9070-draft":
-            eps.append(MeshEndpoint.from_dict({**ep.as_dict(), "cost": {"name": fast_draft_cost.name, "prefill_s": fast_draft_cost.prefill_s, "decode_s": fast_draft_cost.decode_s}}))
+            eps.append(MeshEndpoint.from_dict({**ep.as_dict(), "cost": {
+                "name": fast_draft_cost.name,
+                "prefill_s": fast_draft_cost.prefill_s,
+                "decode_s": fast_draft_cost.decode_s,
+            }}))
         else:
             eps.append(ep)
     # Add a secondary M2 unified drafter to test eGPU preference + fallback
@@ -815,7 +828,9 @@ def test_drafter_offload_prefers_rx9070_egpu_and_gates_safely():
             port=18086,
             models=("Qwen4-1.7B-Q4_K_M",),
             roles=frozenset({"drafter", "decode"}),
-            accelerator=AcceleratorSlot("m2-gpu", "Apple M2 Max GPU", "vulkan", 96 << 30, unified_memory=True, external=False),
+            accelerator=AcceleratorSlot(
+                "m2-gpu", "Apple M2 Max GPU", "vulkan", 96 << 30, unified_memory=True, external=False
+            ),
             vocab_fingerprint=fp,
             cost=m2_draft_cost,
         )
@@ -864,7 +879,9 @@ def test_drafter_offload_fail_closed_on_vocab_native_spec_and_high_rtt():
     # Mismatched vocab fingerprint -> fail-closed
     cfg_mismatch = m5_m2_rx9070_topology(vocab_fingerprint="sha256:target-a")
     eps_mm = [
-        ep if ep.id != "m2-rx9070-draft" else MeshEndpoint.from_dict({**ep.as_dict(), "vocab_fingerprint": "sha256:draft-b"})
+        ep if ep.id != "m2-rx9070-draft" else MeshEndpoint.from_dict({
+            **ep.as_dict(), "vocab_fingerprint": "sha256:draft-b",
+        })
         for ep in cfg_mismatch.endpoints
     ]
     router_mm = FleetMeshRouter(FleetMeshConfig(cfg_mismatch.nodes, tuple(eps_mm), cfg_mismatch.policy), clock=clock)
@@ -875,7 +892,9 @@ def test_drafter_offload_fail_closed_on_vocab_native_spec_and_high_rtt():
     # Target runs native DFlash2/MTP speculation -> delegate cleanly (no double speculation)
     cfg_native = m5_m2_rx9070_topology(vocab_fingerprint="sha256:same")
     eps_nat = [
-        ep if ep.id != "m5-primary" else MeshEndpoint.from_dict({**ep.as_dict(), "native_speculation": True, "spec_mechanisms": ["dflash2"]})
+        ep if ep.id != "m5-primary" else MeshEndpoint.from_dict({
+            **ep.as_dict(), "native_speculation": True, "spec_mechanisms": ["dflash2"],
+        })
         for ep in cfg_native.endpoints
     ]
     router_nat = FleetMeshRouter(FleetMeshConfig(cfg_native.nodes, tuple(eps_nat), cfg_native.policy), clock=clock)
@@ -895,9 +914,13 @@ def test_drafter_offload_fail_closed_on_vocab_native_spec_and_high_rtt():
     eps_slow = []
     for ep in cfg_slow.endpoints:
         if ep.id == "m5-primary":
-            eps_slow.append(MeshEndpoint.from_dict({**ep.as_dict(), "cost": {"name": "t", "prefill_s": [0.05, 1e-5, 0.0], "decode_s": [0.030, 0.0]}}))
+            eps_slow.append(MeshEndpoint.from_dict({**ep.as_dict(), "cost": {
+                "name": "t", "prefill_s": [0.05, 1e-5, 0.0], "decode_s": [0.030, 0.0],
+            }}))
         elif ep.id == "m2-rx9070-draft":
-            eps_slow.append(MeshEndpoint.from_dict({**ep.as_dict(), "cost": {"name": "d", "prefill_s": [0.003, 1e-6, 0.0], "decode_s": [0.006, 0.0]}}))
+            eps_slow.append(MeshEndpoint.from_dict({**ep.as_dict(), "cost": {
+                "name": "d", "prefill_s": [0.003, 1e-6, 0.0], "decode_s": [0.006, 0.0],
+            }}))
         else:
             eps_slow.append(ep)
     router_slow = FleetMeshRouter(FleetMeshConfig(cfg_slow.nodes, tuple(eps_slow), cfg_slow.policy), clock=clock)
@@ -1195,8 +1218,8 @@ def test_http_503_skips_backup_link_for_same_endpoint():
 def test_cli_mesh_init_status_plan_and_splice_serve(tmp_path: Path, capsys):
     p_m5 = _free_port(("127.0.0.1",))
     p_m2 = _free_port(("127.0.0.1",))
-    m5_stub = StubEngineServer("m5-cli", ("Qwen4-35B-A3B-4bit",), host="127.0.0.1", port=p_m5, vocab_fingerprint="sha256:cli123")
-    m2_stub = StubEngineServer("m2-cli", ("Qwen4-35B-A3B-4bit",), host="127.0.0.1", port=p_m2, vocab_fingerprint="sha256:cli123")
+    m5_stub = StubEngineServer("m5-cli", ("Qwen4-35B-A3B-4bit",), port=p_m5, vocab_fingerprint="sha256:cli123")
+    m2_stub = StubEngineServer("m2-cli", ("Qwen4-35B-A3B-4bit",), port=p_m2, vocab_fingerprint="sha256:cli123")
     cfg_path = tmp_path / "m5-m2-mesh.json"
     try:
         # 1. `splice mesh init --out ...`
