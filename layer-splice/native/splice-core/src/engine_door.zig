@@ -1920,6 +1920,18 @@ test "a pool miss cannot acquire a socket returned just before request" {
     try std.testing.expectEqual(2, pool.connection_pool.free_len);
 }
 
+/// A reused socket has left its quick-ACK window: an engine with Nagle on holds its body until our
+/// ACK of the head, about 40 ms. Linux clears QUICKACK by itself, so callers set it before each wait.
+fn setTcpFlag(sock: std.Io.net.Socket.Handle, flag: enum { nodelay, quickack }) void {
+    if (builtin.os.tag == .windows or (flag == .quickack and builtin.os.tag != .linux)) return;
+    const opt: u32 = switch (flag) {
+        .nodelay => std.posix.TCP.NODELAY,
+        .quickack => if (builtin.os.tag == .linux) std.posix.TCP.QUICKACK else unreachable,
+    };
+    const one: c_int = 1;
+    std.posix.setsockopt(sock, std.posix.IPPROTO.TCP, opt, std.mem.asBytes(&one)) catch {};
+}
+
 /// Both modes use the same redirect policy and bounded JSON path before any SSE.
 fn relayResponse(
     alloc: std.mem.Allocator,
@@ -1992,15 +2004,19 @@ fn relayResponse(
         .connection = conn,
     }) catch return error.PreResponse;
     defer up_req.deinit();
+    const up_sock = up_req.connection.?.stream_writer.stream.socket.handle;
+    setTcpFlag(up_sock, .nodelay);
     up_req.sendBodyComplete(forward_body) catch {
         if (up_req.connection) |c| c.closing = true;
         return error.PreResponse;
     };
+    setTcpFlag(up_sock, .quickack);
     var resp = up_req.receiveHead(&.{}) catch {
         if (up_req.connection) |c| c.closing = true;
         return error.PreResponse;
     };
 
+    setTcpFlag(up_sock, .quickack);
     result.ttft_us = nowUs() - start_us;
     const up_status: u16 = @backingInt(resp.head.status);
     result.status = up_status;
@@ -2135,6 +2151,7 @@ fn relayResponse(
         // Flush headers + all frames emitted from the first read chunk to the TCP socket immediately.
         try bw.flush();
         while (!relay.done and !stream_aborted) {
+            setTcpFlag(up_sock, .quickack);
             up_reader.fill(1) catch |err| switch (err) {
                 error.EndOfStream => {
                     reached_eof = true;
