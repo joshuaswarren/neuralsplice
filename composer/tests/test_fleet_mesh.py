@@ -446,6 +446,17 @@ def test_oecp_l0_probe_captures_vocab_topology_and_native_spec():
     assert rt.slots_total == 4 and rt.slots_busy == 1
 
 
+def test_mesh_slot_admission_counts_only_busy_external_workers(capsys):
+    tracker = PeerHealthTracker(m5_m2_rx9070_topology(rx9070_models=("chat",)))
+    tracker.acquire_slot("m2-rx9070-chat", 10)
+    tracker.acquire_slot("m5-primary", 10)
+    tracker.release_slot("m2-rx9070-chat", 10)
+    tracker.acquire_slot("m2-unified", 10)
+
+    events = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert [(e["active_egpu_workers"], e["thermal_throttle_level"]) for e in events] == [(1, 0), (1, 0), (0, 0)]
+
+
 def test_egpu_port_refused_does_not_poison_tb4_link_for_m2_unified():
     clock = FakeClock()
     cfg = m5_m2_rx9070_topology(rx9070_models=("Qwen4-35B-A3B-4bit",))

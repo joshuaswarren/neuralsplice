@@ -630,6 +630,50 @@ def test_single_flight_prefix_warmup_coalesces_cold_32k_siblings(tmp_path: Path)
         assert router.metrics()["chat_admission"]["apple"]["prefix_waits_total"] >= 3
 
 
+def test_slot_admission_json_tracks_busy_egpu_workers_and_thermal_limit(tmp_path, thermal_probe, capsys, monkeypatch):
+    route = _make_route(tmp_path, "http://127.0.0.1:9", engine_extra={"max_inflight": 2})
+    config = json.loads(route.read_text())
+    for name, port, slots in (("gpu1", 10, 2), ("gpu2", 11, 1)):
+        config["engines"][name] = {
+            "url": f"http://127.0.0.1:{port}", "model": name, "max_inflight": slots,
+            "accelerator": {"external": True},
+        }
+    route.write_text(json.dumps(config))
+    router = load_router(route)
+    monkeypatch.setattr(router_module, "_healthy", lambda *_: True)
+    gate = router._chat_gates["apple"]
+    gpu = router._chat_gates["gpu1"]
+
+    with gate.admit(1):
+        pass
+    # Two chats on one external worker count once. A second worker is distinct.
+    with gpu.admit(1), gpu.admit(1), router._chat_engine({"model": "gpu2"}):
+        thermal_probe.return_value = host_profile.ThermalState.throttled
+        gate.tick()
+        with gate.admit(1):
+            with pytest.raises(TimeoutError):
+                gate.acquire(1, timeout_s=0)
+            metrics = router.metrics()["chat_admission"]["apple"]
+            assert metrics["active_egpu_workers"] == 2
+            assert metrics["thermal_throttle_level"] == 1
+
+    with gate.admit(1):
+        pass
+    thermal_probe.return_value = host_profile.ThermalState.nominal
+    gate.tick()
+    with gate.admit(1):
+        pass
+
+    events = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert all(event["event"] == "agent_slot_admission" for event in events)
+    assert all(type(event["thermal_throttle_level"]) is int and type(event["active_egpu_workers"]) is int
+               for event in events)
+    assert [(e["engine"], e["active_egpu_workers"], e["thermal_throttle_level"]) for e in events] == [
+        ("apple", 0, 0), ("gpu1", 1, 0), ("gpu1", 1, 0), ("gpu2", 2, 0),
+        ("apple", 2, 1), ("apple", 0, 1), ("apple", 0, 0),
+    ]
+
+
 @pytest.mark.parametrize(("slots", "hot_slots"), [(2, 1), (4, 2), (5, 2)])
 def test_thermal_throttling_limits_concurrent_chats_and_logs_once(slots, hot_slots, thermal_probe, caplog):
     thermal_probe.return_value = host_profile.ThermalState.throttled
@@ -814,7 +858,7 @@ def test_thermal_tick_probes_while_busy_stops_once_idle_and_restarts(thermal_pro
 
 
 def test_thermal_drop_reaches_a_busy_gate_within_one_tick_and_keeps_inflight_chats(
-    tmp_path, thermal_probe, monkeypatch, caplog
+    tmp_path, thermal_probe, monkeypatch, caplog, capsys
 ):
     """Through the serving door: a thermal drop with no new arrival halves the ceiling within
     one tick, the four chats in flight finish whole, a chat that arrives later waits for the
@@ -870,7 +914,9 @@ def test_thermal_drop_reaches_a_busy_gate_within_one_tick_and_keeps_inflight_cha
 
     with ExitStack() as stack:
         upstream = _start_server(stack, HoldingEngine)
-        route = _make_route(tmp_path, upstream, engine_extra={"max_inflight": 4, "prefix_warmup": False})
+        route = _make_route(tmp_path, upstream, engine_extra={
+            "max_inflight": 4, "prefix_warmup": False, "accelerator": {"external": True},
+        })
         router = load_router(route)
         server = make_server(router, "127.0.0.1", 0)
         server.daemon_threads = True
@@ -1007,6 +1053,12 @@ def test_thermal_drop_reaches_a_busy_gate_within_one_tick_and_keeps_inflight_cha
             assert results[i].get("status") == 200, results[i]
             assert results[i]["first"] + results[i]["rest"] == expected
         assert caplog.messages.count("Thermal throttling: reducing chat slots from 4 to 2") == 1
+        # Both queued while hot, but only the fifth was granted while hot.
+        events = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+        assert [(e["active_egpu_workers"], e["thermal_throttle_level"]) for e in events] == [
+            (1, 0), (1, 0), (1, 0), (1, 0), (1, 1), (1, 0),
+        ]
+        assert admission()["active_egpu_workers"] == 0
 
         # An idle gate is not probed: the tick stops within one tick of the last chat.
         probes = thermal_probe.call_count

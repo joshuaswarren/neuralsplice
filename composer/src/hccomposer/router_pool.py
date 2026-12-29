@@ -12,18 +12,20 @@ from __future__ import annotations
 import hashlib
 import http.client
 import io
+import json
 import logging
 import select
 import socket
+import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from hccomposer import host_profile
 from hccomposer.system import run_command
@@ -677,6 +679,50 @@ class EngineRWLock:
                 self._cond.notify_all()
 
 
+class EgpuWorkers:
+    """Count busy external worker URLs once per router, not once per model or chat."""
+
+    def __init__(self, urls: Mapping[str, str]) -> None:
+        self._urls = urls
+        self._inflight: Counter[str] = Counter()
+        self._lock = threading.Lock()
+
+    def acquire(self, engine: str) -> int:
+        with self._lock:
+            if engine in self._urls:
+                self._inflight[self._urls[engine]] += 1
+            return len(self._inflight)
+
+    def release(self, engine: str) -> None:
+        if engine in self._urls:
+            url = self._urls[engine]
+            with self._lock:
+                self._inflight[url] -= 1
+                if not self._inflight[url]:
+                    del self._inflight[url]
+
+    @property
+    def active(self) -> int:
+        with self._lock:
+            return len(self._inflight)
+
+
+class SlotAdmission(NamedTuple):
+    """Snapshot at grant time. Only a thermally halved ceiling reports level 1."""
+
+    active_egpu_workers: int
+    thermal_throttle_level: int = 0
+
+    def emit(self, engine: str) -> None:
+        # One JSON line, outside the admission lock. Never log the prompt or worker URL.
+        event = {"event": "agent_slot_admission", "engine": engine, **self._asdict()}
+        try:
+            if sys.stderr is not None:
+                sys.stderr.write(json.dumps(event) + "\n")
+        except (OSError, ValueError):
+            pass  # A closed telemetry stream must not strand a granted slot.
+
+
 @dataclass
 class _Waiter:
     seq: int
@@ -684,7 +730,7 @@ class _Waiter:
     tokens: int
     enqueued_at: float
     event: threading.Event = field(default_factory=threading.Event)
-    admitted: bool = False
+    admission: SlotAdmission | None = None
     cancelled: bool = False
 
 
@@ -739,7 +785,11 @@ class ChatAdmissionGate:
         prefix_warm_ttl_s: float = DEFAULT_PREFIX_WARM_TTL_S,
         aimd_min_tokens: int = DEFAULT_AIMD_MIN_TOKENS,
         age_boost_s: float = 5.0,
+        engine: str = "",
+        egpu_workers: EgpuWorkers | None = None,
     ) -> None:
+        self._engine = engine
+        self._egpu_workers = egpu_workers if egpu_workers is not None else EgpuWorkers({})
         self.max_inflight = max(1, int(max_inflight))
         self.max_inflight_tokens = max(0, int(max_inflight_tokens))
         self.effective_token_budget = self.max_inflight_tokens
@@ -844,6 +894,13 @@ class ChatAdmissionGate:
         eff_priority = max(0, waiter.priority - boost)
         return (eff_priority, waiter.tokens, waiter.seq)
 
+    def _admit_locked(self, tokens: int) -> SlotAdmission:
+        self._active_inflight += 1
+        self._active_tokens += tokens
+        self.peak_active = max(self.peak_active, self._active_inflight)
+        self.admitted_total += 1
+        return SlotAdmission(self._egpu_workers.acquire(self._engine), int(self._slot_limit < self.max_inflight))
+
     def _dispatch_waiters_locked(self) -> None:
         if not self._waiters:
             return
@@ -854,11 +911,7 @@ class ChatAdmissionGate:
             if waiter.cancelled:
                 continue
             if self._can_admit(waiter.tokens):
-                self._active_inflight += 1
-                self._active_tokens += waiter.tokens
-                self.peak_active = max(self.peak_active, self._active_inflight)
-                self.admitted_total += 1
-                waiter.admitted = True
+                waiter.admission = self._admit_locked(waiter.tokens)
                 waiter.event.set()
             else:
                 kept.append(waiter)
@@ -910,42 +963,38 @@ class ChatAdmissionGate:
         """Wait for prefix warmup (if follower) and token/inflight admission."""
         is_leader = self._wait_prefix_if_cold(prefix_key)
         try:
-            waiter: _Waiter | None = None
-            self._refresh_thermal_limit()
-            with self._lock:
-                self._start_ticker_locked()
-                if not self._waiters and self._can_admit(tokens):
-                    self._active_inflight += 1
-                    self._active_tokens += tokens
-                    self.peak_active = max(self.peak_active, self._active_inflight)
-                    self.admitted_total += 1
-                    return _Lease(self, tokens, prefix_key, is_leader)
-                self._seq += 1
-                self.queued_total += 1
-                waiter = _Waiter(
-                    seq=self._seq,
-                    priority=priority,
-                    tokens=tokens,
-                    enqueued_at=time.monotonic(),
-                )
-                self._waiters.append(waiter)
-            ok = waiter.event.wait(timeout=timeout_s)
-            with self._lock:
-                if waiter.admitted:
-                    return _Lease(self, tokens, prefix_key, is_leader)
-                waiter.cancelled = True
-                if waiter in self._waiters:
-                    self._waiters.remove(waiter)
-            if not ok:
-                raise TimeoutError("chat admission queue timed out")
-            raise RuntimeError("chat admission cancelled")
+            admission = self._acquire_slot(tokens, priority, timeout_s)
         except BaseException:
             if is_leader:
                 self._finish_prefix_warmup(prefix_key, ok=False)
             raise
+        admission.emit(self._engine)
+        return _Lease(self, tokens, prefix_key, is_leader)
+
+    def _acquire_slot(self, tokens: int, priority: int, timeout_s: float | None) -> SlotAdmission:
+        self._refresh_thermal_limit()
+        with self._lock:
+            self._start_ticker_locked()
+            if not self._waiters and self._can_admit(tokens):
+                return self._admit_locked(tokens)
+            self._seq += 1
+            self.queued_total += 1
+            waiter = _Waiter(seq=self._seq, priority=priority, tokens=tokens, enqueued_at=time.monotonic())
+            self._waiters.append(waiter)
+        ok = waiter.event.wait(timeout=timeout_s)
+        with self._lock:
+            if waiter.admission is not None:
+                return waiter.admission
+            waiter.cancelled = True
+            if waiter in self._waiters:
+                self._waiters.remove(waiter)
+        if not ok:
+            raise TimeoutError("chat admission queue timed out")
+        raise RuntimeError("chat admission cancelled")
 
     def _release(self, tokens: int, *, overload: bool = False, ok: bool = True) -> None:
         with self._lock:
+            self._egpu_workers.release(self._engine)
             self._active_inflight = max(0, self._active_inflight - 1)
             self._active_tokens = max(0, self._active_tokens - tokens)
             if overload and self.max_inflight_tokens > 0:
@@ -990,6 +1039,8 @@ class ChatAdmissionGate:
             return {
                 "max_inflight": self.max_inflight,
                 "effective_max_inflight": self._slot_limit,
+                "active_egpu_workers": self._egpu_workers.active,
+                "thermal_throttle_level": int(self._slot_limit < self.max_inflight),
                 "max_inflight_tokens": self.max_inflight_tokens,
                 "effective_token_budget": self.effective_token_budget,
                 "active_inflight": self._active_inflight,

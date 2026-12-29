@@ -56,6 +56,7 @@ from hccomposer.planner import (
     SpecFabric,
     specfabric_break_even_acceptance,
 )
+from hccomposer.router_pool import SlotAdmission
 
 SCHEMA = "neuralsplice.fleet_mesh.v1"
 OECP_VERSION = "1.0"
@@ -1411,6 +1412,12 @@ class PeerHealthTracker:
             rt = self._endpoints[endpoint_id]
             rt.inflight += 1
             rt.inflight_tokens += max(0, prompt_tokens)
+            active = sum(
+                self._endpoints[ep.id].inflight > 0 for ep in self.config.endpoints
+                if ep.accelerator and ep.accelerator.external
+            )
+        # Mesh spillover does not halve the local chat ceiling.
+        SlotAdmission(active).emit(endpoint_id)
 
     def release_slot(self, endpoint_id: str, prompt_tokens: int) -> None:
         with self._lock:

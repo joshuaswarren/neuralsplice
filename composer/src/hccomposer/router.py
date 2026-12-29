@@ -69,8 +69,10 @@ from hccomposer.router_pool import (
     DEFAULT_BATCH_MAX_INFLIGHT_TOKENS,
     DEFAULT_HTTP_POOL,
     ChatAdmissionGate,
+    EgpuWorkers,
     EngineRWLock,
     ReplayPrefixResponse,
+    SlotAdmission,
     estimate_body_bytes,
     estimate_prompt_tokens,
     is_overload_error,
@@ -254,6 +256,7 @@ class Endpoint:
     max_inflight_tokens: int = 0
     prefix_warmup: bool = False
     health_cache_s: float = 0.0
+    external_gpu: bool = False
 
 
 class RouteError(Exception):
@@ -483,9 +486,12 @@ class Router:
         # mode: the router then plans it instead of gating it out.
         self._specfabric_executor = specfabric_executor
         self._locks = {name: threading.Lock() for name in self.endpoints}
+        self._egpu_workers = EgpuWorkers({name: ep.url for name, ep in self.endpoints.items() if ep.external_gpu})
         self._slots: dict[str, sandrunes.SlotPool] = {}
         self._chat_gates: dict[str, ChatAdmissionGate] = {
             name: ChatAdmissionGate(
+                engine=name,
+                egpu_workers=self._egpu_workers,
                 max_inflight=ep.max_inflight,
                 max_inflight_tokens=ep.max_inflight_tokens,
                 prefix_warmup=ep.prefix_warmup,
@@ -645,6 +651,12 @@ class Router:
                 self._check_quarantine(engine)
             except ValueError as error:
                 raise RouteError(503, str(error)) from error
+            # Batch gates admit each attempt later. Serial and native slot pools
+            # already hold the chat slot here and do not halve their ceiling.
+            if engine not in self._chat_gates:
+                active = self._egpu_workers.acquire(engine)
+                held.callback(self._egpu_workers.release, engine)
+                SlotAdmission(active).emit(engine)
             try:
                 yield engine, endpoint, ready
             except RouteError:
@@ -1924,6 +1936,7 @@ def _endpoint(spec: Mapping[str, Any], base: Path | None = None) -> Endpoint:
         health_cache_s = float(raw_health_ttl)
     else:
         health_cache_s = DEFAULT_BATCH_HEALTH_CACHE_S if max_inflight > 1 else 0.0
+    accelerator = spec.get("accelerator")
     return Endpoint(
         spec["url"].rstrip("/"),
         model,
@@ -1942,6 +1955,7 @@ def _endpoint(spec: Mapping[str, Any], base: Path | None = None) -> Endpoint:
         max_inflight_tokens=max_inflight_tokens,
         prefix_warmup=prefix_warmup,
         health_cache_s=health_cache_s,
+        external_gpu=isinstance(accelerator, Mapping) and accelerator.get("external") is True,
     )
 
 
@@ -1958,6 +1972,7 @@ def load_router(path: Path, conversation_cache_mib: float | None = None) -> Rout
     Optional `"specfabric_executor": true` declares that a spec-fabric front door runs SpecFabric modes.
     Optional `"kv_quota_tokens": N` bounds retained root-prefix tokens across sessions (0/absent: count only).
     `"conversation_cache_mib"` sizes the host-RAM conversation parking; the flag wins when given.
+    Engine `"accelerator": {"external": true}` marks an eGPU worker, as in Fleet Mesh.
     Engine `"sandrunes_slots": {"max_inflight": 2, "unified_kv": true}` opts into HTTP slot admission.
     Set unified_kv only for a unified KV server with PRO_KV off; it is not advertised in L0.
     Use `"llamacpp_slots": {"max_inflight": 2}` for upstream llama.cpp Vulkan instead."""
