@@ -28,12 +28,13 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
-from hccomposer.hardware import Accelerator, HostInventory, accelerator_facts, hardware_signature, probe_host
+from hccomposer.hardware import Accelerator, HostInventory, _read, accelerator_facts, hardware_signature, probe_host
 from hccomposer.system import CommandRunner, run_command
 
 VERSION = 1
@@ -80,7 +81,7 @@ class PowerMode(StrEnum):
 
 
 class ThermalState(StrEnum):
-    """Whether the OS is throttling this machine for heat right now.
+    """Whether the OS or a caller's temperature limits require thermal throttling.
 
     A measurement taken while throttled is not what the machine serves at
     nominal temperature, so the Conductor records the state next to every
@@ -271,7 +272,7 @@ def power_mode(system: str | None = None, *, run: CommandRunner = run_command, r
 
 
 NVIDIA_THERMAL = (
-    "--query-gpu=clocks_throttle_reasons.hw_thermal_slowdown,clocks_throttle_reasons.sw_thermal_slowdown",
+    "--query-gpu=clocks_throttle_reasons.hw_thermal_slowdown,clocks_throttle_reasons.sw_thermal_slowdown,temperature.gpu",
     "--format=csv,noheader,nounits",
 )
 
@@ -296,8 +297,46 @@ def _macos_thermal_state(read: CommandRunner) -> ThermalState:
     return ThermalState.unknown
 
 
-def thermal_state(system: str | None = None, *, run: CommandRunner = run_command) -> ThermalState:
-    """Read OS thermal pressure or CPU/GPU throttling, ignoring unavailable signals."""
+def _linux_cpu_hot(root: Path, limit_c: int) -> bool:
+    # Other devices (notably NVMe drives) share the same millidegree sensor tree.
+    cpu_sources = {"coretemp", "k10temp", "zenpower", "cpu_thermal", "cpu-thermal", "cpu-therm", "x86_pkg_temp"}
+    for pattern, label, inputs in (
+        ("hwmon/hwmon*", "name", "temp*_input"),
+        ("thermal/thermal_zone*", "type", "temp"),
+    ):
+        for sensor in (root / "sys/class").glob(pattern):
+            if _read(sensor / label) not in cpu_sources:
+                continue
+            for path in sensor.glob(inputs):
+                with suppress(OSError, ValueError):
+                    if int(path.read_bytes()) >= limit_c * 1000:
+                        return True
+    return False
+
+
+def _nvidia_thermal_state(text: str, limit_c: int | None) -> ThermalState:
+    flags = set()
+    for line in text.splitlines():
+        fields = [field.strip() for field in line.split(",")]
+        flags.update(fields[:2])
+        if limit_c is not None and len(fields) == 3:
+            with suppress(ValueError):
+                if int(fields[2]) >= limit_c:
+                    return ThermalState.throttled
+    if "Active" in flags:
+        return ThermalState.throttled
+    return ThermalState.nominal if flags == {"Not Active"} else ThermalState.unknown
+
+
+def thermal_state(
+    system: str | None = None,
+    *,
+    run: CommandRunner = run_command,
+    root: Path = Path("/"),
+    cpu_limit_c: int | None = None,
+    gpu_limit_c: int | None = None,
+) -> ThermalState:
+    """Read OS pressure and optional admission thresholds; profiles use only OS signals."""
 
     def read(argv: Sequence[str]) -> str:
         try:
@@ -309,9 +348,9 @@ def thermal_state(system: str | None = None, *, run: CommandRunner = run_command
     if system == "darwin":
         return _macos_thermal_state(read)
     if system == "linux":
-        fields = [f.strip() for line in read(("nvidia-smi", *NVIDIA_THERMAL)).splitlines() for f in line.split(",")]
-        if fields and all(f in ("Active", "Not Active") for f in fields):
-            return ThermalState.throttled if "Active" in fields else ThermalState.nominal
+        if cpu_limit_c is not None and _linux_cpu_hot(root, cpu_limit_c):
+            return ThermalState.throttled
+        return _nvidia_thermal_state(read(("nvidia-smi", *NVIDIA_THERMAL)), gpu_limit_c)
     return ThermalState.unknown
 
 
