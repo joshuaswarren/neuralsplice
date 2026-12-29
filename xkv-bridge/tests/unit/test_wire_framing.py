@@ -109,6 +109,8 @@ def test_q8_0_record_span_refuses_split_and_strided_views():
 
 
 @pytest.mark.parametrize("enc,make", [
+    (wire.F32, lambda s: EncodedTensor(wire.F32, (H, S, D), data={
+        "x": np.random.default_rng(s).standard_normal((H, S, D)).astype(">f4")})),
     (F16, lambda s: encode(np.random.default_rng(s).standard_normal((H, S, D)).astype(np.float32), F16)),
     (BF16, lambda s: encode(np.random.default_rng(s).standard_normal((H, S, D)).astype(np.float32), BF16)),
     (F8E4M3, lambda s: encode(np.random.default_rng(s).standard_normal((H, S, D)).astype(np.float32),
@@ -120,6 +122,22 @@ def test_layer_emit_is_byte_identical_to_reference(enc, make):
     vs = [make(200 + i) for i in range(L)]
     desc = _desc(fmt)
     assert _emit(desc, ks, vs) == _ref_stream(desc, ks, vs, CHUNK)
+    assert _emit(desc, ks, vs, S) == _ref_stream(desc, ks, vs, S)
+
+
+@pytest.mark.parametrize("stop, buffers", [(S, 1), (S - 1, H)])
+def test_chunk_keeps_contiguous_heads_together_without_copying(stop, buffers):
+    bits = np.random.default_rng(42).integers(0, 65536, (H, S, D), dtype="<u2")
+    x = bits[:, :stop].view("<f2")
+    frames = []
+    writer = wire.Writer(frames.append, _desc(wire.TensorFormat(F16)))
+    writer.chunk(0, wire.K, 0, EncodedTensor(F16, x.shape, data={"x": x}))
+
+    head = wire.CHUNK.pack(0, wire.K, 0, 0, 0, stop)
+    assert b"".join(frames[-1]) == _ref_frame(wire.CHUNK_FRAME, 1, [head, bits[:, :stop]])
+    parts = frames[-1][2:]
+    assert len(parts) == buffers
+    assert all(np.shares_memory(p, bits) for p in parts)
 
 
 def test_layer_emit_q8_0_record_backed_is_byte_identical_and_copy_free():
@@ -147,6 +165,7 @@ def test_layer_emit_mlx_affine_and_q8_split_byte_parity():
             for s in range(10, 10 + L)]
     desc_a = _desc(fmt_affine)
     assert _emit(desc_a, ks_a, vs_a) == _ref_stream(desc_a, ks_a, vs_a, CHUNK)
+    assert _emit(desc_a, ks_a, vs_a, S) == _ref_stream(desc_a, ks_a, vs_a, S)
     ks_q = [encode(np.random.default_rng(s).standard_normal((H, S, D)).astype(np.float32), Q8_0) for s in range(L)]
     vs_q = [encode(np.random.default_rng(s).standard_normal((H, S, D)).astype(np.float32), Q8_0) for s in range(20, 20 + L)]
     desc_q = _desc(wire.TensorFormat(Q8_0))

@@ -14,7 +14,8 @@ PINS = {
     # The writer now emits the same CHUNK header and packed bytes from views. The buffered
     # reader checks the same complete payload before copying it; the frame/coverage rules
     # of XkvWire.recognize are unchanged.
-    "xkv-bridge/xkv/wire.py": "1ce7e2bb9e2a33c66598ddfb22136538f229647541f620f9b2a12ee49324ed21",
+    # Coalescing contiguous heads changes buffer boundaries, not the payload bytes or CRC seen by stepFrame.
+    "xkv-bridge/xkv/wire.py": "9fbb29f1e7404475825ed7af0fee17bcb992ae4cf1909b6af0c1d774098edf52",
     "layer-splice/layersplice/spec_verify_batch.py": "77269b06a0eb7c80a4e5ea39a41f5e419de454b740d17b76788976fe0b0db7ff",
     # The models cover commits, rollback and sampling. The request deadline (Lease) is not modelled: it decides
     # how long a wait may last, never which tokens are committed.
