@@ -133,6 +133,13 @@ _ROUTER_KEYS = frozenset({"session", "root_prefix", "root_epoch", "group_id", "d
                           "model", "loop_depth", "tenant_salt"})
 
 
+# The fields of a request whose decode can resume from the prefill server's first token. Each one either leaves
+# greedy output alone or acts on one token at a time. Any other field may carry state from the first token to the
+# next (a stop string, a grammar, a sampler's random draws), and that state does not cross with the KV slot.
+_RESUMABLE = _ROUTER_KEYS | {"prompt", "max_tokens", "temperature", "top_p", "top_k", "min_p", "seed", "stream",
+                             "cache_prompt", "return_tokens", "ignore_eos", "logprobs"}
+
+
 def _namespace_bytes(model: str | None = None, loop_depth: int = 0,
                      tenant_salt: str | None = None) -> bytes:
     """Length-prefixed encoding of the Dory-2.0 cache namespace fields, so a
@@ -1706,9 +1713,9 @@ class Router:
             "xkv": {"path": path, "prefill_node": req["prefill"], "kv_bytes": out.get("kv_bytes")},
         }
 
-    def _token_ids(self, endpoint: Endpoint, prompt: str) -> list[int]:
+    def _token_ids(self, endpoint: Endpoint, prompt: str, **options: Any) -> list[int]:
         try:
-            reply = json_object(post_json(f"{endpoint.url}/tokenize", {"content": prompt}, TIMEOUT_S))
+            reply = json_object(post_json(f"{endpoint.url}/tokenize", {"content": prompt, **options}, TIMEOUT_S))
         except (OSError, ValueError) as e:
             raise RouteError(502, f"{endpoint.url}/tokenize failed: {e!r}") from e
         ids = reply.get("tokens")
@@ -1724,13 +1731,33 @@ class Router:
         return reply.get("content", "") if isinstance(reply.get("content"), str) else ""
 
     def _slot_handoff(self, mode: XKVBridge, body: Mapping[str, Any], stages: dict[str, Any]) -> Mapping[str, Any]:
-        """Homogeneous llama.cpp fast path: slot save/restore between two llama-servers sharing slot state."""
+        """Homogeneous llama.cpp fast path: slot save/restore between two llama-servers sharing slot state.
+
+        A greedy request keeps the prefill server's first token, and the decode server resumes after it. Sent the
+        bare prompt, llama-server drops the last restored cell and computes that token again in a batch of its own;
+        one server computes it inside the prompt's batch, whose kernels round differently, so the output could
+        diverge between two identical servers."""
         prefill, decode = self.endpoints[mode.prefill.name], self.endpoints[mode.decode.name]
+        resume = _resumable(body)
         with self._holding(mode.prefill.name, mode.decode.name):
+            ask = dict(body)
+            if resume:
+                if isinstance(body["prompt"], str):
+                    # As the completion surface tokenizes a prompt: with the model's BOS.
+                    ask["prompt"] = self._timed(
+                        stages, "tokenize", lambda: self._token_ids(prefill, body["prompt"], add_special=True))
+                ask["return_tokens"] = True
+                if "logprobs" in ask:
+                    ask["n_probs"] = ask.pop("logprobs")  # the native surface's name for it
             try:
-                tokens, written = self._move_kv(prefill, decode, body, stages)
+                first, tokens, written = self._move_kv(prefill, decode, ask, stages)
+                more = resume and body["max_tokens"] > 1 and first.get("stop_type") == "limit"
+                if resume:
+                    # Even a discarded probe must leave an unseen token so LFM2 need not rewind the slot.
+                    ask["prompt"] = [*ask["prompt"], _first_token(first)]
+                    ask["max_tokens"] = body["max_tokens"] - 1 if more else 1
                 reply = self._timed(
-                    stages, "decode", lambda: self._complete(decode, body, id_slot=KV_SLOT, cache_prompt=True)
+                    stages, "decode", lambda: self._complete(decode, ask, id_slot=KV_SLOT, cache_prompt=True)
                 )
             finally:
                 # No later request may reuse KV state that another engine computed.
@@ -1744,13 +1771,51 @@ class Router:
         prompt = _prompt_size(reply)
         if not isinstance(reused, int) or reused < max(1, prompt - 1):
             raise ValueError(f"the decode reused {reused} of its {prompt} prompt tokens from the restored slot")
+        if not resume:
+            return reply
+        return self._joined(prefill, body, first, reply if more else None)
+
+    def _joined(
+        self, prefill: Endpoint, body: Mapping[str, Any], first: Mapping[str, Any], rest: Mapping[str, Any] | None
+    ) -> dict[str, Any]:
+        """One native reply out of the prefill server's first token and the decode server's `rest`, if any."""
+        parts = [first] if rest is None else [first, rest]
+        last = parts[-1]
+        ids = list(first["tokens"])
+        if rest is not None:
+            suffix, count = rest.get("tokens"), rest.get("tokens_predicted")
+            if (
+                not isinstance(suffix, list) or not _valid_token_ids(suffix)
+                or type(count) is not int or len(suffix) != count
+            ):
+                raise ValueError("the decode server returned invalid token ids")
+            ids.extend(suffix)
+        text = "".join(str(part.get("content", "")) for part in parts)
+        if rest is not None and "\ufffd" in str(first.get("content", "")):
+            # The first token ends inside a character, so only the joined tokens decode to it.
+            text = self._detokenize(prefill, ids[:-1] if last.get("stop_type") == "eos" else ids) or text
+        prompt = _prompt_size(first)
+        reply = {**last, "content": text, "tokens": ids, "tokens_predicted": len(ids), "tokens_evaluated": prompt,
+                 "usage": {"prompt_tokens": prompt, "completion_tokens": len(ids), "total_tokens": prompt + len(ids)}}
+        # The prompt was evaluated on the prefill server; `kv_reused_tokens` has what the decode server restored.
+        reply["timings"] = {**(last.get("timings") or {}), **{
+            key: value for key, value in (first.get("timings") or {}).items() if key.startswith(("prompt_", "cache_"))}}
+        if body.get("logprobs"):
+            reply.pop("completion_probabilities", None)
+            reply["choices"] = [{
+                "index": 0, "text": text, "finish_reason": "length" if last.get("stop_type") == "limit" else "stop",
+                "logprobs": {"content": [
+                    entry for part in parts for entry in part.get("completion_probabilities") or []]}}]
+        if not body.get("return_tokens"):
+            del reply["tokens"]
         return reply
 
     def _move_kv(
         self, prefill: Endpoint, decode: Endpoint, body: Mapping[str, Any], stages: dict[str, Any]
-    ) -> tuple[int, int]:
+    ) -> tuple[Mapping[str, Any], int, int]:
         """Prefills KV_SLOT on one server, saves it, brings the file to the decode server's slot directory (it is
-        already there when both share it) and restores it on the decode server."""
+        already there when both share it) and restores it on the decode server. Returns the prefill server's
+        one-token reply and the tokens and bytes moved."""
         assert decode.slot_dir is not None  # decide() routes a split only with a slot directory on the decode side
         path = decode.slot_dir / f"composer-{uuid.uuid4().hex}.bin"
         try:
@@ -1770,9 +1835,22 @@ class Router:
             restored = self._timed(stages, "import", lambda: self._slot(decode, "restore", filename=path.name))
             if (positive_count(restored, "n_restored"), positive_count(restored, "n_read")) != (tokens, written):
                 raise ValueError(f"slot restore did not read back {tokens} tokens and {written} bytes: {restored}")
-            return tokens, written
+            return first, tokens, written
         finally:
             path.unlink(missing_ok=True)
+
+
+def _resumable(body: Mapping[str, Any]) -> bool:
+    """Whether a split may keep the prefill server's first token: greedy, with only fields known not to matter."""
+    temperature = body.get("temperature")
+    return type(temperature) in (int, float) and temperature == 0 and body.keys() <= _RESUMABLE
+
+
+def _first_token(reply: Mapping[str, Any]) -> int:
+    tokens = reply.get("tokens")
+    if not isinstance(tokens, list) or len(tokens) != 1 or not _valid_token_ids(tokens):
+        raise ValueError(f"the prefill server did not return its first token: {tokens!r:.200}")
+    return tokens[0]
 
 
 def _prompt_size(reply: Mapping[str, Any]) -> int:
