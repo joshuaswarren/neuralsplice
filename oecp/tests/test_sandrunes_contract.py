@@ -29,9 +29,15 @@ def test_actual_sandrunes_dispatcher(source, tmp_path):
     if sys.platform != "linux":
         pytest.skip("uses GNU linker section GC to drop unused llama dependencies")
     peer = tmp_path / "uds-peer"
+    build = tmp_path / "build"
+    # Newer SandRunes generates engine metadata at configure time; no model build is needed.
+    if (source / "src/sandrune-build.h.in").is_file():
+        subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-DLLAMA_BUILD_COMMON=OFF",
+                        "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_TOOLS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"],
+                       check=True, timeout=45)
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O1", "-ffunction-sections",
                     "-fdata-sections", "-Wl,--gc-sections", "-pthread", "-I", str(source / "include"),
-                    "-I", str(source / "ggml/include"), str(source / "src/llama-oecp.cpp"),
+                    "-I", str(source / "ggml/include"), "-I", str(build / "src"), str(source / "src/llama-oecp.cpp"),
                     str(Path(__file__).with_name("sandrunes_uds_peer.cpp")), "-o", str(peer)],
                    check=True, timeout=45)
     client, child = socket.socketpair()
