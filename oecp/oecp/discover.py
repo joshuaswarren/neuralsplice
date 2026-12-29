@@ -15,7 +15,7 @@ import platform
 import subprocess
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, TypeGuard
 
 from . import OECP_ABI_VERSION, OECP_VERSION, OECP_VOCAB_PROBE_V1
 from .cxl_shm import is_cxl_shm_available
@@ -100,6 +100,10 @@ def _gpu_summary() -> dict[str, Any]:
     return hardware
 
 
+def valid_token_ids(ids: Any, vocab_size: int = 2**32) -> TypeGuard[list[int]]:
+    return isinstance(ids, list) and all(type(t) is int and 0 <= t < vocab_size for t in ids)
+
+
 def probe_tokenize(base: str, text: str, timeout: float = TIMEOUT_S) -> list[int] | None:
     """Best-effort probe-string tokenization via the engine's own endpoints."""
     for path, payload in (
@@ -113,7 +117,7 @@ def probe_tokenize(base: str, text: str, timeout: float = TIMEOUT_S) -> list[int
         if not isinstance(data, dict):
             continue
         tokens = data.get("tokens") or data.get("input_ids") or data.get("token_ids")
-        if isinstance(tokens, list) and tokens and all(type(t) is int and 0 <= t < 2**32 for t in tokens):
+        if tokens and valid_token_ids(tokens):
             return tokens
     return None
 

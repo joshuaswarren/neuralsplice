@@ -102,6 +102,17 @@ def test_bad_probe_metadata_is_a_failure_not_a_crash(monkeypatch, bad):
     assert res.tests["T0.2"] == "fail"
 
 
+@pytest.mark.parametrize("reply", [[], {"tokens": [True]}, {"tokens": [-1]}, {"tokens": [2**32]}])
+def test_live_tokenizer_rejects_invalid_ids_before_fallback(monkeypatch, reply):
+    from oecp import discover
+
+    def tokenize(path, payload, timeout):
+        return reply if path == "/tokenize" else {"input_ids": [0, 1]}
+
+    monkeypatch.setattr(discover, "http_json", tokenize)
+    assert discover.probe_tokenize("", "fixture") == [0, 1]
+
+
 def test_verify_fails_on_dead_endpoint():
     res, caps = run_verify("http://127.0.0.1:1", None, steps=4, timeout=2)
     assert res.tests["T0.1"] == "fail"

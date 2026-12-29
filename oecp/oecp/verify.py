@@ -29,7 +29,7 @@ import urllib.request
 from typing import Any
 
 from . import OECP_VERSION, OECP_VOCAB_PROBE_V1
-from .discover import probe_tokenize
+from .discover import probe_tokenize, valid_token_ids
 from .fingerprint import compute_vocab_fingerprint
 from .parallelism import parse_parallelism
 
@@ -148,27 +148,30 @@ def t0_1(endpoint: str, caps: dict[str, Any] | None, res: Result, timeout: float
     return caps
 
 
-def _check_probe(tok: dict[str, Any]) -> list[int]:
-    fp = tok.get("vocab_fingerprint")
+def _probe_fingerprint(tok: dict[str, Any]) -> str:
     vocab = tok.get("vocab_size")
     version = tok.get("probe_version", 1)
     if type(version) is not int or version != 1:
         raise ValueError("unsupported probe_version")
     if type(vocab) is not int or not 0 < vocab < 2**32:
         raise ValueError("invalid vocab_size")
-    for field in ("eos_token_ids", "probe_token_ids"):
-        ids = tok.get(field)
-        if not isinstance(ids, list) or any(type(t) is not int or not 0 <= t < vocab for t in ids):
-            raise ValueError(f"missing or invalid {field}")
-    probe = tok["probe_token_ids"]
-    if not probe:
-        raise ValueError("empty probe_token_ids")
-    recomputed = compute_vocab_fingerprint(vocab, tok["eos_token_ids"], probe)
-    if fp != recomputed:
-        if isinstance(fp, str) and recomputed == f"0x{fp.lower()}":
-            raise ValueError(f"advertised {fp!r} missing '0x' prefix (SPEC §3.2 requires {recomputed!r})")
-        raise ValueError(f"advertised vocab_fingerprint {fp} != recomputed {recomputed}")
-    return probe
+    eos = tok.get("eos_token_ids")
+    probe = tok.get("probe_token_ids")
+    if not valid_token_ids(eos, vocab):
+        raise ValueError("missing or invalid eos_token_ids")
+    if not probe or not valid_token_ids(probe, vocab):
+        raise ValueError("missing or invalid probe_token_ids")
+    return compute_vocab_fingerprint(vocab, eos, probe)
+
+
+def _check_probe(tok: dict[str, Any]) -> list[int]:
+    fp = tok.get("vocab_fingerprint")
+    recomputed = _probe_fingerprint(tok)
+    if fp == recomputed:
+        return tok["probe_token_ids"]
+    if isinstance(fp, str) and recomputed == f"0x{fp.lower()}":
+        raise ValueError(f"advertised {fp!r} missing '0x' prefix (SPEC §3.2 requires {recomputed!r})")
+    raise ValueError(f"advertised vocab_fingerprint {fp} != recomputed {recomputed}")
 
 
 def t0_2(endpoint: str, caps: dict[str, Any], res: Result, timeout: float, model_id: str | None) -> None:
@@ -181,7 +184,7 @@ def t0_2(endpoint: str, caps: dict[str, Any], res: Result, timeout: float, model
     failures = []
     for m in models:
         try:
-            probe = _check_probe(m.get("tokenizer") or {})
+            probe = _check_probe(m.get("tokenizer", {}))
         except ValueError as exc:
             failures.append(f"{m.get('model_id')}: {exc}")
             continue
