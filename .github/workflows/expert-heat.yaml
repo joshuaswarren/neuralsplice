@@ -41,10 +41,10 @@ jobs:
           zig test -O ReleaseFast src/expert_heat.zig
       - name: Measure matched base and candidate expert-heat ABBA
         working-directory: layer-splice/native/splice-core
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
+          # This shallow clone can lack the event's base.sha; it always has the merge commit's parents.
+          BASE_SHA=$(git rev-parse HEAD^1)
           git show "$BASE_SHA:layer-splice/native/splice-core/src/expert_heat.zig" > "$RUNNER_TEMP/base_expert_heat.zig"
           printf 'Base: `%s`\nCandidate: `%s`\n\n' "$BASE_SHA" "$(git rev-parse HEAD)" | tee "$RUNNER_TEMP/expert-heat-abba.txt"
           zig run -lc -O ReleaseFast --dep base_expert_heat -Mroot=src/bench_expert_heat.zig \

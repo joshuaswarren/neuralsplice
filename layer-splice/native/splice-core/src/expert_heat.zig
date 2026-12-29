@@ -1937,3 +1937,28 @@ test "topKIndices packed-key sort matches exact tie-break with zero-heat tail an
     try testing.expectEqual(@as(u32, 1), partial[4]);
 }
 
+test "capturedNow sums in expert order: tiny heats before a hot expert are not rounded away" {
+    var prof = try ExpertHeatProfiler.init(testing.allocator, 1, 5, 0.5);
+    defer prof.deinit();
+    prof.observeRouting(0, &.{ 0, 1, 2, 3 });
+    feedUniform(&prof, 52, 0, &.{});
+    prof.observeRouting(0, &.{ 4, 4 });
+    try testing.expectEqualSlices(f32, &.{ 0x1p-54, 0x1p-54, 0x1p-54, 0x1p-54, 1.0 }, prof.heatRow(0));
+    var planner = HotExpertPlanner{};
+    const tp = try planner.plan(testing.allocator, &prof, &.{5});
+    defer tp.deinit();
+    try testing.expectEqual(@as(f64, 1.0), HotExpertPlanner.capturedNow(&prof, tp));
+}
+
+test "plan total mass is one flat sum: a later layer's tiny heats round away" {
+    var prof = try ExpertHeatProfiler.init(testing.allocator, 2, 4, 0.5);
+    defer prof.deinit();
+    prof.observeRouting(0, &.{ 0, 0 });
+    prof.observeRouting(1, &.{ 0, 1, 2, 3 });
+    feedUniform(&prof, 53, 1, &.{});
+    try testing.expectEqualSlices(f32, &.{ 0x1p-54, 0x1p-54, 0x1p-54, 0x1p-54 }, prof.heatRow(1));
+    var planner = HotExpertPlanner{};
+    const tp = try planner.plan(testing.allocator, &prof, &.{ 1, 0 });
+    defer tp.deinit();
+    try testing.expectEqual(@as(f64, 1.0), tp.captured);
+}
