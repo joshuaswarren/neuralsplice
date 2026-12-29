@@ -60,7 +60,7 @@ static inline uint16_t ls_q4_f32_to_f16(float x) {
     }
     if (e >= 31) return static_cast<uint16_t>(sign | 0x7c00u);  // overflow -> Inf
     return static_cast<uint16_t>(
-        sign | ((static_cast<uint32_t>(e) << 10) + ((m + 0xfffu + ((m >> 13) & 1u)) >> 13)));
+        sign | ((static_cast<uint32_t>(e) << 10) + ((m + 0x1000u) >> 13)));
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
