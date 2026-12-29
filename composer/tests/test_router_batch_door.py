@@ -653,6 +653,38 @@ def test_thermal_throttling_never_blocks_the_only_slot(thermal_probe, caplog):
     assert not caplog.messages
 
 
+@pytest.mark.parametrize(("cpu_millic", "gpu_c"), [(90000, 84), (89999, 85)], ids=["cpu", "gpu"])
+def test_thermal_tick_caps_slots_before_os_throttling(tmp_path, thermal_probe, monkeypatch, cpu_millic, gpu_c):
+    thermal_probe.side_effect = lambda **kwargs: thermal_state("linux", root=tmp_path, **kwargs)
+    cpu = tmp_path / "sys/class/hwmon/hwmon0"
+    cpu.mkdir(parents=True)
+    (cpu / "name").write_text("k10temp\n")
+    (cpu / "temp1_input").write_text("unavailable\n")
+    die = cpu / "temp2_input"
+    die.write_text("89999\n")
+    run = Mock(return_value="Not Active, Not Active, 84")
+    monkeypatch.setattr(router_pool, "run_command", run)
+    gate = ChatAdmissionGate(max_inflight=4)
+    with gate.admit(1), gate.admit(1):
+        assert gate.stats()["effective_max_inflight"] == 4
+        run.assert_called_once()
+        assert "temperature.gpu" in run.call_args.args[0][1]
+
+        die.write_text(f"{cpu_millic}\n")
+        run.return_value = f"Not Active, Not Active, [N/A]\n[N/A], [N/A], {gpu_c}"
+        gate.tick()
+        assert gate.stats()["effective_max_inflight"] == 2
+        with pytest.raises(TimeoutError):
+            gate.acquire(1, timeout_s=0)
+
+        die.write_text("89999\n")
+        run.return_value = "Not Active, Not Active, 84"
+        gate.tick()
+        assert gate.stats()["effective_max_inflight"] == 4
+        with gate.admit(1, timeout_s=0):
+            assert gate.stats()["active_inflight"] == 3
+
+
 @pytest.fixture
 def macos_clock(thermal_probe, monkeypatch):
     thermal_probe.side_effect = lambda **kwargs: thermal_state("darwin", **kwargs)

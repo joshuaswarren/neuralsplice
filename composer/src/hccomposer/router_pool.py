@@ -720,7 +720,7 @@ class ChatAdmissionGate:
     - Bounds concurrent requests (`max_inflight`) and active prompt tokens
       (`max_inflight_tokens`, default 81,920 to stay below the 80K KV cliff so
       4K/4 batches 4-wide while 32K/4 runs 2 active + 2 queued with 0 OOMs).
-    - Halves concurrent slots during OS thermal throttling without revoking live leases, and
+    - Halves concurrent slots on OS thermal pressure or high CPU/GPU temperatures without revoking live leases, and
       re-reads that ceiling every `THERMAL_TICK_S` while chats are active or waiting, so a drop
       reaches the gate within one tick whether or not another chat arrives.
     - Always admits a solo request when idle (`active_inflight == 0`).
@@ -784,7 +784,7 @@ class ChatAdmissionGate:
                 remaining = deadline - time.monotonic()
                 return run_command(argv, timeout=remaining) if remaining > 0 else ""
 
-            state = host_profile.thermal_state(run=run)
+            state = host_profile.thermal_state(run=run, cpu_limit_c=90, gpu_limit_c=85)
             self._thermal_until = time.monotonic() + THERMAL_TICK_S
             slots = self.max_inflight // 2 if state == host_profile.ThermalState.throttled else self.max_inflight
             with self._lock:
@@ -798,7 +798,7 @@ class ChatAdmissionGate:
                                             self.max_inflight, slots)
 
     def tick(self) -> None:
-        """One thermal tick: the OS answer is re-read even when an admission just read it, so a
+        """One thermal tick: recheck live signals even when an admission just read them, so a
         drop or a recovery reaches the ceiling within one tick whatever the traffic."""
         self._refresh_thermal_limit(force=True)
 
