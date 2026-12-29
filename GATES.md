@@ -16,10 +16,10 @@ Protocol contracts (record dispatch, reply flag masking, EOG packing, EXPORT_KV 
   EXPECT: 11 tests pass and BARE_ABI_OK
   EVIDENCE: 11 passed; 0 failed (cargo test, x86) and BARE_ABI_OK (2026-12-14); cargo fmt --all -- --check clean
 
-- [ ] G2: the wire cross-language contract holds: the Python gate parses the Rust worker's --wire-dump bytes field for field (fingerprints, settings, taps, pos, tokens, 8 canonical tensor sets in order, drafter ring, full consumption with no trailing bytes)
+- [x] G2: the wire cross-language contract holds: the Python gate parses the Rust worker's --wire-dump bytes field for field (fingerprints, settings, taps, pos, tokens, 8 canonical tensor sets in order, drafter ring, full consumption with no trailing bytes)
   CHECK: python3 -m pytest -q layer-splice/tests/test_bare_gb10_live.py -k "wire_dump or abi_selftest"
   EXPECT: 2 passed
-  EVIDENCE: 2 passed, 4 skipped (live env absent on the x86 host) (2026-12-14)
+  EVIDENCE: automatic-evidence=v1; definition-sha256=2016aa781b16e5b27c4dac76a8353685dcbc9a3be51faefa2b8f634b1a3484e7; exit=0; EXPECT=matched; output-sha256=fb935fc082775ec69a190057dfe14555e5777d55c0b4c5d35cd07c8ebfaf9029; output-bytes=112; shell=/bin/sh; cwd=/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/ef453043-05ab-4d28-92a6-1314b1e5fc3c; path=6999b461b579/11 entries
 
 - [ ] G3: the live worker compiles on the GB10 host with the pinned bare-model (BARE_SRC @ 357802b, worktree-safe rev-parse pin check) and refuses a non-device-resident engine
   CHECK: on the GB10 host, in the repo checkout: BARE_SRC=<host bare-engine checkout> \
