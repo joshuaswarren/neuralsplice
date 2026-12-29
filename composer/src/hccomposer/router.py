@@ -1751,12 +1751,11 @@ class Router:
                     ask["n_probs"] = ask.pop("logprobs")  # the native surface's name for it
             try:
                 first, tokens, written = self._move_kv(prefill, decode, ask, stages)
-                token = _first_token(first) if resume else None
                 more = resume and body["max_tokens"] > 1 and first.get("stop_type") == "limit"
-                if more:
-                    ask |= {"prompt": [*ask["prompt"], token], "max_tokens": body["max_tokens"] - 1}
-                elif resume:
-                    ask["max_tokens"] = 1  # the first token is the whole answer; this only proves the moved state
+                if resume:
+                    # Even a discarded probe must leave an unseen token so LFM2 need not rewind the slot.
+                    ask["prompt"] = [*ask["prompt"], _first_token(first)]
+                    ask["max_tokens"] = body["max_tokens"] - 1 if more else 1
                 reply = self._timed(
                     stages, "decode", lambda: self._complete(decode, ask, id_slot=KV_SLOT, cache_prompt=True)
                 )
@@ -1782,7 +1781,15 @@ class Router:
         """One native reply out of the prefill server's first token and the decode server's `rest`, if any."""
         parts = [first] if rest is None else [first, rest]
         last = parts[-1]
-        ids = [token for part in parts for token in part.get("tokens") or []]
+        ids = list(first["tokens"])
+        if rest is not None:
+            suffix, count = rest.get("tokens"), rest.get("tokens_predicted")
+            if (
+                not isinstance(suffix, list) or not _valid_token_ids(suffix)
+                or type(count) is not int or len(suffix) != count
+            ):
+                raise ValueError("the decode server returned invalid token ids")
+            ids.extend(suffix)
         text = "".join(str(part.get("content", "")) for part in parts)
         if rest is not None and "\ufffd" in str(first.get("content", "")):
             # The first token ends inside a character, so only the joined tokens decode to it.

@@ -493,7 +493,34 @@ def test_an_answer_that_ends_at_its_first_token_is_not_decoded_further(lab):
     _, url = lab.router()
     status, reply = call(url, {**GREEDY, "model": XKV, "prompt": PROMPT, "return_tokens": True})
     assert (status, reply["choices"][0]["finish_reason"], len(reply["token_ids"])) == (200, "stop", 1)
-    assert reply["composer"]["stages"]["kv_reused_tokens"] == WORDS - 1
+    assert reply["composer"]["stages"]["kv_reused_tokens"] == WORDS
+
+
+@pytest.mark.parametrize("prompt", [PROMPT, [token_id(PROMPT.split()[0])]], ids=["text", "one-id"])
+@pytest.mark.parametrize(("max_tokens", "stop_type", "finish_reason"), [(1, "limit", "length"), (8, "eos", "stop")])
+def test_a_terminal_first_token_needs_no_slot_rewind(lab, monkeypatch, prompt, max_tokens, stop_type, finish_reason):
+    common_prefix = _common_prefix
+
+    def non_rewindable_prefix(cached, words):
+        held = common_prefix(cached, words)
+        # LFM2 rolls back to a checkpoint with no reusable cells when forced to drop the last cell.
+        return 0 if held == len(words) else held
+
+    monkeypatch.setitem(globals(), "_common_prefix", non_rewindable_prefix)
+    lab.engines["b60"].stop_type = stop_type
+    _, url = lab.router()
+    status, reply = call(
+        url, {**GREEDY, "max_tokens": max_tokens, "model": XKV, "prompt": prompt, "return_tokens": True},
+    )
+
+    assert status == 200, reply
+    first = tokens_for("qwen3-4b", prompt, 1)[0]
+    assert reply["token_ids"] == [token_id(first)]
+    assert reply["choices"][0]["text"] == f" {first}"
+    assert reply["choices"][0]["finish_reason"] == finish_reason
+    assert reply["usage"]["completion_tokens"] == 1
+    assert reply["composer"]["stages"]["kv_reused_tokens"] == len(words_of(prompt))
+    assert [fields["max_tokens"] for _, action, fields in lab.log if action == "complete"] == [1, 1]
 
 
 @pytest.mark.parametrize("extra", [{"temperature": 0.7}, {"stop": ["x"]}, {"grammar": "g"}, {"repeat_penalty": 1.1}],
@@ -518,6 +545,24 @@ def test_a_prefill_server_that_hides_its_first_token_fails_the_split(lab):
     _, url = lab.router()
     status, reply = call(url, {**GREEDY, "model": XKV, "prompt": PROMPT})
     assert status == 502 and "did not return its first token" in json.dumps(reply)
+
+
+@pytest.mark.parametrize("fields", [
+    pytest.param({}, id="missing"),
+    pytest.param({"tokens": "0123456"}, id="not-a-list"),
+    pytest.param({"tokens": [False] * 7}, id="invalid-id"),
+    pytest.param({"tokens": [0] * 6}, id="count-mismatch"),
+    pytest.param({"tokens": [0] * 7, "tokens_predicted": 7.0}, id="invalid-count"),
+])
+def test_a_decode_server_that_returns_bad_token_ids_fails_the_split(lab, monkeypatch, fields):
+    apple = lab.engines["apple"]
+    apple.fault = "noids"
+    complete = apple.native_complete
+    monkeypatch.setattr(apple, "native_complete", lambda body: complete(body) | fields)
+    _, url = lab.router()
+    status, reply = call(url, {**GREEDY, "model": XKV, "prompt": PROMPT})
+    assert status == 502, reply
+    assert "decode server returned invalid token ids" in reply["error"]["message"]
 
 
 def test_a_split_that_changes_the_output_fails_parity_and_stays_gated(lab, capsys):
