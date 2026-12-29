@@ -578,6 +578,27 @@ def test_readiness_is_clean_for_a_healthy_direct_engine(fake_door):
     assert body["splice_door"] is False and body["health"]["status"] == "ok"
 
 
+def test_direct_health_reports_only_confirmed_sandrunes_l0_and_measured_prefix_counters(fake_door):
+    url, replies = fake_door
+    replies.clear()
+    caps = {"oecp_version": "1.0", "engine": {"name": "sandrune"}, "supported_levels": [0]}
+    replies["/.well-known/oecp"] = {**caps, "supported_levels": [False]}
+    replies["/v1/oecp/stats"] = {"oecp_version": "1.0", "cache": {"prefix_tokens_reused": 32}}
+    replies["/health"] = {"status": "ok"}
+    ok, body = service.readiness(url)
+    assert ok and "oecp" not in body
+
+    replies["/v1/oecp/capabilities"] = caps
+    ok, body = service.readiness(url)
+    assert ok and body["splice_door"] is False and body["engine"] == "direct"
+    assert body["oecp"]["engine"] == caps["engine"]
+    assert body["oecp"]["cache"] == {"prefix_tokens_reused": 32}
+
+    replies["/health"] = {"status": "ok", "ready": False}
+    ok, body = service.readiness(url)
+    assert not ok and "oecp" not in body
+
+
 def test_readiness_still_fails_for_a_direct_engine_that_is_not_healthy(fake_door):
     url, replies = fake_door
     replies.pop("/v1/splice/ready")

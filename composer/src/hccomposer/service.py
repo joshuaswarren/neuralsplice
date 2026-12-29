@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from hccomposer.discovery import DiscoveredEngine, TopologySnapshot
+from hccomposer.discovery import DiscoveredEngine, TopologySnapshot, probe_sandrune
 from hccomposer.planner import (
     EngineCost,
     LinkCost,
@@ -559,8 +559,10 @@ def readiness(url: str, timeout_s: float = 3.0) -> tuple[bool, Mapping[str, Any]
         health = (_direct_engine_health(base, timeout_s)
                   if error.code == 404 else None)
         if health is not None:
+            oecp = probe_sandrune(base, timeout_s=timeout_s)
             return True, {"ready": True, "splice_door": False,
                           "engine": "direct", "health": dict(health),
+                          **({"oecp": oecp} if oecp else {}),
                           "next": "healthy engine without the splice door — point clients at "
                                   "it directly, or run `splice up` to put the door in front"}
         return False, body
