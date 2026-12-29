@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import struct
 import zlib
 from collections import abc
@@ -11,13 +12,17 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from . import codecs
-from .desc import FRAME, MAX_DESCRIPTOR_BYTES, STATE_HEAD, STATE_KINDS, Descriptor, LayerFormats, TensorFormat
+from .desc import FRAME, MAX_DESCRIPTOR_BYTES, STATE_HEAD, STATE_KINDS, Descriptor, TensorFormat
+from .desc import LayerFormats as LayerFormats
 from .tensor import BF16, F8E4M3, F16, F32, MLX_AFFINE, Q8_0, EncodedTensor
 
 MAGIC = b"XKV1"
 CHUNK = struct.Struct("<IBBHII")  # layer, tensor, reserved, reserved, token_start, token_count
 DESCRIPTOR, TOKENS, CHUNK_FRAME, END, STATE = 1, 2, 3, 4, 5
-_VALID_FTYPES = (DESCRIPTOR, TOKENS, CHUNK_FRAME, END, STATE)
+MAX_FRAME_BYTES = 256 << 20
+MAX_FRAMES = 262_144
+# SandRunes buffers up to 512 MiB per stream. Streaming XKV can span many such tensors.
+MAX_TENSOR_BYTES = 512 << 20
 K, V, INDEX = 0, 1, 2
 
 _ELEM_BYTES = {F32: 4, F16: 2, BF16: 2, F8E4M3: 1}
@@ -40,6 +45,20 @@ def payload_bytes(fmt: TensorFormat, h: int, t: int, d: int) -> int:
 
 def chunk_frame_bytes(fmt: TensorFormat, h: int, t: int, d: int) -> int:
     return FRAME.size + CHUNK.size + payload_bytes(fmt, h, t, d)
+
+
+def _chunk_limit(desc: Descriptor) -> int:
+    # Even a one-token chunk allocates the entire destination tensor.
+    h, n = desc.n_head_kv, desc.n_tokens
+    largest = max(
+        *(payload_bytes(desc.layer_format(w, i), h, n - desc.first_token(i), d)
+          for i in range(len(desc.layer_formats) or 1)
+          for w, d in ((K, desc.head_dim), (V, desc.head_dim_v))),
+        payload_bytes(desc.index.fmt, 1, n, desc.index.dim) if desc.index is not None else 0,
+    )
+    if largest > MAX_TENSOR_BYTES:
+        raise ValueError("XKV tensor exceeds allocation limit")
+    return min(MAX_FRAME_BYTES, CHUNK.size + largest)
 
 
 def _rows(a: np.ndarray, dtype=None) -> list[np.ndarray]:
@@ -243,7 +262,7 @@ class Writer:
                 (self.desc.loop or self.desc.index) and any(t.shape[1] != self.desc.n_tokens - first for t in tensors)):
             raise ValueError(f"KV layer {layer} does not hold the tensors and tokens the descriptor names")
         emit = []
-        for which, t in zip(planes, tensors):
+        for which, t in zip(planes, tensors, strict=True):
             fmt, _, _ = _plane(self.desc, layer, which)
             if format_of(t) != fmt:
                 raise ValueError(f"tensor format {format_of(t)} does not match the descriptor {fmt}")
@@ -272,7 +291,7 @@ class _Prefix:
     layout: tuple
     tokens: bytes
     layers: abc.Sequence[tuple[EncodedTensor, EncodedTensor]]  # in memory, or ssd_kv.SpilledLayers
-    desc: "Descriptor | None" = None  # the reply's descriptor; lets a shorter slice re-digest
+    desc: Descriptor | None = None  # the reply's descriptor; lets a shorter slice re-digest
 
 
 def _prefix_layout(d: Descriptor) -> tuple:
@@ -337,9 +356,8 @@ class Reader:
     def __init__(self, prefix_cache: dict | None = None, pool=None):
         self.seq, self.done = 0, False
         self.desc: Descriptor | None = None
-        self._saw_tokens = False
-        self._saw_body = False
-        self._max_payload = MAX_DESCRIPTOR_BYTES
+        self._lengths: dict[int, abc.Collection[int]] = {DESCRIPTOR: range(1, MAX_DESCRIPTOR_BYTES + 1)}
+        self._state_sizes: dict[str, int] = {}
         self._prefix_cache = prefix_cache
         self._prefix: _Prefix | None = None
         self._cache_key: tuple[str, str] | None = None
@@ -353,73 +371,68 @@ class Reader:
         if self._prefix is not None and self._prefix.tokens != self.tokens[: desc.tail_offset_tokens].tobytes():
             raise ValueError("XKV prefix token IDs changed")
 
-    def payload_len(self, header: bytes | memoryview) -> int:
-        """Payload length named by the next frame's header, checked before the payload is read."""
+    def _header(self, header: bytes | memoryview) -> tuple[int, int, int]:
         if self.done:
             raise ValueError("XKV frame after END")
-        magic, ftype, flags, reserved, fseq, _, n = FRAME.unpack(header)
-        too_short = (ftype == CHUNK_FRAME and n < CHUNK.size) or (ftype == STATE and n < STATE_HEAD.size)
-        if (
-            magic != MAGIC
-            or ftype not in _VALID_FTYPES
-            or flags != 0
-            or reserved != 0
-            or fseq != self.seq
-            or n > self._max_payload
-            or too_short
-            or (ftype == END and n)
-        ):
+        if len(header) != FRAME.size or self.seq >= MAX_FRAMES:
             raise ValueError(f"corrupt XKV frame {self.seq}")
-        return n
+        magic, ftype, flags, reserved, fseq, crc, n = FRAME.unpack(header)
+        if magic != MAGIC or flags or reserved or fseq != self.seq:
+            raise ValueError(f"corrupt XKV frame {self.seq}")
+        self._check_length(ftype, n)
+        return ftype, crc, n
+
+    def _check_length(self, ftype: int, n: int) -> None:
+        if ftype == TOKENS and self.seq != 1:
+            raise ValueError("unexpected XKV TOKENS frame")
+        if n not in self._lengths.get(ftype, ()):
+            if ftype == DESCRIPTOR and self.desc is not None:
+                raise ValueError("second XKV DESCRIPTOR")
+            if ftype == TOKENS:
+                raise ValueError("invalid XKV TOKENS length")
+            raise ValueError(f"corrupt XKV frame {self.seq}")
+
+    def payload_len(self, header: bytes | memoryview) -> int:
+        """Payload length named by the next frame's header, checked before the payload is read."""
+        return self._header(header)[2]
 
     def push(self, header: bytes | memoryview, payload: bytes | memoryview) -> int | None:
-        _, ftype, _, _, _, crc, _ = FRAME.unpack(header)
-        if len(payload) != self.payload_len(header):
+        ftype, crc, n = self._header(header)
+        if len(payload) != n or zlib.crc32(payload) != crc:
             raise ValueError(f"corrupt XKV frame {self.seq}")
         if ftype == CHUNK_FRAME:
             head = payload[: CHUNK.size]
-            targets = self.chunk_targets(header, head)
-            # The payload buffer already concatenates the head and every target's
-            # bytes: one contiguous CRC equals chunk_crc_ok's per-target chain.
-            if zlib.crc32(payload) != crc:
-                raise ValueError(f"corrupt XKV frame {self.seq}")
+            targets = self._chunk_targets(n, head)
             o = CHUNK.size
             for tg in targets:
                 tg[:] = payload[o : o + tg.nbytes]
                 o += tg.nbytes
             return self.record_chunk(head, targets)
-        if zlib.crc32(payload) != crc:
-            raise ValueError(f"corrupt XKV frame {self.seq}")
-        self._advance()
         if ftype == DESCRIPTOR:
-            if self.desc is not None:
-                raise ValueError("second XKV DESCRIPTOR")
-            self.desc = Descriptor.from_json(bytes(payload))
-            self._begin(self.desc)
-        elif self.desc is None:
-            raise ValueError("XKV stream must start with a DESCRIPTOR")
+            desc = Descriptor.from_json(bytes(payload))
+            self._begin(desc)
+            self.desc = desc
         elif ftype == TOKENS:
-            if self._saw_tokens or self._saw_body:
-                raise ValueError("unexpected XKV TOKENS frame")
-            if len(payload) % 4 != 0:
-                raise ValueError(f"corrupt XKV frame {self.seq - 1}")
-            tokens = np.frombuffer(payload, "<u4").copy()
-            if len(tokens) not in (0, self.desc.n_tokens):
-                raise ValueError(f"TOKENS frame holds {len(tokens)} ids for {self.desc.n_tokens} tokens")
-            self.tokens = tokens
-            self._saw_tokens = True
-            self._check_prefix_tokens(self.desc)
+            self.tokens = np.frombuffer(payload, "<u4").copy()
+            self._check_prefix_tokens(self.require_desc())
         elif ftype == STATE:
-            self._saw_body = True
-            self._check_prefix_tokens(self.desc)
-            self._state(self.desc, payload)
-        elif ftype == END:
-            self.done = True
-        else:
-            raise ValueError(f"corrupt XKV frame {self.seq - 1}")
+            desc = self.require_desc()
+            self._check_prefix_tokens(desc)
+            self._state(desc, payload)
+        self._advance()
+        self.done = ftype == END
         return None
 
     def _begin(self, desc: Descriptor) -> None:
+        self._state_sizes = {k: STATE_HEAD.size + 4 * math.prod(s) for k, s in desc.state_shapes.items()}
+        if any(size > MAX_FRAME_BYTES for size in self._state_sizes.values()):
+            raise ValueError("XKV STATE exceeds frame limit")
+        self._lengths = {
+            TOKENS: (0, 4 * desc.n_tokens),  # Legacy v1 writers send an empty frame for absent IDs.
+            CHUNK_FRAME: range(CHUNK.size, _chunk_limit(desc) + 1),
+            STATE: self._state_sizes.values(),
+            END: (0,),
+        }
         if self._prefix_cache is not None and desc.prefix_hash and desc.tail_offset_tokens:
             self._cache_key = (desc.model_id, desc.prefix_hash)
             self._prefix = self._prefix_cache.get(self._cache_key)
@@ -430,27 +443,16 @@ class Reader:
                 prefetch = getattr(self._prefix.layers, "prefetch", None)
                 if prefetch is not None:
                     prefetch()
-        h, n = desc.n_head_kv, desc.n_tokens
-        # Uniform descriptors need one bound; mixed streams need the largest effective layer.
-        self._max_payload = max(
-            4 * n,
-            *(CHUNK.size + payload_bytes(desc.layer_format(w, i), h, n, d)
-              for i in range(len(desc.layer_formats) or 1)
-              for w, d in ((K, desc.head_dim), (V, desc.head_dim_v))),
-            CHUNK.size + payload_bytes(desc.index.fmt, 1, n, desc.index.dim) if desc.index is not None else 0,
-            *(STATE_HEAD.size + 4 * int(np.prod(s)) for s in desc.state_shapes.values()),
-        )
 
     def _state(self, desc: Descriptor, payload: bytes | memoryview) -> None:
         layer, k = STATE_HEAD.unpack(payload[: STATE_HEAD.size])
         kind = STATE_KINDS[k] if k < len(STATE_KINDS) else None
-        shape = desc.state_shapes.get(kind)
         held = self.states.setdefault(layer, {})
-        if layer not in desc.state_layers or shape is None or kind in held:
+        if layer not in desc.state_layers or kind is None or kind not in self._state_sizes or kind in held:
             raise ValueError(f"XKV STATE frame for layer {layer} kind {k} is not in the descriptor or repeats")
-        if len(payload) != STATE_HEAD.size + 4 * int(np.prod(shape)):
-            raise ValueError(f"corrupt XKV frame {self.seq - 1}")
-        held[kind] = np.frombuffer(payload[STATE_HEAD.size :], "<f4").reshape(shape).copy()
+        if len(payload) != self._state_sizes[kind]:
+            raise ValueError(f"corrupt XKV frame {self.seq}")
+        held[kind] = np.frombuffer(payload[STATE_HEAD.size :], "<f4").reshape(desc.state_shapes[kind]).copy()
 
     def _advance(self) -> None:
         if self.done:
@@ -470,24 +472,25 @@ class Reader:
 
     def chunk_targets(self, header: bytes | memoryview, chunk_head: bytes | memoryview) -> list[memoryview]:
         """Writable byte views, in wire order, where the chunk's tensor bytes belong."""
-        if self.done:
-            raise ValueError("XKV frame after END")
+        ftype, _, n = self._header(header)
+        if ftype != CHUNK_FRAME or len(chunk_head) != CHUNK.size:
+            raise ValueError(f"corrupt XKV frame {self.seq}")
+        return self._chunk_targets(n, chunk_head)
+
+    def _chunk_targets(self, n: int, chunk_head: bytes | memoryview) -> list[memoryview]:
         desc = self.require_desc()
-        _, ftype, flags, reserved, _, _, n = FRAME.unpack(header)
         layer, which, res0, res1, a, t = CHUNK.unpack(chunk_head)
-        if ftype != CHUNK_FRAME or flags != 0 or reserved != 0 or res0 != 0 or res1 != 0:
+        if (res0, res1) != (0, 0):
             raise ValueError(f"corrupt XKV frame {self.seq}")
         self._check_prefix_tokens(desc)
         first = desc.first_token(layer)
-        if (layer >= desc.n_layer or which not in _planes(desc, layer) or t == 0 or a < first
-                or a + t > desc.n_tokens):
+        if layer >= desc.n_layer or which not in _planes(desc, layer) or not first <= a < a + t <= desc.n_tokens:
             raise ValueError(f"XKV chunk names layer {layer} tensor {which} tokens {a}+{t} outside the descriptor")
         if layer in self.layers:
             raise ValueError(f"XKV chunk for completed layer {layer}")
         fmt, h, d = _plane(desc, layer, which)
         if n != CHUNK.size + payload_bytes(fmt, h, t, d):
             raise ValueError(f"corrupt XKV frame {self.seq}")
-        self._saw_body = True
         slot = self._slot_for(desc, layer, which)
         scale = [_byte_view(self._alloc((h,), "<f4"))] if fmt.encoding == F8E4M3 else []
         a -= first
@@ -502,7 +505,6 @@ class Reader:
     def record_chunk(self, chunk_head: bytes | memoryview, targets) -> int | None:
         """Record a chunk whose bytes are in targets; the caller owns its CRC check (chunk_crc_ok)."""
         self._advance()
-        self._saw_body = True
         desc = self.require_desc()
         layer, which, _, _, a, t = CHUNK.unpack(chunk_head)
         slot = self._slots[layer, which]
@@ -543,11 +545,8 @@ class Reader:
         if len(self.tokens) not in (0, desc.n_tokens):
             raise ValueError(f"TOKENS frame holds {len(self.tokens)} ids for {desc.n_tokens} tokens")
         self._check_prefix_tokens(desc)
-        for layer in range(desc.n_layer):
-            if layer not in self.layers:
-                for w in _planes(desc, layer):
-                    self._slot_for(desc, layer, w)
-                self._complete(layer)
+        if len(self.layers) != desc.n_layer:
+            self._finish_empty_tail(desc)
         if any(set(self.states.get(layer, {})) != set(desc.state_shapes) for layer in desc.state_layers):
             raise ValueError("XKV stream ended without every recurrent state of the descriptor")
         pairs = [self.layers[i][:2] for i in range(desc.n_layer)]
@@ -555,6 +554,16 @@ class Reader:
         if self._cache_key is not None:
             self._finish_prefix(desc, pairs)
         return Sequence(desc, self.tokens, [k for k, _ in pairs], [v for _, v in pairs], self.states, index)
+
+    def _finish_empty_tail(self, desc: Descriptor) -> None:
+        # Only empty sequences and fully cached prefixes can complete without any chunks.
+        if desc.n_tokens and not (self._prefix and desc.tail_offset_tokens == desc.n_tokens):
+            raise ValueError("XKV chunk gap or overlap: incomplete layer coverage")
+        for layer in range(desc.n_layer):
+            if layer not in self.layers:
+                for w in _planes(desc, layer):
+                    self._slot_for(desc, layer, w)
+                self._complete(layer)
 
     def _finish_prefix(self, desc: Descriptor, pairs: list[tuple[EncodedTensor, EncodedTensor]]) -> None:
         # Publish one owned snapshot only after END, tiling and recurrent-state validation.
@@ -569,10 +578,13 @@ class Reader:
 
 def chunk_crc_ok(header: bytes | memoryview, chunk_head: bytes | memoryview, targets) -> bool:
     """Whether a CHUNK frame's CRC matches its 16-byte head followed by the tensor bytes in targets."""
+    expected_crc, n = FRAME.unpack(header)[-2:]
     crc = zlib.crc32(chunk_head)
+    size = len(chunk_head)
     for tg in targets:
         crc = zlib.crc32(tg, crc)
-    return crc == FRAME.unpack(header)[5]
+        size += len(tg)
+    return size == n and crc == expected_crc
 
 
 def read(buf: bytes, prefix_cache: dict | None = None, pool=None) -> Sequence:
