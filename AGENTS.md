@@ -132,7 +132,9 @@ and takes seconds.
 
 `tools/ci_coreglass_specs.py` runs the runner and refuses the ways the check could pass without
 having checked anything: another commit, a `coreglass` package that is not the checkout's own, a
-bundle without the numerics or anti-hang pack, or a runner that passes a planted violation.
+bundle without the numerics, anti-hang or GPU register pack, or a runner that passes a planted
+violation of any of the three. It judges the bundle, not this repo's kernels: no NeuralSplice
+measurement is fed to it as evidence yet.
 
 ```sh
 python3 tools/ci_coreglass_specs.py --coreglass ../coreglass --pin "$COREGLASS_PIN_SHA"

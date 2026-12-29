@@ -9,11 +9,13 @@ refuses the ways such a gate could pass without having checked anything:
 
 * the checkout is not the pinned commit, so another bundle was judged;
 * the `coreglass` that ran is not the one in the checkout;
-* the bundle is not of schema `coreglass/spec-pack/v1`, or has no kernel-numerics or anti-hang pack;
+* the bundle is not of schema `coreglass/spec-pack/v1`, or has no kernel-numerics,
+  anti-hang or GPU-register-ceilings pack;
 * the runner passes a planted violation: a rounding vector that is not nearest-even, a bound the
   code contradicts, an output 2 ULP from its reference, a watchdog range no value is within, a
   timeout the driver refuses, a watchdog petted less than twice per timeout, a metric that was
-  never measured, a recovery logged before the timeout it recovers from.
+  never measured, a recovery logged before the timeout it recovers from, a shared-memory budget
+  the code contradicts, a kernel that spills, a register count that evicts warps.
 
     python3 tools/ci_coreglass_specs.py --coreglass DIR [--pin SHA] [--report FILE]
 
@@ -36,10 +38,10 @@ EVIDENCE_SCHEMA = "coreglass/spec-evidence/v1"
 REPORT_SCHEMA = "coreglass/spec-check/v1"
 RUNNER = Path("coreglass") / "spec_check.py"
 
-# pack -> what it bounds. The first two are the checks this gate exists for, so a bundle without
-# either has not run them. Any other pack is listed under its own name, and still fails the job.
+# pack -> what it bounds. These are the checks this gate exists for, so a bundle without one of them
+# has not run it. Any other pack is listed under its own name, and still fails the job.
 ROLES = {"numerics": "kernel numerics", "ane-safety": "anti-hang", "gpu-registers": "GPU register ceilings"}
-REQUIRED = ("numerics", "ane-safety")
+REQUIRED = ("numerics", "ane-safety", "gpu-registers")
 
 
 class GateError(Exception):
@@ -59,6 +61,10 @@ def _looser_kl_ceiling(row):
 
 def _empty_watchdog_range(row):
     row["metrics"]["wdt_timeout_sec"]["max"] = 4  # min stays 5
+
+
+def _larger_smem_budget(row):
+    row["metrics"]["smem_bytes"]["max"] = 65536  # coreglass.gate enforces 49152
 
 
 class Control:
@@ -105,6 +111,12 @@ PLANTED = (
     Control("ane-safety", "a recovery logged before the timeout it recovers from",
             "evidence", "ANE-TM-RECOVERY",
             observation={"lines": ["ane: tm recovered: idle", "ane: tm completion failed: -110"]}),
+    Control("gpu-registers", "a shared-memory budget of 64 KiB, which the code that enforces it does not have",
+            "drift", "GPU-SMEM-BUDGET", edit=_larger_smem_budget),
+    Control("gpu-registers", "a CUDA kernel that spills 8 bytes", "evidence", "GPU-SPILL-NVIDIA",
+            observation={"values": {"spill_stores_bytes": 8, "spill_loads_bytes": 0}}),
+    Control("gpu-registers", "a kernel of 48 registers on sm_86, which keeps every warp with up to 40",
+            "evidence", "GPU-OCC-NVIDIA", observation={"class": "sm_86", "registers": 48}),
 )
 
 
@@ -275,7 +287,7 @@ def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.st
                                 f"new pin") from exc
             code, report, err = run_runner(python, checkout, planted_specs, evidence)
             found = rejected(control, code, report, err)
-            say(f"    rejected  {ROLES.get(control.pack, control.pack):<20}{control.kind:<9}{control.invariant}")
+            say(f"    rejected  {ROLES.get(control.pack, control.pack):<22}{control.kind:<9}{control.invariant}")
             say(f"      planted: {control.planted}")
             say(f"      runner:  [{found.get('kind')}] ({found.get('where')}): {found.get('detail')}")
     say(f"coreglass spec gate: PASS ({held['invariants']} invariants hold at {(commit or '?')[:12]}; "

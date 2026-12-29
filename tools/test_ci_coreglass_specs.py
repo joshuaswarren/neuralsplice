@@ -61,6 +61,10 @@ GPU_REGISTERS = {
         {"id": "GPU-SMEM-BUDGET", "kind": "limits", "statement": "48 KiB of shared memory", "prov": "policy",
          "source": "stand-in", "metrics": {"smem_bytes": {"min": 0, "max": 49152}},
          "code": {"coreglass.gate:DEFAULT_SMEM_BUDGET": "@metrics.smem_bytes.max"}},
+        {"id": "GPU-SPILL-NVIDIA", "kind": "limits", "statement": "no spills", "prov": "policy", "source": "stand-in",
+         "metrics": {"spill_stores_bytes": {"min": 0, "max": 0}, "spill_loads_bytes": {"min": 0, "max": 0}}},
+        {"id": "GPU-OCC-NVIDIA", "kind": "occupancy", "statement": "every warp stays resident", "prov": "documented",
+         "source": "stand-in", "full_occupancy_registers": {"86": 40}},
     ],
 }
 STAND_IN_FILES = {"numerics.json": NUMERICS, "ane-safety.json": ANE_SAFETY, "gpu-registers.json": GPU_REGISTERS}
@@ -68,7 +72,7 @@ INVARIANTS = sum(len(pack["invariants"]) for pack in STAND_IN_FILES.values())
 
 
 
-# The command contract of `coreglass check-specs`, with five of its kinds. Marker files beside the
+# The command contract of `coreglass check-specs`, with six of its kinds. Marker files beside the
 # stand-in bend it the way a broken or lying runner would bend it:
 #   BLIND                passes everything, planted or not
 #   NO_REPORT            prints no report
@@ -78,7 +82,7 @@ INVARIANTS = sum(len(pack["invariants"]) for pack in STAND_IN_FILES.values())
 #   LIES_ABOUT_BUNDLE    reports one pack of a three-pack bundle
 #   MISCOUNTS            reports too few valid invariants
 STAND_IN = '''
-"""A stand-in for coreglass check-specs: the same command and report, five of its kinds."""
+"""A stand-in for coreglass check-specs: the same command and report, six of its kinds."""
 import argparse
 import importlib
 import json
@@ -144,6 +148,9 @@ def against_evidence(inv, obs):
                 break
             at = found + 1
         return out
+    if inv["kind"] == "occupancy":
+        most = inv["full_occupancy_registers"][obs["class"].removeprefix("sm_")]
+        return [] if obs["registers"] <= most else [f"{obs['registers']} registers; up to {most} leave all resident"]
     if inv["kind"] == "ulp":
         pack, unpack = FORMS[obs["dtype"]]
         bits = [struct.unpack(unpack, struct.pack(pack, x))[0] for x in (obs["candidate"][0], obs["reference"][0])]
@@ -244,11 +251,11 @@ def test_a_bundle_that_holds_passes_and_the_log_names_what_ran(checkout):
     assert code == 0
     assert "kernel numerics       numerics.json          3 invariants  ok" in log
     assert "anti-hang             ane-safety.json        5 invariants  ok" in log
-    assert "GPU register ceilings gpu-registers.json     1 invariants  ok" in log
+    assert "GPU register ceilings gpu-registers.json     3 invariants  ok" in log
     assert "NUM-KL-TOP-K NUM-ULP-ACCURACY RND-F16-NEAREST-EVEN" in log
     assert f"planted violations, each of which must fail the pipeline: {len(gate.PLANTED)}" in log
     for control in gate.PLANTED:
-        assert f"rejected  {gate.ROLES[control.pack]:<20}{control.kind:<9}{control.invariant}" in log
+        assert f"rejected  {gate.ROLES[control.pack]:<22}{control.kind:<9}{control.invariant}" in log
     short = git(checkout, "rev-parse", "HEAD")[:12]
     assert f"PASS ({INVARIANTS} invariants hold at {short}; {len(gate.PLANTED)} planted violations rejected)" in log
     assert "FAIL" not in log
@@ -330,7 +337,7 @@ def test_a_report_with_something_that_is_not_a_violation_in_its_list_is_refused(
 @pytest.mark.parametrize("marker, how", [
     ("LIES_ABOUT_BUNDLE", "it names ane-safety (ane-safety.json); the bundle is ane-safety (ane-safety.json), "
                           "gpu-registers (gpu-registers.json), numerics (numerics.json)"),
-    ("MISCOUNTS", "says ok with 1 valid invariants; the bundle has 9 rows"),
+    ("MISCOUNTS", "says ok with 1 valid invariants; the bundle has 11 rows"),
 ])
 def test_a_report_that_is_not_about_the_bundle_that_was_read_cannot_pass(checkout, marker, how):
     (checkout / "coreglass" / marker).touch()
@@ -344,11 +351,17 @@ def test_two_spec_files_cannot_claim_one_pack(checkout):
     assert code is None and "gpu-registers.json claims the pack gpu-registers that again.json also claims" in log
 
 
-def test_the_bundle_must_carry_the_checks_the_gate_exists_for(checkout):
-    (checkout / "specs" / "ane-safety.json").unlink()
+@pytest.mark.parametrize("pack", ["numerics", "ane-safety", "gpu-registers"])
+def test_the_bundle_must_carry_the_checks_the_gate_exists_for(checkout, pack):
+    (checkout / "specs" / f"{pack}.json").unlink()
     code, log = attempt(checkout)
-    assert code is None and "the bundle has no ane-safety pack" in log
+    assert code is None and f"the bundle has no {pack} pack" in log
     assert "PASS" not in log
+
+
+def test_every_required_pack_has_a_planted_violation():
+    """A pack the gate requires but never plants on could go unjudged and still read as ok."""
+    assert set(gate.REQUIRED) == set(gate.ROLES) == {control.pack for control in gate.PLANTED}
 
 
 def test_a_bundle_of_another_schema_is_not_the_v1_bundle(checkout):
@@ -419,4 +432,4 @@ def test_the_real_runner_rejects_what_the_gate_plants():
         pytest.skip("set COREGLASS_CHECKOUT to a coreglass checkout to run the real spec runner")
     out = io.StringIO()
     assert gate.gate(real, out=out) == 0
-    assert "kernel numerics" in out.getvalue() and "anti-hang" in out.getvalue()
+    assert all(role in out.getvalue() for role in gate.ROLES.values())

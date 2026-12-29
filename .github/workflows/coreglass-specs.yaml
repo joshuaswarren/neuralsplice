@@ -52,7 +52,7 @@ jobs:
           git -C "$coreglass" fetch -q --depth 1 https://github.com/joshuaswarren/coreglass.git "$COREGLASS_PIN_SHA"
           git -C "$coreglass" checkout -q --detach FETCH_HEAD
 
-      - name: Coreglass spec runner (kernel numerics, anti-hang); fails on a spec violation
+      - name: Coreglass spec runner (kernel numerics, anti-hang, GPU register ceilings); fails on a spec violation
         run: |
           set -euo pipefail
           python3 tools/ci_coreglass_specs.py \
