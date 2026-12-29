@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Coreglass spec v1 bundle, checked in CI by the Coreglass spec runner.
+"""Check NeuralSplice kernels and the pinned spec v1 bundle with the Coreglass spec runner.
 
 `coreglass check-specs` reads the spec pack in `specs/` of a coreglass checkout and checks it by
 machine, with no GPU: kernel numerics (`numerics.json`), GPU register ceilings (`gpu-registers.json`)
@@ -11,6 +11,7 @@ refuses the ways such a gate could pass without having checked anything:
 * the `coreglass` that ran is not the one in the checkout;
 * the bundle is not of schema `coreglass/spec-pack/v1`, or has no kernel-numerics,
   anti-hang or GPU-register-ceilings pack;
+* a registered kernel produces no measurements or the runner does not judge them all;
 * the runner passes a planted violation: a rounding vector that is not nearest-even, a bound the
   code contradicts, an output 2 ULP from its reference, a watchdog range no value is within, a
   timeout the driver refuses, a watchdog petted less than twice per timeout, a metric that was
@@ -19,7 +20,7 @@ refuses the ways such a gate could pass without having checked anything:
 
     python3 tools/ci_coreglass_specs.py --coreglass DIR [--pin SHA] [--report FILE]
 
-Exit 0 when the bundle holds and every planted violation is rejected, 1 otherwise.
+Exit 0 when the bundle and kernel observations hold and every planted violation is rejected, 1 otherwise.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ PACK_SCHEMA = "coreglass/spec-pack/v1"
 EVIDENCE_SCHEMA = "coreglass/spec-evidence/v1"
 REPORT_SCHEMA = "coreglass/spec-check/v1"
 RUNNER = Path("coreglass") / "spec_check.py"
+NATIVE = Path(__file__).resolve().parents[1] / "layer-splice" / "native"
 
 # pack -> what it bounds. These are the checks this gate exists for, so a bundle without one of them
 # has not run it. Any other pack is listed under its own name, and still fails the job.
@@ -46,6 +48,36 @@ REQUIRED = ("numerics", "ane-safety", "gpu-registers")
 
 class GateError(Exception):
     """The gate cannot vouch for what it was about to check."""
+
+
+def q4_f16_row(folder):
+    """Measure the worker's fp16 logits kernel. Coreglass computes the expected bits."""
+    source = Path(__file__).with_name("coreglass_q4_f16.cpp")
+    exe = folder / "q4-f16"
+    subprocess.run(["c++", "-std=c++17", "-O2", "-I", str(NATIVE), str(source), "-o", str(exe)],
+                   check=True, timeout=90)
+    run = subprocess.run([str(exe)], check=True, stdout=subprocess.PIPE, text=True, timeout=10)
+    return [{"invariant": "RND-F16-NEAREST-EVEN", "input": value, "bits": bits}
+            for value, bits in (line.split() for line in run.stdout.splitlines())]
+
+
+# Each probe runs against this checkout, never a cached receipt or the pinned runner's tree.
+REGISTERED_KERNELS = {"ls_q4_f16_row": q4_f16_row}
+
+
+def kernel_evidence(folder):
+    observations = []
+    for name, probe in REGISTERED_KERNELS.items():
+        try:
+            rows = probe(folder)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise GateError(f"could not measure {name}: {exc}") from exc
+        if not rows:
+            raise GateError(f"{name} produced no observations")
+        observations.extend({"note": name, **row} for row in rows)
+    if not observations:
+        raise GateError("no registered kernels")
+    return observations
 
 
 # A planted violation goes into a copy of one spec file (edit) or into a file of evidence
@@ -230,12 +262,11 @@ def about(report, table):
 
 
 def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.stdout):
-    """Run the spec runner on `checkout`; print what it checked; 0 when the bundle holds and every
-    planted violation is rejected. Anything else is a GateError."""
+    """Run the spec runner on the registered kernels and the pinned bundle, then check the controls."""
     def say(text=""):
         print(text, file=out, flush=True)
 
-    checkout = Path(checkout)
+    checkout = Path(checkout).resolve()
     specs, runner = checkout / "specs", checkout / RUNNER
     if not runner.is_file():
         raise GateError(f"{checkout} has no {RUNNER}: this commit predates the spec runner")
@@ -251,7 +282,12 @@ def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.st
         f"{', the pinned commit' if pin else ''}, {version}, "
         f"runner {origin.parent.relative_to(checkout.resolve())} (python -m coreglass check-specs)")
 
-    code, held, err = run_runner(python, checkout, specs)
+    with tempfile.TemporaryDirectory(prefix="coreglass-kernels-") as tmp:
+        evidence = Path(tmp) / "evidence.json"
+        observations = kernel_evidence(Path(tmp))
+        say(f"registered kernels: {', '.join(REGISTERED_KERNELS)} ({len(observations)} observations)")
+        evidence.write_text(json.dumps({"schema": EVIDENCE_SCHEMA, "observations": observations}), encoding="utf-8")
+        code, held, err = run_runner(python, checkout, specs, evidence)
     if code != 0 and held is None:
         raise GateError(f"check-specs did not run (exit {code}): {err[-600:]}")
     held = read_report(held)
@@ -264,14 +300,23 @@ def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.st
         say(f"  {ROLES.get(pack, 'pack'):<22}{file:<22}{counts.get(pack) or 0:>2} invariants  "
             f"{'ok' if not bad else str(len(bad)) + ' VIOLATED'}")
         say(f"    {' '.join(ids)}")
-    for v in held["violations"]:
-        say(f"    [{v.get('kind')}] {v.get('invariant')} ({v.get('where')}): {v.get('detail')}")
-    if code != 0 or not held["ok"]:
-        raise GateError(f"check-specs rejected the bundle (exit {code}): {len(held['violations'])} "
-                        f"violation{'s' if len(held['violations']) != 1 else ''}")
-    about(held, table)
     if report_file:
         Path(report_file).write_text(json.dumps(held, indent=2) + "\n", encoding="utf-8")
+    kernels = {f"observations[{i}]": row["note"] for i, row in enumerate(observations)}
+    for v in held["violations"]:
+        where = str(v.get("where"))
+        if where in kernels:
+            where = f"{kernels[where]}, {where}"
+        say(f"    [{v.get('kind')}] {v.get('invariant')} ({where}): {v.get('detail')}")
+    if code != 0 or not held["ok"]:
+        subject = "kernel evidence" if any(v.get("kind") == "evidence" for v in held["violations"]) else "the bundle"
+        raise GateError(f"check-specs rejected {subject} (exit {code}): {len(held['violations'])} "
+                        f"violation{'s' if len(held['violations']) != 1 else ''}")
+    about(held, table)
+    expected = [{"observation": i, "invariant": row["invariant"], "ok": True}
+                for i, row in enumerate(observations)]
+    if held.get("evidence") != str(evidence) or held.get("observations") != expected:
+        raise GateError("the runner did not confirm every registered kernel observation")
 
     say(f"  planted violations, each of which must fail the pipeline: {len(PLANTED)}")
     with tempfile.TemporaryDirectory(prefix="coreglass-spec-gate-") as tmp:
@@ -306,7 +351,7 @@ def main(argv=None):
                         help="also write the runner's report of the bundle to this file")
     args = parser.parse_args(argv)
     try:
-        return gate(args.coreglass, args.pin, args.report)
+        return gate(args.coreglass, args.pin, args.report, out=sys.stdout)
     except GateError as exc:
         print(f"coreglass spec gate: FAIL: {exc}", flush=True)
         return 1
