@@ -23,12 +23,17 @@ def kv_for(ids):
     return k, v
 
 
+def publish(tree, seq):
+    seq.write_plan()
+    tree.commit(seq)
+
+
 def test_identical_prompts_share_every_block():
     tree = prefix_tree.PrefixTree(block_size=BS)
     a = tree.allocate(range(12))
-    tree.commit(a)
+    publish(tree, a)
     b = tree.allocate(range(12))
-    tree.commit(b)
+    publish(tree, b)
     assert a.block_table == b.block_table
     assert tree.allocated_blocks == 3  # one copy of the prompt, not two
     assert tree.hits == 3
@@ -39,9 +44,9 @@ def test_identical_prompts_share_every_block():
 def test_divergence_inside_a_block_shares_nothing_from_that_block():
     tree = prefix_tree.PrefixTree(block_size=BS)
     a = tree.allocate([1, 2, 3, 4, 5, 6, 7, 8])
-    tree.commit(a)
+    publish(tree, a)
     b = tree.allocate([1, 2, 3, 4, 5, 6, 7, 9])  # differs in the last token of block 1
-    tree.commit(b)
+    publish(tree, b)
     assert b.block_table[:1] == a.block_table[:1]
     assert b.block_table[1] != a.block_table[1]
     assert tree.allocated_blocks == 3
@@ -50,16 +55,16 @@ def test_divergence_inside_a_block_shares_nothing_from_that_block():
 def test_tail_block_is_private_until_it_fills():
     tree = prefix_tree.PrefixTree(block_size=BS)
     a = tree.allocate([1, 2, 3, 4, 5, 6])
-    tree.commit(a)
+    publish(tree, a)
     assert a.tail_block is not None
     b = tree.allocate([1, 2, 3, 4, 5, 6])
-    tree.commit(b)
+    publish(tree, b)
     assert b.tail_block != a.tail_block  # a half-filled block is never advertised
     assert b.block_table[:1] == a.block_table[:1]
     assert tree.allocated_blocks == 3
 
     tree.append(a, [7, 8])  # fills a's tail; now the same continuation can be shared
-    tree.commit(a)
+    publish(tree, a)
     assert a.tail_block is None
     c = tree.allocate([1, 2, 3, 4, 5, 6, 7, 8])
     assert c.write_plan() == []
@@ -72,8 +77,8 @@ def test_uncommitted_blocks_are_not_matched():
     b = tree.allocate(range(8))
     assert a.block_table != b.block_table
     assert tree.hits == 0
-    tree.commit(a)
-    tree.commit(b)
+    publish(tree, a)
+    publish(tree, b)
     assert a.block_table == b.block_table  # the late publisher adopts the indexed blocks
     assert tree.stats()["blocks_in_use"] == 2
     assert tree.stats()["free_blocks"] == 2
@@ -82,8 +87,8 @@ def test_uncommitted_blocks_are_not_matched():
 def test_commit_adopts_a_block_another_request_published_first():
     tree = prefix_tree.PrefixTree(block_size=BS)
     a, b = tree.allocate(range(8)), tree.allocate(range(8))
-    tree.commit(a)
-    tree.commit(b)
+    publish(tree, a)
+    publish(tree, b)
     assert b.block_table == a.block_table
     assert [n.refs for n in b._nodes] == [2, 2]
     tree.release(b)
@@ -96,9 +101,9 @@ def test_commit_adopts_a_block_another_request_published_first():
 def test_release_keeps_shared_blocks_and_returns_the_rest():
     tree = prefix_tree.PrefixTree(block_size=BS)
     a = tree.allocate([1, 2, 3, 4, 5, 6, 7, 8])
-    tree.commit(a)
+    publish(tree, a)
     b = tree.allocate([1, 2, 3, 4, 9, 9, 9, 9])
-    tree.commit(b)
+    publish(tree, b)
     assert tree.stats()["blocks_in_use"] == 3
     tree.release(a)
     stats = tree.stats()
@@ -111,7 +116,7 @@ def test_release_keeps_shared_blocks_and_returns_the_rest():
 def test_release_returns_the_private_tail():
     tree = prefix_tree.PrefixTree(block_size=BS)
     a = tree.allocate([1, 2, 3])
-    tree.commit(a)
+    publish(tree, a)
     assert tree.stats()["blocks_in_use"] == 1
     tree.release(a)
     assert tree.stats()["blocks_in_use"] == 0
@@ -120,7 +125,7 @@ def test_release_returns_the_private_tail():
 def test_pool_capacity_and_freelist_reuse():
     tree = prefix_tree.PrefixTree(block_size=BS, num_blocks=2)
     a = tree.allocate(range(8))
-    tree.commit(a)
+    publish(tree, a)
     with pytest.raises(prefix_tree.BlockPoolExhausted):
         tree.allocate(range(8, 16))
     tree.release(a)
@@ -144,7 +149,7 @@ def test_write_plan_names_only_the_blocks_this_request_owns():
     a = tree.allocate(range(10))
     assert a.write_plan() == [(0, a.block_table[0], 0, 4), (1, a.block_table[1], 4, 8),
                               (2, a.block_table[2], 8, 10)]
-    tree.commit(a)
+    publish(tree, a)
     b = tree.allocate([0, 1, 2, 3, 4, 5, 6, 7, 99, 100])
     assert b.write_plan() == [(2, b.block_table[2], 8, 10)]
 
@@ -152,14 +157,14 @@ def test_write_plan_names_only_the_blocks_this_request_owns():
 def test_append_grows_through_the_tail_then_takes_blocks():
     tree = prefix_tree.PrefixTree(block_size=BS)
     a = tree.allocate([1, 2, 3])
-    tree.commit(a)
+    publish(tree, a)
     tree.append(a, [4, 5, 6, 7, 8])  # fills the tail and opens one more
     assert a.n_tokens == 8
     assert a.tail_block is None
     assert len(a.block_table) == 2
     tree.append(a, [9])
     assert a.tail_block is not None and len(a.block_table) == 3
-    tree.commit(a)
+    publish(tree, a)
     b = tree.allocate([1, 2, 3, 4, 5, 6, 7, 8, 9])
     assert b.write_plan() == [(2, b.block_table[2], 8, 9)]  # only its own tail
     assert b.block_table[:2] == a.block_table[:2]  # the decode-grown prefix is indexed
@@ -184,7 +189,7 @@ def test_append_exhaustion_leaves_private_tail_unchanged():
 
     # An exact fill can still reuse the tail and publish the intended prefix.
     tree.append(seq, [4])
-    tree.commit(seq)
+    publish(tree, seq)
     assert tree.allocate([1, 2, 3, 4]).write_plan() == []
 
 
@@ -229,7 +234,7 @@ def test_four_agents_reach_the_block_floor():
     seqs = []
     for prompt in prompts:
         seq = tree.allocate(prompt)
-        tree.commit(seq)
+        publish(tree, seq)
         seqs.append(seq)
     private = sum(prefix_tree.blocks_for(len(p), BS) for p in prompts)
     assert tree.allocated_blocks == prefix_tree.unique_blocks(prompts, BS)
@@ -250,7 +255,7 @@ def test_shared_blocks_serve_the_same_rows_as_a_private_pool():
         k, v = kv_for(prompt)
         for _, block, start, stop in seq.write_plan():  # only the blocks this request owns
             vllm_paged.scatter(encode(k[:, start:stop], F16), encode(v[:, start:stop], F16), dedup, [block])
-        tree.commit(seq)
+        publish(tree, seq)
         seqs.append(seq)
     cursor = 0
     for prompt, seq in zip(prompts, seqs, strict=True):
@@ -276,7 +281,7 @@ def test_concurrent_agents_share_the_prefix():
         try:
             seq = tree.allocate(prompt)
             tree.append(seq, np.arange(BS, dtype=np.uint32))  # one whole block, no tail
-            tree.commit(seq)
+            publish(tree, seq)
             with guard:
                 seqs.append(seq)
         except BaseException as error:
@@ -295,3 +300,17 @@ def test_concurrent_agents_share_the_prefix():
     grown = [np.concatenate([p, np.arange(BS, dtype=np.uint32)]) for p in prompts]
     assert stats["indexed_blocks"] == prefix_tree.unique_blocks(grown, BS)
     assert len({tuple(seq.block_table[:16]) for seq in seqs}) == 1
+
+
+def test_commit_refuses_rows_no_write_plan_has_named():
+    tree = prefix_tree.PrefixTree(block_size=BS)
+    seq = tree.allocate(range(6))
+    seq.write_plan()
+    tree.append(seq, [6, 7])  # fills the tail after the plan was taken
+    with pytest.raises(ValueError, match="write_plan"):
+        tree.commit(seq)
+    assert tree.stats()["indexed_blocks"] == 0, "a refused commit publishes nothing"
+    assert tree.allocate(range(8)).shared_blocks == 0
+    seq.write_plan()
+    tree.commit(seq)
+    assert tree.allocate(range(8)).block_table == seq.block_table
