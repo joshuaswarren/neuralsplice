@@ -38,6 +38,7 @@ DEFAULT_PREFIX_MAX_CHARS = 4096
 DEFAULT_PREFIX_WARMUP_WAIT_S = 10.0
 DEFAULT_PREFIX_WARM_TTL_S = 300.0
 DEFAULT_AIMD_MIN_TOKENS = 16_384
+THERMAL_TICK_S = 2.0  # a thermal drop or recovery reaches a busy gate's ceiling within one tick
 
 _PRIORITY_RANKS = {
     "p0": 0,
@@ -720,7 +721,9 @@ class ChatAdmissionGate:
     - Bounds concurrent requests (`max_inflight`) and active prompt tokens
       (`max_inflight_tokens`, default 81,920 to stay below the 80K KV cliff so
       4K/4 batches 4-wide while 32K/4 runs 2 active + 2 queued with 0 OOMs).
-    - Halves concurrent slots during OS thermal throttling without revoking live leases.
+    - Halves concurrent slots during OS thermal throttling without revoking live leases, and
+      re-reads that ceiling every `THERMAL_TICK_S` while chats are active or waiting, so a drop
+      reaches the gate within one tick whether or not another chat arrives.
     - Always admits a solo request when idle (`active_inflight == 0`).
     - Schedules queued waiters by `(priority, aged_sjf_tokens, seq)`.
     - Coalesces cold shared-prefix stampedes via single-flight warmup.
@@ -751,6 +754,8 @@ class ChatAdmissionGate:
         self._thermal_lock = threading.Lock()
         self._thermal_until = 0.0
         self._slot_limit = self.max_inflight
+        self._ticker: threading.Thread | None = None
+        self._ticker_wake = threading.Event()
         self._active_inflight = 0
         self._active_tokens = 0
         self._seq = 0
@@ -769,13 +774,13 @@ class ChatAdmissionGate:
         self.aimd_clamps_total = 0
         self.retries_total = 0
 
-    def _refresh_thermal_limit(self) -> None:
+    def _refresh_thermal_limit(self, *, force: bool = False) -> None:
         # Share a bounded OS probe across a burst, outside the admission lock.
         with self._thermal_lock:
-            if self.max_inflight == 1 or time.monotonic() < self._thermal_until:
+            if self.max_inflight == 1 or (not force and time.monotonic() < self._thermal_until):
                 return
             state = host_profile.thermal_state(run=partial(run_command, timeout=0.25))
-            self._thermal_until = time.monotonic() + 2.0
+            self._thermal_until = time.monotonic() + THERMAL_TICK_S
             slots = self.max_inflight // 2 if state == host_profile.ThermalState.throttled else self.max_inflight
             with self._lock:
                 if slots == self._slot_limit:
@@ -786,6 +791,32 @@ class ChatAdmissionGate:
                     return
         logging.getLogger(__name__).warning("Thermal throttling: reducing chat slots from %d to %d",
                                             self.max_inflight, slots)
+
+    def tick(self) -> None:
+        """One thermal tick: the OS answer is re-read even when an admission just read it, so a
+        drop or a recovery reaches the ceiling within one tick whatever the traffic."""
+        self._refresh_thermal_limit(force=True)
+
+    def _start_ticker_locked(self) -> None:
+        """Under the admission lock: the first chat through a multi-slot gate starts its tick."""
+        if self._ticker is None and self.max_inflight > 1:
+            self._ticker = threading.Thread(target=self._run_ticker, name="chat-thermal-tick", daemon=True)
+            self._ticker.start()
+
+    def _run_ticker(self) -> None:
+        """Tick while chats are active or waiting, then exit: an idle gate is never probed."""
+        try:
+            while True:
+                # Event.wait rather than time.sleep: a test that replaces this module's clock
+                # must not turn the tick into a spin.
+                self._ticker_wake.wait(THERMAL_TICK_S)
+                with self._lock:
+                    if self._active_inflight == 0 and not self._waiters:
+                        return
+                self.tick()
+        finally:
+            with self._lock:
+                self._ticker = None  # the next busy moment starts a fresh tick
 
     def _can_admit(self, tokens: int) -> bool:
         if self._active_inflight >= self._slot_limit:
@@ -873,6 +904,7 @@ class ChatAdmissionGate:
             waiter: _Waiter | None = None
             self._refresh_thermal_limit()
             with self._lock:
+                self._start_ticker_locked()
                 if not self._waiters and self._can_admit(tokens):
                     self._active_inflight += 1
                     self._active_tokens += tokens
