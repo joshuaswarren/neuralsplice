@@ -522,6 +522,41 @@ verifies a draft in one pass and changed 6 to 12 of 24 answers from a draft
 limit of 4 up. No drafted arm was faster than plain decode on this 4-thread
 CPU, and there is no GPU measurement yet. Harness: `tools/dspark_bench.py`.
 
+## Concurrent agent slots at a cool thermal state
+
+The door admits several chats at once (`ChatAdmissionGate.max_inflight`, 4 by
+default), and it halves that ceiling while the OS reports thermal throttling
+(#582, #596). `tools/bench_slot_throughput.py` measures what those slots
+actually sustain: it sweeps 4, 8 and 16 concurrent chats, times each burst, and
+reports aggregate tokens per second against the peak CPU and GPU temperature
+reached during that burst. Nothing here is measured yet on a GPU host, so this
+section states the method and not a figure.
+
+Two properties of the sweep are the reason to trust a number it produces:
+
+- **Cool is a precondition, not a claim.** The run will not start on a host the
+  OS already reports as throttled (exit 2, unless `--allow-warm`); every step
+  records the thermal state it began in, and between steps the sweep waits for
+  the CPU die to fall back near where it started. A throughput figure taken
+  while the machine is hot measures the machine's heat, not the door's capacity.
+- **An absent sensor is null, never zero.** A host with no CPU or GPU
+  temperature source reports `peak_*_c: null` and the reason in
+  `temperatures.*.source`, and the rendered table prints `n/a`. That is
+  distinguishable from a genuinely cool reading, which is the only way the
+  number can be believed.
+
+```sh
+python3 tools/bench_slot_throughput.py --door http://127.0.0.1:18092 \
+    --slots 4,8,16 --requests 16 --max-tokens 128 --out slot-throughput.json
+python3 tools/bench_slot_throughput.py --render slot-throughput.json   # job summary
+```
+
+The result records the peak, and `saturates_at` names the first slot count
+whose aggregate throughput fell below a smaller one — the ceiling this sweep
+exists to find. The `slot-throughput-bench` workflow runs the tests
+unconditionally and the live sweep when a runner sets `SLOT_BENCH_DOOR`, and
+uploads `slot-throughput.json` as an artifact either way.
+
 ## Model draft on dense Qwen3, DGX Spark GB10
 
 [Margin-veto panel on GB10](../receipts/2026-12-16-gb10-margin-veto/README.md):
