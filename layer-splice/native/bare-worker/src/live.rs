@@ -207,7 +207,7 @@ impl MailboxEngine for LiveBare {
         let snap = self.snapshot()?;
         Ok(wire::WireSnapshot {
             checkpoint_fingerprint: snap.checkpoint_fingerprint,
-            adapter_fingerprint: snap.adapter_fingerprint().0,
+            adapter_fingerprint: snap.adapter_fingerprint(),
             fp8_dense: snap.fp8_dense,
             w4a4_experts: snap.w4a4_experts,
             tap_mode: snap.tap_mode,

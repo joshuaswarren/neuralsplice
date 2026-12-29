@@ -26,7 +26,7 @@ Protocol contracts (record dispatch, reply flag masking, EOG packing, EXPORT_KV 
   ./layer-splice/native/bare-worker/configure.sh && \
   cargo build --release --features live --bin bare-worker  # printf BARE_BUILD_OK
   EXPECT: BARE_BUILD_OK
-  EVIDENCE: pending the Spark (the pinned checkout's bare-cuda build script needs the CUDA toolchain; x86 cannot compile-check the live bin)
+  EVIDENCE: BARE_BUILD_OK on the GB10 host against 357802b (2026-12-29), after fixing E0609 in live.rs: adapter_fingerprint() is a [u8; 16] at the pin. live.rs rejects an engine that is not device-resident; that refusal was not run
 
 - [ ] G4: live parity on the leased GB10 — untouched CUDA serial greedy vs the mailbox protocol vs the 7/8/9-row verify blocks vs adapter-mismatch refusal vs discarded-pending isolation, raw IDs identical or refuse
   CHECK: BARE_SRC="${BARE_SRC:?}" MODEL="${MODEL:?}" DFLASH="${DFLASH:?}" python3 -m pytest -q -x layer-splice/tests/test_bare_gb10_live.py
