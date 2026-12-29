@@ -17,9 +17,11 @@ class Engine:
     (cache_prompt=false), the door restores the leased root and evaluates the
     rest. Every evaluated or generated token costs one unit of wall time."""
 
-    def __init__(self, *, reuse=True, lossy=False, baseline_warm=False, jitter=0.0, fail_call=None):
+    def __init__(self, *, reuse=True, lossy=False, baseline_warm=False, jitter=0.0, fail_call=None,
+                 door_shape=False):
         self.reuse, self.lossy, self.baseline_warm, self.jitter = reuse, lossy, baseline_warm, jitter
         self.fail_call = fail_call
+        self.door_shape = door_shape
         self.bodies = []
         self.calls = 0
 
@@ -42,9 +44,20 @@ class Engine:
         if self.jitter:
             # opposite jitter per arm, so the paired ratios spread instead of cancelling
             wall *= 1 + self.jitter * (1 if (self.calls + stock) % 2 else -1)
-        timings = {"cache_n": cache_n, "prompt_n": len(body["prompt"]) - cache_n, "fills": 0 if cache_n else 1}
         if stock:
+            timings = {"cache_n": cache_n, "prompt_n": len(body["prompt"]) - cache_n,
+                       "fills": 0 if cache_n else 1}
             return wall, {"tokens": out, "stop_type": "limit", "timings": timings}
+        if self.door_shape:
+            # door.zig's timing shape: no cache_n, a restore flag, the boundary
+            # it restored to (the requested boundary even without retention)
+            # and the tail it actually evaluated.
+            root_n = body["root_prefix"] - 1 if self.reuse else body["root_prefix"]
+            timings = {"root_n": root_n, "restored": bool(self.reuse), "snapped": bool(self.reuse),
+                       "root_status": 0, "prompt_n": len(body["prompt"]) - root_n}
+        else:
+            timings = {"cache_n": cache_n, "prompt_n": len(body["prompt"]) - cache_n,
+                       "fills": 0 if cache_n else 1}
         return wall, {"choices": [{"text": "t", "finish_reason": "length", "token_ids": out}], "timings": timings}
 
 
@@ -109,6 +122,21 @@ def test_unmeasured_reuse_is_not_a_reuse_result(tmp_path, monkeypatch):
     assert code == 1 and "reuse" in " ".join(report["reasons"])
     code, report, _ = run(tmp_path, monkeypatch, Engine(baseline_warm=True))
     assert code == 1 and "baseline" in " ".join(report["reasons"])
+
+
+def test_door_timings_restore_without_cache_n_passes(tmp_path, monkeypatch):
+    code, report, _ = run(tmp_path, monkeypatch, Engine(door_shape=True))
+    assert code == 0 and report["verdict"] == "PASS", report
+    # The door shape omits cache_n; the restore flag, root_n and prompt_n prove the lease.
+    assert report["splice"]["cache_n"] == 0
+    assert report["splice"]["prompt_n"] == 8 * (kv.SUFFIX_LEN + 1)
+
+
+def test_door_root_n_without_restored_is_not_a_hit(tmp_path, monkeypatch):
+    code, report, _ = run(tmp_path, monkeypatch, Engine(reuse=False, door_shape=True))
+    assert code == 1 and report["verdict"] == "FAIL"
+    assert "reuse" in " ".join(report["reasons"])
+    assert "restored=False" in " ".join(report["reasons"])
 
 
 def test_a_failed_request_fails_the_run(tmp_path, monkeypatch):

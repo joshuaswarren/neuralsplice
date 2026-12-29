@@ -148,15 +148,40 @@ def _units(rows):
     return [(a, index[("B", a["block"], a["half"], a["request"])]) for a in rows if a["arm"] == "A"]
 
 
+def _lease_problem(row, root_prefix):
+    """Why a splice row does not show a root restore at the lease, or None.
+
+    door.zig reports ``timings.restored``, ``root_n`` and ``prompt_n`` instead
+    of ``cache_n``; when those fields are present, a restore is proven by the
+    flag and the evaluated tail. A requested ``root_n`` without ``restored`` is
+    not a hit: the Python router sets it even when nothing was retained."""
+    timings = row.get("server_timings") or {}
+    if "restored" in timings or "root_n" in timings:
+        root_n = timings.get("root_n")
+        prompt_n = timings.get("prompt_n")
+        want_prompt = row["input_n"] - root_prefix
+        if (timings.get("restored") is True and root_n is not None
+                and abs(root_n - root_prefix) <= REUSE_SLACK_TOKENS
+                and prompt_n is not None
+                and abs(prompt_n - want_prompt) <= REUSE_SLACK_TOKENS):
+            return None
+        return (f"restored={timings.get('restored')!r} root_n={root_n} prompt_n={prompt_n} "
+                f"(want {want_prompt}+/-{REUSE_SLACK_TOKENS})")
+    cache_n = row.get("cache_n")
+    if cache_n is not None and abs(cache_n - root_prefix) <= REUSE_SLACK_TOKENS:
+        return None
+    return f"cache_n {cache_n}"
+
+
 def summarize(rows, *, root_prefix):
     reasons = []
     errors = [r["error"] for r in rows if r.get("error")]
     if errors:
         reasons.append(f"request errors ({len(errors)}): {errors[0]}")
-    off_lease = [r["cache_n"] for r in rows if r["arm"] == "B" and not r.get("error")
-                 and (r["cache_n"] is None or abs(r["cache_n"] - root_prefix) > REUSE_SLACK_TOKENS)]
+    off_lease = [problem for r in rows if r["arm"] == "B" and not r.get("error")
+                 and (problem := _lease_problem(r, root_prefix)) is not None]
     if off_lease:
-        reasons.append(f"reuse not measured at the lease on {len(off_lease)} requests: splice cache_n "
+        reasons.append(f"reuse not measured at the lease on {len(off_lease)} requests: splice "
                        f"{off_lease[0]} against root_prefix {root_prefix}")
     if any(r.get("prompt_n") is not None and r["prompt_n"] < r["input_n"] for r in rows if r["arm"] == "A"):
         reasons.append("baseline reused KV: stock prompt_n below the prompt length, not a stateless baseline")
