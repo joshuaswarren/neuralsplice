@@ -33,7 +33,7 @@ The slot relay lets one GPU prefill and another decode. Its current gap to the b
 
 The decode stage itself keeps the decode device's own rate: through the relay the M1 decoded at 0.999x its standalone throughput (geometric mean; worst prompt size −3.6%), within the 5% bar that CI prints with the receipt.
 
-`tools/relay_decode_bench.py` measures any pair; `--help` has the commands. The `relay-decode-bench` CI job prints the newest committed receipt, then runs the relay on two CPU servers for Qwen3, Llama, Gemma 3 and LFM2 models and fails unless every token equals the decode server's own. One case is left out because it is not exact: Gemma 3 with f16 KV and a prompt longer than its sliding window ([why](../composer/README.md)).
+`tools/relay_decode_bench.py` measures any pair; `--help` has the commands. The `relay-decode-bench` CI job prints the newest committed receipt, then runs the relay on two CPU servers for Qwen3, Llama, Gemma 3 and LFM2, for f16 and q8_0 KV and both transports, and fails unless every token equals the decode server's own. That includes Gemma 3 f16 prompts longer than the sliding window, which needs llama.cpp b13791 or newer with `--swa-full` ([why](../composer/README.md)).
 
 ## Formal proofs
 

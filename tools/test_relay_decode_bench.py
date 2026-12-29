@@ -197,3 +197,95 @@ def test_every_server_needs_a_device(pair):
     _, argv, _ = pair
     with pytest.raises(SystemExit):
         bench.main([*argv, "--device", "a=gpu:A"])
+
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def test_ci_requires_exact_relay_tokens_for_every_family():
+    """No relay parity case is left out: four families, both KV types, both transports, the long prompts too."""
+    workflow = (REPO / ".github/workflows/relay-decode-bench.yaml").read_text(encoding="utf-8")
+    assert "b13791" in workflow and "b13001" not in workflow
+    for family in ("qwen3", "llama", "gemma3", "lfm2"):
+        assert family in workflow
+    assert "were not run" not in workflow
+    assert "records=8,16\n" not in workflow
+    assert "relay_decode_family_parity.py" in workflow
+    parity_source = (REPO / "tools/relay_decode_family_parity.py").read_text(encoding="utf-8")
+    assert "pytest.skip" not in parity_source and "skipif" not in parity_source
+    assert "xfail" not in parity_source and "records=8,16" not in parity_source
+    assert 'RECORDS = "8,16,48"' in parity_source
+
+
+def test_the_family_parity_file_lists_the_four_families_and_asserts_token_ids():
+    sys.path.insert(0, str(REPO / "tools"))
+    import relay_decode_family_parity as parity
+
+    assert sorted(parity.FAMILIES) == ["gemma3", "lfm2", "llama", "qwen3"]
+    assert parity.FAMILIES["gemma3"]["flags"] == ["--swa-full"]
+    assert parity.KV_TYPES == ("f16", "q8_0") and parity.TRANSPORTS == ("relay", "shared")
+    assert parity.RECORDS == "8,16,48" and parity.PROMPTS == 4 and parity.MAX_TOKENS == 48
+    assert parity.selected() == list(parity.FAMILIES)
+
+
+def test_every_prompt_shorter_and_longer_than_the_window_is_checked():
+    import relay_decode_family_parity as parity
+
+    result = {
+        "arms": {"singles": ("single:a", "single:b"), "relay": "xkv:a->b via relay"},
+        "summary": {"parity_exact": 12, "parity_prompts": 12},
+        "cells": [
+            {"prompt_tokens": 120, "parity": {"differs": [], "reference_unstable": []}},
+            {"prompt_tokens": 250, "parity": {"differs": [], "reference_unstable": []}},
+            {"prompt_tokens": 743, "parity": {"differs": [], "reference_unstable": []}},
+        ],
+        "runs": [
+            {"records": size, "prompt": prompt, "arm": arm, "token_ids": [1, 2, 3, 4]}
+            for size in (8, 16, 48) for prompt in range(4)
+            for arm in ("single:a", "single:b", "xkv:a->b via relay", "xkv:a->b via relay", "single:b")
+        ],
+    }
+    parity.assert_token_exact(result)
+
+
+def test_a_differing_relay_token_fails_the_assertion():
+    import relay_decode_family_parity as parity
+
+    correct = {
+        "arms": {"singles": ("single:a", "single:b"), "relay": "xkv:a->b via relay"},
+        "summary": {"parity_exact": 0, "parity_prompts": 12},
+        "cells": [
+            {"prompt_tokens": 120, "parity": {"differs": [], "reference_unstable": []}},
+            {"prompt_tokens": 250, "parity": {"differs": [], "reference_unstable": []}},
+            {"prompt_tokens": 743, "parity": {"differs": [], "reference_unstable": []}},
+        ],
+        "runs": [
+            {"records": size, "prompt": prompt, "arm": arm,
+             "token_ids": [1, 2, 3, 4] if arm != "xkv:a->b via relay" or prompt != 0 else [1, 2, 9, 4]}
+            for size in (8, 16, 48) for prompt in range(4)
+            for arm in ("single:a", "single:b", "xkv:a->b via relay", "xkv:a->b via relay", "single:b")
+        ],
+    }
+    with pytest.raises(AssertionError, match="first difference at token 2"):
+        parity.assert_token_exact(correct)
+
+
+def test_only_short_prompts_fail_the_window_guard():
+    import relay_decode_family_parity as parity
+
+    result = {
+        "arms": {"singles": ("single:a", "single:b"), "relay": "xkv:a->b via relay"},
+        "summary": {"parity_exact": 12, "parity_prompts": 12},
+        "cells": [
+            {"prompt_tokens": 120, "parity": {"differs": [], "reference_unstable": []}},
+            {"prompt_tokens": 250, "parity": {"differs": [], "reference_unstable": []}},
+            {"prompt_tokens": 320, "parity": {"differs": [], "reference_unstable": []}},
+        ],
+        "runs": [
+            {"records": size, "prompt": prompt, "arm": arm, "token_ids": [1, 2, 3, 4]}
+            for size in (8, 16, 48) for prompt in range(4)
+            for arm in ("single:a", "single:b", "xkv:a->b via relay", "xkv:a->b via relay", "single:b")
+        ],
+    }
+    with pytest.raises(AssertionError, match=r"\[120, 250, 320\]"):
+        parity.assert_token_exact(result)
