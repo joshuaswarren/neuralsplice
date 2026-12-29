@@ -286,14 +286,34 @@ NVIDIA_THERMAL = ("nvidia-smi", *host_profile.NVIDIA_THERMAL)
         ("darwin", {MACOS_THERMAL: "2\n", ("pmset", "-g", "therm"): "CPU_Speed_Limit = 100"}, ThermalState.throttled),
         ("darwin", {MACOS_THERMAL: "0\n", ("pmset", "-g", "therm"): "CPU_Speed_Limit = 63"}, ThermalState.throttled),
         ("linux", {NVIDIA_THERMAL: "Not Active, Not Active\n"}, ThermalState.nominal),
+        ("linux", {NVIDIA_THERMAL: "Not Active, Not Active, 88\n"}, ThermalState.nominal),
+        ("linux", {NVIDIA_THERMAL: "[N/A], Active, [N/A]\n"}, ThermalState.throttled),
         ("linux", {NVIDIA_THERMAL: "Not Active, Not Active\nNot Active, Active\n"}, ThermalState.throttled),
         ("linux", {NVIDIA_THERMAL: "[N/A], [N/A]\n"}, ThermalState.unknown),
         ("linux", {}, ThermalState.unknown),
         ("darwin", {}, ThermalState.unknown),
+        ("windows", {}, ThermalState.unknown),
     ],
 )
 def test_thermal_state_is_the_os_answer_or_unknown(system, outputs, state):
     assert host_profile.thermal_state(system, run=fake_run(outputs)) == state
+
+
+def test_thermal_cpu_zone_without_nvidia_ignores_unrelated_sensors(tmp_path):
+    sysfs = tmp_path / "sys/class"
+    disk = sysfs / "hwmon/hwmon0"
+    disk.mkdir(parents=True)
+    (disk / "name").write_text("nvme\n")
+    (disk / "temp1_input").write_text("99000\n")
+    zone = sysfs / "thermal/thermal_zone0"
+    zone.mkdir(parents=True)
+    (zone / "type").write_text("x86_pkg_temp\n")
+    (zone / "temp").write_text("91000\n")
+    run = fake_run({})
+    assert host_profile.thermal_state("linux", root=tmp_path, run=run) == ThermalState.unknown
+    assert host_profile.thermal_state("linux", root=tmp_path, run=run, cpu_limit_c=90) == ThermalState.throttled
+    (zone / "temp").unlink()
+    assert host_profile.thermal_state("linux", root=tmp_path, run=run, cpu_limit_c=90) == ThermalState.unknown
 
 
 def _with(*accelerators, ram=64 * 2**30):
