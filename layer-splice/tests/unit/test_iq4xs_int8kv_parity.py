@@ -332,7 +332,10 @@ def test_lean_pin_hygiene_matches_the_tree_and_rejects_drift(tmp_path: Path):
     copy = tmp_path / "formal/lean/verify_pin.py"
     copy.parent.mkdir(parents=True)
     copy.write_bytes(script.read_bytes())
-    victim_name, victim_digest = next(iter(pins.items()))
+    # Exercise the sample-window pin specifically: iterating the table alone
+    # would also pass if an edit simply removed this header from the table.
+    victim_name = "layer-splice/native/ls_q4_sample_window.h"
+    victim_digest = pins[victim_name]
     victim = tmp_path / victim_name
     victim.parent.mkdir(parents=True, exist_ok=True)
     victim.write_bytes((REPO / victim_name).read_bytes() + b"\n")

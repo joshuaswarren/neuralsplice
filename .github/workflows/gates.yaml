@@ -314,6 +314,19 @@ jobs:
           python3 verify.py --base "${SPEC_BASE:?missing trusted spec baseline}"
           python3 tests/verify_regressions.py
 
+  strata-q4-worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test Strata Q4 worker and AVX2 fp16 parity
+        working-directory: layer-splice/native
+        run: |
+          # Don't silently compare the scalar fallback with itself.
+          grep -qw avx2 /proc/cpuinfo
+          make test_strata_q4_worker
+          ./test_strata_q4_worker
+
   splice-core-zig:
     needs: scope
     if: needs.scope.outputs.zig == 'true'

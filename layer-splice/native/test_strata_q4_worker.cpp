@@ -181,7 +181,7 @@ struct FakeQ4Engine {
         n = ls_q4::sample_rows(proposals, k, out, rng, target, [&](int j) {
             int argmax;
             fill_logits(j ? proposals[j - 1] : anchor, logits, argmax);
-            std::transform(logits.begin(), logits.begin() + params.vocab, bits.begin(), ls_q4_f32_to_f16);
+            ls_q4_f16_row(logits.data(), bits.data(), params.vocab);
             return ls_q4::distribution(bits.data(), params, target);
         });
         cur_pos += n;
@@ -491,6 +491,69 @@ static void t_f16_wire_bits() {
           "f16(NaN) %04x", ls_q4_f32_to_f16(std::numeric_limits<float>::quiet_NaN()));
 }
 
+static void t_f16_underflow() {
+    // Full blocks keep every case out of the scalar tail on AVX2 hosts.
+    auto check = [](const uint32_t (&bits)[8], const uint16_t (&expected)[8]) {
+        float src[8];
+        uint16_t dst[8];
+        std::memcpy(src, bits, sizeof(src));
+        ls_q4_f16_row(src, dst, 8);
+        for (size_t i = 0; i < 8; ++i) {
+            const auto scalar = ls_q4_f32_to_f16(src[i]);
+            CHECK(dst[i] == expected[i] && scalar == expected[i],
+                  "f32=%08x row=%04x scalar=%04x expected=%04x", bits[i], dst[i], scalar, expected[i]);
+        }
+    };
+
+    // Reported inputs, the tie at 2^-25 and its neighbors, carry to min normal, Inf and NaN.
+    check({0x03000001u, 0xa6cecc1bu, 0x32ffffffu, 0x33000000u,
+           0x33000001u, 0x387fe000u, 0xff800000u, 0x7f800001u},
+          {0x0000, 0x8000, 0x0000, 0x0000, 0x0001, 0x0400, 0xfc00, 0x7e00});
+
+    // Exponents 0..94 would require shifts >= 32; 95..101 also round to signed zero.
+    for (uint32_t exp = 0; exp <= 101; ++exp) {
+        const uint32_t p = exp << 23, n = p | 0x80000000u;
+        check({p, p | 1u, p | 0x400000u, p | 0x7fffffu,
+               n, n | 1u, n | 0x400000u, n | 0x7fffffu},
+              {0, 0, 0, 0, 0x8000, 0x8000, 0x8000, 0x8000});
+    }
+}
+
+static void t_f16_rows() {
+    std::vector<float> logits;
+    auto add = [&](uint32_t bits) {
+        logits.emplace_back();
+        std::memcpy(&logits.back(), &bits, sizeof(bits));
+    };
+    for (const uint32_t sign : {0u, 0x80000000u})
+        for (uint32_t exp = 0; exp < 256; ++exp)
+            for (const uint32_t mant : {0u, 1u, 0xfffu, 0x1000u, 0x1001u, 0x3000u,
+                                        0x3fffffu, 0x400000u, 0x400001u, 0x7fffffu})
+                add(sign | (exp << 23) | mant);
+    uint32_t bits = 0x4358769a;
+    for (int i = 0; i < 32768; ++i) {
+        bits ^= bits << 13;
+        bits ^= bits >> 17;
+        bits ^= bits << 5;
+        add(bits);
+    }
+
+    auto compare = [&](size_t n, size_t offset) {
+        constexpr uint16_t sentinel = 0xa55a;
+        std::vector<uint16_t> out(n + 2, sentinel);
+        ls_q4_f16_row(logits.data() + offset, out.data() + 1, n);
+        CHECK(out.front() == sentinel && out.back() == sentinel, "conversion wrote beyond %zu logits", n);
+        for (size_t i = 0; i < n; ++i) {
+            const auto expected = ls_q4_f32_to_f16(logits[i + offset]);
+            CHECK(out[i + 1] == expected, "row length=%zu lane=%zu got %04x expected %04x",
+                  n, i, out[i + 1], expected);
+        }
+    };
+    for (size_t n = 0; n <= 17; ++n) compare(n, 1);
+    compare(logits.size(), 0);
+    compare(logits.size() - 1, 1);
+}
+
 static void t_stop_interrupts_output_wait_without_ack() {
     Pipe pipe("stop-output");
     FakeQ4Engine eng;
@@ -554,6 +617,8 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--serve") == 0)
         return serve_mode(argc, argv);
     t_f16_wire_bits();
+    t_f16_underflow();
+    t_f16_rows();
     t_managed_and_send_logits();
     t_prefix();
     t_refusals();

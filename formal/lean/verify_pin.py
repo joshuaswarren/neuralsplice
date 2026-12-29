@@ -25,7 +25,11 @@ PINS = {
     # draft_len snapshots before emitBatch) is a memory concern below the VERIFY/COMMIT model.
     "layer-splice/native/splice-core/src/driver.zig": "a407c1d21a2b05011409bb357b0741e15fa7779f8dfd40ff3acacda139f30ecd",
     "layer-splice/native/ls_q4_rejection.h": "1526bc5ff1accede9b7be9154f4cd58c80172f6245aa97564779d2e19a4f00c0",
-    "layer-splice/native/ls_q4_sample_window.h": "10df7e7fe1db08985574ae1c05dd4dacaf1e6f8d122d803bf902edb8e14d14c2",
+    # The fp16 record conversion now writes eight lanes at a time; the AVX2 path reproduces the
+    # scalar integer round-to-even bit-for-bit (test_strata_q4_worker t_f16_rows sweeps every
+    # exponent under both signs plus rounding, subnormal and NaN/Inf boundaries for row lengths
+    # 0-17). No model covers logit values, and VERIFY compares token IDs.
+    "layer-splice/native/ls_q4_sample_window.h": "578e458cec9838cb91bfcd1711ab929b248cced8531e0c0f74abba3a03430e0f",
     "layer-splice/layersplice/ls_bench.py": "fd1a0562ceb44024659d00ab0418a2c5f55e411a4e3d850b1b2401eec74522f4",
     # lsp1_progress() in the prompt loop bumps a counter the models do not have; no row or commit depends on it.
     # Prompt batch cuts (prompt_cuts.h) decide how a prompt is split, never which rows it has. A replay repeats them.
