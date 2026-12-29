@@ -73,8 +73,25 @@ LOGGED = ("model", "max_tokens", "id_slot", "cache_prompt", "temperature", "stop
           "session", "root_prefix", "root_epoch")
 
 
-def tokens_for(numerics: str, prompt: str, count: int) -> list[str]:
-    return [hashlib.sha256(f"{numerics}|{prompt}|{i}".encode()).hexdigest()[:6] for i in range(count)]
+VOCAB: dict[int, str] = {}  # every word a stand-in has tokenized or generated, by token ID
+
+
+def token_id(word: str) -> int:
+    key = int(hashlib.sha256(word.encode()).hexdigest()[:7], 16)
+    assert VOCAB.setdefault(key, word) == word
+    return key
+
+
+def words_of(prompt: str | Sequence[int]) -> list[str]:
+    return prompt.split() if isinstance(prompt, str) else [VOCAB.get(token, str(token)) for token in prompt]
+
+
+def tokens_for(numerics: str, prompt: str | Sequence[int], count: int) -> list[str]:
+    """Greedy output: each token hashes all the words before it, so a decode can resume anywhere."""
+    words = words_of(prompt)
+    for _ in range(count):
+        words.append(hashlib.sha256(f"{numerics}|{' '.join(words)}".encode()).hexdigest()[:6])
+    return words[len(words) - count:]
 
 
 def _common_prefix(a: Sequence[str], b: Sequence[str]) -> int:
@@ -99,6 +116,11 @@ class FakeLlama:
     def __init__(self, name: str, save_dir: Path, log: list[tuple[str, str, dict[str, Any]]], *, slots: int = 2):
         self.name, self.save_dir, self.log = name, save_dir, log
         self.numerics = "qwen3-4b"
+        # llama-server must compute one prompt token even when its slot holds them all. It drops the last cell and
+        # computes that token in a batch of its own, whose kernels round unlike the prompt's batch.
+        self.batch_rounding = False
+        self.stop_type = "limit"  # why the native surface says a completion ended
+        self.cut_character = False  # native text whose one token ends inside a character
         self.slots: list[tuple[list[str], str]] = [([], self.numerics) for _ in range(slots)]
         self.healthy = True
         # engines like Ollama serve the OpenAI surface but no /health endpoint
@@ -123,13 +145,15 @@ class FakeLlama:
         slot = body.get("id_slot", len(self.slots) - 1)
         # Real llama-server accepts a raw token-id array; keep it verbatim.
         self.last_prompt = body["prompt"]
-        prompt = body["prompt"] if isinstance(body["prompt"], list) else None
-        words = [str(t) for t in prompt] if prompt is not None else body["prompt"].split()
+        words = words_of(body["prompt"])
         cached, origin = self.slots[slot]
         caching = body.get("cache_prompt", False) and self.fault != "nocache"
-        reused = min(_common_prefix(cached, words), len(words) - 1) if caching else 0
+        held = _common_prefix(cached, words) if caching else 0
+        reused = min(held, len(words) - 1)
         origin = origin if reused else self.numerics
-        out = tokens_for(origin, prompt if prompt is not None else body["prompt"], body.get("max_tokens", 16))
+        if self.batch_rounding and reused and held == len(words):
+            origin += " alone"
+        out = tokens_for(origin, body["prompt"], body.get("max_tokens", 16))
         self.slots[slot] = (words + out[:-1], origin)
         reply: dict[str, Any] = {
             "choices": [
@@ -146,6 +170,8 @@ class FakeLlama:
                 "total_tokens": len(words) + len(out),
             },
         }
+        if body.get("logprobs") and self.fault not in ("noids", "badids"):
+            reply["choices"][0]["logprobs"]["content"] = self._probs(out)
         if self.fault != "notimings":
             reply["timings"] = {"cache_n": reused, "prompt_n": len(words) - reused, "predicted_n": len(out)}
         if self.fault == "rootrestored":
@@ -170,6 +196,11 @@ class FakeLlama:
             reply["token_ids"] = list(range(len(out)))
         return reply
 
+    @staticmethod
+    def _probs(words: Sequence[str]) -> list[dict[str, Any]]:
+        return [{"id": token_id(word), "token": f" {word}", "logprob": -0.1,
+                 "top_logprobs": [{"id": token_id(word), "logprob": -0.1}]} for word in words]
+
     def native_complete(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """llama.cpp native /completion: same internals, native reply shape
         (content/tokens/timings, no choices); tokens only when asked."""
@@ -177,14 +208,19 @@ class FakeLlama:
         reply: dict[str, Any] = {
             "content": r["choices"][0]["text"], "stop": True, "truncated": False,
             # real llama.cpp: stop_type carries the reason, stop stays true
-            "stop_type": "limit",
+            "stop_type": self.stop_type,
             "tokens_predicted": r["usage"]["completion_tokens"],
             "tokens_evaluated": r["usage"]["prompt_tokens"],
         }
         if "timings" in r:
             reply["timings"] = r["timings"]
+        words = r["choices"][0]["text"].split()
         if body.get("return_tokens") and isinstance(r.get("token_ids"), list):
-            reply["tokens"] = r["token_ids"]
+            reply["tokens"] = [token_id(word) for word in words]
+        if body.get("n_probs"):
+            reply["completion_probabilities"] = self._probs(words)
+        if self.cut_character:
+            reply["content"] = "\ufffd"
         return reply
 
     def slot_action(self, slot: int, action: str, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -243,7 +279,7 @@ class FakeLlama:
                         self._send(200, {"path": "remote" if remote else "local", "tokens": [7]})
                     return
                 if url.path == "/detokenize":
-                    self._send(200, {"content": " ".join(map(str, body["tokens"]))})
+                    self._send(200, {"content": " ".join(words_of(body["tokens"]))})
                     return
                 if url.path == "/tokenize":
                     fake.tokenized += 1
@@ -252,7 +288,7 @@ class FakeLlama:
                     elif fake.fault == "tokenize-nolist":
                         self._send(200, {})
                     else:
-                        self._send(200, {"tokens": list(range(len(body["content"].split())))})
+                        self._send(200, {"tokens": [token_id(word) for word in body["content"].split()]})
                     return
                 if url.path == "/v1/chat/completions":
                     reply = fake.complete({**body, "prompt": body["messages"][-1]["content"]})
@@ -414,6 +450,74 @@ def test_a_split_runs_once_when_the_engines_answer_native_completions(lab, field
     assert [(name, action) for name, action, _ in lab.log] == [
         ("b60", "complete"), ("b60", "save"), ("apple", "restore"), ("apple", "complete"), ("apple", "erase"),
     ]
+
+
+GREEDY = {"max_tokens": 8, "temperature": 0}
+
+
+@pytest.mark.parametrize("prompt", [PROMPT, [token_id(word) for word in PROMPT.split()]], ids=["text", "ids"])
+@pytest.mark.parametrize("extra", [{}, {"return_tokens": True}, {"logprobs": 2}, {"max_tokens": 1}], ids=str)
+def test_a_greedy_split_answers_exactly_as_the_decode_engine_alone(lab, prompt, extra):
+    """One token computed in a batch of its own rounds differently, so no engine may recompute a restored token."""
+    for engine in lab.engines.values():
+        engine.batch_rounding = True
+    _, url = lab.router()
+    body = {**GREEDY, "prompt": prompt, **extra}
+    _, alone = call(url, {**body, "model": "single:apple"})
+    status, split = call(url, {**body, "model": XKV})
+    assert (status, split["model"]) == (200, XKV)
+    assert split["choices"][0]["text"] == alone["choices"][0]["text"]
+    assert split["choices"][0]["finish_reason"] == alone["choices"][0]["finish_reason"]
+    assert split["usage"] == {"prompt_tokens": WORDS, "completion_tokens": body["max_tokens"],
+                              "total_tokens": WORDS + body["max_tokens"]}
+    out = [token_id(word) for word in tokens_for("qwen3-4b", PROMPT, body["max_tokens"])]
+    if "return_tokens" in extra:
+        assert split["token_ids"] == alone["token_ids"] == out
+    if "logprobs" in extra:
+        assert [entry["id"] for entry in split["choices"][0]["logprobs"]["content"]] == out
+    if body["max_tokens"] > 1:
+        assert split["composer"]["stages"]["kv_reused_tokens"] == WORDS
+
+
+def test_a_greedy_split_decodes_after_the_prefill_servers_first_token(lab):
+    _, url = lab.router()
+    call(url, {**GREEDY, "model": XKV, "prompt": PROMPT})
+    asked = [fields for _, action, fields in lab.log if action == "complete"]
+    assert [fields["max_tokens"] for fields in asked] == [1, 7]
+    first = token_id(tokens_for("qwen3-4b", PROMPT, 1)[0])
+    assert lab.engines["apple"].last_prompt == [*(token_id(word) for word in PROMPT.split()), first]
+
+
+def test_an_answer_that_ends_at_its_first_token_is_not_decoded_further(lab):
+    lab.engines["b60"].stop_type = "eos"
+    _, url = lab.router()
+    status, reply = call(url, {**GREEDY, "model": XKV, "prompt": PROMPT, "return_tokens": True})
+    assert (status, reply["choices"][0]["finish_reason"], len(reply["token_ids"])) == (200, "stop", 1)
+    assert reply["composer"]["stages"]["kv_reused_tokens"] == WORDS - 1
+
+
+@pytest.mark.parametrize("extra", [{"temperature": 0.7}, {"stop": ["x"]}, {"grammar": "g"}, {"repeat_penalty": 1.1}],
+                         ids=str)
+def test_a_split_that_cannot_resume_sends_the_whole_request_to_the_decode_engine(lab, extra):
+    _, url = lab.router()
+    status, _ = call(url, {**GREEDY, "model": XKV, "prompt": PROMPT, **extra})
+    assert status == 200
+    assert [fields["max_tokens"] for _, action, fields in lab.log if action == "complete"] == [1, 8]
+    assert lab.engines["apple"].last_prompt == PROMPT
+
+
+def test_a_character_split_across_the_handoff_is_joined_from_its_tokens(lab):
+    lab.engines["b60"].cut_character = True
+    _, url = lab.router()
+    _, reply = call(url, {**GREEDY, "model": XKV, "prompt": PROMPT})
+    assert reply["choices"][0]["text"].split() == tokens_for("qwen3-4b", PROMPT, 8)
+
+
+def test_a_prefill_server_that_hides_its_first_token_fails_the_split(lab):
+    lab.engines["b60"].fault = "noids"
+    _, url = lab.router()
+    status, reply = call(url, {**GREEDY, "model": XKV, "prompt": PROMPT})
+    assert status == 502 and "did not return its first token" in json.dumps(reply)
 
 
 def test_a_split_that_changes_the_output_fails_parity_and_stays_gated(lab, capsys):
@@ -1273,15 +1377,15 @@ def test_xkv_delta_handoffs_miss_hit_change_evict_and_fall_back_on_a_bad_digest(
 
         # a prompt whose 3-token prefix digest cannot match the held 8-token digest is a
         # changed-ID miss: no held prefix validates, so the whole stream re-crosses
-        changed = router.complete({**body, "prompt": "three tokens only"})
+        changed = router.complete({**body, "prompt": " ".join(PROMPT.split()[:3])})
         assert changed["composer"]["stages"]["xkv_prefix_hit"] is False
         assert changed["xkv"]["kv_bytes"] > 0 and changed["tokens"] == cold["tokens"]
 
         # the receiver holds a small LRU of snapshots per prefill node: a burst of
         # distinct prefixes evicts the deep one, so PROMPT still hits but only on a
         # shallower stem - it republishes the deep prefix and hits fully again
-        for prompt in ("seven a b c d e f", "six a b c d e", "five a b c d", "four a b c"):
-            churn = router.complete({**body, "prompt": prompt})
+        for count in (7, 6, 5, 4):
+            churn = router.complete({**body, "prompt": " ".join(PROMPT.split()[:count])})
             assert churn["composer"]["stages"]["xkv_prefix_hit"] is True
         evicted = router.complete(body)
         assert evicted["composer"]["stages"]["xkv_prefix_hit"] is True

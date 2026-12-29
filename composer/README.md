@@ -164,10 +164,20 @@ receipts are deleted after 30 days, or oldest first once the ledger passes 256 M
 
 A split runs as a slot handoff. The prefill server prefills slot 0 with one output token and
 saves the slot to a file in `slot_dir`. The router checks the file's size against the save reply. The decode
-server restores the file and generates every output token from the restored prompt cache (`id_slot` 0,
-`cache_prompt`). Then the router deletes the file and erases the decode server's slot 0, so no later request
-reuses KV state that another engine computed. The split counts only when the decode server reports that it reused
-all but the last prompt token from the restored slot (`timings.cache_n`): a decode server that recomputed the
+server restores the file and generates from the restored prompt cache (`id_slot` 0, `cache_prompt`). Then the
+router deletes the file and erases the decode server's slot 0, so no later request reuses KV state that another
+engine computed.
+
+A greedy request (`temperature` 0) keeps the prefill server's first token, and the decode server resumes after it.
+Asked for the bare prompt, llama-server would recompute the last prompt token in a batch of its own. That rounds
+differently from the prompt's batch, so even two identical servers could diverge from one. Sliding-window and
+recurrent models cannot drop a single token at all, so there the split failed. A greedy request with a field that
+carries state between tokens (`stop`, a grammar, a penalty), and any sampled request, still sends the bare prompt
+and has those limits. A one-token answer is the prefill server's token, so a parity run with
+`--max-new-tokens 1` does not test the decode server.
+
+The split counts only when the decode server reports that it reused the restored slot, all but at most one token of
+what it was sent (`timings.cache_n`): a decode server that recomputed the
 prompt would pass parity without testing the handoff. When the erase fails or takes longer than 5 s, the router
 quarantines the decode engine: no mode uses it until a later erase succeeds. The router retries that erase in the
 background, one retry at a time, when a request finds the engine healthy, so a stuck engine never delays a request
