@@ -3,7 +3,7 @@
   "number": 352,
   "state": "MERGED",
   "head": "dd6cf66039e918bc258cff63a39f64bcad4eedbc",
-  "title": "composer: plan prefill and decode across the devices found, from measurements (#17082)",
+  "title": "composer: plan prefill and decode across the devices found, from measurements",
   "run_id": 52560184646,
   "families": {
    "qwen3": {
