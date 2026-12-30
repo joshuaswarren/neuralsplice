@@ -27,12 +27,16 @@ on:
     paths:
       - tools/bench_slot_throughput.py
       - tools/test_bench_slot_throughput.py
+      - tools/bench_sandrunes_thermal.py
+      - tools/test_bench_sandrunes_thermal.py
       - .github/workflows/slot-throughput-bench.yaml
   push:
     branches: [main]
     paths:
       - tools/bench_slot_throughput.py
       - tools/test_bench_slot_throughput.py
+      - tools/bench_sandrunes_thermal.py
+      - tools/test_bench_sandrunes_thermal.py
       - .github/workflows/slot-throughput-bench.yaml
   schedule:
     # A cool baseline is only comparable against another one taken on an idle
@@ -56,9 +60,9 @@ jobs:
         with:
           python-version: "3.12"
       - run: python3 -m pip install pytest ruff
-      - name: the tool's arithmetic, sensors and loopback sweep
-        run: python3 -m pytest -q tools/test_bench_slot_throughput.py
-      - run: python3 -m ruff check tools/bench_slot_throughput.py tools/test_bench_slot_throughput.py
+      - name: baseline and sustained thermal contracts (loopback only)
+        run: python3 -m pytest -q tools/test_bench_slot_throughput.py tools/test_bench_sandrunes_thermal.py
+      - run: python3 -m ruff check tools/{,test_}bench_{slot_throughput,sandrunes_thermal}.py
 
   sweep:
     # Not on pull_request: like tier1-smoke, the live job needs a self-hosted runner

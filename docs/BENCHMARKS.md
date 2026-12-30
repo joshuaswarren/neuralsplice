@@ -558,6 +558,41 @@ pull request and the live sweep on `main`, a schedule or by hand, when a
 self-hosted runner sets `SLOT_BENCH_DOOR`; it uploads `slot-throughput.json` as
 an artifact either way, and a runner with no door leaves an artifact saying so.
 
+### Sustained SandRunes thermal comparison
+
+Run on the engine host with an idle local Composer door, an explicit model
+served by `sandrunes_slots`, and at least 16 slots in both `max_inflight` and
+SandRunes `/props`. This is a separate, opt-in run, not the nightly cool sweep.
+
+```sh
+python3 tools/bench_sandrunes_thermal.py --door http://127.0.0.1:18092 \
+    --model "$MODEL" --seconds 120 --out sandrunes-thermal.json
+```
+
+Each of 4, 8 and 16 agents immediately replaces its completed chat for the
+specified duration per width. The benchmark checks `/v1/telemetry` for the
+requested simultaneous grants while cool, then reconciles admission and
+output-token deltas against all completed chats. A slot here is a Composer
+grant, not a physical `id_slot`. The SandRunes pool does not use the batch
+gate's automatic halving rule.
+
+The hot band starts at **90 °C CPU or 85 °C GPU** (`--cpu-c` and `--gpu-c`
+can lower these boundaries). For each width the script compares engine output
+tokens divided by summed chat seconds, hot versus initially cool. It excludes
+chats spanning a transition or draining after the deadline. A pass requires
+at least five measured seconds from **every** agent in each band and a hot
+rate **below 90%** of that width's cool rate at all three widths. A missing
+crossing or insufficient concurrency is inconclusive, not a pass. The ratio
+measures association with temperature, not proof of hardware clock throttling.
+
+The JSON separates peak hwmon fan RPM from NVIDIA's `fan.speed` target
+percentage. At least one fan and one temperature source are required. A lost
+sensor, CPU ≥95 °C, GPU ≥90 °C, failed chat or lost door stops new work and
+aborts the sweep. In-flight requests may drain. Only a pass exits zero. The
+script never changes clocks, fan controls or thermal protections; do not
+force a threshold crossing. A completed run checks service continuity, not
+the absence of every possible hardware fault.
+
 ## Model draft on dense Qwen3, DGX Spark GB10
 
 [Margin-veto panel on GB10](../receipts/2026-12-16-gb10-margin-veto/README.md):
