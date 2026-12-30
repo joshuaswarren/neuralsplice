@@ -19,13 +19,32 @@ private def parseHexAux : List Char → List UInt8 → Option (List UInt8)
 private def parseHex (s : String) : Option (List UInt8) :=
   if s == "-" then some [] else parseHexAux s.toList []
 
-private def parseFmt (s : String) : Option WireFormat :=
+-- The frozen recognizer only measures payloads. One group per row and two
+-- 2-byte fields have the same length as the inline 4-byte scale, not its semantics.
+private def tokenHeadFmt (d bits : Nat) : WireFormat := .mlxAffine d bits 2
+
+private theorem tokenHeadBytes (h t d bits : Nat) (hd : 0 < d) (aligned : 8 ∣ d * bits) :
+    payloadBytes (tokenHeadFmt d bits) h t d = h * t * (d * bits / 8 + 4) := by
+  unfold tokenHeadFmt payloadBytes
+  simp only [Nat.mul_div_cancel _ hd, Nat.mul_assoc (h * t) d bits,
+             Nat.mul_div_assoc _ aligned, Nat.mul_add]
+  omega
+
+private def parseFmt (s dim : String) : Option WireFormat :=
   match s.splitOn ":" with
   | ["f32"] => some .f32
   | ["f16"] => some .f16
   | ["bf16"] => some .bf16
   | ["f8e4m3"] => some .f8e4m3
   | ["q8_0"] => some .q8_0
+  | ["int8_per_token_head"] => do
+    let d ← dim.toNat?
+    guard (d > 0)
+    return tokenHeadFmt d 8
+  | ["int4_per_token_head"] => do
+    let d ← dim.toNat?
+    guard (d > 0 && d % 2 == 0)
+    return tokenHeadFmt d 4
   | ["mlx_affine", g, b, sb] =>
     match g.toNat?, b.toNat?, sb.toNat? with
     | some gn, some bn, some sbn => some (.mlxAffine gn bn sbn)
@@ -46,12 +65,12 @@ private def parseStateSpecs (s : String) : Option (List (Nat × Nat)) :=
       | _, _ => none
     | _ => none
 
-private def parseLayerFormats (s : String) : Option (List (WireFormat × WireFormat)) :=
+private def parseLayerFormats (s dK dV : String) : Option (List (WireFormat × WireFormat)) :=
   if s == "-" then some []
   else (s.splitOn ",").mapM fun item =>
     match item.splitOn "|" with
     | [kf, vf] =>
-      match parseFmt kf, parseFmt vf with
+      match parseFmt kf dK, parseFmt vf dV with
       | some k, some v => some (k, v)
       | _, _ => none
     | _ => none
@@ -81,7 +100,7 @@ private def evalLine (line : String) : String :=
   match parts with
   | [nL, nH, dK, dV, nT, wS, kF, vF, lFs, sLs, sSs, hex] =>
     match nL.toNat?, nH.toNat?, dK.toNat?, dV.toNat?, nT.toNat?, wS.toNat?,
-          parseFmt kF, parseFmt vF, parseLayerFormats lFs,
+          parseFmt kF dK, parseFmt vF dV, parseLayerFormats lFs dK dV,
           parseNatList sLs, parseStateSpecs sSs, parseHex hex with
     | some nLayer, some nHeadKv, some headDim, some headDimV, some nTokens, some wireStart,
       some kFmt, some vFmt, some layerFormats, some stateLayers, some stateSpecs, some raw =>
