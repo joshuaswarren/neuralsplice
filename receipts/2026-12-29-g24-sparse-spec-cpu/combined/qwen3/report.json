@@ -1,0 +1,110 @@
+{
+ "harness": "benchmarks.aba_sparse_spec",
+ "workload": {
+  "prefix_len": 2048,
+  "sparsity": 0.0,
+  "root_prefix": 2048,
+  "suffix_len": 256,
+  "gen": 64,
+  "requests": 4,
+  "superblocks": 2,
+  "seed": 0,
+  "corpus": {
+   "file": "BENCHMARKS.md",
+   "sha256": "6c8d1d52a7a90d4202269b50d71d6a6d9342a6e979a691df3f59348213e5e9e4"
+  },
+  "prompt_ids_sha256": "d5011f485808e8b4fd3c9d602e0cbc740d1a9692f4e3daac04a60860e17c38ba"
+ },
+ "target": "Qwen3-1.7B-Q8_0.gguf",
+ "arms": {
+  "baseline": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=false, no drafter"
+  },
+  "splice": {
+   "url": "http://127.0.0.1:18092",
+   "request": "door /v1/completions, session root lease, managed rounds",
+   "mode": "managed-decode",
+   "engine": "",
+   "spec_decode_active": true
+  },
+  "stock_cache_control": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=true, one slot, no drafter; not timed"
+  }
+ },
+ "drafter": {
+  "file": "qwen3-17b-dflash2-Q8_0.gguf",
+  "sha256": "4355225608bd73ddcc23d4c0d33451b7bc44043d36dfc5e57c0039e62b588c86",
+  "bytes": 330143968,
+  "general.name": "Hf Staged",
+  "architecture": "dflash",
+  "variant": "dflash2",
+  "block_size": 8,
+  "target_layers": [
+   2,
+   10,
+   18,
+   26
+  ],
+  "base_model": {},
+  "tensors": 66
+ },
+ "baseline": {
+  "requests": 16,
+  "tok_s": 45.3985145009004,
+  "prompt_n": 36864,
+  "restored": 0,
+  "mean_wall_s": 52.16051815843746
+ },
+ "splice": {
+  "requests": 16,
+  "tok_s": 187.16020239245478,
+  "prompt_n": 4096,
+  "restored": 16,
+  "mean_wall_s": 12.65408086956252
+ },
+ "parity": {
+  "identical": 16,
+  "total": 16,
+  "differences": [],
+  "baseline_repeatable_requests": 4,
+  "baseline_requests": 4
+ },
+ "stock_cache_control": {
+  "requests": 4,
+  "errors": 0,
+  "identical_to_baseline": 16,
+  "splice_identical_to_it": 16,
+  "total": 16,
+  "mean_cache_n": 2048.0
+ },
+ "spec": {
+  "offered": 96,
+  "accepted": 61,
+  "accept_rate": 0.6354166666666666,
+  "rounds": 947,
+  "tokens_per_round": 1.0813093980992607
+ },
+ "decode": {
+  "baseline": {
+   "tokens": 1024,
+   "seconds": 84.42281700000001,
+   "tok_s": 12.129422310084724
+  },
+  "splice": {
+   "tokens": 1024,
+   "seconds": 89.233571,
+   "tok_s": 11.475501748103301
+  },
+  "ratio": 0.9460880703743215
+ },
+ "speedup": 4.122320332588365,
+ "ci95": [
+  4.09732156968652,
+  4.144069523655474
+ ],
+ "parity_verdict": "PASS",
+ "verdict": "PASS",
+ "reasons": []
+}

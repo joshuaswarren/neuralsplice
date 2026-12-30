@@ -522,6 +522,21 @@ verifies a draft in one pass and changed 6 to 12 of 24 answers from a draft
 limit of 4 up. No drafted arm was faster than plain decode on this 4-thread
 CPU, and there is no GPU measurement yet. Harness: `tools/dspark_bench.py`.
 
+## Sparse KV reuse + DFlash2 in one decode path, CPU (G24)
+
+[The combined path against a stock stateless server](../receipts/2026-12-29-g24-sparse-spec-cpu/README.md):
+the door restores a session root lease, then decodes the tail in managed rounds
+with a public DFlash2 drafter attached. On a 4-thread hosted CPU the run passed
+the whole gate on two of three families: Qwen3-1.7B 4.12x and gemma-4-E2B-it
+2.90x, 16/16 token IDs equal to the stateless pass and to the stock server's
+own prompt cache, drafts accepted 64% and 44%. The speed is the prefill not
+redone; decode-only ran at 0.92x to 0.95x with the drafter on the same cores.
+LFM3-1.7B failed with and without the drafter: the root lease is not token-exact
+on that hybrid target (`lease-only` 0/16), and stock's own cache is not exact
+against its stateless pass there either (8/16). A 3-row VERIFY pass changed one
+gemma4 answer at the CPU start width, so the run sets `LS_VERIFY_LIMIT=1`.
+Harness: `benchmarks/aba_sparse_spec.py`; workflow `sparse-spec-bench`.
+
 ## Concurrent agent slots at a cool thermal state
 
 The door admits several chats at once (`ChatAdmissionGate.max_inflight`, 4 by
