@@ -10,27 +10,27 @@ invariants on real arrays:
 - slab alignment: the packed slab's byte length equals block bytes * block
   count, so a receiver can mmap it without a copy.
 
-q8_0 and mlx_affine8 are recorded as scale-quantized (not bit-lossless on
-arbitrary f32): the verifier reports their parity honestly instead of
-claiming a lossless guarantee they do not have.
+Scale-quantized formats need not preserve arbitrary f32 inputs. This
+verifies numerical parity, separately from transporting packed bytes.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 
 import numpy as np
 
 from . import codecs
+from .desc import INT4_PER_TOKEN_HEAD, INT8_PER_TOKEN_HEAD, PER_TOKEN_HEAD, token_head_bytes
 
 
 @dataclass(frozen=True)
 class QuantKvFormat:
     """One quantized-KV format's contract."""
 
-    name: str                 # bf16 | e4m3 | q8_0 | mlx_affine8
-    lossless: bool            # bit-parity roundtrip on every finite pattern?
-    block: int               # elements per scale block on the last axis
+    name: str
+    lossless: bool           # bit-parity roundtrip on every finite pattern?
+    block: int | None        # elements per scale block; None means the entire row
     scale_dtype: str         # f16 | f32 | "" for none
     bits: int = 0            # code width for integer-code formats
 
@@ -45,6 +45,8 @@ FORMATS: dict[str, QuantKvFormat] = {
         QuantKvFormat("e4m3", True, 1, "", 8),
         QuantKvFormat("q8_0", False, 32, "f16", 8),
         QuantKvFormat("mlx_affine8", False, 32, "f32", 8),
+        QuantKvFormat(INT8_PER_TOKEN_HEAD, False, None, "f32", 8),
+        QuantKvFormat(INT4_PER_TOKEN_HEAD, False, None, "f32", 4),
     )
 }
 
@@ -77,6 +79,13 @@ def verify(x: np.ndarray, name: str) -> VerifyResult:
         parity = np.array_equal(back, x)
         slab = codes.nbytes
         aligned = slab == x.size
+    elif fmt.name in PER_TOKEN_HEAD:
+        d = x.shape[-1]
+        rows = codecs.token_head_quantize(x.reshape(1, -1, d), name)
+        back = codecs.token_head_dequantize(rows, name).reshape(x.shape)
+        parity = np.array_equal(back.view(np.uint32), x.view(np.uint32))
+        slab = rows.nbytes
+        aligned = slab == rows.shape[1] * token_head_bytes(name, d)
     elif fmt.name in ("q8_0", "mlx_affine8"):
         d, qs = codecs.q8_0_quantize(x)
         back = codecs.q8_0_dequantize(d, qs)
@@ -86,4 +95,5 @@ def verify(x: np.ndarray, name: str) -> VerifyResult:
         aligned = slab == n_blocks * codecs.Q8_0_BLOCK_BYTES
     else:
         raise KeyError(name)
-    return VerifyResult(fmt.name, bool(parity), aligned, int(np.prod(x.shape[:-1]) * (x.shape[-1] // fmt.block)), slab)
+    block = fmt.block or x.shape[-1]
+    return VerifyResult(fmt.name, bool(parity), aligned, int(np.prod(x.shape[:-1]) * (x.shape[-1] // block)), slab)

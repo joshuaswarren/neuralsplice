@@ -7,7 +7,7 @@ from xkv import codecs, kvquant
 
 
 def test_formats_registry_complete():
-    assert set(kvquant.FORMATS) == {"bf16", "e4m3", "q8_0", "mlx_affine8"}
+    assert set(kvquant.FORMATS) == {"bf16", "e4m3", "q8_0", "mlx_affine8", "int8_per_token_head", "int4_per_token_head"}
     assert kvquant.FORMATS["bf16"].lossless and kvquant.FORMATS["q8_0"].lossless is False
 
 
@@ -37,6 +37,16 @@ def test_q8_0_parity_only_on_exact_values():
     assert kvquant.verify(exact, "q8_0").bit_parity
     inexact = np.full((1, 32), 1.0 / 3.0, dtype=np.float32)
     assert kvquant.verify(inexact, "q8_0").bit_parity is False
+
+
+@pytest.mark.parametrize(("name", "peak", "stride"), [("int8_per_token_head", 127, 8), ("int4_per_token_head", 15, 6)])
+def test_token_head_counts_one_scale_per_row_without_claiming_lossless_floats(name, peak, stride):
+    x = np.tile(np.array([0, 1, 2, peak], np.float32), (2, 3, 1))
+    result = kvquant.verify(x, name)
+    assert result.ok() and result.n_blocks == 6 and result.slab_bytes == 6 * stride
+    x[1, 0, 1] = 0.25
+    assert not kvquant.verify(x, name).bit_parity
+    assert not kvquant.FORMATS[name].lossless
 
 
 def test_unknown_format_raises():

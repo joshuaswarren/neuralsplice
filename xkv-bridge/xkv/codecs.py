@@ -10,6 +10,8 @@ from itertools import pairwise
 
 import numpy as np
 
+from xkv.desc import INT8_PER_TOKEN_HEAD, token_head_bytes
+
 # Values per pass of the encode/quantize/dequantize loops. A long context holds
 # hundreds of millions of values per layer; working a pass at a time keeps the
 # float temporaries at a few hundred KiB (cache resident) instead of several
@@ -344,6 +346,45 @@ _U8_TO_2BIT_U8 = np.stack(
     axis=-1,
 )
 _U8_TO_2BIT_F32 = _U8_TO_2BIT_U8.astype(np.float32)
+
+
+def token_head_quantize(x: np.ndarray, encoding: str) -> np.ndarray:
+    """vLLM per-token-head quantizer input, after any engine-specific transform."""
+    h, n, d = x.shape
+    rows = np.empty((h, n, token_head_bytes(encoding, d)), np.uint8)
+    step = max(1, CHUNK_VALUES // max(1, h * d))
+    for a in range(0, n, step):
+        part = x[:, a:a + step]
+        if not np.isfinite(part).all():
+            raise ValueError("per-token-head quantization needs finite values")
+        dst = rows[:, a:a + step]
+        if encoding == INT8_PER_TOKEN_HEAD:
+            scale = np.maximum(np.abs(part).max(-1, keepdims=True) / 127, 1e-6)
+            q = part * (1 / scale)
+            dst[..., :-4].view("i1")[:] = np.clip(q + np.copysign(np.float32(0.5), q), -128, 127)
+            dst[..., -4:].view("<f4")[:] = scale
+        else:
+            lo = np.minimum(part.min(-1, keepdims=True), 0)
+            hi = np.maximum(part.max(-1, keepdims=True), 0)
+            scale = np.maximum((hi - lo) / 15, 1e-6)
+            zp = np.clip(-lo / scale + 0.5, 0, 15).astype(np.uint8)
+            q = np.clip(part * (1 / scale) + zp + 0.5, 0, 15).astype(np.uint8)
+            dst[..., :-4] = q[..., 0::2] | (q[..., 1::2] << 4)
+            dst[..., -4:].view("<f4")[:] = scale
+            # vLLM embeds the zero point in the low four mantissa bits.
+            dst[..., -4] = (dst[..., -4] & 0xF0) | zp[..., 0]
+    return rows
+
+
+def token_head_dequantize(rows: np.ndarray, encoding: str) -> np.ndarray:
+    codes = rows[..., :-4]
+    word = np.ascontiguousarray(rows[..., -4:]).view("<u4")
+    if encoding == INT8_PER_TOKEN_HEAD:
+        return codes.view("i1") * word.view("<f4")
+    q = _U8_TO_4BIT_F32[codes].reshape(*codes.shape[:-1], codes.shape[-1] * 2)
+    q -= word & 15
+    q *= (word & np.uint32(0xFFFFFFF0)).astype("<u4", copy=False).view("<f4")
+    return q
 
 
 def _u8_codes(wq: np.ndarray) -> np.ndarray:
