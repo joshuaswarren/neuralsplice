@@ -497,6 +497,7 @@ class Router:
             thermal_threshold=egpu_thermal_threshold,
         )
         self._slots: dict[str, sandrunes.SlotPool] = {}
+        self.slot_telemetry = sandrunes.SlotTelemetry()
         self._chat_gates: dict[str, ChatAdmissionGate] = {
             name: ChatAdmissionGate(
                 engine=name,
@@ -633,7 +634,7 @@ class Router:
     @contextmanager
     def _chat_engine(
         self, body: Mapping[str, Any], *, stream: bool = False,
-    ) -> Generator[tuple[str, Endpoint, Callable[[], None] | None]]:
+    ) -> Generator[tuple[str, Endpoint, Callable[[], None] | None, sandrunes.SlotUsage | None]]:
         """Hold the engine that serves the requested model. Available when no
         handoff block is configured; with a handoff block, only the explicit
         'handoff' model is accepted on the chat path, as before."""
@@ -656,6 +657,7 @@ class Router:
             raise RouteError(503, f"{engine} not healthy")
         self._check_egpu_pool()
         ready = None
+        sandrunes_grant = False
         with ExitStack() as held:
             try:
                 # A caller pin or parallel sampling can reserve arbitrary slots.
@@ -663,6 +665,7 @@ class Router:
                 if (pool and body.get("id_slot", -1) == -1 and body.get("n", 1) == 1
                         and not body.get("parity")):
                     ready = held.enter_context(pool.chat(body, stream=stream))
+                    sandrunes_grant = not pool.upstream
                 elif engine in self._rwlocks:
                     held.enter_context(self._rwlocks[engine].shared())
                 else:
@@ -672,14 +675,17 @@ class Router:
                 raise RouteError(503, str(error)) from error
             # Batch gates admit each attempt later. Serial and native slot pools
             # already hold the chat slot here and do not halve their ceiling.
+            usage = None
             if engine not in self._chat_gates:
                 # The serial/native reservation may have waited through a thermal change.
                 self._check_egpu_pool()
                 active = self._egpu_workers.acquire(engine)
                 held.callback(self._egpu_workers.release, engine)
+                if sandrunes_grant:
+                    usage = held.enter_context(self.slot_telemetry.admit(engine))
                 SlotAdmission(active).emit(engine)
             try:
-                yield engine, endpoint, ready
+                yield engine, endpoint, ready, usage
             except EgpuThermalError as error:
                 raise RouteError(503, str(error)) from error
             except RouteError:
@@ -706,7 +712,7 @@ class Router:
 
     def complete_chat(self, body: Mapping[str, Any], *, priority: str | None = None) -> dict[str, Any]:
         """Forward a chat request to its engine, using that engine's native chat template."""
-        with self._chat_engine(body) as (engine, endpoint, _):
+        with self._chat_engine(body) as (engine, endpoint, _, usage):
             gate = self._chat_gates.get(engine)
             forward = self._chat_body(engine, body, stream=False)
             timeout_s = _answer_timeout(forward)
@@ -714,7 +720,10 @@ class Router:
                 node = http_node(url=f"{endpoint.url}/v1/chat/completions", model=endpoint.model,
                                  timeout_s=timeout_s)
                 try:
-                    return chat_stream.checked_answer(node.call(forward))
+                    answer = chat_stream.checked_answer(node.call(forward))
+                    if usage is not None:
+                        usage.tokens = sandrunes.output_tokens(answer)
+                    return answer
                 except chat_stream.BROKEN as error:
                     # A refused, timed-out, 5xx or unreadable engine is not the caller's fault.
                     raise RouteError(502, f"{engine} failed: {error}") from error
@@ -772,7 +781,7 @@ class Router:
     def _stream_chat(
         self, body: Mapping[str, Any], *, priority: str | None = None
     ) -> Generator[chat_stream.StreamPart]:
-        with self._chat_engine(body, stream=True) as (engine, endpoint, ready):
+        with self._chat_engine(body, stream=True) as (engine, endpoint, ready, usage):
             gate = self._chat_gates.get(engine)
             forward = self._chat_body(engine, body, stream=True)
             payload = json.dumps(forward, allow_nan=False).encode()
@@ -781,6 +790,8 @@ class Router:
                 try:
                     response = open_post(f"{endpoint.url}/v1/chat/completions", payload, timeout_s)
                     with response, closing(chat_stream.relay(response, engine)) as events:
+                        if usage is not None:
+                            events = usage.relay(events)
                         while ready is not None:
                             event = next(events, None)
                             if event is None:
@@ -2071,6 +2082,8 @@ def make_server(router: Router, bind: str, port: int) -> ThreadingHTTPServer:
                 self.wfile.write(text)
             elif self.path == "/metrics.json":
                 self._reply(200, router.metrics())
+            elif self.path == "/v1/telemetry":
+                self._reply(200, router.slot_telemetry.snapshot())
             elif self.path == "/v1/models":
                 served = sorted(({ep.model for ep in router.endpoints.values()}
                                  | {alias for ep in router.endpoints.values() for alias in ep.aliases}) - {""})

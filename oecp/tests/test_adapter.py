@@ -46,6 +46,24 @@ def test_stats_endpoint(stack):
     assert stats["requests_total"] == 0
 
 
+def test_telemetry_forwards_sandrunes_slot_snapshot(stack, monkeypatch):
+    # Only the upstream Composer sees admissions. The L0 shim must not substitute its counters.
+    snapshot = {
+        "concurrent_agent_slots": 4,
+        "slot_admissions_total": 8,
+        "completion_tokens_total": 270,
+        "per_slot_tokens_per_second": {"apple": [10, 20, 30, 40]},
+        "avg_tokens_per_second_per_slot": 25,
+    }
+
+    def telemetry(self):
+        assert self.path == "/v1/telemetry"
+        self._json(snapshot)
+
+    monkeypatch.setattr(FakeUpstream, "do_GET", telemetry)
+    assert http_json(stack + "/v1/telemetry") == (200, snapshot)
+
+
 def test_unadvertised_oecp_op_fails_closed(stack):
     status, data = http_json(stack + "/v1/oecp/session/open", {"model_id": "x"})
     assert status == 501
