@@ -336,43 +336,46 @@ def test_a_missing_drafter_refuses_before_any_request(tmp_path, monkeypatch, cap
         ss.main(["--draft", str(tmp_path / "not-gguf.bin")])
 
 
-def ppl_log(path, model, ppl, *, kind="bf16", file_type=32, chunks=4, arch="qwen3", lines=()):
-    """A llama-perplexity log in the pinned tool's own format (tools/perplexity at LLAMA_COMMIT):
-    the loader's metadata dump with its tensor type counts (the rule a GGUF without
-    general.file_type is read by), then the chunks, the final estimate and the perf line."""
-    types = [f"llama_model_loader: - type  {kind:>4}: {302 if kind == 'f32' else 300:4d} tensors"]
-    if kind != "f32":
-        types.append("llama_model_loader: - type  f32:    2 tensors")
-    ftype_line = [] if file_type is None else [
-        f"llama_model_loader: - kv  29:  general.file_type u32              = {file_type}"]
-    body = [(f"llama_model_loader: loaded meta data with 30 key-value pairs and 523 tensors from {model} "
-             "(version GGUF V3 (latest))"),
-            f"llama_model_loader: - kv   0:  general.architecture str              = {arch}",
-            *ftype_line, *types,
-            f"llama_model_loader: file type   = {kind.upper()}",
-            "llama_perplexity: calculating perplexity over 4 chunks, n_ctx=512, batch_size=2048, n_seq=4",
+def ppl_log(path, ppl, *, chunks=4, lines=()):
+    """A llama-perplexity log as the pinned tool writes it on a hosted run (CI run 52818355140,
+    tools/perplexity at fb8774a7): no loader metadata, the seconds per pass, the chunks, the final
+    estimate."""
+    body = ["0.00.825.100 I perplexity: tokenizing the input ..",
+            "0.00.833.581 I perplexity: calculating perplexity over 4 chunks, n_ctx=512, batch_size=2048, n_seq=4",
+            "0.58.880.600 I perplexity: 58.05 seconds per pass - ETA 0.97 minutes",
             "".join(f"[{i}]{ppl + 0.01 * i:.4f}," for i in range(1, chunks + 1)),
-            f"Final estimate: PPL = {ppl:.4f} +/- {ppl * 0.003:.5f}",
-            ("llama_perf_context_print: prompt eval time =  12345.67 ms /  2048 tokens "
-             "(  6.03 ms per token,   165.90 tokens per second)"), *lines]
+            f"0.59.137.675 I Final estimate: PPL = {ppl:.4f} +/- {ppl * 0.003:.5f}", *lines]
     path.write_text("\n".join(body) + "\n")
     return path
 
 
-def quality(tmp_path, *, reference=9.8765, served=9.9902, reference_kind="bf16", reference_type=32, served_type=7,
+def model_gguf(path, *, arch="qwen3", types=(30, 30, 30, 0), file_type=32):
+    """A GGUF header with general.architecture and, when it has one, general.file_type, over a
+    tensor directory of the given ggml types (30 bf16, 8 q8_0, 0 f32)."""
+    entries = [("general.architecture", 8, _str(arch)), ("general.name", 8, _str("M"))]
+    if file_type is not None:
+        entries.append(("general.file_type", 4, struct.pack("<I", file_type)))
+    body = b"".join(_str(k) + struct.pack("<I", ty) + value for k, ty, value in entries)
+    directory = b"".join(_str(f"t{i}.weight") + struct.pack("<I", 2) + struct.pack("<2Q", 4, 4)
+                         + struct.pack("<I", ty) + struct.pack("<Q", 0) for i, ty in enumerate(types))
+    path.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, len(types), len(entries)) + body + directory + b"\0" * 32)
+
+
+def quality(tmp_path, *, reference=9.8765, served=9.9902, reference_types=(30, 30, 30, 0), reference_type=32,
             corpus_line="", reference_chunks=4, served_chunks=4, reference_arch="qwen3"):
-    """An eval set disjoint from the speed corpus and the two perplexity logs over it; the flags
-    hand them to the harness. A Q8_0 target keeps 98.86% of the BF16 reference by default."""
+    """An eval set disjoint from the speed corpus, a BF16 reference and a Q8_0 target GGUF, and the
+    two perplexity logs over the eval set; the flags hand them to the harness. The target keeps
+    98.86% of the reference by default."""
     eval_set, corpus = tmp_path / "heldout.txt", tmp_path / "corpus.md"
     heldout = ["The door holds itself to a floor before the managed path keeps the port.", "x" * 200]
     corpus.write_text("\n".join(["# Speed workload", "y" * 200, corpus_line]) + "\n")
     eval_set.write_text("\n".join(heldout + [corpus_line]) + "\n")
-    return ["--corpus", str(corpus), "--eval-set", str(eval_set),
-            "--ppl-reference", str(ppl_log(tmp_path / "ppl-reference.log", "M-BF16.gguf", reference,
-                                           kind=reference_kind, file_type=reference_type, arch=reference_arch,
-                                           chunks=reference_chunks)),
-            "--ppl-target", str(ppl_log(tmp_path / "ppl-target.log", "M-Q8_0.gguf", served, kind="q8_0",
-                                        file_type=served_type, chunks=served_chunks))]
+    model_gguf(tmp_path / "M-BF16.gguf", arch=reference_arch, types=reference_types, file_type=reference_type)
+    model_gguf(tmp_path / "M-Q8_0.gguf", types=(8, 8, 8, 0), file_type=7)
+    return ["--corpus", str(corpus), "--eval-set", str(eval_set), "--target", str(tmp_path / "M-Q8_0.gguf"),
+            "--reference-model", str(tmp_path / "M-BF16.gguf"),
+            "--ppl-reference", str(ppl_log(tmp_path / "ppl-reference.log", reference, chunks=reference_chunks)),
+            "--ppl-target", str(ppl_log(tmp_path / "ppl-target.log", served, chunks=served_chunks))]
 
 
 def test_quality_parity_passes_when_the_served_model_keeps_the_reference_perplexity(tmp_path, monkeypatch):
@@ -381,15 +384,16 @@ def test_quality_parity_passes_when_the_served_model_keeps_the_reference_perplex
     assert code == 0 and report["verdict"] == report["parity_verdict"] == "PASS" and report["quality"]["verdict"] == "PASS"
     q = report["quality"]
     assert q["parity"] == pytest.approx(9.8765 / 9.9902) and q["min_parity"] == 0.95
-    assert q["reference"]["file"] == "M-BF16.gguf" and q["reference"]["kind"] == "BF16"
-    assert q["reference"]["file_type"] == 32 and q["reference"]["ppl"] == 9.8765 and q["reference"]["chunks"] == 4
-    assert q["reference"]["architecture"] == "qwen3"
-    assert q["reference"]["tensor_types"] == {"bf16": 300, "f32": 2}
-    assert q["reference"]["chunk_ppl"] == [9.8865, 9.8965, 9.9065, 9.9165]  # one per 512-token chunk
-    assert q["reference"]["uncertainty"] == pytest.approx(9.8765 * 0.003, abs=1e-5)  # the log carries 5 decimals
-    assert q["reference"]["prompt_tokens_per_second"] == 165.90
-    assert q["served"]["file"] == "M-Q8_0.gguf" and q["served"]["kind"] == "Q8_0" and q["served"]["ppl"] == 9.9902
-    assert q["served"]["file_type"] == 7
+    # both models are read from their headers, both numbers from the logs
+    ref, served = q["reference"], q["served"]
+    assert ref["model"]["file"] == "M-BF16.gguf" and ref["model"]["kind"] == "BF16" and ref["model"]["architecture"] == "qwen3"
+    assert ref["model"]["file_type"] == 32 and ref["model"]["tensor_types"] == {"BF16": 3, "F32": 1}
+    assert ref["log"]["ppl"] == 9.8765 and ref["log"]["chunks"] == 4
+    assert ref["log"]["chunk_ppl"] == [9.8865, 9.8965, 9.9065, 9.9165]  # one per 512-token chunk
+    assert ref["log"]["uncertainty"] == pytest.approx(9.8765 * 0.003, abs=1e-5)  # the log carries 5 decimals
+    assert ref["log"]["seconds_per_pass"] == 58.05
+    assert served["model"]["file"] == "M-Q8_0.gguf" and served["model"]["kind"] == "Q8_0"
+    assert served["model"]["file_type"] == 7 and served["log"]["ppl"] == 9.9902
     assert q["eval_set"]["file"] == "heldout.txt" and len(q["eval_set"]["sha256"]) == 64
     assert q["eval_set"]["bytes"] == (tmp_path / "heldout.txt").stat().st_size
     # no line of the eval set is in the speed corpus: that is what held-out means here
@@ -411,23 +415,24 @@ def test_quality_parity_below_the_bar_fails_the_run(tmp_path, monkeypatch):
     # the speed waiver does not waive quality
     code, report, _ = run(tmp_path, monkeypatch, Engine(), *quality(tmp_path, served=10.4691), "--no-require-speed")
     assert code == 1 and report["parity_verdict"] == "PASS" and report["quality"]["verdict"] == "FAIL"
-    # a served perplexity at or under the reference's is full parity
-    code, report, _ = run(tmp_path, monkeypatch, Engine(), *quality(tmp_path, served=9.5))
-    assert code == 0 and report["quality"]["parity"] == 1.0
+    # a served perplexity a hair under the reference's (quantization noise on a finite set) is full parity
+    code, report, _ = run(tmp_path, monkeypatch, Engine(), *quality(tmp_path, served=9.8))
+    assert code == 0 and report["quality"]["verdict"] == "PASS" and report["quality"]["parity"] == 1.0
 
 
 def test_a_quantized_reference_is_not_a_reference(tmp_path, monkeypatch):
-    code, report, _ = run(tmp_path, monkeypatch, Engine(), *quality(tmp_path, reference_kind="q8_0"))
+    code, report, _ = run(tmp_path, monkeypatch, Engine(), *quality(tmp_path, reference_types=(8, 8, 8, 0),
+                                                                     reference_type=7))
     assert code == 1 and report["quality"]["verdict"] == "FAIL"
-    assert "--ppl-reference is Q8_0, not an F32/F16/BF16 reference" in report["reasons"]
-    assert report["quality"]["reference"]["kind"] == "Q8_0"
-    # F16 and F32 are full precision too, and a GGUF without general.file_type (LFM3's BF16)
-    # is read by its tensors, as the loader reads it
-    for kind in ("f16", "f32", "bf16"):
-        code, report, _ = run(tmp_path, monkeypatch, Engine(), *quality(tmp_path, reference_kind=kind,
-                                                                        reference_type=None))
-        assert code == 0 and report["quality"]["reference"]["kind"] == kind.upper()
-        assert report["quality"]["reference"]["file_type"] is None
+    assert "--reference-model is Q8_0, not an F32/F16/BF16 reference" in report["reasons"]
+    assert report["quality"]["reference"]["model"]["kind"] == "Q8_0"
+    # F16 and F32 are full precision too, and a GGUF without general.file_type (LFM3's BF16) is
+    # read by its tensors, as the loader reads it
+    for ggml_type in (1, 0, 30):
+        flags = quality(tmp_path, reference_types=(ggml_type,) * 4, reference_type=None)
+        code, report, _ = run(tmp_path, monkeypatch, Engine(), *flags)
+        assert code == 0 and report["quality"]["reference"]["model"]["kind"] == {1: "F16", 0: "F32", 30: "BF16"}[ggml_type]
+        assert report["quality"]["reference"]["model"]["file_type"] is None
 
 
 def test_an_eval_set_inside_the_corpus_is_not_held_out(tmp_path, monkeypatch):
@@ -447,9 +452,22 @@ def test_a_reference_of_another_architecture_does_not_compare(tmp_path, monkeypa
     # another family's tokenizer splits the eval set into other tokens: the two numbers are not over the same text
     code, report, _ = run(tmp_path, monkeypatch, Engine(), *quality(tmp_path, reference_arch="gemma4"))
     assert code == 1 and report["quality"]["verdict"] == "FAIL"
-    assert ("--ppl-reference is gemma4, not the target's qwen3: the two perplexities are over different tokens"
+    assert ("--reference-model is gemma4, not the target's qwen3: the two perplexities are over different tokens"
             in report["reasons"])
-    assert report["quality"]["reference"]["architecture"] == "gemma4"
+    assert report["quality"]["reference"]["model"]["architecture"] == "gemma4"
+
+
+def test_a_reference_worse_than_its_target_is_not_a_reference(tmp_path, monkeypatch):
+    # CI run 52818355140, gemma-4-E2B-it: the BF16 GGUF (attention in all 35 layers) scored 217.7 against
+    # the Q4_0 target's 84.8 (attention in the first 15). Two graphs, not two precisions: no ratio, no pass.
+    code, report, _ = run(tmp_path, monkeypatch, Engine(), *quality(tmp_path, reference=217.7327, served=84.8018))
+    assert code == 1 and report["quality"]["verdict"] == "FAIL" and report["parity_verdict"] == "PASS"
+    assert report["quality"]["parity"] == 1.0
+    assert report["reasons"] == [("the BF16 reference M-BF16.gguf scores perplexity 217.7327 against the target "
+                                  "M-Q8_0.gguf's 84.8018: it is not the target's full-precision twin")]
+    # a Q8_0 that lands a little under its reference (lfm3 in the same run: 56.91 against 57.12) is noise
+    code, report, _ = run(tmp_path, monkeypatch, Engine(), *quality(tmp_path, reference=57.1186, served=56.91))
+    assert code == 0 and report["quality"]["verdict"] == "PASS" and report["quality"]["parity"] == 1.0
 
 
 def test_no_eval_set_runs_without_a_quality_gate(tmp_path, monkeypatch):
@@ -457,7 +475,7 @@ def test_no_eval_set_runs_without_a_quality_gate(tmp_path, monkeypatch):
     assert code == 0 and report["quality"] is None and report["verdict"] == "PASS"
 
 
-def test_an_incomplete_perplexity_log_refuses_before_any_request(tmp_path, monkeypatch):
+def test_an_incomplete_quality_input_refuses_before_any_request(tmp_path, monkeypatch):
     out = tmp_path / "report.json"
     engine = Engine()
     monkeypatch.setattr(abba, "_post_json", engine)
@@ -466,31 +484,36 @@ def test_an_incomplete_perplexity_log_refuses_before_any_request(tmp_path, monke
     base = ["--prefix-len", "2000", "--gen", "16", "--requests", "2", "--superblocks", "1", "--draft",
             str(tmp_path / "draft.gguf"), "--baseline", "http://stock", "--splice", "http://door", "--out", str(out)]
     flags = quality(tmp_path)
-    # the logs are required with the eval set
-    with pytest.raises(SystemExit, match="--eval-set needs --ppl-reference and --ppl-target"):
+    # the models' headers and the logs are required with the eval set
+    with pytest.raises(SystemExit, match="--eval-set needs --reference-model, --ppl-reference and --ppl-target"):
         ss.main(base + flags[:4])
     # too few chunks: the eval set is short for that tokenizer, or the run was cut
     with pytest.raises(SystemExit, match="ppl-target.log: 3 chunks scored, expected 4"):
         ss.main(base + quality(tmp_path, served_chunks=3))
     # no final estimate (a timeout, a load failure): not a measurement
-    cut = ppl_log(tmp_path / "cut.log", "M-BF16.gguf", 9.8765)
+    cut = ppl_log(tmp_path / "cut.log", 9.8765)
     cut.write_text("\n".join(l for l in cut.read_text().splitlines() if "Final estimate" not in l) + "\n")
-    with pytest.raises(SystemExit, match="cut.log: not a complete llama-perplexity log \\(no final estimate\\)"):
+    with pytest.raises(SystemExit, match=r"cut.log: not a llama-perplexity log \(no final estimate\)"):
         ss.main(base + [f for f in flags if "ppl-reference" not in f] + ["--ppl-reference", str(cut)])
-    with pytest.raises(SystemExit, match=r"corpus.md: not a complete llama-perplexity log \(no model line\)"):
-        ss.main(base + [f for f in flags if "ppl-target" not in f] + ["--ppl-target", str(tmp_path / "corpus.md")])
-    header = ppl_log(tmp_path / "header-only.log", "M.gguf", 9.8765)
-    header.write_text("\n".join(header.read_text().splitlines()[:2]) + "\n")
-    with pytest.raises(SystemExit, match=r"header-only.log: not a complete llama-perplexity log \(no tensor type counts\)"):
-        ss.main(base + [f for f in flags if "ppl-target" not in f] + ["--ppl-target", str(header)])
     with pytest.raises(SystemExit, match="absent.log"):
         ss.main(base + [f for f in flags if "ppl-target" not in f] + ["--ppl-target", str(tmp_path / "absent.log")])
+    # the reference must be a GGUF this harness can read, and so must the target
+    at = flags.index("--reference-model")
+    without_reference = flags[:at] + flags[at + 2:]
+    with pytest.raises(SystemExit, match="No such file or directory: .*reference.gguf"):
+        ss.main(base + without_reference + ["--reference-model", str(tmp_path / "reference.gguf")])
+    (tmp_path / "reference.gguf").write_bytes(b"not a gguf")
+    with pytest.raises(SystemExit, match="reference.gguf: not a GGUF file"):
+        ss.main(base + without_reference + ["--reference-model", str(tmp_path / "reference.gguf")])
+    at = flags.index("--target")
+    with pytest.raises(SystemExit, match="Qwen3-1.7B-Q8_0.gguf"):
+        ss.main(base + flags[:at] + flags[at + 2:] + ["--target", "Qwen3-1.7B-Q8_0.gguf"])
     assert not engine.calls and not out.exists()
 
 
 def test_quality_flags_are_validated(tmp_path, monkeypatch):
     for bad in ("0", "1.5", "abc"):
-        with pytest.raises(SystemExit, match="--min-quality must be in \\(0, 1\\]"):
+        with pytest.raises(SystemExit, match=r"--min-quality must be in \(0, 1\]"):
             ss.main(["--draft", "x", "--min-quality", bad])
     with pytest.raises(SystemExit, match="expected a positive integer"):
         ss.main(["--draft", "x", "--eval-chunks", "0"])

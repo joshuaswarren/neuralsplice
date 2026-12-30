@@ -24,6 +24,13 @@ name: sparse-spec-bench
 # the worker, the door or the patch changes.
 on:
   workflow_dispatch:
+    inputs:
+      min_quality:
+        description: >-
+          Quality parity bar for the combined jobs: the fraction of the reference's perplexity the target must
+          keep. 0.95 is the gate; raise it to watch the gate fail on a real measurement.
+        type: string
+        default: "0.95"
   pull_request:
     paths:
       - benchmarks/aba_sparse_spec.py
@@ -122,6 +129,7 @@ jobs:
       SUPERBLOCKS: "2"
       N_CTX: "8192"
       EVAL_CHUNKS: "4"  # llama-perplexity chunks of 512 tokens over benchmarks/eval/heldout.txt
+      MIN_QUALITY: ${{ inputs.min_quality || '0.95' }}  # the gate's bar; a manual run may raise it
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -230,7 +238,8 @@ jobs:
         if: matrix.mode == 'combined'
         run: |
           # Before any server loads a model: the reference is the largest file the job touches (9.3 GB for
-          # gemma4). Each run is bounded at 20 min; the harness reads the two logs and applies the 95% bar.
+          # gemma4). Each run is bounded at 20 min. The tool prints no loader metadata on a hosted run, so the
+          # harness reads both GGUF headers for architecture and precision and the two logs for the numbers.
           set -o pipefail
           mkdir -p bench
           ppl() {
@@ -240,12 +249,10 @@ jobs:
             # fail here, before the 17-minute ABBA, on an eval set too short for this tokenizer
             scored=$(grep -o '\[[0-9]\+\][0-9.]\+,' "$2" | wc -l)
             [ "$scored" = "$EVAL_CHUNKS" ] || { echo "::error::$1: $scored chunks scored, expected $EVAL_CHUNKS (the eval set is too short for this tokenizer)"; exit 1; }
-            { echo "### $1 on benchmarks/eval/heldout.txt ($EVAL_CHUNKS chunks of 512 tokens)"; grep -E 'general.architecture|- type|file type|\[[0-9]+\]|Final estimate|prompt eval time' "$2"; } | tee -a "$GITHUB_STEP_SUMMARY"
+            { echo "### $1 on benchmarks/eval/heldout.txt ($EVAL_CHUNKS chunks of 512 tokens)"; grep -E 'seconds per pass|^\[[0-9]+\]|Final estimate' "$2"; } | tee -a "$GITHUB_STEP_SUMMARY"
           }
           ppl "$REFERENCE" bench/ppl-reference.log
           ppl "$TARGET" bench/ppl-target.log
-          # the logs are the evidence; the ABBA step needs the disk back
-          rm -f "$REFERENCE"
       - name: Live ABBA on the hosted CPU, token for token
         env:
           MODE: ${{ matrix.mode }}
@@ -302,8 +309,9 @@ jobs:
           if [ "$MODE" = combined ]; then
             harness=benchmarks.aba_sparse_spec
             args+=(--gen "$GEN" --corpus docs/BENCHMARKS.md --draft "$DRAFT" --target "$TARGET"
-                   --eval-set benchmarks/eval/heldout.txt --ppl-reference bench/ppl-reference.log
-                   --ppl-target bench/ppl-target.log --eval-chunks "$EVAL_CHUNKS")
+                   --eval-set benchmarks/eval/heldout.txt --reference-model "$REFERENCE"
+                   --ppl-reference bench/ppl-reference.log --ppl-target bench/ppl-target.log
+                   --eval-chunks "$EVAL_CHUNKS" --min-quality "$MIN_QUALITY")
           fi
           python3 -m "$harness" "${args[@]}" > bench/run.out 2>&1 || status=$?
           curl -fsS http://127.0.0.1:18092/v1/splice/stats > bench/door-stats.json 2>/dev/null || true

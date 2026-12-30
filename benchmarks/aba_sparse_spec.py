@@ -47,22 +47,29 @@ tokens (prompt + generated) per request-second; the speedup is the paired
 geometric mean of per-request tok/s ratios (B/A) with a percentile bootstrap
 interval.
 
-Quality gate (--eval-set FILE, with --ppl-reference and --ppl-target): the
-perplexity of what the path serves against a full-precision reference on a
-held-out eval set, text the speed workload never prompts. The door returns no
-logits, so the scorer is llama-perplexity from the stock tree, run by the
-caller over the eval set with the reference GGUF (F32, F16 or BF16 weights)
-and with --target; both logs are handed to this harness, and while
-the path is token-exact (the parity gate above) the target's perplexity is
-the path's own. quality parity is the fraction of the reference's perplexity
-the target keeps, min(1, ppl_reference / ppl_target), and must be >=
-MIN_QUALITY. The two logs must have scored the same --eval-chunks chunks, and
-the eval set must share no line of HELDOUT_MIN_LINE characters with --corpus.
-A missing, cut or quantized-reference log refuses the run before any request.
-parity_verdict is PASS when everything but the quality and the two speed
-conditions holds; --no-require-speed makes the exit code follow parity and
-quality, for a runner whose speed says nothing about an accelerator. The
-report always carries the full
+Quality gate (--eval-set FILE, with --reference-model, --ppl-reference and
+--ppl-target): the perplexity of what the path serves against a full-precision
+reference on a held-out eval set, text the speed workload never prompts. The
+door returns no logits, so the scorer is llama-perplexity from the stock tree,
+run by the caller over the eval set with the reference GGUF and with --target;
+both logs and both GGUFs are handed to this harness, which reads each header
+for the model's architecture and precision (the type most of its tensors have,
+the loader's own rule for a GGUF without general.file_type), and while the
+path is token-exact (the parity gate above) the target's perplexity is the
+path's own. quality parity is the fraction of the reference's perplexity the
+target keeps, min(1, ppl_reference / ppl_target), and must be >= MIN_QUALITY.
+The reference must be F32, F16 or BF16 and the target's architecture, and must
+not score above the target by more than REFERENCE_SLACK (one that does is not
+the target's full-precision twin, whatever its file says: ggml-org's
+gemma-4-E2B-it BF16 has attention in all 35 layers, its Q4_0 in the first 15,
+and scores 217.7 against the target's 84.8); both logs must have scored the
+same --eval-chunks chunks; the eval set must share no line of HELDOUT_MIN_LINE
+characters with --corpus. A missing or cut log, or
+a quantized reference, refuses the run before any request. parity_verdict is
+PASS when everything but the quality and the two speed conditions holds;
+--no-require-speed makes the exit code follow parity and quality, for a runner
+whose speed says nothing about an accelerator. The report always carries the
+full
 verdict and the decode-only split (A: predicted_ms; B: the door's managed
 draft/verify/commit time), so a gain from the prefix is never read as a gain
 from speculation.
@@ -99,17 +106,25 @@ _GGUF_ARRAY = struct.Struct("<IQ")
 MIN_QUALITY = 0.95
 EVAL_CHUNKS = 4  # llama-perplexity chunks of 512 tokens both logs must have scored
 HELDOUT_MIN_LINE = 40  # a line this long that the eval set shares with the corpus is a leak
-# The tensor type that can serve as the reference: the loader's own rule for a GGUF without
-# general.file_type (LFM3's) is the type most tensors have.
-FULL_PRECISION = {"f32": "F32", "f16": "F16", "bf16": "BF16"}
-_PPL_MODEL = re.compile(r"loaded meta data with \d+ key-value pairs and \d+ tensors from (\S+)")
-_PPL_ARCH = re.compile(r"general\.architecture\s+str\s+=\s+(\S+)")
-_PPL_FILE_TYPE = re.compile(r"general\.file_type\s+u32\s+=\s+(\d+)")
-_PPL_TYPES = re.compile(r"- type\s+(\S+):\s+(\d+) tensors")
+# A full-precision reference scores, over the same tokens, at most this far above the target's own
+# quantized weights: beyond it the two files are not the same graph and the ratio means nothing (CI run
+# 52818355140: ggml-org gemma-4-E2B-it BF16, attention in all 35 layers, scored 217.7 against the Q4_0
+# target's 84.8, whose attention layers are the first 15).
+REFERENCE_SLACK = 0.02
+# ggml.h ggml_type: the tensor types a target or reference GGUF is read by. A model's precision is
+# the type most of its tensors have, the loader's own rule for a GGUF without general.file_type
+# (LFM3's); F32, F16 and BF16 can serve as the reference.
+_GGML_TYPE = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 9: "Q8_1", 10: "Q2_K",
+              11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS",
+              18: "IQ3_XXS", 19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS", 24: "I8",
+              25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0",
+              39: "MXFP4", 40: "NVFP4", 41: "Q1_0", 42: "Q2_0", 43: "F8_E4M3"}
+FULL_PRECISION = {0, 1, 30}
+# llama-perplexity prints its loader metadata at a level it does not emit on a hosted run: the
+# chunk perplexities, the final estimate and the seconds per pass are what its log reliably has.
 _PPL_CHUNK = re.compile(r"\[(\d+)\](\d+\.\d+),")
 _PPL_FINAL = re.compile(r"Final estimate: PPL = (\d+\.\d+) \+/- (\d+\.\d+)")
-_PPL_SPEED = re.compile(r"prompt eval time =\s*[\d.]+ ms /\s*(\d+) tokens "
-                        r"\(\s*[\d.]+ ms per token,\s*([\d.]+) tokens per second\)")
+_PPL_PASS = re.compile(r"perplexity: ([\d.]+) seconds per pass")
 
 
 def _gguf_str(data, off):
@@ -143,16 +158,9 @@ def _gguf_skip_value(data, off):
     return off
 
 
-def drafter_identity(path):
-    """Read a draft GGUF's metadata and tensor directory (never tensor data) and name
-    the DFlash variant llama.cpp's loader picks, by its own rule in
-    src/models/dflash.cpp: markov_w1.weight -> DSpark, else selector_hidden.weight
-    -> DFlash2, else lilicorr.hidden_size -> LiLiCorr, else DFlash."""
-    path = Path(path)
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            digest.update(chunk)
+def _gguf_header(path):
+    """Read a GGUF's metadata (strings, scalars, and the arrays that name a drafter's target
+    layers) and its tensor directory as (name, ggml type) pairs, never tensor data."""
     meta, tensors = {}, []
     if path.stat().st_size < _GGUF_HEADER.size:
         raise ValueError(f"{path}: not a GGUF file")
@@ -168,7 +176,6 @@ def drafter_identity(path):
                 if ty == 8:
                     meta[key], off = _gguf_str(data, off + 4)
                 elif ty == 9:
-                    # arrays that name the drafter's target layers are the only ones kept
                     (ety,) = struct.unpack_from("<I", data, off + 4)
                     end = _gguf_skip_value(data, off)
                     if ety in _GGUF_SCALAR:
@@ -186,12 +193,27 @@ def drafter_identity(path):
                 (ndim,) = struct.unpack_from("<I", data, off)
                 if not 1 <= ndim <= 4:
                     raise ValueError(f"{path}: invalid tensor rank")
+                (ggml_type,) = struct.unpack_from("<I", data, off + 4 + 8 * ndim)
+                tensors.append((name, ggml_type))
                 off += 4 + 8 * ndim + 4 + 8  # rank, dimensions, ggml type, offset
-                tensors.append(name)
         except struct.error as exc:
             raise ValueError(f"{path}: truncated GGUF ({exc})") from exc
+    return meta, tensors
+
+
+def drafter_identity(path):
+    """Read a draft GGUF's metadata and tensor directory (never tensor data) and name
+    the DFlash variant llama.cpp's loader picks, by its own rule in
+    src/models/dflash.cpp: markov_w1.weight -> DSpark, else selector_hidden.weight
+    -> DFlash2, else lilicorr.hidden_size -> LiLiCorr, else DFlash."""
+    path = Path(path)
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    meta, tensors = _gguf_header(path)
+    names = {name for name, _ in tensors}
     arch = meta.get("general.architecture", "")
-    names = set(tensors)
     if arch != "dflash":
         variant = f"not a dflash draft (general.architecture {arch!r})"
     elif "markov_w1.weight" in names:
@@ -207,6 +229,24 @@ def drafter_identity(path):
             "general.name": meta.get("general.name"), "architecture": arch, "variant": variant,
             "block_size": meta.get("dflash.block_size"),
             "target_layers": meta.get("dflash.target_layers"), "base_model": base, "tensors": len(tensors)}
+
+
+def model_identity(path):
+    """What a target or reference GGUF is, from its header alone: its architecture and its
+    precision, the type most of its tensors have (the loader's own rule for a GGUF without
+    general.file_type, LFM3's), with every tensor type counted. Never hashes: the runner
+    that fetched the file has verified its sha256."""
+    path = Path(path)
+    meta, tensors = _gguf_header(path)
+    counts = {}
+    for _, ggml_type in tensors:
+        counts[ggml_type] = counts.get(ggml_type, 0) + 1
+    dominant = max(counts, key=counts.get)
+    kind = _GGML_TYPE.get(dominant, f"ggml type {dominant}")
+    return {"file": path.name, "bytes": path.stat().st_size, "architecture": meta.get("general.architecture"),
+            "general.name": meta.get("general.name"), "kind": kind,
+            "tensor_types": {_GGML_TYPE.get(t, str(t)): n for t, n in sorted(counts.items())},
+            "file_type": meta.get("general.file_type")}
 
 
 def corpus_workload(path, prefix_len, requests, tokenizer_url):
@@ -226,31 +266,23 @@ def corpus_workload(path, prefix_len, requests, tokenizer_url):
 
 
 def perplexity_log(path, *, chunks):
-    """One llama-perplexity run over the eval set: the model, its precision (the type most of
-    its tensors have, as the loader reports it, with general.file_type when the GGUF has
-    one), the per-chunk perplexities, the final estimate and the measured prompt tokens per
-    second. Refuses a log without exactly `chunks` scored chunks and a final estimate: a
-    measurement that is not there cannot pass, and two logs that each scored the same
-    number of chunks scored the same tokens (one tokenizer, one file)."""
+    """One llama-perplexity run over the eval set: the per-chunk perplexities, the final
+    estimate and the seconds per pass it reports. Refuses a log without exactly `chunks`
+    scored chunks and a final estimate: a measurement that is not there cannot pass, and two
+    logs that each scored the same number of chunks scored the same tokens (one tokenizer,
+    one file)."""
     text = Path(path).read_text(encoding="utf-8", errors="replace")
-    model, arch, final = _PPL_MODEL.search(text), _PPL_ARCH.search(text), _PPL_FINAL.search(text)
-    types = {name: int(n) for name, n in _PPL_TYPES.findall(text)}
-    missing = ("no model line" if not model else "no general.architecture" if not arch
-               else "no tensor type counts" if not types else "no final estimate" if not final else None)
-    if missing:
-        raise SystemExit(f"{path}: not a complete llama-perplexity log ({missing})")
+    final = _PPL_FINAL.search(text)
     scored = _PPL_CHUNK.findall(text)
+    if not final:
+        raise SystemExit(f"{path}: not a llama-perplexity log (no final estimate)")
     if len(scored) != chunks:
         raise SystemExit(f"{path}: {len(scored)} chunks scored, expected {chunks}: the eval set is too short "
                          "for this tokenizer or the run was cut short")
-    ftype, speed = _PPL_FILE_TYPE.search(text), _PPL_SPEED.search(text)
-    dominant = max(types, key=types.get)
-    return {"file": Path(model.group(1).strip("'\"")).name, "architecture": arch.group(1),
-            "kind": FULL_PRECISION.get(dominant, dominant.upper()), "tensor_types": types,
-            "file_type": int(ftype.group(1)) if ftype else None,
-            "ppl": float(final.group(1)), "uncertainty": float(final.group(2)),
-            "chunks": len(scored), "chunk_ppl": [float(ppl) for _, ppl in scored],
-            "prompt_tokens_per_second": float(speed.group(2)) if speed else None}
+    seconds = _PPL_PASS.search(text)
+    return {"ppl": float(final.group(1)), "uncertainty": float(final.group(2)), "chunks": len(scored),
+            "chunk_ppl": [float(ppl) for _, ppl in scored],
+            "seconds_per_pass": float(seconds.group(1)) if seconds else None}
 
 
 def heldout_overlap(eval_text, corpus_text):
@@ -267,19 +299,24 @@ def quality_gate(reference, served, *, min_parity, eval_set, overlap=None):
     perplexity the target keeps (1.0 when the target's is the lower), with the conditions
     under which that number means anything: a full-precision reference of the same
     architecture (so both runs tokenized the eval set alike), and an eval set the speed
-    corpus does not contain."""
+    corpus does not contain. `reference` and `served` are each a model_identity() dict
+    under "model" with the perplexity_log() dict under "log"."""
     reasons = []
-    kind = reference["kind"]
-    if kind not in FULL_PRECISION.values():
-        reasons.append(f"--ppl-reference is {kind}, not an F32/F16/BF16 reference")
-    if reference["architecture"] != served["architecture"]:
-        reasons.append(f"--ppl-reference is {reference['architecture']}, not the target's {served['architecture']}: "
-                       "the two perplexities are over different tokens")
-    parity = min(1.0, reference["ppl"] / served["ppl"]) if served["ppl"] > 0 else 0.0
+    kind = reference["model"]["kind"]
+    if kind not in ("F32", "F16", "BF16"):
+        reasons.append(f"--reference-model is {kind}, not an F32/F16/BF16 reference")
+    if reference["model"]["architecture"] != served["model"]["architecture"]:
+        reasons.append(f"--reference-model is {reference['model']['architecture']}, not the target's "
+                       f"{served['model']['architecture']}: the two perplexities are over different tokens")
+    ref_ppl, served_ppl = reference["log"]["ppl"], served["log"]["ppl"]
+    if served_ppl < ref_ppl * (1 - REFERENCE_SLACK):
+        reasons.append(f"the {kind} reference {reference['model']['file']} scores perplexity {ref_ppl:.4f} against the "
+                       f"target {served['model']['file']}'s {served_ppl:.4f}: it is not the target's full-precision twin")
+    parity = min(1.0, ref_ppl / served_ppl) if served_ppl > 0 else 0.0
     if parity < min_parity:
-        reasons.append(f"quality parity {parity:.4f} below {min_parity}: {served['file']} has perplexity "
-                       f"{served['ppl']:.4f} against {reference['ppl']:.4f} for the {kind} reference "
-                       f"{reference['file']} on {eval_set['file']}")
+        reasons.append(f"quality parity {parity:.4f} below {min_parity}: {served['model']['file']} has perplexity "
+                       f"{served['log']['ppl']:.4f} against {reference['log']['ppl']:.4f} for the {kind} reference "
+                       f"{reference['model']['file']} on {eval_set['file']}")
     if overlap:
         reasons.append(f"the eval set is not held out: {overlap} lines of {eval_set['file']} are in the speed corpus")
     return {
@@ -508,7 +545,9 @@ def _parse(argv):
     parser.add_argument("--splice", default="http://127.0.0.1:18092",
                         help="NeuralSplice door over a DFlash2-drafter worker: /v1/completions, /v1/splice/stats")
     parser.add_argument("--draft", required=True, help="the worker's DFlash2 drafter GGUF (identity is read from it)")
-    parser.add_argument("--target", default="", help="name of the target GGUF the server and worker load (recorded)")
+    parser.add_argument("--target", default="",
+                        help="the target GGUF the server and worker load: its name is recorded, and with --eval-set "
+                             "its header is read as the served model of the quality gate")
     parser.add_argument("--gen", type=kv._positive, default=128, help="greedy tokens generated per request")
     parser.add_argument("--requests", type=kv._positive, default=8, help="requests per arm run")
     parser.add_argument("--superblocks", type=kv._positive, default=4, help="A,B,B,A superblocks")
@@ -520,9 +559,11 @@ def _parse(argv):
                         help="exit 0 when parity and quality pass even if the speed conditions fail (the verdict "
                              "still says FAIL)")
     parser.add_argument("--eval-set", help="held-out eval text; with it the quality gate runs and must pass")
-    parser.add_argument("--ppl-reference",
-                        help="llama-perplexity log of the F32/F16/BF16 reference over --eval-set (required with it)")
-    parser.add_argument("--ppl-target", help="llama-perplexity log of --target over --eval-set (required with it)")
+    parser.add_argument("--reference-model",
+                        help="the full-precision (F32/F16/BF16) reference GGUF of the target's model; its header is "
+                             "read with --eval-set (required with it)")
+    parser.add_argument("--ppl-reference", help="llama-perplexity log of --reference-model over --eval-set")
+    parser.add_argument("--ppl-target", help="llama-perplexity log of --target over --eval-set")
     parser.add_argument("--eval-chunks", type=kv._positive, default=EVAL_CHUNKS,
                         help=f"chunks of 512 tokens both perplexity logs must have scored (default {EVAL_CHUNKS})")
     parser.add_argument("--min-quality", type=_quality, default=MIN_QUALITY,
@@ -542,18 +583,20 @@ def main(argv=None):
         raise SystemExit("--sparsity leaves no root to lease")
     quality = None
     if args.eval_set:
-        if not (args.ppl_reference and args.ppl_target):
-            raise SystemExit("--eval-set needs --ppl-reference and --ppl-target: llama-perplexity logs of the "
-                             "full-precision reference and of --target over the eval set")
+        if not (args.reference_model and args.ppl_reference and args.ppl_target):
+            raise SystemExit("--eval-set needs --reference-model, --ppl-reference and --ppl-target: the full-precision "
+                             "GGUF and the llama-perplexity logs of it and of --target over the eval set")
         try:
             eval_bytes = Path(args.eval_set).read_bytes()
             eval_text = eval_bytes.decode("utf-8")
+            models = [model_identity(path) for path in (args.reference_model, args.target)]
             logs = [perplexity_log(path, chunks=args.eval_chunks) for path in (args.ppl_reference, args.ppl_target)]
             corpus_text = Path(args.corpus).read_text(encoding="utf-8") if args.corpus else None
-        except (OSError, UnicodeDecodeError, SystemExit) as exc:
+        except (OSError, UnicodeDecodeError, ValueError, SystemExit) as exc:
             raise SystemExit(f"--eval-set {args.eval_set}: {exc}") from exc
         eval_set = {"file": Path(args.eval_set).name, "sha256": hashlib.sha256(eval_bytes).hexdigest(), "bytes": len(eval_bytes)}
-        quality = quality_gate(*logs, min_parity=args.min_quality, eval_set=eval_set,
+        quality = quality_gate(*[{"model": m, "log": l} for m, l in zip(models, logs)],
+                               min_parity=args.min_quality, eval_set=eval_set,
                                overlap=None if corpus_text is None else heldout_overlap(eval_text, corpus_text))
     try:
         prompts = (corpus_workload(args.corpus, args.prefix_len, args.requests, args.baseline) if args.corpus
@@ -593,8 +636,9 @@ def main(argv=None):
                     f" stock-cache C=A {stock_cache['identical_to_baseline']}/{stock_cache['total']} "
                     f"B=C {stock_cache['splice_identical_to_it']}/{stock_cache['total']}")
     quality_text = "" if quality is None else (
-        f" quality {quality['parity']:.4f} (served {quality['served']['ppl']:.4f}, {quality['reference']['kind']} "
-        f"reference {quality['reference']['ppl']:.4f}, {quality['eval_set']['file']})")
+        f" quality {quality['parity']:.4f} (served {quality['served']['log']['ppl']:.4f}, "
+        f"{quality['reference']['model']['kind']} reference {quality['reference']['log']['ppl']:.4f}, "
+        f"{quality['eval_set']['file']})")
     print(f"{report['verdict']}: speedup {report['speedup']} ci95 {report['ci95']} parity "
           f"{parity['identical']}/{parity['total']} spec {report['spec']['accepted']}/{report['spec']['offered']} "
           f"decode x{report['decode']['ratio']} drafter {draft['variant']}{control_text}{quality_text}")

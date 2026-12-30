@@ -49,7 +49,7 @@ def _quality(report):
     q = report.get("quality")
     if not q:
         return "n/a"
-    return f"{q['parity']:.1%} ({q['served']['ppl']:.2f}/{q['reference']['ppl']:.2f})"
+    return f"{q['parity']:.1%} ({q['served']['log']['ppl']:.2f}/{q['reference']['log']['ppl']:.2f})"
 
 
 def _first_difference(report):

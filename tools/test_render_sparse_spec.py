@@ -21,7 +21,7 @@ def report(**over):
 
 def test_row_and_reasons(tmp_path):
     difference = {"request": 3, "index": 45, "baseline_id": 1, "splice_id": 2, "stock_cache_id": 2}
-    quality = {"parity": 0.9431, "served": {"ppl": 10.4383}, "reference": {"ppl": 9.8441}}
+    quality = {"parity": 0.9431, "served": {"log": {"ppl": 10.4383}}, "reference": {"log": {"ppl": 9.8441}}}
     paths = []
     for i, r in enumerate([report(),
                            report(target="U.gguf", verdict="FAIL", speedup=None, ci95=[None, None],

@@ -538,12 +538,17 @@ corpus never prompts) with the family's BF16 reference GGUF and with the
 target, four chunks of 512 tokens each, and the target must keep at least 95%
 of the reference's perplexity (`min(1, ppl_reference / ppl_target)`). The door
 returns no logits, so this is the perplexity of the model the path serves,
-which is the path's own while the path is token-exact. The reference must be
-F32/F16/BF16 by its tensors and the same architecture as the target, and the
-eval set must share no 40-character line with `docs/BENCHMARKS.md`; a missing,
-cut or quantized-reference log refuses the run. `--no-require-speed` does not
-waive it. The report's `quality` block carries both perplexities, the measured
-prompt tokens per second, the eval set's sha256 and the overlap check.
+which is the path's own while the path is token-exact. The harness reads both
+GGUF headers for the models' architecture and precision (the type most of a
+model's tensors have, the loader's rule; the tool prints no loader metadata on
+a hosted run): the reference must be F32/F16/BF16 and the target's
+architecture, and the eval set must share no 40-character line with
+`docs/BENCHMARKS.md`. A missing or cut log, a reference that is not a GGUF, or
+a quantized reference refuses the run before any request. `--no-require-speed`
+does not waive it. The report's `quality` block carries both models' tensor
+types, both perplexities with the seconds per pass, the eval set's sha256 and
+the overlap check; a manual `workflow_dispatch` run can raise the bar
+(`min_quality`) to watch the gate fail on a real measurement.
 
 CI re-evaluates 128 shared tokens on Qwen3 and Gemma4, and 512 on LFM3,
 plus 256 private tokens in each case. `--cpu-last-logits` matches stock's
