@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 import platform
 import subprocess
@@ -99,7 +100,7 @@ def _read_temp(path: Path) -> float | None:
     except (OSError, ValueError):
         return None
     # Some drivers report 0 for "no sensor"; a real CPU/GPU is never at 0 C under load.
-    return milli / 1000.0 if milli > 0 else None
+    return milli / 1000.0 if math.isfinite(milli) and milli > 0 else None
 
 
 def cpu_sensor(root: Path = HWMON_ROOT) -> Reading:
@@ -127,24 +128,50 @@ def cpu_sensor(root: Path = HWMON_ROOT) -> Reading:
     return Reading(hottest, f"hwmon:{driver}" if driver else "unavailable")
 
 
-def gpu_sensor() -> Reading:
-    """The hottest NVIDIA GPU's temperature, or None when there is no CUDA device."""
+def gpu_telemetry() -> tuple[Reading, float | None]:
+    """Independent maxima across cards. NVIDIA fan.speed is a target %, not RPM."""
+    unavailable = Reading(None, "unavailable")
     try:
         done = subprocess.run(
-            ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=temperature.gpu,fan.speed", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=5, check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return Reading(None, "unavailable")
-    readings = []
+        return unavailable, None
+    if done.returncode:
+        return unavailable, None
+    temperatures, fans = [], []
     for line in done.stdout.splitlines():
+        temp, _, fan = line.partition(",")
         try:
-            readings.append(float(line.strip()))
+            if 0 < (value := float(temp)) < math.inf:
+                temperatures.append(value)
         except ValueError:
+            pass
+        try:
+            if 0 <= (value := float(fan)) <= 100:
+                fans.append(value)
+        except ValueError:
+            pass
+    reading = Reading(max(temperatures), "nvidia-smi") if temperatures else unavailable
+    return reading, max(fans, default=None)
+
+
+def gpu_sensor() -> Reading:
+    return gpu_telemetry()[0]
+
+
+def fan_rpm(root: Path = HWMON_ROOT) -> int | None:
+    """Fastest reported tachometer. A stopped fan really can report zero."""
+    speeds = []
+    for path in root.glob("hwmon*/fan[0-9]*_input"):
+        try:
+            speed = int(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             continue
-    if done.returncode != 0 or not readings:
-        return Reading(None, "unavailable")
-    return Reading(max(readings), "nvidia-smi")
+        if speed >= 0:
+            speeds.append(speed)
+    return max(speeds, default=None)
 
 
 def sample(source: Callable[[], Reading]) -> Reading:
