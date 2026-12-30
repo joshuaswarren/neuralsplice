@@ -1,0 +1,162 @@
+{
+  "ci": [
+    0.7862399364417942,
+    0.8552198614184289
+  ],
+  "iters": 10000,
+  "legs": {
+    "config_migrate": {
+      "plain": [
+        1,
+        4
+      ],
+      "spec": [
+        2,
+        3
+      ]
+    },
+    "incident_timeline": {
+      "plain": [
+        1,
+        4
+      ],
+      "spec": [
+        2,
+        3
+      ]
+    },
+    "load_bursts": {
+      "plain": [
+        1,
+        4
+      ],
+      "spec": [
+        2,
+        3
+      ]
+    },
+    "log_triage": {
+      "plain": [
+        1,
+        4
+      ],
+      "spec": [
+        2,
+        3
+      ]
+    },
+    "priority_matrix": {
+      "plain": [
+        1,
+        4
+      ],
+      "spec": [
+        2,
+        3
+      ]
+    },
+    "refactor_plan": {
+      "plain": [
+        1,
+        4
+      ],
+      "spec": [
+        2,
+        3
+      ]
+    },
+    "regex_fix": {
+      "plain": [
+        1,
+        4
+      ],
+      "spec": [
+        2,
+        3
+      ]
+    },
+    "spec_review": {
+      "plain": [
+        1,
+        4
+      ],
+      "spec": [
+        2,
+        3
+      ]
+    },
+    "summary_ranks": {
+      "plain": [
+        1,
+        4
+      ],
+      "spec": [
+        2,
+        3
+      ]
+    },
+    "table_extract": {
+      "plain": [
+        1,
+        4
+      ],
+      "spec": [
+        2,
+        3
+      ]
+    },
+    "test_gen": {
+      "plain": [
+        1,
+        4
+      ],
+      "spec": [
+        2,
+        3
+      ]
+    }
+  },
+  "mean": 0.819525923707235,
+  "ppl_delta": null,
+  "ratios": {
+    "config_migrate": 0.8074171610753312,
+    "incident_timeline": 0.8614748918921498,
+    "load_bursts": 0.9088266882443388,
+    "log_triage": 0.762944045305855,
+    "priority_matrix": 0.7544859914759968,
+    "refactor_plan": 0.7685959743162682,
+    "regex_fix": 0.7418421753228538,
+    "spec_review": 0.8224103456512784,
+    "summary_ranks": 0.8161205723285568,
+    "table_extract": 0.9306867975310191,
+    "test_gen": 0.8399805176359368
+  },
+  "seed": 20261229,
+  "verdict": {
+    "checks": {
+      "ci_low": {
+        "floor": 1.9,
+        "ok": false,
+        "value": 0.7862399364417942
+      },
+      "perplexity": {
+        "ceiling": 0.05,
+        "ok": false,
+        "value": null,
+        "why": "no perplexity numbers supplied"
+      },
+      "point_ratio": {
+        "floor": 2.0,
+        "ok": false,
+        "value": 0.819525923707235
+      }
+    },
+    "failed": [
+      "point_ratio",
+      "ci_low",
+      "perplexity"
+    ],
+    "passed": false,
+    "prompts": 11
+  }
+}
