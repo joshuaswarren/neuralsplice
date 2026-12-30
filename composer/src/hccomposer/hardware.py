@@ -435,6 +435,14 @@ def hardware_signature(inventory: HostInventory) -> str:
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def _vram_free_bytes(device: Path) -> int | None:
+    total = _read(device / "mem_info_vram_total")
+    used = _read(device / "mem_info_vram_used")
+    if not (total and total.isdigit() and int(total) > 0 and used and used.isdigit()):
+        return None
+    return max(0, int(total) - int(used))
+
+
 def _sysfs_vram_free(root: Path) -> int | None:
     """Free bytes in the roomiest dedicated-VRAM pool sysfs reports, or None.
 
@@ -445,11 +453,9 @@ def _sysfs_vram_free(root: Path) -> int | None:
     best = None
     for node in sorted((root / "sys/class/drm").glob("renderD*")):
         device = (node / "device").resolve()
-        total = _read(device / "mem_info_vram_total")
-        used = _read(device / "mem_info_vram_used")
-        if not (total and total.isdigit() and int(total) > 0 and used and used.isdigit()):
+        free = _vram_free_bytes(device)
+        if free is None:
             continue
-        free = max(0, int(total) - int(used))
         best = free if best is None else max(best, free)
     return best
 

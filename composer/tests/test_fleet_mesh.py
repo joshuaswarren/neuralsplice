@@ -455,6 +455,37 @@ def test_oecp_l0_probe_captures_vocab_topology_and_native_spec():
     assert rt.slots_total == 4 and rt.slots_busy == 1
 
 
+def test_mesh_egpu_health_gates_all_slots_until_the_hot_card_recovers():
+    clock = FakeClock()
+    cfg = m5_m2_rx9070_topology(rx9070_models=("chat",), policy=MeshPolicy(egpu_thermal_threshold=1))
+    calls = []
+    level = 2
+
+    def get(url, timeout_s, headers):
+        calls.append(url)
+        assert url.endswith("/health")
+        if ":18084/" in url:
+            return {"thermal_throttle_level": 0, "available_vram_bytes": 1234}
+        assert ":18085/" in url
+        return {"thermal_throttle_level": level, "available_vram_bytes": 1024}
+
+    tracker = PeerHealthTracker(cfg, get_json=get, clock=clock)
+    devices = tracker.probe_egpu_pool()
+    assert list(devices) == ["m2max/m2-rx9070"]  # chat and drafter share the same device
+    assert devices["m2max/m2-rx9070"].thermal_throttle_level == 2
+    assert devices["m2max/m2-rx9070"].available_vram_bytes == 1024
+    with pytest.raises(MeshError, match="exceeds threshold 1") as exc:
+        tracker.acquire_slot("m5-primary", 10)
+    assert exc.value.status == 503
+    assert tracker.runtime("m5-primary").inflight == tracker.runtime("m5-primary").inflight_tokens == 0
+    assert len(calls) == 2
+    level = 1
+    clock.advance(cfg.policy.health_ttl_s)
+    tracker.acquire_slot("m5-primary", 10)
+    assert tracker.runtime("m5-primary").inflight == 1
+    tracker.release_slot("m5-primary", 10)
+
+
 def test_mesh_slot_admission_counts_only_busy_external_workers(capsys):
     tracker = PeerHealthTracker(m5_m2_rx9070_topology(rx9070_models=("chat",)))
     tracker.acquire_slot("m2-rx9070-chat", 10)

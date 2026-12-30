@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from hccomposer import augur, chat_stream
+from hccomposer.egpu_health import DeviceHealth, thermal_rejection
 from hccomposer.http_limits import LimitedHandler, LimitedServer
 from hccomposer.linkprobe import LinkMeasurement
 from hccomposer.planner import (
@@ -574,6 +575,7 @@ class MeshPolicy:
     draft_round_overhead_s: float = 0.015
     draft_margin: float = 0.05
     prefer_egpu_drafter: bool = True
+    egpu_thermal_threshold: int | None = None
 
     def __post_init__(self) -> None:
         _finite_positive(self.prefix_affinity_ttl_s, "policy.prefix_affinity_ttl_s")
@@ -593,6 +595,8 @@ class MeshPolicy:
             raise ValueError("policy.draft_acceptance_assume must be in (0, 1)")
         _finite_nonneg(self.draft_round_overhead_s, "policy.draft_round_overhead_s")
         _finite_nonneg(self.draft_margin, "policy.draft_margin")
+        if self.egpu_thermal_threshold is not None:
+            _nonneg_int(self.egpu_thermal_threshold, "policy.egpu_thermal_threshold")
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1117,6 +1121,8 @@ class _EndpointRuntime:
     oecp_topology_kind: str = ""
     slots_total: int = 0
     slots_busy: int = 0
+    egpu_health: DeviceHealth = field(default_factory=DeviceHealth)
+    egpu_sampled_at: float | None = None
     inflight: int = 0
     inflight_tokens: int = 0
     circuit: _CircuitState = field(default_factory=_CircuitState)
@@ -1136,6 +1142,7 @@ class PeerHealthTracker:
         self._get_json = get_json
         self._clock = clock
         self._lock = threading.RLock()
+        self._egpu_probe_lock = threading.Lock()
         self._link_circuits: dict[tuple[str, str], _CircuitState] = {
             (node.id, link.name): _CircuitState()
             for node in config.nodes
@@ -1339,6 +1346,13 @@ class PeerHealthTracker:
         if isinstance(health_doc.get("slots_busy"), int):
             rt.slots_busy = max(0, int(health_doc["slots_busy"]))
 
+    def _health_doc(self, base: str, headers: Mapping[str, str] | None) -> Mapping[str, Any]:
+        with suppress(OSError, ValueError, RecursionError):
+            doc = self._get_json(f"{base}/health", min(self.config.policy.probe_timeout_s, 0.75), headers)
+            if isinstance(doc, Mapping):
+                return doc
+        return {}
+
     def probe_endpoint(self, endpoint_id: str, *, force: bool = False) -> tuple[bool, MeshLink | None]:
         """Probe an endpoint across its node's ordered links (TB4 first, then 10GbE).
 
@@ -1400,13 +1414,7 @@ class PeerHealthTracker:
                         break
                 except (OSError, ValueError, urllib.error.URLError):
                     continue
-            health_doc: Mapping[str, Any] | None = None
-            try:
-                cand_h = self._get_json(f"{base}/health", min(timeout_s, 0.75), headers)
-                if isinstance(cand_h, Mapping):
-                    health_doc = cand_h
-            except (OSError, ValueError, urllib.error.URLError):
-                pass
+            health_doc = self._health_doc(base, headers)
 
             self.record_endpoint_success(endpoint_id, link.name, rtt_ms=rtt_ms)
             with self._lock:
@@ -1415,8 +1423,10 @@ class PeerHealthTracker:
                     rt.discovered_models = found_models
                 if oecp_doc is not None:
                     self._apply_oecp_l0(rt, ep, oecp_doc)
-                if health_doc is not None:
-                    self._apply_health_hints(rt, health_doc)
+                self._apply_health_hints(rt, health_doc)
+                if ep.accelerator and ep.accelerator.external:
+                    rt.egpu_health = DeviceHealth.from_health(health_doc)
+                    rt.egpu_sampled_at = self._clock()
             return True, link
 
         for bad_link, bad_err, was_refused in failed_links:
@@ -1437,9 +1447,37 @@ class PeerHealthTracker:
             }
         return results
 
+    def probe_egpu_pool(self, *, force: bool = True) -> dict[str, DeviceHealth]:
+        """Read each external device, reusing recent /health hints without touching liveness."""
+        devices: dict[str, DeviceHealth] = {}
+        policy = self.config.policy
+        with self._egpu_probe_lock:
+            for ep in self.config.endpoints:
+                if not ep.accelerator or not ep.accelerator.external:
+                    continue
+                with self._lock:
+                    rt = self._endpoints[ep.id]
+                    when = rt.egpu_sampled_at
+                    sample = rt.egpu_health
+                if force or when is None or self._clock() - when >= policy.health_ttl_s:
+                    _, link, _ = self.endpoint_available(ep.id)
+                    sample = DeviceHealth()
+                    if link:
+                        headers = {"Authorization": ep.authorization} if ep.authorization else None
+                        sample = DeviceHealth.from_health(self._health_doc(ep.base_url(link), headers))
+                    with self._lock:
+                        rt.egpu_health = sample
+                        rt.egpu_sampled_at = self._clock()
+                key = f"{ep.node_id}/{ep.accelerator.id}"
+                devices[key] = devices[key].combine(sample) if key in devices else sample
+        return devices
+
     # ---- inflight accounting
 
     def acquire_slot(self, endpoint_id: str, prompt_tokens: int) -> None:
+        threshold = self.config.policy.egpu_thermal_threshold
+        if threshold is not None and (reason := thermal_rejection(self.probe_egpu_pool(force=False), threshold)):
+            raise MeshError(503, reason)
         with self._lock:
             rt = self._endpoints[endpoint_id]
             rt.inflight += 1
@@ -1498,6 +1536,7 @@ class PeerHealthTracker:
                     "aliases": list(ep.aliases),
                     "roles": sorted(ep.roles),
                     "accelerator": ep.accelerator.as_dict() if ep.accelerator else None,
+                    "egpu_health": asdict(rt.egpu_health) if ep.accelerator and ep.accelerator.external else None,
                     "available": ok,
                     "reason": reason,
                     "active_link": link.name if link else None,
