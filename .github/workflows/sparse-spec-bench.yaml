@@ -41,21 +41,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # sha256 = the resolve URL's X-Linked-Etag (the content hash). The CDN's
+          # own ETag on these files is the Xet hash, which sha256sum will not match.
           - family: qwen3
             target: Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d27/Qwen3-1.7B-Q8_0.gguf
-            target_sha256: 0765e15700b0f9aebe441b64af38978f083447471b9854e10a18c644740e1a6d
+            target_sha256: 061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a
             draft: oneiron-dev/Qwen3-1.7B-DFlash2-GGUF/resolve/318bfc12faa2/qwen3-17b-dflash2-Q8_0.gguf
-            draft_sha256: 9eb19c625b8e87290cf04d01a7a6d9b6eb666b69f6dd3b956c12672261e9b6a3
+            draft_sha256: 4355225608bd73ddcc23d4c0d33451b7bc44043d36dfc5e57c0039e62b588c86
           - family: lfm3
             target: LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5/LFM3-1.7B-Q8_0.gguf
-            target_sha256: 9b4048d8f5e7eee0c5f64f31adf28052415b87b95e7e878c7f95ab621d90c7b6
+            target_sha256: 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
             draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
-            draft_sha256: 671d1a27f34efad08e2423ea7760f1aef2467024cd023c1c8f080583b18dc677
+            draft_sha256: 0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0
           - family: gemma4  # the stock server's context must hold the prefix, the suffix and the answer
             target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
-            target_sha256: 424921f1fc149888b7a368d73e95af5fea8c94c0e7d065711965e5fd50ac40ce
+            target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
-            draft_sha256: 26d316fcaead955222ade0ef21648dd39ad81604ed32bd1234b82e4c4b52cc2e
+            draft_sha256: 6fee6aed5c650ee17289e63c30c79cdad8e7ac013eff64a5076d3f5110fd6e6b
     env:
       LLAMA_COMMIT: fb8774a79f7138415cb6d48d5fc85c632bfcdc0f
       PREFIX_LEN: "4096"
