@@ -29,6 +29,25 @@ env:
   COREGLASS_PIN_SHA: 39ecda635054f77ac95ae20d3bc1b8136989382a
 
 jobs:
+  # Proof receipts are content pins, not a substitute for the Lean proof job in gates.yaml:
+  # this job catches a proof added without a receipt, a receipt left stale by a proof edit,
+  # or either side deleted. It runs on every PR because a path filter is exactly what a
+  # missing-proof change would otherwise evade.
+  coreglass-kernel-proof-receipts:
+    runs-on: [self-hosted]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Coreglass kernel proof receipts (missing or stale fails)
+        run: python3 tools/ci_coreglass_kernel_proofs.py
+
   coreglass-spec-gate:
     runs-on: [self-hosted]
     timeout-minutes: 10
