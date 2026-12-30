@@ -70,7 +70,9 @@ jobs:
             draft_sha256: 6fee6aed5c650ee17289e63c30c79cdad8e7ac013eff64a5076d3f5110fd6e6b
     env:
       LLAMA_COMMIT: fb8774a79f7138415cb6d48d5fc85c632bfcdc0f
-      PREFIX_LEN: "4096"
+      # A 4-thread CPU evaluates a 1.7B Q8_0 prompt at about 44 tok/s: 4096 + 256 per A leg
+      # kept the qwen3 job past the hosted-runner cut that ended runs 52656198707 and 52664518945.
+      PREFIX_LEN: "2048"
       GEN: "64"
       REQUESTS: "4"
       SUPERBLOCKS: "2"
@@ -182,7 +184,9 @@ jobs:
             --ctx-size "$N_CTX" --parallel 1 --threads 4 > bench/stock-server.log 2>&1 &
           up 8080 || { echo "::error::the stock server did not start"; tail -20 bench/stock-server.log; exit 1; }
           # B: the door owns the channels, the worker joins them. `combined` attaches the DFlash2 drafter and
-          # verifies one row per pass (LS_VERIFY_LIMIT=1, the serial control); `lease-only` runs plain decode.
+          # verifies one row per pass (LS_VERIFY_LIMIT=1, the serial control), and keeps drafting: the worker's
+          # economics gate turns a losing drafter off (62 rounds in on qwen3, 575 on lfm3, both 4-thread CPUs),
+          # which is right in service and hides the combined path here. `lease-only` runs plain decode.
           door=(serve --session g24-abba --listen 127.0.0.1:18092 --in drv2a --out b2drv --timeout 1800
                 --detokenize-url http://127.0.0.1:8080/detokenize --chans "drv2a:u32:1x$N_CTX;b2drv:u32:1x1048576")
           worker=(--model "$TARGET" --layers 0:-1 --first --last --session g24-abba --chan-in drv2a --chan-out b2drv
@@ -190,7 +194,7 @@ jobs:
           if [ "$MODE" = combined ]; then
             door+=(--managed-decode --spec-k 2)
             worker+=(--draft-spec draft-dflash2 --draft-model "$DRAFT")
-            export LS_VERIFY_LIMIT=1
+            export LS_VERIFY_LIMIT=1 LS_ECON_OFF=1
           fi
           layer-splice/native/splice-core/zig-out/bin/splice-core "${door[@]}" > bench/door.log 2>&1 &
           layer-splice/native/ls-worker-llamacpp "${worker[@]}" > bench/worker.log 2>&1 &
