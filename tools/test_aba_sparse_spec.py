@@ -199,6 +199,26 @@ def test_the_control_arm_attributes_a_difference(tmp_path, monkeypatch):
     assert report["parity"]["baseline_repeatable_requests"] == 2
 
 
+def test_a_corpus_builds_the_prefix_and_suffixes_from_real_text(tmp_path, monkeypatch):
+    corpus = tmp_path / "doc.md"
+    corpus.write_text("abcdefghij" * 60)  # 600 bytes -> 600 ids under the fake tokenizer
+    monkeypatch.setattr(abba, "_post_json", Engine())
+    prompts = ss.corpus_workload(corpus, 300, 2, "http://stock")
+    assert [len(p) for p in prompts] == [556, 556]
+    # the prefix is the file's first 300 ids (a 10-id cycle); each suffix is the next run of the same file
+    cycle = lambda start: [98 + (start + i) % 10 for i in range(256)]
+    assert prompts[0][:300] == [98 + i % 10 for i in range(300)] and prompts[1][:300] == prompts[0][:300]
+    assert prompts[0][300:] == cycle(300) and prompts[1][300:] == cycle(556)
+    # a file too short for every request is repeated until it covers them
+    short = tmp_path / "short.md"
+    short.write_text("ab")
+    repeated = ss.corpus_workload(short, 4, 2, "http://stock")[1]
+    assert repeated[:4] == [98, 99, 98, 99] and len(repeated) == 4 + 256 and set(repeated[4:]) == {98, 99}
+    (tmp_path / "empty.md").write_text("")
+    with pytest.raises(SystemExit, match="nonempty token sequence"):
+        ss.corpus_workload(tmp_path / "empty.md", 4, 2, "http://stock")
+
+
 def test_no_control_skips_arm_c(tmp_path, monkeypatch):
     code, report, bodies = run(tmp_path, monkeypatch, Engine(), "--no-control")
     assert code == 0 and report["stock_cache_control"] is None

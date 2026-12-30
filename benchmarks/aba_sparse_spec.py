@@ -2,7 +2,11 @@
 
 Workload (prefill-heavy): every request is one shared prefix of --prefix-len
 tokens plus aba_kv_reuse.SUFFIX_LEN private tokens, answered with --gen greedy
-tokens. Two arms, both driven client-side from this host:
+tokens. The prefix and the suffixes are random common words (aba_kv_reuse's
+workload, comparable with its lease report), or with --corpus FILE the first
+--prefix-len tokens of a natural-text file and its next SUFFIX_LEN-token runs
+as the suffixes, so a drafter meets real text. Two arms, both driven
+client-side from this host:
 
   A  stock llama-server, POST /completion with cache_prompt=false and no
      drafter: every request re-evaluates its whole prompt, one token per step.
@@ -176,6 +180,22 @@ def drafter_identity(path):
             "general.name": meta.get("general.name"), "architecture": arch, "variant": variant,
             "block_size": meta.get("dflash.block_size"),
             "target_layers": meta.get("dflash.target_layers"), "base_model": base, "tensors": len(tensors)}
+
+
+def corpus_workload(path, prefix_len, requests, tokenizer_url):
+    """Token ids of a natural-text file: the shared prefix is its first --prefix-len
+    tokens and each request continues it with the next SUFFIX_LEN tokens of the same
+    file, so every answer follows real text and a drafter has something to draft
+    from. The file is repeated until it covers every request."""
+    text = Path(path).read_text(encoding="utf-8")
+    ids = []
+    while len(ids) < prefix_len + requests * kv.SUFFIX_LEN:
+        try:
+            ids += abba._ids(text, tokenizer_url)
+        except ValueError as exc:
+            raise SystemExit(f"--corpus {path}: {exc}") from exc
+    return [ids[:prefix_len] + ids[prefix_len + i * kv.SUFFIX_LEN:prefix_len + (i + 1) * kv.SUFFIX_LEN]
+            for i in range(requests)]
 
 
 def get_json(url, timeout=30):
@@ -375,6 +395,7 @@ def _parse(argv):
     parser.add_argument("--requests", type=kv._positive, default=8, help="requests per arm run")
     parser.add_argument("--superblocks", type=kv._positive, default=4, help="A,B,B,A superblocks")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--corpus", help="natural-text file for the prefix and the suffixes (default: random prose)")
     parser.add_argument("--no-control", action="store_true",
                         help="skip control arm C (stock server with its own prompt cache), which is not timed")
     parser.add_argument("--no-require-speed", action="store_true",
@@ -391,7 +412,8 @@ def main(argv=None):
         raise SystemExit(f"--draft {args.draft}: {exc}") from exc
     root_prefix = args.prefix_len - round(args.sparsity * args.prefix_len)
     try:
-        prompts = kv.workload(args.prefix_len, args.requests, args.seed, args.baseline)
+        prompts = (corpus_workload(args.corpus, args.prefix_len, args.requests, args.baseline) if args.corpus
+                   else kv.workload(args.prefix_len, args.requests, args.seed, args.baseline))
         door = get_json(args.splice + "/v1/splice/stats")
     except OSError as exc:
         raise SystemExit(f"endpoints unreachable ({args.baseline}, {args.splice}): {exc}") from exc
@@ -406,6 +428,8 @@ def main(argv=None):
         "workload": {"prefix_len": args.prefix_len, "sparsity": args.sparsity, "root_prefix": root_prefix,
                      "suffix_len": kv.SUFFIX_LEN, "gen": args.gen, "requests": args.requests,
                      "superblocks": args.superblocks, "seed": args.seed,
+                     "corpus": None if not args.corpus else {
+                         "file": Path(args.corpus).name, "sha256": hashlib.sha256(Path(args.corpus).read_bytes()).hexdigest()},
                      "prompt_ids_sha256": hashlib.sha256(json.dumps(prompts).encode()).hexdigest()},
         "target": args.target,
         "arms": {"baseline": {"url": args.baseline, "request": "stock /completion, cache_prompt=false, no drafter"},

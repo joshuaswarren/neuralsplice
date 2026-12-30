@@ -4,7 +4,9 @@ name: sparse-spec-bench
 # llama-server, on a hosted CPU runner. Three model families, one pinned target and one pinned public DFlash2 drafter
 # each, in two modes:
 #
-#   combined    benchmarks/aba_sparse_spec: A = stock /completion with cache_prompt=false and no drafter,
+#   combined    benchmarks/aba_sparse_spec over docs/BENCHMARKS.md as the corpus (the prefix is its first
+#               --prefix-len tokens, each suffix the next 256 of the same file): A = stock /completion with
+#               cache_prompt=false and no drafter,
 #               B = `splice-core serve --managed-decode` over ls-worker-llamacpp started with --draft-spec
 #               draft-dflash2, a session root lease on every request, LS_VERIFY_LIMIT=1 (the serial VERIFY control).
 #               B must restore the root AND draft on every timed request and return A's raw token ids. C = the stock
@@ -52,45 +54,48 @@ jobs:
         include:
           - mode: combined
             family: qwen3
+            prefix: "2048"
             target: Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d27/Qwen3-1.7B-Q8_0.gguf
             target_sha256: 061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a
             draft: oneiron-dev/Qwen3-1.7B-DFlash2-GGUF/resolve/318bfc12faa2/qwen3-17b-dflash2-Q8_0.gguf
             draft_sha256: 4355225608bd73ddcc23d4c0d33451b7bc44043d36dfc5e57c0039e62b588c86
           - mode: lease-only
             family: qwen3
+            prefix: "2048"
             target: Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d27/Qwen3-1.7B-Q8_0.gguf
             target_sha256: 061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a
             draft: oneiron-dev/Qwen3-1.7B-DFlash2-GGUF/resolve/318bfc12faa2/qwen3-17b-dflash2-Q8_0.gguf
             draft_sha256: 4355225608bd73ddcc23d4c0d33451b7bc44043d36dfc5e57c0039e62b588c86
           - mode: combined
             family: lfm3
+            prefix: "2048"
             target: LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5/LFM3-1.7B-Q8_0.gguf
             target_sha256: 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
             draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
             draft_sha256: 0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0
           - mode: lease-only
             family: lfm3
+            prefix: "2048"
             target: LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5/LFM3-1.7B-Q8_0.gguf
             target_sha256: 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
             draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
             draft_sha256: 0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0
           - mode: combined
             family: gemma4  # the stock server's context must hold the prefix, the suffix and the answer
+            prefix: "4096"
             target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
             draft_sha256: 6fee6aed5c650ee17289e63c30c79cdad8e7ac013eff64a5076d3f5110fd6e6b
           - mode: lease-only
             family: gemma4
+            prefix: "4096"
             target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
             draft_sha256: 6fee6aed5c650ee17289e63c30c79cdad8e7ac013eff64a5076d3f5110fd6e6b
     env:
       LLAMA_COMMIT: fb8774a79f7138415cb6d48d5fc85c632bfcdc0f
-      # A 4-thread CPU evaluates a 1.7B Q8_0 prompt at about 44 tok/s: 4096 + 256 per A leg
-      # kept the qwen3 job past the hosted-runner cut that ended runs 52656198707 and 52664518945.
-      PREFIX_LEN: "2048"
       GEN: "64"
       REQUESTS: "4"
       SUPERBLOCKS: "2"
@@ -225,11 +230,13 @@ jobs:
           # bash -e here: a failing harness must not end the step before its report is shown
           status=0
           if [ "$MODE" = combined ]; then
-            python3 -m benchmarks.aba_sparse_spec --prefix-len "$PREFIX_LEN" --gen "$GEN" --requests "$REQUESTS" \
-              --superblocks "$SUPERBLOCKS" --draft "$DRAFT" --target "$TARGET" --baseline http://127.0.0.1:8080 \
-              --splice http://127.0.0.1:18092 --out bench/report.json > bench/run.out 2>&1 || status=$?
+              # gemma4 prefills at about 200 tok/s and needs 4096 to clear 2x; a 1.7B Q8_0 prompt evaluates at
+            # 44 tok/s, so those stay at 2048 (4096 kept the qwen3 job past the hosted cut that ended two runs).
+            python3 -m benchmarks.aba_sparse_spec --prefix-len "${{ matrix.prefix }}" --gen "$GEN" --requests "$REQUESTS" \
+              --superblocks "$SUPERBLOCKS" --corpus docs/BENCHMARKS.md --draft "$DRAFT" --target "$TARGET" \
+              --baseline http://127.0.0.1:8080 --splice http://127.0.0.1:18092 --out bench/report.json > bench/run.out 2>&1 || status=$?
           else
-            python3 -m benchmarks.aba_kv_reuse --prefix-len "$PREFIX_LEN" --requests "$REQUESTS" \
+            python3 -m benchmarks.aba_kv_reuse --prefix-len "${{ matrix.prefix }}" --requests "$REQUESTS" \
               --superblocks "$SUPERBLOCKS" --baseline http://127.0.0.1:8080 \
               --splice http://127.0.0.1:18092 --out bench/report.json > bench/run.out 2>&1 || status=$?
           fi
