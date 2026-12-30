@@ -1,0 +1,46 @@
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools import render_sparse_spec as rs
+
+
+def report(**over):
+    base = {"target": "T-Q8_0.gguf", "verdict": "PASS", "reasons": [],
+            "workload": {"prefix_len": 4096}, "speedup": 3.21, "ci95": [3.0, 3.4],
+            "parity": {"identical": 16, "total": 16}, "spec": {"offered": 1044, "accepted": 412},
+            "decode": {"ratio": 0.71}, "drafter": {"file": "d-Q8_0.gguf", "variant": "dflash2"}}
+    return base | over
+
+
+def test_row_and_reasons(tmp_path):
+    paths = []
+    for i, r in enumerate([report(), report(target="U.gguf", verdict="FAIL", speedup=None, ci95=[None, None],
+                                            parity={"identical": 15, "total": 16}, spec={"offered": 0, "accepted": 0},
+                                            decode={"ratio": None},
+                                            reasons=["outputs differ on 1/16 paired requests", "speedup n/a below 2.0x"])]):
+        paths.append(tmp_path / f"r{i}.json")
+        paths[-1].write_text(json.dumps(r))
+    text = rs.render([json.loads(p.read_text()) for p in paths])
+    rows = text.splitlines()
+    assert rows[0].startswith("| Target | Drafter | Prefix | Speedup | 95% CI | Parity | Drafts | Decode-only | Verdict |")
+    assert rows[2] == ("| T-Q8_0.gguf | d-Q8_0.gguf (dflash2) | 4096 | 3.21x | [3.00x, 3.40x] | 16/16 | 412/1044 "
+                       "| 0.71x | PASS |")
+    assert rows[3].endswith("| n/a | n/a | 15/16 | 0/0 | n/a | FAIL: outputs differ on 1/16 paired requests |")
+    assert rows[4] == "- U.gguf: speedup n/a below 2.0x"
+    assert rows[5] == rs.SPEED_NOTE
+    # a view only: a failing receipt never fails the step that shows it
+    assert rs.main([str(p) for p in paths]) == 0
+
+
+def test_main_prints_and_needs_a_path(capsys, tmp_path):
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps(report()))
+    assert rs.main([str(path)]) == 0
+    assert "3.21x" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="render_sparse_spec.py report.json"):
+        rs.main([])

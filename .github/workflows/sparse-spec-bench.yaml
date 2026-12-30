@@ -1,0 +1,189 @@
+name: sparse-spec-bench
+
+# G24: sparse KV reuse + DFlash2 speculative decoding in one NeuralSplice decode path, against a stock stateless
+# llama-server, on a hosted CPU runner. Three model families, one pinned target and one pinned public DFlash2 drafter
+# each. The run is benchmarks/aba_sparse_spec: A = stock /completion with cache_prompt=false and no drafter,
+# B = `splice-core serve --managed-decode` over ls-worker-llamacpp started with --draft-spec draft-dflash2, with a
+# session root lease on every request. B must restore the root AND draft on every timed request, and return A's raw
+# token ids. The job fails on any difference, on a missing mechanism, or under 2x. The speed is that of a 4-core CPU
+# with the drafter on the same cores: it says nothing about a GPU, and the report's decode split shows the part that
+# is speculation. It runs by hand and when the harness, the worker, the door or the patch changes.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - benchmarks/aba_sparse_spec.py
+      - benchmarks/aba_kv_reuse.py
+      - tools/test_aba_sparse_spec.py
+      - tools/abba_harness/abba.py
+      - layer-splice/native/ls_worker_llamacpp.cpp
+      - layer-splice/native/ls_managed.h
+      - layer-splice/native/llama-ls-partial.patch
+      - layer-splice/native/splice-core/src/door.zig
+      - layer-splice/native/splice-core/src/driver.zig
+      - layer-splice/native/splice-core/build.zig
+      - .github/workflows/sparse-spec-bench.yaml
+      - receipts/*g24-sparse-spec*/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: sparse KV + DFlash2 (${{ matrix.family }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - family: qwen3
+            target: Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d27/Qwen3-1.7B-Q8_0.gguf
+            target_sha256: 0765e15700b0f9aebe441b64af38978f083447471b9854e10a18c644740e1a6d
+            draft: oneiron-dev/Qwen3-1.7B-DFlash2-GGUF/resolve/318bfc12faa2/qwen3-17b-dflash2-Q8_0.gguf
+            draft_sha256: 9eb19c625b8e87290cf04d01a7a6d9b6eb666b69f6dd3b956c12672261e9b6a3
+          - family: lfm3
+            target: LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5/LFM3-1.7B-Q8_0.gguf
+            target_sha256: 9b4048d8f5e7eee0c5f64f31adf28052415b87b95e7e878c7f95ab621d90c7b6
+            draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
+            draft_sha256: 671d1a27f34efad08e2423ea7760f1aef2467024cd023c1c8f080583b18dc677
+          - family: gemma4  # the stock server's context must hold the prefix, the suffix and the answer
+            target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
+            target_sha256: 424921f1fc149888b7a368d73e95af5fea8c94c0e7d065711965e5fd50ac40ce
+            draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
+            draft_sha256: 26d316fcaead955222ade0ef21648dd39ad81604ed32bd1234b82e4c4b52cc2e
+    env:
+      LLAMA_COMMIT: fb8774a79f7138415cb6d48d5fc85c632bfcdc0f
+      PREFIX_LEN: "4096"
+      GEN: "128"
+      REQUESTS: "4"
+      SUPERBLOCKS: "2"
+      N_CTX: "8192"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Current G24 result, from the newest committed receipt
+        run: |
+          set -o pipefail
+          newest=$(find receipts -path '*g24-sparse-spec*/report.json' | sort | tail -1)
+          if [ -n "$newest" ]; then
+            python3 tools/render_sparse_spec.py "$newest" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "Source: \`$newest\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "**G24: no receipt is committed.** This run makes the first one." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Harness tests
+        run: |
+          python3 -m pip install pytest numpy
+          python3 -m pytest -q tools/test_aba_sparse_spec.py tools/test_aba_kv_reuse.py tools/test_render_sparse_spec.py
+      - name: fetch pinned zig 0.17.1
+        run: |
+          zig_root="${{ github.workspace }}/../.cache/zig-0.17.1"
+          zig_bin="$zig_root/zig"
+          if [ ! -x "$zig_bin" ] || [ "$("$zig_bin" version)" != "0.17.1" ]; then
+            cd "$RUNNER_TEMP"
+            curl -fsSL https://ziglang.org/download/index.json -o index.json
+            release=$(jq -ce '."0.17.1"."x86_64-linux"' index.json)
+            curl -fsSL "$(jq -r .tarball <<< "$release")" -o zig.tar.xz
+            echo "$(jq -r .shasum <<< "$release")  zig.tar.xz" | sha256sum -c -
+            rm -rf "$zig_root.tmp" "$zig_root.old"
+            mkdir -p "$zig_root.tmp"
+            tar -C "$zig_root.tmp" --strip-components=1 -xf zig.tar.xz
+            "$zig_root.tmp/zig" version >/dev/null
+            [ ! -d "$zig_root" ] || mv "$zig_root" "$zig_root.old"
+            mv "$zig_root.tmp" "$zig_root"
+            rm -rf "$zig_root.old"
+          fi
+          test "$("$zig_bin" version)" = 0.17.1
+          echo "$zig_root" >> "$GITHUB_PATH"
+      - name: build the lsp1 mailbox and splice-core
+        run: |
+          make -C layer-splice/native
+          (cd layer-splice/native/splice-core && test "$(zig version)" = 0.17.1 && zig build -Doptimize=ReleaseFast)
+          test -x layer-splice/native/splice-core/zig-out/bin/splice-core
+      - uses: actions/cache@v4
+        with:
+          path: |
+            llama-stock
+            llama-src
+          key: g24-llama-${{ env.LLAMA_COMMIT }}-${{ hashFiles('layer-splice/native/llama-ls-partial.patch', 'layer-splice/native/ls_managed.h') }}-v1
+      - name: build the stock server from a clean tree and the managed worker from a patched one, as docs/standing-service.md does
+        run: |
+          fetch_tree() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth 1 https://github.com/ggml-org/llama.cpp "$LLAMA_COMMIT"
+            git -C "$1" checkout -q FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$LLAMA_COMMIT"
+          }
+          configure() {
+            cmake -S "$1" -B "$1/build-ls" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+              -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON
+          }
+          # A: the reference. No NeuralSplice patch touches this tree.
+          if [ ! -d llama-stock/build-ls/bin ]; then
+            fetch_tree llama-stock
+            configure llama-stock
+            cmake --build llama-stock/build-ls --target llama-server -j4
+          fi
+          test -x llama-stock/build-ls/bin/llama-server
+          # B: the worker, against the same commit with this repo's patch and llama-common for the drafter seam.
+          if [ ! -d llama-src/build-ls/bin ]; then
+            fetch_tree llama-src
+            git -C llama-src apply "$PWD/layer-splice/native/llama-ls-partial.patch"
+            configure llama-src
+            cmake --build llama-src/build-ls --target llama-common -j4
+          fi
+          make -C layer-splice/native LLAMA_SRC="$PWD/llama-src" LLAMA_BUILD="$PWD/llama-src/build-ls" ls-worker-llamacpp
+          strings layer-splice/native/ls-worker-llamacpp | grep -q 'in-worker drafter admitted' || { echo WORKER_HAS_NO_DRAFTER_SEAM; exit 1; }
+      - name: Fetch the target and its DFlash2 drafter
+        run: |
+          fetch() { curl -fsSL --retry 3 -O "$1" && echo "$2  $(basename "$1")" | sha256sum -c -; }
+          TARGET=$(basename "${{ matrix.target }}")
+          DRAFT=$(basename "${{ matrix.draft }}")
+          fetch "https://huggingface.co/${{ matrix.target }}" ${{ matrix.target_sha256 }}
+          fetch "https://huggingface.co/${{ matrix.draft }}" ${{ matrix.draft_sha256 }}
+          echo "TARGET=$TARGET" >> "$GITHUB_ENV"
+          echo "DRAFT=$DRAFT" >> "$GITHUB_ENV"
+      - name: Live ABBA on the hosted CPU, token for token
+        run: |
+          set -o pipefail
+          export LD_LIBRARY_PATH="$PWD/llama-src/build-ls/bin:$PWD/llama-stock/build-ls/bin"
+          mkdir -p bench
+          up() { timeout 180 bash -c "until curl -fsS http://127.0.0.1:$1/health > /dev/null 2>&1; do sleep 1; done"; }
+          # A, and the door's detokenizer: a stock server with no drafter.
+          llama-stock/build-ls/bin/llama-server --model "$TARGET" --alias "$TARGET" --host 127.0.0.1 --port 8080 \
+            --ctx-size "$N_CTX" --parallel 1 --threads 4 > bench/stock-server.log 2>&1 &
+          up 8080 || { echo "::error::the stock server did not start"; tail -20 bench/stock-server.log; exit 1; }
+          # B: the door owns the channels, the worker joins them with the DFlash2 drafter attached.
+          layer-splice/native/splice-core/zig-out/bin/splice-core serve --session g24-abba --listen 127.0.0.1:18092 \
+            --in drv2a --out b2drv --timeout 1800 --managed-decode --spec-k 2 \
+            --detokenize-url http://127.0.0.1:8080/detokenize \
+            --chans "drv2a:u32:1x$N_CTX;b2drv:u32:1x1048576" > bench/door.log 2>&1 &
+          layer-splice/native/ls-worker-llamacpp --model "$TARGET" --layers 0:-1 --first --last --session g24-abba \
+            --chan-in drv2a --chan-out b2drv --n-ctx "$N_CTX" --n-gpu-layers 0 --threads 4 \
+            --draft-spec draft-dflash2 --draft-model "$DRAFT" --ready-file "$PWD/bench/worker.ready" > bench/worker.log 2>&1 &
+          for _ in $(seq 1 900); do [ -f bench/worker.ready ] && break; sleep 1; done
+          grep -q 'in-worker drafter admitted' bench/worker.log || { echo "::error::the worker did not admit the DFlash2 drafter"; tail -40 bench/worker.log; exit 1; }
+          python3 -m benchmarks.aba_sparse_spec --prefix-len "$PREFIX_LEN" --gen "$GEN" --requests "$REQUESTS" \
+            --superblocks "$SUPERBLOCKS" --draft "$DRAFT" --target "$TARGET" --baseline http://127.0.0.1:8080 \
+            --splice http://127.0.0.1:18092 --out bench/report.json > bench/run.out 2>&1
+          status=$?
+          curl -fsS http://127.0.0.1:18092/v1/splice/stats > bench/door-stats.json 2>/dev/null || true
+          head -3 bench/run.out
+          python3 tools/render_sparse_spec.py bench/report.json | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E 'ls-worker-llamacpp: (model=|verify_limit|in-worker drafter)' bench/worker.log | tee -a "$GITHUB_STEP_SUMMARY"
+          kill $(jobs -p) 2>/dev/null || true
+          wait || true
+          [ "$status" = 0 ] || echo "::error::${{ matrix.family }}: $([ "$status" = 1 ] && echo 'the combined run did not PASS' || echo "harness exit $status")"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sparse-spec-bench-${{ matrix.family }}
+          path: bench/

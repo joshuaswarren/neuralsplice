@@ -1,0 +1,250 @@
+import copy
+import hashlib
+import json
+import struct
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from abba_harness import abba
+
+from benchmarks import aba_sparse_spec as ss
+
+
+class Engine:
+    """Stands in for a stock llama-server and a NeuralSplice door over a
+    DFlash2-drafter worker, with the accounting a real pair reports: the stock
+    arm evaluates every prompt token one token per step, the door restores the
+    leased root, evaluates the tail and decodes in managed rounds that offer a
+    draft per generated token and accept half of them. Every evaluated or
+    generated token costs one unit of wall time; an accepted draft saves one."""
+
+    def __init__(self, *, reuse=True, lossy=False, baseline_warm=False, jitter=0.0, fail_call=None,
+                 spec=True, accept=0.5, spec_active=True, slow=False):
+        self.reuse, self.lossy, self.baseline_warm, self.jitter = reuse, lossy, baseline_warm, jitter
+        self.fail_call, self.spec, self.accept, self.spec_active, self.slow = fail_call, spec, accept, spec_active, slow
+        self.bodies, self.gets, self.calls = [], 0, 0
+        self.stats = {"mode": "managed-decode", "engine": "llama.cpp", "spec_decode_active": True, "requests": 0,
+                      "spec": {"offered": 0, "accepted": 0},
+                      "managed": {"rounds": 0, "drafted": 0, "verify_rows": 0, "draft_us": 0, "verify_us": 0,
+                                  "commit_us": 0}}
+
+    def get(self, url, timeout=30):
+        assert url == "http://door/v1/splice/stats", url
+        self.gets += 1
+        stats = copy.deepcopy(self.stats)
+        stats["spec_decode_active"] = self.spec_active
+        stats["spec"]["accept_rate"] = (stats["spec"]["accepted"] / stats["spec"]["offered"]
+                                        if stats["spec"]["offered"] else 0.0)
+        return stats
+
+    def __call__(self, url, body, timeout=3600):
+        if url.endswith("/tokenize"):
+            return 0.0, {"tokens": [b + 1 for b in body["content"].encode()]}
+        self.calls += 1
+        self.bodies.append((url, body))
+        if self.calls == self.fail_call:
+            raise OSError("connection refused")
+        stock = url.endswith("/completion")
+        n = body["n_predict"] if stock else body["max_tokens"]
+        out = [7] * n
+        if self.lossy and not stock:
+            out[0] = 8
+        if stock:
+            cache_n = len(body["prompt"]) - 1 if self.baseline_warm else 0
+            wall = (len(body["prompt"]) - cache_n) + len(out)
+            if self.jitter:
+                wall *= 1 + self.jitter * (1 if (self.calls + stock) % 2 else -1)
+            timings = {"cache_n": cache_n, "prompt_n": len(body["prompt"]) - cache_n,
+                       "prompt_ms": (len(body["prompt"]) - cache_n) * 1000, "predicted_n": len(out),
+                       "predicted_ms": len(out) * 1000}
+            return wall, {"tokens": out, "stop_type": "limit", "timings": timings}
+        root_n = body["root_prefix"] - 1 if self.reuse else body["root_prefix"]
+        drafts = n if self.spec else 0
+        accepted = min(int(n * self.accept), drafts)
+        decode_us = (n - accepted) * 1_000_000 if self.spec else n * 1_000_000
+        self.stats["requests"] += 1
+        self.stats["spec"]["offered"] += drafts
+        self.stats["spec"]["accepted"] += accepted
+        self.stats["managed"]["rounds"] += (n + 1) // 2
+        self.stats["managed"]["verify_us"] += decode_us
+        wall = len(body["prompt"]) if self.slow else (len(body["prompt"]) - root_n) + decode_us / 1e6
+        if self.jitter:
+            wall *= 1 + self.jitter * (1 if (self.calls + stock) % 2 else -1)
+        timings = {"root_n": root_n, "restored": bool(self.reuse), "snapped": bool(self.reuse),
+                   "root_status": 0, "prompt_n": len(body["prompt"]) - root_n, "root_restore_ms": 1}
+        return wall, {"choices": [{"text": "t", "finish_reason": "length", "token_ids": out}], "timings": timings}
+
+
+def _str(text):
+    raw = text.encode()
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def gguf(path, *, arch="dflash", tensors=("selector_hidden.weight",)):
+    """A GGUF header with the keys a DFlash drafter carries, and a tensor directory."""
+    entries = [("general.architecture", 8, _str(arch)), ("general.name", 8, _str("synthetic drafter")),
+               ("general.base_model.0.name", 8, _str("synthetic/target")),
+               ("dflash.block_size", 4, struct.pack("<I", 8)),
+               ("dflash.target_layers", 9, struct.pack("<IQ", 4, 4) + struct.pack("<4I", 20, 24, 28, 32)),
+               ("dflash.has_markov_context", 7, struct.pack("<?", False)),
+               ("tokenizer.ggml.merges", 9, struct.pack("<IQ", 8, 2) + _str("a b") + _str("c d")),
+               ("split.no", 10, struct.pack("<Q", 0))]
+    body = b"".join(_str(k) + struct.pack("<I", ty) + value for k, ty, value in entries)
+    directory = b"".join(_str(name) + struct.pack("<I", 2) + struct.pack("<2Q", 4, 4) + struct.pack("<IQ", 0, 0)
+                         for name in tensors)
+    path.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, len(tensors), len(entries)) + body + directory + b"\0" * 32)
+
+
+def run(tmp_path, monkeypatch, engine, *flags):
+    out, draft = tmp_path / "report.json", tmp_path / "draft.gguf"
+    gguf(draft)
+    monkeypatch.setattr(abba, "_post_json", engine)
+    monkeypatch.setattr(ss, "get_json", engine.get)
+    code = ss.main(["--prefix-len", "2000", "--gen", "16", "--requests", "2", "--superblocks", "2",
+                    "--draft", str(draft), "--baseline", "http://stock", "--splice", "http://door",
+                    "--out", str(out), *flags])
+    return code, json.loads(out.read_text()), engine.bodies
+
+
+def test_combined_path_passes_with_paired_interval_and_spec_evidence(tmp_path, monkeypatch):
+    engine = Engine()
+    code, report, bodies = run(tmp_path, monkeypatch, engine)
+    assert code == 0 and report["verdict"] == report["parity_verdict"] == "PASS", report
+    assert report["speedup"] > 2 and report["ci95"][0] > 1.8
+    assert report["parity"] == {"identical": 8, "total": 8}
+    # every timed door request restored the root and offered drafts; half of them were accepted
+    assert report["splice"] == {"requests": 8, "tok_s": report["splice"]["tok_s"], "prompt_n": 8 * 257,
+                                "restored": 8, "mean_wall_s": report["splice"]["mean_wall_s"]}
+    assert report["spec"]["offered"] == 8 * 16 and report["spec"]["accepted"] == 8 * 8
+    assert report["spec"]["accept_rate"] == 0.5 and report["spec"]["rounds"] == 8 * 8
+    # the decode-only split comes from each arm's own counters: a token a second
+    # against two (every second draft accepted), never from the request wall
+    assert report["decode"]["baseline"] == {"tokens": 128, "seconds": 128, "tok_s": 1}
+    assert report["decode"]["splice"] == {"tokens": 128, "seconds": 64, "tok_s": 2}
+    assert report["decode"]["ratio"] == pytest.approx(2)
+    stock = [b for url, b in bodies if url == "http://stock/completion"]
+    door = [b for url, b in bodies if url == "http://door/v1/completions"]
+    assert len(stock) == len(door) == 9
+    assert all(b["cache_prompt"] is False and "session" not in b for b in stock)
+    assert all(b["session"] == ss.SESSION and b["root_prefix"] == 2000 and b["max_tokens"] == 16
+               and b["temperature"] == 0 and "cache_prompt" not in b for b in door)
+    # one stats read before and one after every door request, the warm-up included,
+    # and one before the run for the report's mode and engine
+    assert engine.gets == 19
+    assert report["arms"]["splice"] == {"url": "http://door", "mode": "managed-decode", "engine": "llama.cpp",
+                                        "spec_decode_active": True,
+                                        "request": "door /v1/completions, session root lease, managed rounds"}
+    assert report["drafter"]["variant"] == "dflash2" and report["drafter"]["block_size"] == 8
+    assert report["drafter"]["target_layers"] == [20, 24, 28, 32]
+    assert report["drafter"]["base_model"] == {"general.base_model.0.name": "synthetic/target"}
+    assert report["drafter"]["tensors"] == 1 and len(report["drafter"]["sha256"]) == 64
+    assert report["workload"]["gen"] == 16 and report["workload"]["root_prefix"] == 2000
+
+
+def test_sparsity_evicts_a_fraction_of_the_prefix(tmp_path, monkeypatch):
+    code, report, bodies = run(tmp_path, monkeypatch, Engine(), "--sparsity", "0.5")
+    assert report["workload"]["root_prefix"] == 1000
+    assert {b["root_prefix"] for url, b in bodies if "door" in url} == {1000}
+    # the engine rounds the restored root to a block below the boundary: 1257 evaluated per request
+    assert report["splice"]["prompt_n"] == 8 * 1257
+    # half the prefix is re-evaluated (1265 against 2272): parity and both mechanisms hold, under the 2x bar
+    assert report["parity_verdict"] == "PASS" and report["verdict"] == "FAIL" and code == 1
+    assert any("speedup" in r for r in report["reasons"]), report
+
+
+def test_different_outputs_never_pass(tmp_path, monkeypatch):
+    code, report, _ = run(tmp_path, monkeypatch, Engine(lossy=True))
+    assert code == 1 and report["verdict"] == "FAIL"
+    assert report["parity"] == {"identical": 0, "total": 8}
+    assert any("differ" in r for r in report["reasons"])
+
+
+def test_unmeasured_reuse_is_not_a_combined_result(tmp_path, monkeypatch):
+    code, report, _ = run(tmp_path, monkeypatch, Engine(reuse=False))
+    assert code == 1 and "reuse" in " ".join(report["reasons"])
+    assert report["splice"]["restored"] == 0
+    code, report, _ = run(tmp_path, monkeypatch, Engine(baseline_warm=True))
+    assert code == 1 and "baseline" in " ".join(report["reasons"])
+
+
+def test_no_drafts_is_not_a_combined_result(tmp_path, monkeypatch):
+    code, report, _ = run(tmp_path, monkeypatch, Engine(spec=False), "--no-require-speed")
+    assert code == 1 and report["verdict"] == report["parity_verdict"] == "FAIL"
+    assert any("drafts not in the managed rounds on 8 requests" in r and "no drafts offered" in r
+               for r in report["reasons"]), report
+    assert report["spec"]["offered"] == 0
+
+
+def test_no_accepted_draft_fails(tmp_path, monkeypatch):
+    code, report, _ = run(tmp_path, monkeypatch, Engine(accept=0))
+    assert code == 1 and any("no draft accepted: 128 offered, 0 accepted" in r for r in report["reasons"])
+
+
+def test_an_inactive_spec_flag_fails(tmp_path, monkeypatch):
+    code, report, _ = run(tmp_path, monkeypatch, Engine(spec_active=False))
+    assert code == 1 and any("spec_decode_active False" in r for r in report["reasons"]), report
+
+
+def test_no_require_speed_keeps_the_verdict_but_exits_zero(tmp_path, monkeypatch):
+    # the slow door evaluates its whole prompt: parity and both mechanisms hold, the speed does not
+    code, report, _ = run(tmp_path, monkeypatch, Engine(slow=True))
+    assert code == 1 and report["verdict"] == "FAIL" and report["parity_verdict"] == "PASS", report
+    assert any("speedup" in r for r in report["reasons"])
+    code, report, _ = run(tmp_path, monkeypatch, Engine(slow=True), "--no-require-speed")
+    assert code == 0 and report["verdict"] == "FAIL" and report["parity_verdict"] == "PASS"
+
+
+def test_jitter_widens_the_interval(tmp_path, monkeypatch):
+    _, report, _ = run(tmp_path, monkeypatch, Engine(jitter=0.3))
+    assert report["ci95"][0] < report["speedup"] < report["ci95"][1]
+
+
+def test_a_failed_request_fails_the_run(tmp_path, monkeypatch):
+    code, report, _ = run(tmp_path, monkeypatch, Engine(fail_call=5))
+    assert code == 1 and report["verdict"] == "FAIL"
+    assert any("OSError: connection refused" in r for r in report["reasons"])
+
+
+def test_a_non_dflash2_drafter_fails_closed(tmp_path, monkeypatch):
+    out, draft = tmp_path / "report.json", tmp_path / "draft.gguf"
+    gguf(draft, tensors=("markov_w1.weight",))
+    engine = Engine()
+    monkeypatch.setattr(abba, "_post_json", engine)
+    monkeypatch.setattr(ss, "get_json", engine.get)
+    code = ss.main(["--prefix-len", "2000", "--gen", "16", "--requests", "2", "--superblocks", "1",
+                    "--draft", str(draft), "--baseline", "http://stock", "--splice", "http://door",
+                    "--out", str(out)])
+    report = json.loads(out.read_text())
+    assert code == 1 and any("--draft is dspark, not a DFlash2 drafter" in r for r in report["reasons"])
+
+
+def test_a_missing_drafter_refuses_before_any_request(tmp_path, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(abba, "_post_json", lambda *a, **k: calls.append(a))
+    with pytest.raises(SystemExit) as stop:
+        ss.main(["--draft", str(tmp_path / "absent.gguf")])
+    assert "absent.gguf" in str(stop.value) and not calls
+    (tmp_path / "not-gguf.bin").write_bytes(b"not a gguf")
+    with pytest.raises(SystemExit, match="not a GGUF file"):
+        ss.main(["--draft", str(tmp_path / "not-gguf.bin")])
+
+
+@pytest.mark.parametrize("arch,tensors,variant", [
+    ("dflash", ("selector_hidden.weight",), "dflash2"),
+    ("dflash", ("markov_w1.weight", "selector_hidden.weight"), "dspark"),
+    ("dflash", ("blk.0.attn_q.weight",), "dflash"),
+    ("llama", ("selector_hidden.weight",), "not a dflash draft (general.architecture 'llama')"),
+])
+def test_drafter_identity_follows_the_loader(tmp_path, arch, tensors, variant):
+    path = tmp_path / "draft.gguf"
+    gguf(path, arch=arch, tensors=tensors)
+    ident = ss.drafter_identity(path)
+    assert ident["variant"] == variant and ident["architecture"] == arch
+    assert ident["file"] == "draft.gguf" and ident["tensors"] == len(tensors)
+    assert ident["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    # a split draft is read shard by shard by the worker; the identity is of this file
+    assert ident["bytes"] == path.stat().st_size
