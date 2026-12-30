@@ -48,7 +48,9 @@ PINS = {
     # VERIFY submit carries (1 = the serial control, as plain greedy decode runs them), never the
     # verdicts, trims or commits the models bind. The CPU start width of 3 is not exact on every
     # target (receipts/2026-12-29-g24-sparse-spec-cpu, gemma-4-E2B-it Q4_0: one answer at index 10).
-    "layer-splice/native/ls_worker_llamacpp.cpp": "732f9247b7e762c2f8e3fc2b2ae495562a72c8f6e058c8fbf0c3b761ab765cb7",
+    # CPU comparison flags select the attention implementation and which prefill
+    # logits are projected. VERIFY still requests every row and uses the same COMMIT.
+    "layer-splice/native/ls_worker_llamacpp.cpp": "3394f1f0a982bc20e9b173595d88249fb54d6c005a3a63f0724b67bc1db3ae42",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     # The startup calibration's submit batching (scalar continuation row) is likewise below the

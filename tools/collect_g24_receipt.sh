@@ -14,7 +14,7 @@ for mode in combined lease-only; do
     mkdir -p "$out/$mode/$fam"
     cp "$from/report.json" "$out/$mode/$fam/report.json"
     [ -f "$from/door-stats.json" ] && cp "$from/door-stats.json" "$out/$mode/$fam/door-stats.json"
-    grep -E 'ls-worker-llamacpp: (model=|verify_limit|in-worker drafter|managed economics)' "$from/worker.log" \
+    grep -E 'ls-worker-llamacpp: (model=|cpu_prefill_logits|verify_limit|in-worker drafter|managed economics)' "$from/worker.log" \
       | sed 's/^.*ls-worker-llamacpp: /ls-worker-llamacpp: /' | sort -u > "$out/$mode/$fam/worker-lines.log" || true
   done
 done

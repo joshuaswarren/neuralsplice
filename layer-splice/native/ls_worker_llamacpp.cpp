@@ -386,6 +386,7 @@ int main(int argc, char ** argv) {
 #endif
     bool draft_chain = false;
     int n_ctx = 16384, n_threads = 0, n_gpu_layers = -1, main_gpu = 0;
+    bool cpu_last_logits = false, cpu_no_fa = false;
     LsLlamaKvType kv_type_k = LsLlamaKvType::F16;
     LsLlamaKvType kv_type_v = LsLlamaKvType::F16;
     bool expert_heat = false;
@@ -429,6 +430,8 @@ int main(int argc, char ** argv) {
 #endif
         else if (a == "--report")     report = need("--report");
         else if (a == "--n-ctx")      n_ctx = atoi(need("--n-ctx"));
+        else if (a == "--cpu-last-logits") cpu_last_logits = true;
+        else if (a == "--cpu-no-fa") cpu_no_fa = true;
         else if (a == "--n-rs-seq")   n_rs_seq = atoi(need("--n-rs-seq"));
         else if (a == "--threads")    n_threads = atoi(need("--threads"));
         else if (a == "--n-gpu-layers") n_gpu_layers = atoi(need("--n-gpu-layers"));
@@ -488,6 +491,13 @@ int main(int argc, char ** argv) {
         die("--chonk-cache-mib requires a Chonk build with llama-common and recurrent rollback");
 #endif
     }
+    // Opt-in CPU controls for a matched stock llama-server comparison. Never
+    // override a GPU calibration, a split worker's output rows or quantized KV.
+    if ((cpu_last_logits || cpu_no_fa) &&
+        (n_gpu_layers != 0 || !first || !last || hop_mode || parts || lo != 0 || hi != -1))
+        die("CPU comparison flags require --n-gpu-layers 0 --first --last --layers 0:-1");
+    if (cpu_no_fa && ls_llama_kv_needs_flash_attn(kv_type_k, kv_type_v))
+        die("--cpu-no-fa conflicts with the selected KV type");
     llama_backend_init();
     auto mparams = llama_model_default_params();
 #if defined(HAVE_LLAMA_CHONK) && defined(HAVE_LLAMA_COMMON)
@@ -555,6 +565,8 @@ int main(int argc, char ** argv) {
     cparams.type_v = ls_llama_kv_to_ggml(kv_type_v);
     if (ls_llama_kv_needs_flash_attn(kv_type_k, kv_type_v))
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    if (cpu_no_fa)
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
 #ifdef HAVE_LLAMA_CHONK
     if (chonk_cache) {
         char family[64] = {}, experts[32] = {};
@@ -790,8 +802,13 @@ int main(int argc, char ** argv) {
     // take a Vulkan prompt's 4-row checkpoint tail for a Qwen4 VERIFY and run it in the split mode.
     // draft-mtp taps the final hidden row of EVERY prompt token, so llama refuses a prefill that
     // outputs only its last row ("pooled embedding requires all tokens output").
+    // A stock completion needs only the final prompt logit row. Keep all
+    // VERIFY rows and the existing MTP exception even in the CPU control.
     const bool prompt_all_rows = chonk_cache || mparams.load_mtp ||
-                                 (!cuda && !vulkan);
+                                 (!cuda && !vulkan && !cpu_last_logits);
+    if (cpu_last_logits || cpu_no_fa)
+        fprintf(stderr, "ls-worker-llamacpp: cpu_prefill_logits=%s no_fa=%d\n",
+                prompt_all_rows ? "all" : "last", (int) cpu_no_fa);
     int verify_limit = ls_start_verify_limit(cpu_only, cuda, vulkan);
     // Recurrent multi-row VERIFY can change later greedy tokens even on CPU.
     if (snap_state || bonsai) verify_limit = 1;

@@ -37,7 +37,7 @@ typedef const char * ggml_backend_reg_t;
 
 enum llama_ftype { LLAMA_FTYPE_MOSTLY_Q4_K_M = 15, LLAMA_FTYPE_GUESSED = 1024 };
 enum llama_split_mode { LLAMA_SPLIT_MODE_NONE };
-enum llama_flash_attn_type { LLAMA_FLASH_ATTN_TYPE_AUTO, LLAMA_FLASH_ATTN_TYPE_ENABLED };
+enum llama_flash_attn_type { LLAMA_FLASH_ATTN_TYPE_AUTO, LLAMA_FLASH_ATTN_TYPE_ENABLED, LLAMA_FLASH_ATTN_TYPE_DISABLED };
 enum llama_process_type { LLAMA_PROCESS_TYPE_DECODE };
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 #define GGML_API   // ls_llama_kv.h looks for it
@@ -215,6 +215,13 @@ inline int32_t llama_process(llama_context * c, llama_process_type, llama_batch_
                         std::count(b->out.begin(), b->out.end(), 1) == n && c->params.n_rs_seq < 8;
     const int ubatch = verify ? std::min(8, (int) c->params.n_ubatch) : (int) c->params.n_ubatch;
     static FILE * trace = getenv("FAKE_LLAMA_TRACE") ? fopen(getenv("FAKE_LLAMA_TRACE"), "a") : nullptr;
+    if (const char * path = getenv("FAKE_LLAMA_OUTPUT_TRACE")) {
+        if (FILE * log = fopen(path, "a")) {
+            fprintf(log, "%d %d %d\n", n, (int) std::count(b->out.begin(), b->out.end(), 1),
+                    c->params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED);
+            fclose(log);
+        }
+    }
     c->logits.clear();
     for (int base = 0; base < n;) {
         const int left = n - base;

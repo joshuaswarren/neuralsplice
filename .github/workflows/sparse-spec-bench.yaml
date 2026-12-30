@@ -52,6 +52,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Re-evaluate one shared 128-token block on both dense families.
           - mode: combined
             family: qwen3
             prefix: "2048"
@@ -86,8 +87,9 @@ jobs:
             draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
             draft_sha256: 0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0
           - mode: combined
-            family: gemma4  # the stock server's context must hold the prefix, the suffix and the answer
+            family: gemma4
             prefix: "4096"
+            sparsity: "0.03125"
             target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
@@ -95,6 +97,7 @@ jobs:
           - mode: lease-only
             family: gemma4
             prefix: "4096"
+            sparsity: "0.03125"
             target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
@@ -208,11 +211,22 @@ jobs:
           set -o pipefail
           mkdir -p bench
           up() { timeout 180 bash -c "until curl -fsS http://127.0.0.1:$1/health > /dev/null 2>&1; do sleep 1; done"; }
+          # The worker's CPU default projects every prompt row; stock needs only
+          # the last. Match stock, including in the drafter admission probe.
+          stock_opts=()
+          worker_opts=(--cpu-last-logits)
+          # LFM3 restores a compacted SWA window (256 live cells). Use the same
+          # unfused attention on both sides rather than different Flash Attention
+          # reduction shapes on the full and restored buffers.
+          if [ "${{ matrix.family }}" = lfm3 ]; then
+            stock_opts+=(--flash-attn off --swa-full)
+            worker_opts+=(--cpu-no-fa)
+          fi
           # A, and the door's detokenizer: a stock server with no drafter.
           # Keep the patched libllama out of the stock server's search path.
           LD_LIBRARY_PATH="$PWD/llama-stock/build-ls/bin" \
             llama-stock/build-ls/bin/llama-server --model "$TARGET" --alias "$TARGET" --host 127.0.0.1 --port 8080 \
-            --ctx-size "$N_CTX" --parallel 1 --threads 4 > bench/stock-server.log 2>&1 &
+            --ctx-size "$N_CTX" --parallel 1 --threads 4 "${stock_opts[@]}" > bench/stock-server.log 2>&1 &
           up 8080 || { echo "::error::the stock server did not start"; tail -20 bench/stock-server.log; exit 1; }
           # B: the door owns the channels, the worker joins them. `combined` attaches the DFlash2 drafter and
           # verifies one row per pass (LS_VERIFY_LIMIT=1, the serial control), and keeps drafting: the worker's
@@ -221,7 +235,7 @@ jobs:
           door=(serve --session g24-abba --listen 127.0.0.1:18092 --in drv2a --out b2drv --timeout 1800
                 --detokenize-url http://127.0.0.1:8080/detokenize --chans "drv2a:u32:1x$N_CTX;b2drv:u32:1x1048576")
           worker=(--model "$TARGET" --layers 0:-1 --first --last --session g24-abba --chan-in drv2a --chan-out b2drv
-                  --n-ctx "$N_CTX" --n-gpu-layers 0 --threads 4 --ready-file "$PWD/bench/worker.ready")
+                  --n-ctx "$N_CTX" --n-gpu-layers 0 --threads 4 --ready-file "$PWD/bench/worker.ready" "${worker_opts[@]}")
           if [ "$MODE" = combined ]; then
             door+=(--managed-decode --spec-k 2)
             worker+=(--draft-spec draft-dflash2 --draft-model "$DRAFT")
@@ -255,7 +269,7 @@ jobs:
           else
             head -1 bench/run.out | tee -a "$GITHUB_STEP_SUMMARY"
           fi
-          grep -E 'ls-worker-llamacpp: (model=|verify_limit|in-worker drafter)' bench/worker.log | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E 'ls-worker-llamacpp: (model=|cpu_prefill_logits|verify_limit|in-worker drafter)' bench/worker.log | tee -a "$GITHUB_STEP_SUMMARY"
           kill $(jobs -p) 2>/dev/null || true
           wait || true
           [ "$status" = 0 ] || echo "::error::$MODE ${{ matrix.family }}: $([ "$status" = 1 ] && echo 'the run did not PASS' || echo "harness exit $status")"

@@ -524,18 +524,29 @@ CPU, and there is no GPU measurement yet. Harness: `tools/dspark_bench.py`.
 
 ## Sparse KV reuse + DFlash2 in one decode path, CPU (G24)
 
-[The combined path against a stock stateless server](../receipts/2026-12-29-g24-sparse-spec-cpu/README.md):
-the door restores a session root lease, then decodes the tail in managed rounds
-with a public DFlash2 drafter attached. On a 4-thread hosted CPU the run passed
+`python -m benchmarks.aba_sparse_spec` compares stock stateless llama-server
+(A) with a NeuralSplice door that restores a partial session root lease and
+uses DFlash2 for managed suffix decoding (B). The `sparse-spec-bench` workflow
+reports effective tok/s for both arms (prompt plus generated tokens per request
+second, including reused tokens), paired B/A speedup and decode-only ratio.
+The gate requires raw token parity, proof of restoration and drafting, at
+least 2x effective speedup and a bootstrap 95% lower bound above 1.8x.
+
+CI re-evaluates 128 shared tokens on Qwen3 and Gemma4, and 512 on LFM3,
+plus 256 private tokens in each case. `--cpu-last-logits` matches stock's
+prompt output selection. LFM3 leases at a recurrent prefill boundary and uses
+`--flash-attn off --swa-full` on stock and `--cpu-no-fa` on the worker.
+
+[The earlier full-prefix control](../receipts/2026-12-29-g24-sparse-spec-cpu/README.md)
+on a 4-thread hosted CPU passed
 the whole gate on two of three families: Qwen3-1.7B 4.12x and gemma-4-E2B-it
 2.90x, 16/16 token IDs equal to the stateless pass and to the stock server's
 own prompt cache, drafts accepted 64% and 44%. The speed is the prefill not
 redone; decode-only ran at 0.92x to 0.95x with the drafter on the same cores.
-LFM3-1.7B failed with and without the drafter: the root lease is not token-exact
-on that hybrid target (`lease-only` 0/16), and stock's own cache is not exact
-against its stateless pass there either (8/16). A 3-row VERIFY pass changed one
+LFM3-1.7B failed with and without the drafter: that full lease was not token-exact
+(`lease-only` 0/16), and stock's own cache also differed from its stateless
+pass (8/16). A 3-row VERIFY pass changed one
 gemma4 answer at the CPU start width, so the run sets `LS_VERIFY_LIMIT=1`.
-Harness: `benchmarks/aba_sparse_spec.py`; workflow `sparse-spec-bench`.
 
 ## Concurrent agent slots at a cool thermal state
 
