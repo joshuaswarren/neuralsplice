@@ -70,6 +70,7 @@ class SlotPool:
         self.share = share and not replay
         self._changed = threading.Condition()
         self._active = self._writers = 0
+        self._waiting: dict[object, bytes | None] = {}
         self._prefilling: set[bytes] = set()
         # At most one scheduling hint per slot; never store text or claim a hit.
         self._warm: OrderedDict[bytes, None] = OrderedDict()
@@ -107,23 +108,40 @@ class SlotPool:
                 self._active = 0
                 self._changed.notify_all()
 
+    def _next_chat(self) -> object | None:
+        if self._writers or self._active >= self.width:
+            return None
+        # FIFO among eligible chats: a blocked prefix must not idle another slot.
+        return next((ticket for ticket, key in self._waiting.items() if key not in self._prefilling), None)
+
+    def _admit(self, key: bytes | None) -> bytes | None:
+        """Reserve a slot and return the cold prefix whose followers must wait."""
+        with self._changed:
+            ticket = object()
+            self._waiting[ticket] = key
+            try:
+                self._changed.wait_for(lambda: self._next_chat() is ticket)
+                self._active += 1
+                if key is not None and key in self._warm:
+                    self._warm.move_to_end(key)
+                    return None
+                if key is not None:
+                    self._prefilling.add(key)
+                elif self._warm:
+                    self._warm.popitem(last=False)
+                return key
+            finally:
+                del self._waiting[ticket]
+                # A single delta can unblock several slots, regardless of wake order.
+                if self._next_chat() is not None:
+                    self._changed.notify_all()
+
     @contextmanager
     def chat(self, body: Mapping[str, Any], *, stream: bool) -> Iterator[Callable[[], None] | None]:
         # A hybrid cannot copy a generating slot's KV: the GDP checkpoint
         # must match too. Wait for that slot to be idle for native replay,
         # even for buffered requests. Other prefixes can still run in parallel.
-        key = prefix_hint(body) if self.replay or (self.share and stream) else None
-        with self._changed:
-            self._changed.wait_for(lambda: not self._writers and self._active < self.width
-                                   and key not in self._prefilling)
-            self._active += 1
-            if key is not None and key in self._warm:
-                self._warm.move_to_end(key)
-                key = None
-            elif key is not None:
-                self._prefilling.add(key)
-            elif self._warm:
-                self._warm.popitem(last=False)
+        key = self._admit(prefix_hint(body) if self.replay or (self.share and stream) else None)
 
         def ready() -> None:
             nonlocal key
