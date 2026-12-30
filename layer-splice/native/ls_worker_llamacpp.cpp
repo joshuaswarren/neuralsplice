@@ -837,6 +837,16 @@ int main(int argc, char ** argv) {
                 ggml_backend_dev_name(chonk_gpu), chonk_cache / CHONK_MIB, llama_n_rs_seq(ctx));
     }
 #endif
+    // LS_VERIFY_LIMIT=N caps the rows one VERIFY pass may decode, after every path above.
+    // 1 is the serial control: each row in its own pass, as plain greedy decode runs them.
+    // The CPU start value of 3 relies on repack staying in GEMV, and that does not hold
+    // everywhere: gemma-4-E2B-it Q4_0 on a 4-thread x86 returned another token at index 10
+    // of one of sixteen prompts under a 3-row pass, with its own prompt cache exact against
+    // the stateless server on every pair (receipts: G24 sparse KV + DFlash2, CI run 52664518945).
+    if (const char * cap = getenv("LS_VERIFY_LIMIT")) {
+        const int wanted = atoi(cap);
+        if (wanted >= 1) verify_limit = std::min(verify_limit, wanted);
+    }
     fprintf(stderr, "ls-worker-llamacpp: verify_limit=%d\n", verify_limit);
 
     std::unique_ptr<LsDrafter> drafter;

@@ -2,12 +2,19 @@ name: sparse-spec-bench
 
 # G24: sparse KV reuse + DFlash2 speculative decoding in one NeuralSplice decode path, against a stock stateless
 # llama-server, on a hosted CPU runner. Three model families, one pinned target and one pinned public DFlash2 drafter
-# each. The run is benchmarks/aba_sparse_spec: A = stock /completion with cache_prompt=false and no drafter,
-# B = `splice-core serve --managed-decode` over ls-worker-llamacpp started with --draft-spec draft-dflash2, with a
-# session root lease on every request. B must restore the root AND draft on every timed request, and return A's raw
-# token ids. The job fails on any difference, on a missing mechanism, or under 2x. The speed is that of a 4-core CPU
-# with the drafter on the same cores: it says nothing about a GPU, and the report's decode split shows the part that
-# is speculation. It runs by hand and when the harness, the worker, the door or the patch changes.
+# each, in two modes:
+#
+#   combined    benchmarks/aba_sparse_spec: A = stock /completion with cache_prompt=false and no drafter,
+#               B = `splice-core serve --managed-decode` over ls-worker-llamacpp started with --draft-spec
+#               draft-dflash2, a session root lease on every request, LS_VERIFY_LIMIT=1 (the serial VERIFY control).
+#               B must restore the root AND draft on every timed request and return A's raw token ids. C = the stock
+#               server with its own prompt cache, not timed, to attribute any difference.
+#   lease-only  benchmarks/aba_kv_reuse (#583, its first live run): the same lease with no drafter and no
+#               managed rounds, so a difference in `combined` can be read as the lease's or the drafter's.
+#
+# The job fails on any token difference, on a missing mechanism, or under 2x. The speed is that of a 4-core CPU
+# with the drafter on the same cores: it says nothing about a GPU, and the report's decode split shows the part
+# that is speculation. It runs by hand and when the harness, the worker, the door or the patch changes.
 on:
   workflow_dispatch:
   pull_request:
@@ -15,9 +22,11 @@ on:
       - benchmarks/aba_sparse_spec.py
       - benchmarks/aba_kv_reuse.py
       - tools/test_aba_sparse_spec.py
+      - tools/render_sparse_spec.py
       - tools/abba_harness/abba.py
       - layer-splice/native/ls_worker_llamacpp.cpp
       - layer-splice/native/ls_managed.h
+      - layer-splice/native/verify_limit.h
       - layer-splice/native/llama-ls-partial.patch
       - layer-splice/native/splice-core/src/door.zig
       - layer-splice/native/splice-core/src/driver.zig
@@ -34,26 +43,27 @@ concurrency:
 
 jobs:
   bench:
-    name: sparse KV + DFlash2 (${{ matrix.family }})
+    name: ${{ matrix.mode }} (${{ matrix.family }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # sha256 = the resolve URL's X-Linked-Etag (the content hash). The CDN's
-          # own ETag on these files is the Xet hash, which sha256sum will not match.
-          - family: qwen3
+        mode: [combined, lease-only]
+        # sha256 = the resolve URL's X-Linked-Etag (the content hash). The CDN's own ETag on these files is the
+        # Xet hash, which sha256sum will not match.
+        family:
+          - name: qwen3
             target: Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d27/Qwen3-1.7B-Q8_0.gguf
             target_sha256: 061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a
             draft: oneiron-dev/Qwen3-1.7B-DFlash2-GGUF/resolve/318bfc12faa2/qwen3-17b-dflash2-Q8_0.gguf
             draft_sha256: 4355225608bd73ddcc23d4c0d33451b7bc44043d36dfc5e57c0039e62b588c86
-          - family: lfm3
+          - name: lfm3
             target: LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5/LFM3-1.7B-Q8_0.gguf
             target_sha256: 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
             draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
             draft_sha256: 0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0
-          - family: gemma4  # the stock server's context must hold the prefix, the suffix and the answer
+          - name: gemma4  # the stock server's context must hold the prefix, the suffix and the answer
             target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
@@ -70,15 +80,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Current G24 result, from the newest committed receipt
+      - name: Current G24 result, from the newest committed receipts
         run: |
           set -o pipefail
-          newest=$(find receipts -path '*g24-sparse-spec*/report.json' | sort | tail -1)
-          if [ -n "$newest" ]; then
-            python3 tools/render_sparse_spec.py "$newest" | tee -a "$GITHUB_STEP_SUMMARY"
-            echo "Source: \`$newest\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          reports=$(find receipts -path '*g24-sparse-spec*/combined/*/report.json' | sort)
+          if [ -n "$reports" ]; then
+            # shellcheck disable=SC2086
+            python3 tools/render_sparse_spec.py $reports | tee -a "$GITHUB_STEP_SUMMARY"
           else
-            echo "**G24: no receipt is committed.** This run makes the first one." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "**G24: no receipt is committed.** These runs make the first ones." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
       - name: Harness tests
         run: |
@@ -109,7 +119,7 @@ jobs:
           make -C layer-splice/native
           (cd layer-splice/native/splice-core && test "$(zig version)" = 0.17.1 && zig build -Doptimize=ReleaseFast)
           test -x layer-splice/native/splice-core/zig-out/bin/splice-core
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             llama-stock
@@ -143,16 +153,25 @@ jobs:
           fi
           make -C layer-splice/native LLAMA_SRC="$PWD/llama-src" LLAMA_BUILD="$PWD/llama-src/build-ls" ls-worker-llamacpp
           strings layer-splice/native/ls-worker-llamacpp | grep -q 'in-worker drafter admitted' || { echo WORKER_HAS_NO_DRAFTER_SEAM; exit 1; }
+      - uses: actions/cache/save@v4
+        if: always() && hashFiles('layer-splice/native/llama-ls-partial.patch') != ''
+        with:
+          path: |
+            llama-stock
+            llama-src
+          key: g24-llama-${{ env.LLAMA_COMMIT }}-${{ hashFiles('layer-splice/native/llama-ls-partial.patch', 'layer-splice/native/ls_managed.h') }}-v1
       - name: Fetch the target and its DFlash2 drafter
         run: |
           fetch() { curl -fsSL --retry 3 -O "$1" && echo "$2  $(basename "$1")" | sha256sum -c -; }
-          TARGET=$(basename "${{ matrix.target }}")
-          DRAFT=$(basename "${{ matrix.draft }}")
-          fetch "https://huggingface.co/${{ matrix.target }}" ${{ matrix.target_sha256 }}
-          fetch "https://huggingface.co/${{ matrix.draft }}" ${{ matrix.draft_sha256 }}
+          TARGET=$(basename "${{ matrix.family.target }}")
+          DRAFT=$(basename "${{ matrix.family.draft }}")
+          fetch "https://huggingface.co/${{ matrix.family.target }}" ${{ matrix.family.target_sha256 }}
+          fetch "https://huggingface.co/${{ matrix.family.draft }}" ${{ matrix.family.draft_sha256 }}
           echo "TARGET=$TARGET" >> "$GITHUB_ENV"
           echo "DRAFT=$DRAFT" >> "$GITHUB_ENV"
       - name: Live ABBA on the hosted CPU, token for token
+        env:
+          MODE: ${{ matrix.mode }}
         run: |
           set -o pipefail
           export LD_LIBRARY_PATH="$PWD/llama-src/build-ls/bin:$PWD/llama-stock/build-ls/bin"
@@ -162,31 +181,50 @@ jobs:
           llama-stock/build-ls/bin/llama-server --model "$TARGET" --alias "$TARGET" --host 127.0.0.1 --port 8080 \
             --ctx-size "$N_CTX" --parallel 1 --threads 4 > bench/stock-server.log 2>&1 &
           up 8080 || { echo "::error::the stock server did not start"; tail -20 bench/stock-server.log; exit 1; }
-          # B: the door owns the channels, the worker joins them with the DFlash2 drafter attached.
-          layer-splice/native/splice-core/zig-out/bin/splice-core serve --session g24-abba --listen 127.0.0.1:18092 \
-            --in drv2a --out b2drv --timeout 1800 --managed-decode --spec-k 2 \
-            --detokenize-url http://127.0.0.1:8080/detokenize \
-            --chans "drv2a:u32:1x$N_CTX;b2drv:u32:1x1048576" > bench/door.log 2>&1 &
-          layer-splice/native/ls-worker-llamacpp --model "$TARGET" --layers 0:-1 --first --last --session g24-abba \
-            --chan-in drv2a --chan-out b2drv --n-ctx "$N_CTX" --n-gpu-layers 0 --threads 4 \
-            --draft-spec draft-dflash2 --draft-model "$DRAFT" --ready-file "$PWD/bench/worker.ready" > bench/worker.log 2>&1 &
+          # B: the door owns the channels, the worker joins them. `combined` attaches the DFlash2 drafter and
+          # verifies one row per pass (LS_VERIFY_LIMIT=1, the serial control); `lease-only` runs plain decode.
+          door=(serve --session g24-abba --listen 127.0.0.1:18092 --in drv2a --out b2drv --timeout 1800
+                --detokenize-url http://127.0.0.1:8080/detokenize --chans "drv2a:u32:1x$N_CTX;b2drv:u32:1x1048576")
+          worker=(--model "$TARGET" --layers 0:-1 --first --last --session g24-abba --chan-in drv2a --chan-out b2drv
+                  --n-ctx "$N_CTX" --n-gpu-layers 0 --threads 4 --ready-file "$PWD/bench/worker.ready")
+          if [ "$MODE" = combined ]; then
+            door+=(--managed-decode --spec-k 2)
+            worker+=(--draft-spec draft-dflash2 --draft-model "$DRAFT")
+            export LS_VERIFY_LIMIT=1
+          fi
+          layer-splice/native/splice-core/zig-out/bin/splice-core "${door[@]}" > bench/door.log 2>&1 &
+          layer-splice/native/ls-worker-llamacpp "${worker[@]}" > bench/worker.log 2>&1 &
           for _ in $(seq 1 900); do [ -f bench/worker.ready ] && break; sleep 1; done
-          grep -q 'in-worker drafter admitted' bench/worker.log || { echo "::error::the worker did not admit the DFlash2 drafter"; tail -40 bench/worker.log; exit 1; }
+          grep -q "ls-worker-llamacpp: model=" bench/worker.log || { echo "::error::the worker did not start"; tail -40 bench/worker.log; exit 1; }
+          if [ "$MODE" = combined ]; then
+            grep -q 'in-worker drafter admitted' bench/worker.log || { echo "::error::the worker did not admit the DFlash2 drafter"; tail -40 bench/worker.log; exit 1; }
+            grep -q 'ls-worker-llamacpp: verify_limit=1$' bench/worker.log || { echo "::error::LS_VERIFY_LIMIT=1 was not honored"; exit 1; }
+          fi
           # bash -e here: a failing harness must not end the step before its report is shown
           status=0
-          python3 -m benchmarks.aba_sparse_spec --prefix-len "$PREFIX_LEN" --gen "$GEN" --requests "$REQUESTS" \
-            --superblocks "$SUPERBLOCKS" --draft "$DRAFT" --target "$TARGET" --baseline http://127.0.0.1:8080 \
-            --splice http://127.0.0.1:18092 --out bench/report.json > bench/run.out 2>&1 || status=$?
+          if [ "$MODE" = combined ]; then
+            python3 -m benchmarks.aba_sparse_spec --prefix-len "$PREFIX_LEN" --gen "$GEN" --requests "$REQUESTS" \
+              --superblocks "$SUPERBLOCKS" --draft "$DRAFT" --target "$TARGET" --baseline http://127.0.0.1:8080 \
+              --splice http://127.0.0.1:18092 --out bench/report.json > bench/run.out 2>&1 || status=$?
+          else
+            python3 -m benchmarks.aba_kv_reuse --prefix-len "$PREFIX_LEN" --requests "$REQUESTS" \
+              --superblocks "$SUPERBLOCKS" --baseline http://127.0.0.1:8080 \
+              --splice http://127.0.0.1:18092 --out bench/report.json > bench/run.out 2>&1 || status=$?
+          fi
           curl -fsS http://127.0.0.1:18092/v1/splice/stats > bench/door-stats.json 2>/dev/null || true
           head -3 bench/run.out
-          python3 tools/render_sparse_spec.py bench/report.json | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$MODE" = combined ]; then
+            python3 tools/render_sparse_spec.py bench/report.json | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            head -1 bench/run.out | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           grep -E 'ls-worker-llamacpp: (model=|verify_limit|in-worker drafter)' bench/worker.log | tee -a "$GITHUB_STEP_SUMMARY"
           kill $(jobs -p) 2>/dev/null || true
           wait || true
-          [ "$status" = 0 ] || echo "::error::${{ matrix.family }}: $([ "$status" = 1 ] && echo 'the combined run did not PASS' || echo "harness exit $status")"
+          [ "$status" = 0 ] || echo "::error::$MODE ${{ matrix.family.name }}: $([ "$status" = 1 ] && echo 'the run did not PASS' || echo "harness exit $status")"
           exit "$status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sparse-spec-bench-${{ matrix.family }}
+          name: sparse-spec-bench-${{ matrix.mode }}-${{ matrix.family.name }}
           path: bench/

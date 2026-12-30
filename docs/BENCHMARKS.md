@@ -724,6 +724,9 @@ the KV is F16. The worker first checks widths 2–8, the row after each batch, a
 1–7 rows. No receipt covers these models yet, so treat neither exactness nor speed as measured.
 A failed check, unsupported shape or stock CUDA keeps width 1. Set
 `LS_CUDA_VERIFY=0` before startup to disable the patch and force width 1.
+`LS_VERIFY_LIMIT=N` caps any worker's width at N after every other rule; 1 is the serial control.
+The CPU start width of 3 is not exact on every target: see the G24 sparse KV + DFlash2 receipt
+([combined run](../receipts/2026-12-29-g24-sparse-spec-cpu/README.md)).
 Rebuild older patched backends to pick up the new default.
 The RTX 5060 Ti passed all 36 rows per model on 1.7B, 4B and 14B. A DGX Spark GB10 passed all 36 on 14B and 32B
 ([receipt](../receipts/2026-12-16-gb10-dense-verify/README.md)); before that receipt's two changes its dense rows
