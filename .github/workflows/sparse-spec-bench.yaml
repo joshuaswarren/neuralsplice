@@ -14,15 +14,21 @@ name: sparse-spec-bench
 #   lease-only  benchmarks/aba_kv_reuse (#583, its first live run): the same lease with no drafter and no
 #               managed rounds, so a difference in `combined` can be read as the lease's or the drafter's.
 #
-# The job fails on any token difference, on a missing mechanism, or under 2x. The speed is that of a 4-core CPU
-# with the drafter on the same cores: it says nothing about a GPU, and the report's decode split shows the part
-# that is speculation. It runs by hand and when the harness, the worker, the door or the patch changes.
+# The job fails on any token difference, on a missing mechanism, under 2x, or when quality parity drops below
+# 95%: `combined` first scores benchmarks/eval/heldout.txt (text the speed corpus never prompts) with
+# llama-perplexity from the stock tree, once with the family's full-precision reference GGUF and once with the
+# target, and the harness requires the target to keep >= 95% of the reference's perplexity. The door returns no
+# logits, so that is the perplexity of the model the path serves, which is the path's own while parity is
+# token-exact. The speed is that of a 4-core CPU with the drafter on the same cores: it says nothing about a
+# GPU, and the report's decode split shows the part that is speculation. It runs by hand and when the harness,
+# the worker, the door or the patch changes.
 on:
   workflow_dispatch:
   pull_request:
     paths:
       - benchmarks/aba_sparse_spec.py
       - benchmarks/aba_kv_reuse.py
+      - benchmarks/eval/**
       - tools/test_aba_sparse_spec.py
       - tools/render_sparse_spec.py
       - tools/abba_harness/abba.py
@@ -60,6 +66,9 @@ jobs:
             target_sha256: 061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a
             draft: oneiron-dev/Qwen3-1.7B-DFlash2-GGUF/resolve/318bfc12faa2/qwen3-17b-dflash2-Q8_0.gguf
             draft_sha256: 4355225608bd73ddcc23d4c0d33451b7bc44043d36dfc5e57c0039e62b588c86
+            # the quality gate's full-precision reference of the same model (Qwen's own GGUF repo has quants only)
+            reference: unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead69/Qwen3-1.7B-BF16.gguf
+            reference_sha256: 3412cc86f04dd7b49cb5fe05249690a95d643ee0f1f980cd5e777a8f40eb37f9
           - mode: lease-only
             family: qwen3
             prefix: "2048"
@@ -78,6 +87,8 @@ jobs:
             target_sha256: 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
             draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
             draft_sha256: 0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0
+            reference: LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5/LFM3-1.7B-BF16.gguf
+            reference_sha256: 39158a79f56edb85e0c4252ce6447b8d7883ef82ffedd02f0cda7c84da5e9f68
           - mode: lease-only
             family: lfm3
             prefix: "2560"
@@ -94,6 +105,8 @@ jobs:
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
             draft_sha256: 6fee6aed5c650ee17289e63c30c79cdad8e7ac013eff64a5076d3f5110fd6e6b
+            reference: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-BF16.gguf
+            reference_sha256: 64fd524bfc9d53be67c27a63ddd98df0930883a4bcb855f8bc60470f6c4ef5ee
           - mode: lease-only
             family: gemma4
             prefix: "4096"
@@ -108,6 +121,7 @@ jobs:
       REQUESTS: "4"
       SUPERBLOCKS: "2"
       N_CTX: "8192"
+      EVAL_CHUNKS: "4"  # llama-perplexity chunks of 512 tokens over benchmarks/eval/heldout.txt
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -178,6 +192,9 @@ jobs:
             cmake --build llama-stock/build-ls --target llama-server -j4
           fi
           test -x llama-stock/build-ls/bin/llama-server
+          # The quality gate's scorer, from the reference's clean tree (incremental on a cached tree).
+          cmake --build llama-stock/build-ls --target llama-perplexity -j4
+          test -x llama-stock/build-ls/bin/llama-perplexity
           # B: the worker, against the same commit with this repo's patch and llama-common for the drafter seam.
           if [ ! -d llama-src/build-ls/bin ]; then
             fetch_tree llama-src
@@ -194,15 +211,41 @@ jobs:
             llama-stock
             llama-src
           key: g24-llama-${{ env.LLAMA_COMMIT }}-${{ hashFiles('layer-splice/native/llama-ls-partial.patch', 'layer-splice/native/ls_managed.h') }}-v1
-      - name: Fetch the target and its DFlash2 drafter
+      - name: Fetch the target, its DFlash2 drafter and (combined) the full-precision reference
+        env:
+          MODE: ${{ matrix.mode }}
         run: |
           fetch() { curl -fsSL --retry 3 -O "$1" && echo "$2  $(basename "$1")" | sha256sum -c -; }
           TARGET=$(basename "${{ matrix.target }}")
           DRAFT=$(basename "${{ matrix.draft }}")
+          REFERENCE=$(basename "${{ matrix.reference }}")
           fetch "https://huggingface.co/${{ matrix.target }}" ${{ matrix.target_sha256 }}
           fetch "https://huggingface.co/${{ matrix.draft }}" ${{ matrix.draft_sha256 }}
+          if [ "$MODE" = combined ]; then fetch "https://huggingface.co/${{ matrix.reference }}" ${{ matrix.reference_sha256 }}; fi
           echo "TARGET=$TARGET" >> "$GITHUB_ENV"
           echo "DRAFT=$DRAFT" >> "$GITHUB_ENV"
+          echo "REFERENCE=$REFERENCE" >> "$GITHUB_ENV"
+          df -h / | sed 's/^/disk: /'
+      - name: Quality gate, perplexity of the reference and of the target over the held-out set
+        if: matrix.mode == 'combined'
+        run: |
+          # Before any server loads a model: the reference is the largest file the job touches (9.3 GB for
+          # gemma4). Each run is bounded at 20 min; the harness reads the two logs and applies the 95% bar.
+          set -o pipefail
+          mkdir -p bench
+          ppl() {
+            timeout 1200 llama-stock/build-ls/bin/llama-perplexity --model "$1" --file benchmarks/eval/heldout.txt \
+              --chunks "$EVAL_CHUNKS" --threads 4 > "$2" 2>&1 || { code=$?; echo "::error::$1: llama-perplexity exited $code (124 = over 20 min)"; tail -20 "$2"; exit 1; }
+            grep -q 'Final estimate: PPL =' "$2" || { echo "::error::$1: no final perplexity estimate"; tail -20 "$2"; exit 1; }
+            # fail here, before the 17-minute ABBA, on an eval set too short for this tokenizer
+            scored=$(grep -o '\[[0-9]\+\][0-9.]\+,' "$2" | wc -l)
+            [ "$scored" = "$EVAL_CHUNKS" ] || { echo "::error::$1: $scored chunks scored, expected $EVAL_CHUNKS (the eval set is too short for this tokenizer)"; exit 1; }
+            { echo "### $1 on benchmarks/eval/heldout.txt ($EVAL_CHUNKS chunks of 512 tokens)"; grep -E 'general.architecture|- type|file type|\[[0-9]+\]|Final estimate|prompt eval time' "$2"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          ppl "$REFERENCE" bench/ppl-reference.log
+          ppl "$TARGET" bench/ppl-target.log
+          # the logs are the evidence; the ABBA step needs the disk back
+          rm -f "$REFERENCE"
       - name: Live ABBA on the hosted CPU, token for token
         env:
           MODE: ${{ matrix.mode }}
@@ -258,7 +301,9 @@ jobs:
           harness=benchmarks.aba_kv_reuse
           if [ "$MODE" = combined ]; then
             harness=benchmarks.aba_sparse_spec
-            args+=(--gen "$GEN" --corpus docs/BENCHMARKS.md --draft "$DRAFT" --target "$TARGET")
+            args+=(--gen "$GEN" --corpus docs/BENCHMARKS.md --draft "$DRAFT" --target "$TARGET"
+                   --eval-set benchmarks/eval/heldout.txt --ppl-reference bench/ppl-reference.log
+                   --ppl-target bench/ppl-target.log --eval-chunks "$EVAL_CHUNKS")
           fi
           python3 -m "$harness" "${args[@]}" > bench/run.out 2>&1 || status=$?
           curl -fsS http://127.0.0.1:18092/v1/splice/stats > bench/door-stats.json 2>/dev/null || true

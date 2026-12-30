@@ -532,6 +532,19 @@ second, including reused tokens), paired B/A speedup and decode-only ratio.
 The gate requires raw token parity, proof of restoration and drafting, at
 least 2x effective speedup and a bootstrap 95% lower bound above 1.8x.
 
+A quality parity gate sits next to token parity: `llama-perplexity` from the
+stock tree scores `benchmarks/eval/heldout.txt` (frozen from two docs the speed
+corpus never prompts) with the family's BF16 reference GGUF and with the
+target, four chunks of 512 tokens each, and the target must keep at least 95%
+of the reference's perplexity (`min(1, ppl_reference / ppl_target)`). The door
+returns no logits, so this is the perplexity of the model the path serves,
+which is the path's own while the path is token-exact. The reference must be
+F32/F16/BF16 by its tensors and the same architecture as the target, and the
+eval set must share no 40-character line with `docs/BENCHMARKS.md`; a missing,
+cut or quantized-reference log refuses the run. `--no-require-speed` does not
+waive it. The report's `quality` block carries both perplexities, the measured
+prompt tokens per second, the eval set's sha256 and the overlap check.
+
 CI re-evaluates 128 shared tokens on Qwen3 and Gemma4, and 512 on LFM3,
 plus 256 private tokens in each case. `--cpu-last-logits` matches stock's
 prompt output selection. LFM3 leases at a recurrent prefill boundary and uses

@@ -47,12 +47,22 @@ tokens (prompt + generated) per request-second; the speedup is the paired
 geometric mean of per-request tok/s ratios (B/A) with a percentile bootstrap
 interval.
 
-PASS needs every request to succeed, the reuse and spec evidence on every B
-request, a DFlash2 drafter, a stateless baseline, identical raw output ids on
-every paired request, speedup >= MIN_SPEEDUP and interval low > MIN_CI_LOW.
-parity_verdict is PASS when everything but the two speed conditions holds;
---no-require-speed makes the exit code follow it, for a runner whose speed
-says nothing about an accelerator. The report always carries the full
+Quality gate (--eval-set FILE, with --ppl-reference and --ppl-target): the
+perplexity of what the path serves against a full-precision reference on a
+held-out eval set, text the speed workload never prompts. The door returns no
+logits, so the scorer is llama-perplexity from the stock tree, run by the
+caller over the eval set with the reference GGUF (F32, F16 or BF16 weights)
+and with --target; both logs are handed to this harness, and while
+the path is token-exact (the parity gate above) the target's perplexity is
+the path's own. quality parity is the fraction of the reference's perplexity
+the target keeps, min(1, ppl_reference / ppl_target), and must be >=
+MIN_QUALITY. The two logs must have scored the same --eval-chunks chunks, and
+the eval set must share no line of HELDOUT_MIN_LINE characters with --corpus.
+A missing, cut or quantized-reference log refuses the run before any request.
+parity_verdict is PASS when everything but the quality and the two speed
+conditions holds; --no-require-speed makes the exit code follow parity and
+quality, for a runner whose speed says nothing about an accelerator. The
+report always carries the full
 verdict and the decode-only split (A: predicted_ms; B: the door's managed
 draft/verify/commit time), so a gain from the prefix is never read as a gain
 from speculation.
@@ -67,6 +77,7 @@ import hashlib
 import json
 import math
 import mmap
+import re
 import statistics
 import struct
 import sys
@@ -83,6 +94,22 @@ SESSION = "aba-sparse-spec"
 _GGUF_SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "q", 11: "Q", 12: "d"}
 _GGUF_HEADER = struct.Struct("<IIQQ")
 _GGUF_ARRAY = struct.Struct("<IQ")
+# Quality gate: the perplexity of what the path serves may be at most 1/MIN_QUALITY of the
+# full-precision reference's on the held-out eval set (0.95 keeps a 5% loss).
+MIN_QUALITY = 0.95
+EVAL_CHUNKS = 4  # llama-perplexity chunks of 512 tokens both logs must have scored
+HELDOUT_MIN_LINE = 40  # a line this long that the eval set shares with the corpus is a leak
+# The tensor type that can serve as the reference: the loader's own rule for a GGUF without
+# general.file_type (LFM3's) is the type most tensors have.
+FULL_PRECISION = {"f32": "F32", "f16": "F16", "bf16": "BF16"}
+_PPL_MODEL = re.compile(r"loaded meta data with \d+ key-value pairs and \d+ tensors from (\S+)")
+_PPL_ARCH = re.compile(r"general\.architecture\s+str\s+=\s+(\S+)")
+_PPL_FILE_TYPE = re.compile(r"general\.file_type\s+u32\s+=\s+(\d+)")
+_PPL_TYPES = re.compile(r"- type\s+(\S+):\s+(\d+) tensors")
+_PPL_CHUNK = re.compile(r"\[(\d+)\](\d+\.\d+),")
+_PPL_FINAL = re.compile(r"Final estimate: PPL = (\d+\.\d+) \+/- (\d+\.\d+)")
+_PPL_SPEED = re.compile(r"prompt eval time =\s*[\d.]+ ms /\s*(\d+) tokens "
+                        r"\(\s*[\d.]+ ms per token,\s*([\d.]+) tokens per second\)")
 
 
 def _gguf_str(data, off):
@@ -198,6 +225,74 @@ def corpus_workload(path, prefix_len, requests, tokenizer_url):
             for i in range(requests)]
 
 
+def perplexity_log(path, *, chunks):
+    """One llama-perplexity run over the eval set: the model, its precision (the type most of
+    its tensors have, as the loader reports it, with general.file_type when the GGUF has
+    one), the per-chunk perplexities, the final estimate and the measured prompt tokens per
+    second. Refuses a log without exactly `chunks` scored chunks and a final estimate: a
+    measurement that is not there cannot pass, and two logs that each scored the same
+    number of chunks scored the same tokens (one tokenizer, one file)."""
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    model, arch, final = _PPL_MODEL.search(text), _PPL_ARCH.search(text), _PPL_FINAL.search(text)
+    types = {name: int(n) for name, n in _PPL_TYPES.findall(text)}
+    missing = ("no model line" if not model else "no general.architecture" if not arch
+               else "no tensor type counts" if not types else "no final estimate" if not final else None)
+    if missing:
+        raise SystemExit(f"{path}: not a complete llama-perplexity log ({missing})")
+    scored = _PPL_CHUNK.findall(text)
+    if len(scored) != chunks:
+        raise SystemExit(f"{path}: {len(scored)} chunks scored, expected {chunks}: the eval set is too short "
+                         "for this tokenizer or the run was cut short")
+    ftype, speed = _PPL_FILE_TYPE.search(text), _PPL_SPEED.search(text)
+    dominant = max(types, key=types.get)
+    return {"file": Path(model.group(1).strip("'\"")).name, "architecture": arch.group(1),
+            "kind": FULL_PRECISION.get(dominant, dominant.upper()), "tensor_types": types,
+            "file_type": int(ftype.group(1)) if ftype else None,
+            "ppl": float(final.group(1)), "uncertainty": float(final.group(2)),
+            "chunks": len(scored), "chunk_ppl": [float(ppl) for _, ppl in scored],
+            "prompt_tokens_per_second": float(speed.group(2)) if speed else None}
+
+
+def heldout_overlap(eval_text, corpus_text):
+    """Lines of at least HELDOUT_MIN_LINE characters that the eval set shares with the speed
+    corpus. Zero is what a held-out set must show: text the workload prompted is not held out."""
+    corpus = {line.strip() for line in corpus_text.splitlines() if len(line.strip()) >= HELDOUT_MIN_LINE}
+    return sum(1 for line in eval_text.splitlines()
+               if len(line.strip()) >= HELDOUT_MIN_LINE and line.strip() in corpus)
+
+
+def quality_gate(reference, served, *, min_parity, eval_set, overlap=None):
+    """Quality parity of what the path serves: the served target's perplexity against the
+    full-precision reference's on the held-out set, as the fraction of the reference's
+    perplexity the target keeps (1.0 when the target's is the lower), with the conditions
+    under which that number means anything: a full-precision reference of the same
+    architecture (so both runs tokenized the eval set alike), and an eval set the speed
+    corpus does not contain."""
+    reasons = []
+    kind = reference["kind"]
+    if kind not in FULL_PRECISION.values():
+        reasons.append(f"--ppl-reference is {kind}, not an F32/F16/BF16 reference")
+    if reference["architecture"] != served["architecture"]:
+        reasons.append(f"--ppl-reference is {reference['architecture']}, not the target's {served['architecture']}: "
+                       "the two perplexities are over different tokens")
+    parity = min(1.0, reference["ppl"] / served["ppl"]) if served["ppl"] > 0 else 0.0
+    if parity < min_parity:
+        reasons.append(f"quality parity {parity:.4f} below {min_parity}: {served['file']} has perplexity "
+                       f"{served['ppl']:.4f} against {reference['ppl']:.4f} for the {kind} reference "
+                       f"{reference['file']} on {eval_set['file']}")
+    if overlap:
+        reasons.append(f"the eval set is not held out: {overlap} lines of {eval_set['file']} are in the speed corpus")
+    return {
+        "eval_set": eval_set,
+        "held_out_from": None if overlap is None else {"shared_lines": overlap, "min_line_chars": HELDOUT_MIN_LINE},
+        "reference": reference, "served": served,
+        "parity": parity, "min_parity": min_parity,
+        "scoring": ("llama-perplexity from the stock tree over the eval set; the door returns no logits, so this is "
+                    "the perplexity of the model the path serves, which is the path's own while parity is token-exact"),
+        "verdict": "PASS" if not reasons else "FAIL", "reasons": reasons,
+    }
+
+
 def get_json(url, timeout=30):
     with urllib.request.urlopen(url, timeout=timeout) as r:
         return json.load(r)
@@ -282,8 +377,9 @@ def _at(ids, index):
     return None if ids is None or index >= len(ids) else ids[index]
 
 
-def summarize(rows, *, root_prefix, draft, control=None):
+def summarize(rows, *, root_prefix, draft, control=None, quality=None):
     exact, speed = [], []
+    quality_reasons = quality["reasons"] if quality else []
     errors = [r["error"] for r in rows if r.get("error")]
     if errors:
         exact.append(f"request errors ({len(errors)}): {errors[0]}")
@@ -375,9 +471,11 @@ def summarize(rows, *, root_prefix, draft, control=None):
         "decode": {"baseline": baseline_decode, "splice": splice_decode,
                    "ratio": splice_decode["tok_s"] / baseline_decode["tok_s"]
                    if splice_decode["tok_s"] and baseline_decode["tok_s"] else None},
+        "quality": quality,
         "speedup": speedup, "ci95": [low, high],
-        "parity_verdict": "PASS" if not exact else "FAIL", "verdict": "PASS" if not exact + speed else "FAIL",
-        "reasons": exact + speed,
+        "parity_verdict": "PASS" if not exact else "FAIL",
+        "verdict": "PASS" if not exact + quality_reasons + speed else "FAIL",
+        "reasons": exact + quality_reasons + speed,
     }
 
 
@@ -387,6 +485,16 @@ def _arm(rows, name):
             "prompt_n": sum(r["prompt_n"] for r in own if r["prompt_n"] is not None),
             "restored": sum(r.get("server_timings", {}).get("restored") is True for r in own),
             "mean_wall_s": statistics.fmean(r["wall_s"] for r in own) if own else None}
+
+
+def _quality(text):
+    try:
+        q = float(text)
+    except ValueError:
+        q = 0.0
+    if not 0 < q <= 1:
+        raise SystemExit(f"--min-quality must be in (0, 1]: a fraction of the reference perplexity, got {text!r}")
+    return q
 
 
 def _parse(argv):
@@ -409,7 +517,16 @@ def _parse(argv):
     parser.add_argument("--no-control", action="store_true",
                         help="skip control arm C (stock server with its own prompt cache), which is not timed")
     parser.add_argument("--no-require-speed", action="store_true",
-                        help="exit 0 when parity passes even if the speed conditions fail (the verdict still says FAIL)")
+                        help="exit 0 when parity and quality pass even if the speed conditions fail (the verdict "
+                             "still says FAIL)")
+    parser.add_argument("--eval-set", help="held-out eval text; with it the quality gate runs and must pass")
+    parser.add_argument("--ppl-reference",
+                        help="llama-perplexity log of the F32/F16/BF16 reference over --eval-set (required with it)")
+    parser.add_argument("--ppl-target", help="llama-perplexity log of --target over --eval-set (required with it)")
+    parser.add_argument("--eval-chunks", type=kv._positive, default=EVAL_CHUNKS,
+                        help=f"chunks of 512 tokens both perplexity logs must have scored (default {EVAL_CHUNKS})")
+    parser.add_argument("--min-quality", type=_quality, default=MIN_QUALITY,
+                        help=f"fraction of the reference perplexity the target must keep (default {MIN_QUALITY})")
     parser.add_argument("--out", help="also write the JSON report here")
     return parser.parse_args(argv)
 
@@ -423,6 +540,21 @@ def main(argv=None):
     root_prefix = args.prefix_len - round(args.sparsity * args.prefix_len)
     if root_prefix < 1:
         raise SystemExit("--sparsity leaves no root to lease")
+    quality = None
+    if args.eval_set:
+        if not (args.ppl_reference and args.ppl_target):
+            raise SystemExit("--eval-set needs --ppl-reference and --ppl-target: llama-perplexity logs of the "
+                             "full-precision reference and of --target over the eval set")
+        try:
+            eval_bytes = Path(args.eval_set).read_bytes()
+            eval_text = eval_bytes.decode("utf-8")
+            logs = [perplexity_log(path, chunks=args.eval_chunks) for path in (args.ppl_reference, args.ppl_target)]
+            corpus_text = Path(args.corpus).read_text(encoding="utf-8") if args.corpus else None
+        except (OSError, UnicodeDecodeError, SystemExit) as exc:
+            raise SystemExit(f"--eval-set {args.eval_set}: {exc}") from exc
+        eval_set = {"file": Path(args.eval_set).name, "sha256": hashlib.sha256(eval_bytes).hexdigest(), "bytes": len(eval_bytes)}
+        quality = quality_gate(*logs, min_parity=args.min_quality, eval_set=eval_set,
+                               overlap=None if corpus_text is None else heldout_overlap(eval_text, corpus_text))
     try:
         prompts = (corpus_workload(args.corpus, args.prefix_len, args.requests, args.baseline) if args.corpus
                    else kv.workload(args.prefix_len, args.requests, args.seed, args.baseline))
@@ -452,7 +584,7 @@ def main(argv=None):
                      "url": args.baseline,
                      "request": "stock /completion, cache_prompt=true, one slot, no drafter; not timed"}},
         "drafter": draft,
-        **summarize(rows, root_prefix=root_prefix, draft=draft, control=control),
+        **summarize(rows, root_prefix=root_prefix, draft=draft, control=control, quality=quality),
     }
     text = json.dumps(report, indent=1)
     parity = report["parity"]
@@ -460,15 +592,20 @@ def main(argv=None):
     control_text = ("" if stock_cache is None else
                     f" stock-cache C=A {stock_cache['identical_to_baseline']}/{stock_cache['total']} "
                     f"B=C {stock_cache['splice_identical_to_it']}/{stock_cache['total']}")
+    quality_text = "" if quality is None else (
+        f" quality {quality['parity']:.4f} (served {quality['served']['ppl']:.4f}, {quality['reference']['kind']} "
+        f"reference {quality['reference']['ppl']:.4f}, {quality['eval_set']['file']})")
     print(f"{report['verdict']}: speedup {report['speedup']} ci95 {report['ci95']} parity "
           f"{parity['identical']}/{parity['total']} spec {report['spec']['accepted']}/{report['spec']['offered']} "
-          f"decode x{report['decode']['ratio']} drafter {draft['variant']}{control_text}")
+          f"decode x{report['decode']['ratio']} drafter {draft['variant']}{control_text}{quality_text}")
     for reason in report["reasons"]:
         print(f"  {reason}")
     print(text)
     if args.out:
         Path(args.out).write_text(text + "\n")
-    ok = report["verdict"] == "PASS" or (args.no_require_speed and report["parity_verdict"] == "PASS")
+    quality_ok = quality is None or quality["verdict"] == "PASS"
+    ok = (report["verdict"] == "PASS"
+          or (args.no_require_speed and quality_ok and report["parity_verdict"] == "PASS"))
     return 0 if ok else 1
 
 
