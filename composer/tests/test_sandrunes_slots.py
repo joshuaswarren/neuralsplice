@@ -250,6 +250,9 @@ def test_bad_post_releases_slot_and_invalidates_health(tmp_path, monkeypatch):
             next(router.stream_chat(body))
         assert not pool.healthy(lambda: False)
         assert not pool._active and not pool._prefilling
+        stats = router.slot_telemetry.snapshot()
+        assert stats["slot_admissions_total"] == 1 and stats["concurrent_agent_slots"] == 0
+        assert stats["per_slot_tokens_per_second"] == {"apple": [None]}
 
 
 UPSTREAM = {"default_generation_settings": {}, "total_slots": 2, "device": "Vulkan0"}
@@ -301,6 +304,8 @@ def test_nano_replay_request_keeps_text_and_caller_options(tmp_path, monkeypatch
         router.complete_chat(body)
         router.complete_chat({**body, "cache_prompt": False, "id_slot": 1})
         assert "cache_prompt" not in body
+        # Pinned requests bypass pool admission; upstream llama.cpp is not SandRunes.
+        assert router.slot_telemetry.snapshot()["slot_admissions_total"] == (0 if upstream else 1)
         assert calls == [{**body, "model": "coder", "stream": False, "cache_prompt": True},
                          {**body, "model": "coder", "stream": False, "cache_prompt": False, "id_slot": 1}]
 
@@ -335,6 +340,108 @@ def test_cannot_declare_both_servers_on_one_route(tmp_path):
         path.write_text(json.dumps(config))
         with pytest.raises(ValueError, match="choose only one"):
             load_router(path)
+
+
+def test_four_slot_samples_reuse_lanes_and_exclude_unmeasured_chats(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(sandrunes, "time", SimpleNamespace(monotonic=lambda: now))
+    telemetry = sandrunes.SlotTelemetry()
+    with telemetry.admit("a") as first, telemetry.admit("a"), telemetry.admit("b") as other:
+        assert telemetry.snapshot()["concurrent_agent_slots"] == 3
+        first.tokens, other.tokens = 20, 30
+        now += 1
+    with telemetry.admit("a") as reused:
+        reused.tokens = 40
+        now += 3
+    stats = telemetry.snapshot()
+    assert stats["slot_admissions_total"] == 4 and stats["concurrent_agent_slots"] == 0
+    assert stats["per_slot_tokens_per_second"] == {"a": [15, None], "b": [30]}
+    assert stats["avg_tokens_per_second_per_slot"] == 22.5
+
+
+def test_sandrunes_buffered_telemetry_uses_reported_output_only(tmp_path, monkeypatch):
+    now = 1.0
+    monkeypatch.setattr(sandrunes, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def answer(body):
+        nonlocal now
+        now += 2
+        return {"choices": [{"message": {}}], "usage": {"completion_tokens": True, "prompt_tokens": 1000},
+                "timings": {"predicted_n": 18}}
+
+    with ExitStack() as stack:
+        path, _, _ = configure(tmp_path, stack)
+        router = load_router(path)
+        router._slots["apple"] = sandrunes.SlotPool(2, share=False)
+        monkeypatch.setattr("hccomposer.router.http_node", lambda **_: SimpleNamespace(call=answer))
+        router.complete_chat(chat("test", tokens=4))
+        assert router.slot_telemetry.snapshot()["per_slot_tokens_per_second"] == {"apple": [9]}
+
+
+def test_stream_telemetry_requires_clean_done_and_counts_cumulative_usage_once():
+    partial = b'data: {"timings":{"predicted_n":4}}\n\n'
+    final = b'data: {"usage":{"completion_tokens":9}}\n\n'
+    error = b'data: {"error":{"code":502}}\n\n'
+    for tail, expected in (([], None), ([error, DONE], None), ([DONE], 9)):
+        usage = sandrunes.SlotUsage()
+        events = [PING, DELTA, partial, final, *tail]
+        assert list(usage.relay(iter(events))) == events
+        assert usage.tokens == expected
+
+
+def test_oecp_telemetry_four_sandrunes_admissions(tmp_path, monkeypatch):
+    now = 10.0
+    monkeypatch.setattr(sandrunes, "time", SimpleNamespace(monotonic=lambda: now))
+    counts = [20, 60, 30, 160]
+
+    class Engine(BaseHTTPRequestHandler):
+        def do_GET(self):
+            replies = {"/props": {**PROPS, "total_slots": 4}, "/v1/models": {"data": [{"id": "coder"}]}}
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(replies[self.path]).encode())
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            tokens = counts[body["seed"]]
+            usage = {"choices": [], "usage": {"prompt_tokens": 4096, "completion_tokens": tokens}}
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(DELTA + b"data: " + json.dumps(usage).encode() + b"\n\n" + DONE)
+
+    with ExitStack() as stack:
+        path, _, _ = configure(tmp_path, stack, engine=Engine)
+        route = json.loads(path.read_text())
+        route["engines"]["apple"]["sandrunes_slots"] = {"max_inflight": 4}
+        path.write_text(json.dumps(route))
+        router = load_router(path)
+        base = stack.enter_context(serving(make_server(router, "127.0.0.1", 0)))
+
+        def telemetry():
+            with urllib.request.urlopen(base + "/v1/telemetry", timeout=WAIT) as response:
+                return json.load(response)
+
+        assert telemetry()["concurrent_agent_slots"] == 0
+        # Suspend all four generators after the first delta, holding the actual grants.
+        streams = [router.stream_chat({**chat("test", tokens=4), "seed": i}) for i in range(4)]
+        for stream in streams:
+            stack.callback(stream.close)
+            assert next(stream) == DELTA
+        live = telemetry()
+        assert live["concurrent_agent_slots"] == live["slot_admissions_total"] == 4
+        assert live["avg_tokens_per_second_per_slot"] is None
+
+        # Complete out of order at 1, 2, 3 and 4 seconds after the grants.
+        for finished, index in enumerate((2, 0, 1, 3), 1):
+            now += 1
+            assert list(streams[index])[-1] == DONE
+            assert telemetry()["concurrent_agent_slots"] == 4 - finished
+        result = telemetry()
+        assert result["slot_admissions_total"] == 4
+        assert result["completion_tokens_total"] == sum(counts)
+        assert result["per_slot_tokens_per_second"] == {"apple": [10, 20, 30, 40]}
+        assert result["avg_tokens_per_second_per_slot"] == 25
 
 
 @pytest.mark.parametrize(("count", "tokens"), [(2, 32768), (4, 4096), (8, 32768)])
