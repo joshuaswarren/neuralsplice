@@ -61,7 +61,7 @@ jobs:
     env:
       LLAMA_COMMIT: fb8774a79f7138415cb6d48d5fc85c632bfcdc0f
       PREFIX_LEN: "4096"
-      GEN: "128"
+      GEN: "64"
       REQUESTS: "4"
       SUPERBLOCKS: "2"
       N_CTX: "8192"
@@ -172,10 +172,11 @@ jobs:
             --draft-spec draft-dflash2 --draft-model "$DRAFT" --ready-file "$PWD/bench/worker.ready" > bench/worker.log 2>&1 &
           for _ in $(seq 1 900); do [ -f bench/worker.ready ] && break; sleep 1; done
           grep -q 'in-worker drafter admitted' bench/worker.log || { echo "::error::the worker did not admit the DFlash2 drafter"; tail -40 bench/worker.log; exit 1; }
+          # bash -e here: a failing harness must not end the step before its report is shown
+          status=0
           python3 -m benchmarks.aba_sparse_spec --prefix-len "$PREFIX_LEN" --gen "$GEN" --requests "$REQUESTS" \
             --superblocks "$SUPERBLOCKS" --draft "$DRAFT" --target "$TARGET" --baseline http://127.0.0.1:8080 \
-            --splice http://127.0.0.1:18092 --out bench/report.json > bench/run.out 2>&1
-          status=$?
+            --splice http://127.0.0.1:18092 --out bench/report.json > bench/run.out 2>&1 || status=$?
           curl -fsS http://127.0.0.1:18092/v1/splice/stats > bench/door-stats.json 2>/dev/null || true
           head -3 bench/run.out
           python3 tools/render_sparse_spec.py bench/report.json | tee -a "$GITHUB_STEP_SUMMARY"

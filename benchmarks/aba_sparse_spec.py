@@ -29,10 +29,19 @@ mechanisms on every timed request:
           llama.cpp's loader (src/models/dflash.cpp) tells DFlash2 from DFlash
           and DSpark. The file's sha256 and taps go into the report.
 
+Control arm C (not timed, --no-control skips it): the stock server with its
+own prompt cache (cache_prompt=true, one slot). Where B differs from A, the
+report names the first differing index with the three ids there (A, B, C)
+and counts C against A and C against B, so a difference can be read as
+either "the door and stock's own cache agree, the stateless pass rounds the
+other way" or "the door alone differs". The stateless A must also repeat
+itself across superblocks; a baseline that does not is reported as such.
+
 Schedule: one untimed warm-up per arm (B's seeds the root), then
---superblocks of A,B,B,A over the same request set. tok/s is workload tokens
-(prompt + generated) per request-second; the speedup is the paired geometric
-mean of per-request tok/s ratios (B/A) with a percentile bootstrap interval.
+--superblocks of A,B,B,A over the same request set, then C. tok/s is workload
+tokens (prompt + generated) per request-second; the speedup is the paired
+geometric mean of per-request tok/s ratios (B/A) with a percentile bootstrap
+interval.
 
 PASS needs every request to succeed, the reuse and spec evidence on every B
 request, a DFlash2 drafter, a stateless baseline, identical raw output ids on
@@ -225,7 +234,28 @@ def _spec_problem(row):
     return None
 
 
-def summarize(rows, *, root_prefix, draft):
+def run_stock_cache(baseline, prompts, n_gen):
+    """Control arm C: the stock server with its own prompt cache (cache_prompt=true, one
+    slot), one warm-up that fills the cache with the prefix, then one request per prompt.
+    Not timed: only its token ids, to show where stock's own prefix reuse lands."""
+    run = lambda t: abba.run_llama(baseline, t, n_gen, cache_prompt=True, id_slot=0)
+    kv._row(run, prompts[-1])  # warm-up: puts the shared prefix in the slot
+    rows = [kv._row(run, tokens) for tokens in prompts]
+    return [row | {"arm": "C", "request": i} for i, row in enumerate(rows)]
+
+
+def _first_difference(a, b):
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return i
+    return min(len(a), len(b)) if len(a) != len(b) else None
+
+
+def _at(ids, index):
+    return None if ids is None or index >= len(ids) else ids[index]
+
+
+def summarize(rows, *, root_prefix, draft, control=None):
     exact, speed = [], []
     errors = [r["error"] for r in rows if r.get("error")]
     if errors:
@@ -250,8 +280,41 @@ def summarize(rows, *, root_prefix, draft):
     units = kv._units(rows)
     valid = [(a, b) for a, b in units if not a.get("error") and not b.get("error")]
     identical = sum(a["tokens"] == b["tokens"] for a, b in valid)
-    if identical != len(units):
-        exact.append(f"outputs differ on {len(units) - identical}/{len(units)} paired requests")
+    cached = {c["request"]: c.get("tokens") for c in control or ()}
+    differences = []
+    for a, b in valid:
+        index = _first_difference(a["tokens"], b["tokens"])
+        if index is None:
+            continue
+        differences.append({"request": a["request"], "block": a["block"], "half": a["half"], "index": index,
+                            "baseline_id": _at(a["tokens"], index), "splice_id": _at(b["tokens"], index),
+                            "stock_cache_id": _at(cached.get(a["request"]), index),
+                            "splice_offered": b["offered"], "splice_accepted": b["accepted"]})
+    if differences:
+        first = differences[0]
+        exact.append(f"outputs differ on {len(differences)}/{len(units)} paired requests; first at request "
+                     f"{first['request']} index {first['index']}")
+    if control is None:
+        stock_cache = None
+    else:
+        hits = [c for c in control if not c.get("error")]
+        stock_cache = {
+            "requests": len(control), "errors": len(control) - len(hits),
+            # per paired request: does the cached stock answer equal the stateless one, and the splice one?
+            "identical_to_baseline": sum(c["tokens"] == a["tokens"] for a, _ in valid
+                                         for c in hits if c["request"] == a["request"]),
+            "splice_identical_to_it": sum(c["tokens"] == b["tokens"] for _, b in valid
+                                          for c in hits if c["request"] == b["request"]),
+            "total": len(valid),
+            "mean_cache_n": statistics.fmean(c["cache_n"] for c in hits) if hits and all(
+                c.get("cache_n") is not None for c in hits) else None,
+        }
+    repeats = {}
+    for a, _ in valid:
+        repeats.setdefault(a["request"], set()).add(tuple(a["tokens"]))
+    baseline_stable = sum(len(v) == 1 for v in repeats.values())
+    if baseline_stable != len(repeats):
+        exact.append(f"the stateless baseline is not repeatable on {len(repeats) - baseline_stable} requests")
     log_ratios = [math.log(kv._tok_s(b) / kv._tok_s(a)) for a, b in valid]
     speedup = math.exp(statistics.fmean(log_ratios)) if log_ratios else None
     low, high = kv.bootstrap_ci(log_ratios) if log_ratios else (None, None)
@@ -271,7 +334,9 @@ def summarize(rows, *, root_prefix, draft):
     baseline_decode, splice_decode = decode("A"), decode("B")
     return {
         "baseline": _arm(rows, "A"), "splice": _arm(rows, "B"),
-        "parity": {"identical": identical, "total": len(units)},
+        "parity": {"identical": identical, "total": len(units), "differences": differences,
+                   "baseline_repeatable_requests": baseline_stable, "baseline_requests": len(repeats)},
+        "stock_cache_control": stock_cache,
         "spec": {"offered": offered, "accepted": accepted,
                  "accept_rate": accepted / offered if offered else None,
                  "rounds": sum(r["rounds"] for r in splice),
@@ -310,6 +375,8 @@ def _parse(argv):
     parser.add_argument("--requests", type=kv._positive, default=8, help="requests per arm run")
     parser.add_argument("--superblocks", type=kv._positive, default=4, help="A,B,B,A superblocks")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--no-control", action="store_true",
+                        help="skip control arm C (stock server with its own prompt cache), which is not timed")
     parser.add_argument("--no-require-speed", action="store_true",
                         help="exit 0 when parity passes even if the speed conditions fail (the verdict still says FAIL)")
     parser.add_argument("--out", help="also write the JSON report here")
@@ -333,6 +400,7 @@ def main(argv=None):
         "B": lambda tokens: run_door(args.splice, tokens, args.gen, session=SESSION, root_prefix=root_prefix),
     }
     rows = kv.measure(prompts, arms, superblocks=args.superblocks)
+    control = None if args.no_control else run_stock_cache(args.baseline, prompts, args.gen)
     report = {
         "harness": "benchmarks.aba_sparse_spec",
         "workload": {"prefix_len": args.prefix_len, "sparsity": args.sparsity, "root_prefix": root_prefix,
@@ -343,15 +411,22 @@ def main(argv=None):
         "arms": {"baseline": {"url": args.baseline, "request": "stock /completion, cache_prompt=false, no drafter"},
                  "splice": {"url": args.splice, "request": "door /v1/completions, session root lease, managed rounds",
                             "mode": door.get("mode"), "engine": door.get("engine"),
-                            "spec_decode_active": door.get("spec_decode_active")}},
+                            "spec_decode_active": door.get("spec_decode_active")},
+                 "stock_cache_control": None if args.no_control else {
+                     "url": args.baseline,
+                     "request": "stock /completion, cache_prompt=true, one slot, no drafter; not timed"}},
         "drafter": draft,
-        **summarize(rows, root_prefix=root_prefix, draft=draft),
+        **summarize(rows, root_prefix=root_prefix, draft=draft, control=control),
     }
     text = json.dumps(report, indent=1)
     parity = report["parity"]
+    stock_cache = report["stock_cache_control"]
+    control_text = ("" if stock_cache is None else
+                    f" stock-cache C=A {stock_cache['identical_to_baseline']}/{stock_cache['total']} "
+                    f"B=C {stock_cache['splice_identical_to_it']}/{stock_cache['total']}")
     print(f"{report['verdict']}: speedup {report['speedup']} ci95 {report['ci95']} parity "
           f"{parity['identical']}/{parity['total']} spec {report['spec']['accepted']}/{report['spec']['offered']} "
-          f"decode x{report['decode']['ratio']} drafter {draft['variant']}")
+          f"decode x{report['decode']['ratio']} drafter {draft['variant']}{control_text}")
     for reason in report["reasons"]:
         print(f"  {reason}")
     print(text)

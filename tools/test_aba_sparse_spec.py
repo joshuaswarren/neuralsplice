@@ -23,9 +23,10 @@ class Engine:
     generated token costs one unit of wall time; an accepted draft saves one."""
 
     def __init__(self, *, reuse=True, lossy=False, baseline_warm=False, jitter=0.0, fail_call=None,
-                 spec=True, accept=0.5, spec_active=True, slow=False):
+                 spec=True, accept=0.5, spec_active=True, slow=False, cache_diverges=False, unstable=False):
         self.reuse, self.lossy, self.baseline_warm, self.jitter = reuse, lossy, baseline_warm, jitter
         self.fail_call, self.spec, self.accept, self.spec_active, self.slow = fail_call, spec, accept, spec_active, slow
+        self.cache_diverges, self.unstable = cache_diverges, unstable
         self.bodies, self.gets, self.calls = [], 0, 0
         self.stats = {"mode": "managed-decode", "engine": "llama.cpp", "spec_decode_active": True, "requests": 0,
                       "spec": {"offered": 0, "accepted": 0},
@@ -53,8 +54,15 @@ class Engine:
         out = [7] * n
         if self.lossy and not stock:
             out[0] = 8
+        # the stock server's own cache evaluates the tail in its own batch: on the
+        # even requests that rounds to another token, for the door and for stock alike
+        if self.cache_diverges and body["prompt"][2000] % 2 == 0 and not (stock and not body.get("cache_prompt")):
+            out[0] = 9
         if stock:
-            cache_n = len(body["prompt"]) - 1 if self.baseline_warm else 0
+            cached = bool(body.get("cache_prompt"))
+            cache_n = (len(body["prompt"]) - 256) if cached else (len(body["prompt"]) - 1 if self.baseline_warm else 0)
+            if self.unstable and not cached:
+                out[0] = 10 + self.calls
             wall = (len(body["prompt"]) - cache_n) + len(out)
             if self.jitter:
                 wall *= 1 + self.jitter * (1 if (self.calls + stock) % 2 else -1)
@@ -115,7 +123,8 @@ def test_combined_path_passes_with_paired_interval_and_spec_evidence(tmp_path, m
     code, report, bodies = run(tmp_path, monkeypatch, engine)
     assert code == 0 and report["verdict"] == report["parity_verdict"] == "PASS", report
     assert report["speedup"] > 2 and report["ci95"][0] > 1.8
-    assert report["parity"] == {"identical": 8, "total": 8}
+    assert report["parity"] == {"identical": 8, "total": 8, "differences": [],
+                                "baseline_repeatable_requests": 2, "baseline_requests": 2}
     # every timed door request restored the root and offered drafts; half of them were accepted
     assert report["splice"] == {"requests": 8, "tok_s": report["splice"]["tok_s"], "prompt_n": 8 * 257,
                                 "restored": 8, "mean_wall_s": report["splice"]["mean_wall_s"]}
@@ -126,7 +135,7 @@ def test_combined_path_passes_with_paired_interval_and_spec_evidence(tmp_path, m
     assert report["decode"]["baseline"] == {"tokens": 128, "seconds": 128, "tok_s": 1}
     assert report["decode"]["splice"] == {"tokens": 128, "seconds": 64, "tok_s": 2}
     assert report["decode"]["ratio"] == pytest.approx(2)
-    stock = [b for url, b in bodies if url == "http://stock/completion"]
+    stock = [b for url, b in bodies if url == "http://stock/completion" and not b.get("cache_prompt")]
     door = [b for url, b in bodies if url == "http://door/v1/completions"]
     assert len(stock) == len(door) == 9
     assert all(b["cache_prompt"] is False and "session" not in b for b in stock)
@@ -135,6 +144,15 @@ def test_combined_path_passes_with_paired_interval_and_spec_evidence(tmp_path, m
     # one stats read before and one after every door request, the warm-up included,
     # and one before the run for the report's mode and engine
     assert engine.gets == 19
+    # control arm C: stock with its own prompt cache, one warm-up and one request per prompt, not timed
+    cached = [b for url, b in bodies if url == "http://stock/completion" and b.get("cache_prompt")]
+    assert len(cached) == 3 and all(b["id_slot"] == 0 for b in cached)
+    assert report["stock_cache_control"] == {"requests": 2, "errors": 0, "identical_to_baseline": 8,
+                                             "splice_identical_to_it": 8, "total": 8, "mean_cache_n": 2000}
+    assert report["parity"]["differences"] == []
+    assert report["parity"]["baseline_repeatable_requests"] == report["parity"]["baseline_requests"] == 2
+    assert report["arms"]["stock_cache_control"] == {"url": "http://stock", "request": (
+        "stock /completion, cache_prompt=true, one slot, no drafter; not timed")}
     assert report["arms"]["splice"] == {"url": "http://door", "mode": "managed-decode", "engine": "llama.cpp",
                                         "spec_decode_active": True,
                                         "request": "door /v1/completions, session root lease, managed rounds"}
@@ -159,8 +177,39 @@ def test_sparsity_evicts_a_fraction_of_the_prefix(tmp_path, monkeypatch):
 def test_different_outputs_never_pass(tmp_path, monkeypatch):
     code, report, _ = run(tmp_path, monkeypatch, Engine(lossy=True))
     assert code == 1 and report["verdict"] == "FAIL"
-    assert report["parity"] == {"identical": 0, "total": 8}
+    assert report["parity"]["identical"] == 0 and report["parity"]["total"] == 8
     assert any("differ" in r for r in report["reasons"])
+    # every differing pair names its first differing index and the three ids there
+    assert [(d["request"], d["block"], d["half"], d["index"]) for d in report["parity"]["differences"]] == [
+        (0, 0, 0, 0), (1, 0, 0, 0), (0, 0, 1, 0), (1, 0, 1, 0), (0, 1, 0, 0), (1, 1, 0, 0), (0, 1, 1, 0), (1, 1, 1, 0)]
+    assert all(d == {**d, "baseline_id": 7, "splice_id": 8, "stock_cache_id": 7,
+                     "splice_offered": 16, "splice_accepted": 8} for d in report["parity"]["differences"])
+
+
+def test_the_control_arm_attributes_a_difference(tmp_path, monkeypatch):
+    # stock's own cache and the door agree against the stateless server on the even request
+    code, report, _ = run(tmp_path, monkeypatch, Engine(cache_diverges=True))
+    assert code == 1 and report["verdict"] == "FAIL"
+    assert any("outputs differ on 4/8 paired requests; first at request 0 index 0" in r for r in report["reasons"])
+    differences = report["parity"]["differences"]
+    assert [(d["request"], d["index"]) for d in differences] == [(0, 0)] * 4
+    assert all(d["baseline_id"] == 7 and d["splice_id"] == 9 == d["stock_cache_id"] for d in differences)
+    assert report["stock_cache_control"]["identical_to_baseline"] == 4   # the odd request only
+    assert report["stock_cache_control"]["splice_identical_to_it"] == 8  # the door and stock's cache agree everywhere
+    assert report["parity"]["baseline_repeatable_requests"] == 2
+
+
+def test_no_control_skips_arm_c(tmp_path, monkeypatch):
+    code, report, bodies = run(tmp_path, monkeypatch, Engine(), "--no-control")
+    assert code == 0 and report["stock_cache_control"] is None
+    assert report["arms"]["stock_cache_control"] is None
+    assert not [b for url, b in bodies if url == "http://stock/completion" and b.get("cache_prompt")]
+
+
+def test_an_unrepeatable_baseline_is_named(tmp_path, monkeypatch):
+    code, report, _ = run(tmp_path, monkeypatch, Engine(unstable=True))
+    assert code == 1 and any("stateless baseline is not repeatable on 2 requests" in r for r in report["reasons"])
+    assert report["parity"]["baseline_repeatable_requests"] == 0
 
 
 def test_unmeasured_reuse_is_not_a_combined_result(tmp_path, monkeypatch):
