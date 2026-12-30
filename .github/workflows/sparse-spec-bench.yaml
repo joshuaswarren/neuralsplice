@@ -49,21 +49,39 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [combined, lease-only]
-        # sha256 = the resolve URL's X-Linked-Etag (the content hash). The CDN's own ETag on these files is the
-        # Xet hash, which sha256sum will not match.
-        family:
-          - name: qwen3
+        include:
+          - mode: combined
+            family: qwen3
             target: Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d27/Qwen3-1.7B-Q8_0.gguf
             target_sha256: 061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a
             draft: oneiron-dev/Qwen3-1.7B-DFlash2-GGUF/resolve/318bfc12faa2/qwen3-17b-dflash2-Q8_0.gguf
             draft_sha256: 4355225608bd73ddcc23d4c0d33451b7bc44043d36dfc5e57c0039e62b588c86
-          - name: lfm3
+          - mode: lease-only
+            family: qwen3
+            target: Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d27/Qwen3-1.7B-Q8_0.gguf
+            target_sha256: 061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a
+            draft: oneiron-dev/Qwen3-1.7B-DFlash2-GGUF/resolve/318bfc12faa2/qwen3-17b-dflash2-Q8_0.gguf
+            draft_sha256: 4355225608bd73ddcc23d4c0d33451b7bc44043d36dfc5e57c0039e62b588c86
+          - mode: combined
+            family: lfm3
             target: LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5/LFM3-1.7B-Q8_0.gguf
             target_sha256: 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
             draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
             draft_sha256: 0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0
-          - name: gemma4  # the stock server's context must hold the prefix, the suffix and the answer
+          - mode: lease-only
+            family: lfm3
+            target: LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5/LFM3-1.7B-Q8_0.gguf
+            target_sha256: 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
+            draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
+            draft_sha256: 0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0
+          - mode: combined
+            family: gemma4  # the stock server's context must hold the prefix, the suffix and the answer
+            target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
+            target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
+            draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
+            draft_sha256: 6fee6aed5c650ee17289e63c30c79cdad8e7ac013eff64a5076d3f5110fd6e6b
+          - mode: lease-only
+            family: gemma4
             target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
@@ -165,10 +183,10 @@ jobs:
       - name: Fetch the target and its DFlash2 drafter
         run: |
           fetch() { curl -fsSL --retry 3 -O "$1" && echo "$2  $(basename "$1")" | sha256sum -c -; }
-          TARGET=$(basename "${{ matrix.family.target }}")
-          DRAFT=$(basename "${{ matrix.family.draft }}")
-          fetch "https://huggingface.co/${{ matrix.family.target }}" ${{ matrix.family.target_sha256 }}
-          fetch "https://huggingface.co/${{ matrix.family.draft }}" ${{ matrix.family.draft_sha256 }}
+          TARGET=$(basename "${{ matrix.target }}")
+          DRAFT=$(basename "${{ matrix.draft }}")
+          fetch "https://huggingface.co/${{ matrix.target }}" ${{ matrix.target_sha256 }}
+          fetch "https://huggingface.co/${{ matrix.draft }}" ${{ matrix.draft_sha256 }}
           echo "TARGET=$TARGET" >> "$GITHUB_ENV"
           echo "DRAFT=$DRAFT" >> "$GITHUB_ENV"
       - name: Live ABBA on the hosted CPU, token for token
@@ -225,10 +243,10 @@ jobs:
           grep -E 'ls-worker-llamacpp: (model=|verify_limit|in-worker drafter)' bench/worker.log | tee -a "$GITHUB_STEP_SUMMARY"
           kill $(jobs -p) 2>/dev/null || true
           wait || true
-          [ "$status" = 0 ] || echo "::error::$MODE ${{ matrix.family.name }}: $([ "$status" = 1 ] && echo 'the run did not PASS' || echo "harness exit $status")"
+          [ "$status" = 0 ] || echo "::error::$MODE ${{ matrix.family }}: $([ "$status" = 1 ] && echo 'the run did not PASS' || echo "harness exit $status")"
           exit "$status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sparse-spec-bench-${{ matrix.mode }}-${{ matrix.family.name }}
+          name: sparse-spec-bench-${{ matrix.mode }}-${{ matrix.family }}
           path: bench/
