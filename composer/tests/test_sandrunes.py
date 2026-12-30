@@ -142,3 +142,63 @@ def test_bare_up_passes_context_to_managed_worker(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_up_model", lambda args: calls.append(args) or 0)
     assert cli.main(["up", "--gguf-backend", "sandrune", "--n-ctx", "246784"]) == 0
     assert calls == [[str(weights), "--port", "18092", "--gguf-backend", "sandrune", "--n-ctx", "246784"]]
+
+
+def test_health_probe_distinguishes_advertised_features_from_observed_reuse():
+    features = {"prefill": "supported", "prefix_hash_dedup": "absent", "layer_span": "c_api"}
+    cache = {"prefix_hits": 0, "prefix_tokens_reused": 4096}
+    replies = {
+        "/v1/models": {"data": [{"id": "local", "owned_by": "llamacpp"}]},
+        "/props": {"default_generation_settings": {}},
+        "/health": {"status": "ok", "native_speculation": True},
+        "/.well-known/oecp": {**L0, "models": [
+            {"model_id": "local", "features": {**features, "extra": "unknown", "state_import": True},
+             "state_topology": {"kv_dtype": "f16"}, "exactness": {"rollback_exact": True}},
+            {"model_id": "other", "features": [], "exactness": {"rollback_exact": "false"}},
+        ]},
+        "/v1/oecp/stats": {"oecp_version": "1.0", "cache": {**cache, "state_exports": 2}, "requests_total": 8},
+    }
+    calls = []
+
+    def get(path, timeout):
+        calls.append(path)
+        if path not in replies:
+            raise OSError("not served")
+        return replies[path]
+
+    engine = discovery.probe_endpoint("", get=get, clock=lambda: 0, now=lambda: datetime.now(UTC))
+    assert engine.healthy and engine.family == "sandrune"
+    assert engine.capabilities is not None
+    assert engine.capabilities["delegation"]["delegate_speculation"] is True
+    caps = engine.capabilities["oecp"]
+    assert caps["models"][0]["features"] == features
+    assert [m["kv_dtype"] for m in caps["models"]] == ["f16", "undeclared"]
+    assert caps["models"][0]["rollback_exact"] is True
+    assert caps["models"][1]["features"] == {}
+    assert caps["models"][1]["rollback_exact"] is False
+    assert caps["cache"] == cache
+    assert calls.count("/.well-known/oecp") == calls.count("/v1/oecp/stats") == 1
+
+
+@pytest.mark.parametrize("stats", [
+    TimeoutError(), ValueError("not JSON"), {}, {"oecp_version": "1.0", "cache": []},
+    {"oecp_version": "2.0", "cache": {"prefix_hits": 1}},
+    {"oecp_version": "1.0", "cache": {"prefix_hits": True, "prefix_tokens_reused": -1}},
+    {"oecp_version": "1.0", "cache": {"prefix_hits": 1.5, "prefix_tokens_reused": "12"}},
+])
+def test_optional_stats_cannot_break_health_or_invent_cache_counters(stats):
+    def get(url, timeout):
+        if url.endswith("/v1/models"):
+            return {"data": [{"id": "local"}]}
+        if url.endswith("/v1/oecp/capabilities"):
+            return L0
+        if url.endswith("/v1/oecp/stats"):
+            if isinstance(stats, Exception):
+                raise stats
+            return stats
+        raise OSError("not served")
+
+    engine = discovery.probe_endpoint("", get=get, clock=lambda: 0, now=lambda: datetime.now(UTC))
+    assert engine.healthy and engine.family == "sandrune"
+    assert engine.capabilities is not None
+    assert "cache" not in engine.capabilities["oecp"]

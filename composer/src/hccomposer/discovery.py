@@ -28,6 +28,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -208,6 +209,17 @@ def is_sandrune_l0(doc: Any) -> bool:
             and isinstance(levels, list) and any(type(lvl) is int and lvl == 0 for lvl in levels))
 
 
+def _oecp_features(features: Any) -> dict[str, str]:
+    if not isinstance(features, Mapping):
+        return {}
+    return {
+        key: features[key]
+        for key in ("prefill", "prefix_hash_dedup", "state_export", "state_import",
+                    "layer_span", "verify_batch", "draft")
+        if features.get(key) in ("supported", "absent", "stub", "c_api", "managed_only")
+    }
+
+
 def _probe_oecp_l0(base: str, *, get: GetJson, timeout_s: float) -> dict[str, Any] | None:
     """Best-effort SandRunes OECP-1.0 L0 discovery summary."""
     for suffix in ("/.well-known/oecp", "/v1/oecp/capabilities"):
@@ -229,14 +241,16 @@ def _probe_oecp_l0(base: str, *, get: GetJson, timeout_s: float) -> dict[str, An
         mid = entry.get("model_id")
         if not isinstance(mid, str) or not mid:
             continue
-        topo = entry.get("state_topology") if isinstance(entry.get("state_topology"), Mapping) else {}
-        exact = entry.get("exactness") if isinstance(entry.get("exactness"), Mapping) else {}
+        topo = entry["state_topology"] if isinstance(entry.get("state_topology"), Mapping) else {}
+        exact = entry["exactness"] if isinstance(entry.get("exactness"), Mapping) else {}
         models_out.append({
             "model_id": mid,
             "architecture": str(entry.get("architecture") or "unknown"),
             "state_topology": str(topo.get("kind") or "unknown"),
-            "rollback_exact": bool(exact.get("rollback_exact", False)),
+            "kv_dtype": topo["kv_dtype"] if isinstance(topo.get("kv_dtype"), str) else "undeclared",
+            "rollback_exact": exact.get("rollback_exact") is True,
             "rollback_strategy": str(exact.get("rollback_strategy") or "unknown"),
+            "features": _oecp_features(entry.get("features")),
         })
     return {
         "oecp_version": "1.0",
@@ -246,6 +260,27 @@ def _probe_oecp_l0(base: str, *, get: GetJson, timeout_s: float) -> dict[str, An
         "models": models_out,
         "transports": dict(doc["transports"]) if isinstance(doc.get("transports"), Mapping) else {},
     }
+
+
+def probe_sandrune(base: str, *, get: GetJson = _get_json,
+                   timeout_s: float = HEALTH_TIMEOUT_S) -> dict[str, Any] | None:
+    """Attach engine-wide prefix counters to confirmed L0, never infer hits from capabilities."""
+    caps = _probe_oecp_l0(base, get=get, timeout_s=timeout_s)
+    if caps is None:
+        return None
+    try:
+        stats = get(f"{base}/v1/oecp/stats", timeout_s)
+    except (OSError, ValueError):
+        return caps
+    counters = stats.get("cache")
+    if stats.get("oecp_version") == caps["oecp_version"] and isinstance(counters, Mapping):
+        measured = {
+            key: counters[key] for key in ("prefix_hits", "prefix_tokens_reused")
+            if type(counters.get(key)) is int and counters[key] >= 0
+        }
+        if measured:
+            caps["cache"] = measured
+    return caps
 
 
 def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _get_json,
@@ -504,7 +539,10 @@ def probe_endpoint(url: str, *, get: GetJson = _get_json,
     try:
         reply = get(f"{base}/v1/models", timeout_s)
         latency = clock() - start
-        family = family_hint or detect_family(base, reply, get=get, get_headers=headers_getter)
+        # Family detection and capability reporting must see the same L0 document.
+        get = cache(get)
+        family = family_hint or detect_family(base, reply, get=get, get_headers=headers_getter,
+                                              timeout_s=min(timeout_s, HEALTH_TIMEOUT_S))
         if not isinstance(reply.get("data"), list):
             return DiscoveredEngine(
                 base, family, (), False, latency, now().isoformat(),
@@ -557,7 +595,7 @@ def probe_endpoint(url: str, *, get: GetJson = _get_json,
                 nd_deleg = native_draft.delegation_policy(nd_caps)
                 capabilities = {**nd_caps.as_dict(), "delegation": nd_deleg.as_dict()}
             if family == "sandrune":
-                oecp_l0 = _probe_oecp_l0(
+                oecp_l0 = probe_sandrune(
                     base, get=get, timeout_s=min(timeout_s, HEALTH_TIMEOUT_S)
                 )
                 if oecp_l0 is not None:
