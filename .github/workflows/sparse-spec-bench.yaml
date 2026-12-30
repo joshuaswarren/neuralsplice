@@ -8,7 +8,7 @@ name: sparse-spec-bench
 #               --prefix-len tokens, each suffix the next 256 of the same file): A = stock /completion with
 #               cache_prompt=false and no drafter,
 #               B = `splice-core serve --managed-decode` over ls-worker-llamacpp started with --draft-spec
-#               draft-dflash2, a session root lease on every request, LS_VERIFY_LIMIT=1 (the serial VERIFY control).
+#               draft-dflash2, a partial session root lease on every request, LS_VERIFY_LIMIT=1 (serial VERIFY).
 #               B must restore the root AND draft on every timed request and return A's raw token ids. C = the stock
 #               server with its own prompt cache, not timed, to attribute any difference.
 #   lease-only  benchmarks/aba_kv_reuse (#583, its first live run): the same lease with no drafter and no
@@ -66,16 +66,21 @@ jobs:
             target_sha256: 061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a
             draft: oneiron-dev/Qwen3-1.7B-DFlash2-GGUF/resolve/318bfc12faa2/qwen3-17b-dflash2-Q8_0.gguf
             draft_sha256: 4355225608bd73ddcc23d4c0d33451b7bc44043d36dfc5e57c0039e62b588c86
+          # LFM3 is recurrent. Keep the lease at a whole stock prefill batch, not inside
+          # its last 512 + 4 rows (native/prompt_cuts.h). 2560 shared + 256 private
+          # gives cuts at 2048, 2300, 2812, 2816; leasing 80% restores exactly 2048.
           - mode: combined
             family: lfm3
-            prefix: "2048"
+            prefix: "2560"
+            sparsity: "0.20"
             target: LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5/LFM3-1.7B-Q8_0.gguf
             target_sha256: 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
             draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
             draft_sha256: 0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0
           - mode: lease-only
             family: lfm3
-            prefix: "2048"
+            prefix: "2560"
+            sparsity: "0.20"
             target: LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5/LFM3-1.7B-Q8_0.gguf
             target_sha256: 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
             draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
@@ -105,11 +110,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Current G24 result, from the newest committed receipts
+      - name: Historical G24 results from committed receipts
         run: |
           set -o pipefail
           reports=$(find receipts -path '*g24-sparse-spec*/combined/*/report.json' | sort)
           if [ -n "$reports" ]; then
+            echo '### Historical receipts (not this run)' >> "$GITHUB_STEP_SUMMARY"
             # shellcheck disable=SC2086
             python3 tools/render_sparse_spec.py $reports | tee -a "$GITHUB_STEP_SUMMARY"
           else
@@ -197,13 +203,15 @@ jobs:
       - name: Live ABBA on the hosted CPU, token for token
         env:
           MODE: ${{ matrix.mode }}
+          SPARSITY: ${{ matrix.sparsity || '0.0625' }}
         run: |
           set -o pipefail
-          export LD_LIBRARY_PATH="$PWD/llama-src/build-ls/bin:$PWD/llama-stock/build-ls/bin"
           mkdir -p bench
           up() { timeout 180 bash -c "until curl -fsS http://127.0.0.1:$1/health > /dev/null 2>&1; do sleep 1; done"; }
           # A, and the door's detokenizer: a stock server with no drafter.
-          llama-stock/build-ls/bin/llama-server --model "$TARGET" --alias "$TARGET" --host 127.0.0.1 --port 8080 \
+          # Keep the patched libllama out of the stock server's search path.
+          LD_LIBRARY_PATH="$PWD/llama-stock/build-ls/bin" \
+            llama-stock/build-ls/bin/llama-server --model "$TARGET" --alias "$TARGET" --host 127.0.0.1 --port 8080 \
             --ctx-size "$N_CTX" --parallel 1 --threads 4 > bench/stock-server.log 2>&1 &
           up 8080 || { echo "::error::the stock server did not start"; tail -20 bench/stock-server.log; exit 1; }
           # B: the door owns the channels, the worker joins them. `combined` attaches the DFlash2 drafter and
@@ -220,7 +228,8 @@ jobs:
             export LS_VERIFY_LIMIT=1 LS_ECON_OFF=1
           fi
           layer-splice/native/splice-core/zig-out/bin/splice-core "${door[@]}" > bench/door.log 2>&1 &
-          layer-splice/native/ls-worker-llamacpp "${worker[@]}" > bench/worker.log 2>&1 &
+          LD_LIBRARY_PATH="$PWD/llama-src/build-ls/bin" \
+            layer-splice/native/ls-worker-llamacpp "${worker[@]}" > bench/worker.log 2>&1 &
           for _ in $(seq 1 900); do [ -f bench/worker.ready ] && break; sleep 1; done
           grep -q "ls-worker-llamacpp: model=" bench/worker.log || { echo "::error::the worker did not start"; tail -40 bench/worker.log; exit 1; }
           if [ "$MODE" = combined ]; then
@@ -229,19 +238,18 @@ jobs:
           fi
           # bash -e here: a failing harness must not end the step before its report is shown
           status=0
+          args=(--prefix-len "${{ matrix.prefix }}" --sparsity "$SPARSITY" --requests "$REQUESTS"
+                --superblocks "$SUPERBLOCKS" --baseline http://127.0.0.1:8080
+                --splice http://127.0.0.1:18092 --out bench/report.json)
+          harness=benchmarks.aba_kv_reuse
           if [ "$MODE" = combined ]; then
-              # gemma4 prefills at about 200 tok/s and needs 4096 to clear 2x; a 1.7B Q8_0 prompt evaluates at
-            # 44 tok/s, so those stay at 2048 (4096 kept the qwen3 job past the hosted cut that ended two runs).
-            python3 -m benchmarks.aba_sparse_spec --prefix-len "${{ matrix.prefix }}" --gen "$GEN" --requests "$REQUESTS" \
-              --superblocks "$SUPERBLOCKS" --corpus docs/BENCHMARKS.md --draft "$DRAFT" --target "$TARGET" \
-              --baseline http://127.0.0.1:8080 --splice http://127.0.0.1:18092 --out bench/report.json > bench/run.out 2>&1 || status=$?
-          else
-            python3 -m benchmarks.aba_kv_reuse --prefix-len "${{ matrix.prefix }}" --requests "$REQUESTS" \
-              --superblocks "$SUPERBLOCKS" --baseline http://127.0.0.1:8080 \
-              --splice http://127.0.0.1:18092 --out bench/report.json > bench/run.out 2>&1 || status=$?
+            harness=benchmarks.aba_sparse_spec
+            args+=(--gen "$GEN" --corpus docs/BENCHMARKS.md --draft "$DRAFT" --target "$TARGET")
           fi
+          python3 -m "$harness" "${args[@]}" > bench/run.out 2>&1 || status=$?
           curl -fsS http://127.0.0.1:18092/v1/splice/stats > bench/door-stats.json 2>/dev/null || true
           head -3 bench/run.out
+          echo "### This run: $MODE (${{ matrix.family }})" >> "$GITHUB_STEP_SUMMARY"
           if [ "$MODE" = combined ]; then
             python3 tools/render_sparse_spec.py bench/report.json | tee -a "$GITHUB_STEP_SUMMARY"
           else

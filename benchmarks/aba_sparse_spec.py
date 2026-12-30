@@ -205,6 +205,10 @@ def get_json(url, timeout=30):
 
 def _spec_evidence(after, before):
     """Counter deltas across one request, from two /v1/splice/stats reads."""
+    if before.get("mode") != "managed-decode" or after.get("mode") != "managed-decode":
+        raise ValueError("expected a managed-decode door")
+    if after["requests"] - before["requests"] != 1:
+        raise ValueError("stats do not isolate one door request")
     managed = after.get("managed") or {}
     managed_before = before.get("managed") or {}
     return {
@@ -245,6 +249,8 @@ def _spec_problem(row):
     """Why a splice row does not show DFlash2 drafts in its managed rounds, or None."""
     if row["offered"] <= 0:
         return "no drafts offered"
+    if row["accepted"] < 0:
+        return "accepted counter decreased"
     if row["accepted"] > row["offered"]:
         return f"accepted {row['accepted']} exceeds offered {row['offered']}"
     if row["rounds"] <= 0:
@@ -258,7 +264,8 @@ def run_stock_cache(baseline, prompts, n_gen):
     """Control arm C: the stock server with its own prompt cache (cache_prompt=true, one
     slot), one warm-up that fills the cache with the prefix, then one request per prompt.
     Not timed: only its token ids, to show where stock's own prefix reuse lands."""
-    run = lambda t: abba.run_llama(baseline, t, n_gen, cache_prompt=True, id_slot=0)
+    def run(t):
+        return abba.run_llama(baseline, t, n_gen, cache_prompt=True, id_slot=0)
     kv._row(run, prompts[-1])  # warm-up: puts the shared prefix in the slot
     rows = [kv._row(run, tokens) for tokens in prompts]
     return [row | {"arm": "C", "request": i} for i, row in enumerate(rows)]
@@ -285,8 +292,11 @@ def summarize(rows, *, root_prefix, draft, control=None):
     if off_lease:
         exact.append(f"reuse not measured at the lease on {len(off_lease)} requests: splice "
                      f"{off_lease[0]} against root_prefix {root_prefix}")
-    if any(r.get("prompt_n") is not None and r["prompt_n"] < r["input_n"] for r in rows if r["arm"] == "A"):
-        exact.append("baseline reused KV: stock prompt_n below the prompt length, not a stateless baseline")
+    if any(r.get("prompt_n") != r["input_n"] or r.get("cache_n") not in (None, 0)
+           for r in rows if r["arm"] == "A" and not r.get("error")):
+        exact.append("stateless baseline not proven: stock must evaluate the entire prompt without cached tokens")
+    if any(r.get("truncated") for r in rows):
+        exact.append("truncated prompt")
     no_spec = [(r, p) for r in splice if (p := _spec_problem(r)) is not None]
     if no_spec:
         exact.append(f"DFlash2 drafts not in the managed rounds on {len(no_spec)} requests: "
@@ -411,6 +421,8 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         raise SystemExit(f"--draft {args.draft}: {exc}") from exc
     root_prefix = args.prefix_len - round(args.sparsity * args.prefix_len)
+    if root_prefix < 1:
+        raise SystemExit("--sparsity leaves no root to lease")
     try:
         prompts = (corpus_workload(args.corpus, args.prefix_len, args.requests, args.baseline) if args.corpus
                    else kv.workload(args.prefix_len, args.requests, args.seed, args.baseline))

@@ -240,6 +240,40 @@ def test_unmeasured_reuse_is_not_a_combined_result(tmp_path, monkeypatch):
     assert code == 1 and "baseline" in " ".join(report["reasons"])
 
 
+@pytest.mark.parametrize("field,value", [("prompt_n", None), ("cache_n", 1)])
+def test_baseline_must_show_full_prefill(tmp_path, monkeypatch, field, value):
+    class MissingEvidence(Engine):
+        def __call__(self, url, body, timeout=3600):
+            wall, reply = super().__call__(url, body, timeout)
+            if url.endswith("/completion"):
+                reply["timings"][field] = value
+            return wall, reply
+
+    code, report, _ = run(tmp_path, monkeypatch, MissingEvidence())
+    assert code == 1 and "stateless baseline not proven" in " ".join(report["reasons"])
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("mode", "http-proxy", "managed-decode"),
+    ("requests", 2, "isolate one door request"),
+    ("accepted", -1, "accepted counter decreased"),
+])
+def test_stats_must_belong_to_the_managed_request(tmp_path, monkeypatch, field, value, reason):
+    class BadStats(Engine):
+        def get(self, url, timeout=30):
+            stats = super().get(url, timeout)
+            # Initial read, then before and after each door request.
+            if self.gets > 1 and self.gets % 2:
+                if field == "accepted":
+                    stats["spec"][field] = value
+                else:
+                    stats[field] = stats[field] + value if field == "requests" else value
+            return stats
+
+    code, report, _ = run(tmp_path, monkeypatch, BadStats(), "--no-require-speed")
+    assert code == 1 and reason in " ".join(report["reasons"])
+
+
 def test_no_drafts_is_not_a_combined_result(tmp_path, monkeypatch):
     code, report, _ = run(tmp_path, monkeypatch, Engine(spec=False), "--no-require-speed")
     assert code == 1 and report["verdict"] == report["parity_verdict"] == "FAIL"

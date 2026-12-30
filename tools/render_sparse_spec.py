@@ -16,12 +16,18 @@ import json
 import sys
 from pathlib import Path
 
-SPEED_NOTE = ("Speed is workload tokens per request-second on the runner that produced the reports; "
-              "a CPU run says nothing about a GPU.")
+SPEED_NOTE = ("Effective tok/s counts prompt and generated tokens, including the reused root, divided by "
+              "wall time per request and averaged over requests. Speedup is the paired geometric mean. "
+              "CPU results do not measure GPU performance.")
 
 
 def _x(value):
     return "n/a" if value is None else f"{value:.2f}x"
+
+
+def _rate(arm):
+    value = arm["tok_s"]
+    return "n/a" if value is None else f"{value:.2f}"
 
 
 def _control(report):
@@ -47,14 +53,16 @@ def row(report):
     accepted = "n/a" if spec["offered"] is None else f"{spec['accepted']}/{spec['offered']}"
     drafter = report["drafter"]
     return (f"| {report.get('target') or '?'} | {drafter['file']} ({drafter['variant']}) | "
-            f"{report['workload']['prefix_len']} | {_x(report['speedup'])} | {interval} | "
+            f"{report['workload']['root_prefix']}/{report['workload']['prefix_len']} | "
+            f"{_rate(report['baseline'])} | {_rate(report['splice'])} | {_x(report['speedup'])} | {interval} | "
             f"{parity['identical']}/{parity['total']} | {accepted} | {_x(decode['ratio'])} | "
             f"{_control(report)} | {report['verdict']}{_first_difference(report)} |")
 
 
 def render(reports):
-    lines = ["| Target | Drafter | Prefix | Speedup | 95% CI | Parity | Drafts | Decode-only | Stock cache | Verdict |",
-             "|---|---|---:|---:|---|---|---:|---:|---|---|"]
+    lines = [("| Target | Drafter | Root/prefix | Stock tok/s | Combined tok/s | Speedup | 95% CI | Parity | "
+              "Drafts | Decode-only | Stock cache | Verdict |"),
+             "|---|---|---:|---:|---:|---:|---|---|---:|---:|---|---|"]
     lines += [row(r) for r in reports]
     for r in reports:
         lines += [f"- {r.get('target') or '?'}: {reason}" for reason in r["reasons"][1:]]
