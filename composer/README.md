@@ -176,11 +176,13 @@ tokens (`stop`, a grammar, a penalty), and any sampled request, still sends the 
 one-token answer is the prefill server's token, so a parity run with `--max-new-tokens 1` does not test the decode
 server.
 
-Start both servers of a sliding-window model (Gemma 3) with `--swa-full`. Without it, llama-server b13001 goes back
-to an earlier checkpoint when the prompt fits in the window, so the router refuses the split and one engine answers.
-Once a prompt is longer than the window, the output can still differ from one server's with f16 KV: llama.cpp saves
-no cell behind the window, the others restore at new indices, and its CPU attention splits the sum by index (1 of 4
-such prompts differed). With `--cache-type-k q8_0 --cache-type-v q8_0` all 4 were exact.
+Start both servers of a sliding-window model (Gemma 3) with `--swa-full`, on llama.cpp b13791 or newer. Without
+`--swa-full`, llama-server goes back to an earlier checkpoint when the prompt fits in the window, so the router
+refuses the split and one engine answers. b13001 also skipped cells behind the window when it saved a slot, even
+with `--swa-full`: the rest restored at new indices, and its CPU attention splits a one-token f16 sum by index, so
+1 of 4 prompts longer than the 512-token window differed. b13791 keeps every cell in a full-size SWA cache, so
+those cells restore at the same indices. Greedy relay decode then matches the decode server, including f16 KV past
+the window. CI pins that build and requires the match for every family.
 
 The split counts only when the decode server reports that it reused the restored slot, all but at most one token of
 what it was sent (`timings.cache_n`): a decode server that recomputed the

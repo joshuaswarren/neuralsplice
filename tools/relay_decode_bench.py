@@ -17,9 +17,11 @@ LLAMA_STATE_SEQ_VERSION. Run this on the decode server's host:
 
 `speedup` is the faster single device's median time over the relay's, per prompt length. `gap_percent` is
 (1 - speedup) * 100: positive means the relay is slower than one device, 0 is break-even. `no_transfer_speedup` is
-the speedup if export, transfer, import and erase cost nothing. Token parity compares the relay with the decode
-device alone, by token ID. A result counts as a multi-GPU gap only when both devices are `gpu`, and a `gpu` device
-needs its server's startup log: llama-server only warns when it finds no GPU, then runs on the CPU.
+the speedup if export, transfer, import and erase cost nothing. `decode_throughput` judges the decode stage itself:
+the relay's decode tok/s against the decode device alone (the single-GPU baseline for relay decode), 5% being the
+bar. Token parity compares the relay with the decode device alone, by token ID. A result counts as a multi-GPU gap
+only when both devices are `gpu`, and a `gpu` device needs its server's startup log: llama-server only warns when it
+finds no GPU, then runs on the CPU.
 """
 
 from __future__ import annotations
@@ -114,6 +116,19 @@ def _move_s(stages: Mapping[str, float]) -> float:
     return stages["export_s"] + stages.get("transfer_s", 0.0) + stages["import_s"] + stages["erase_s"]
 
 
+def _decode_throughput(by_arm: Mapping[str, Sequence[Mapping[str, Any]]], decode: str, relay: str) -> dict[str, Any] | None:
+    """The decode stage's own throughput: the relay against the decode device alone, or None without server rates."""
+    def rate(arm: str) -> float | None:
+        rates = [r["decode_tok_s"] for r in by_arm[arm] if r["decode_tok_s"]]
+        return statistics.median(rates) if rates else None
+
+    device, relayed = rate(decode), rate(relay)
+    if not (device and relayed):
+        return None
+    return {"decode_device_tok_s": device, "relay_tok_s": relayed, "ratio": relayed / device,
+            "gap_percent": (1 - relayed / device) * 100}
+
+
 def _parity(runs: Sequence[Mapping[str, Any]], decode: str, relay: str) -> dict[str, Any]:
     exact, unstable, differs = 0, [], []
     prompts = sorted({run["prompt"] for run in runs})
@@ -156,6 +171,7 @@ def summarize(runs: Sequence[Mapping[str, Any]], singles: tuple[str, str], relay
             "move_s": move,
             "no_transfer_speedup": median[best] / unmoved,
             "kv_bytes": max(r["stages"].get("kv_bytes") or 0 for r in by_arm[relay]),
+            "decode_throughput": _decode_throughput(by_arm, singles[1], relay),
             "parity": _parity(cell, singles[1], relay),
         })
     return cells
@@ -163,10 +179,14 @@ def summarize(runs: Sequence[Mapping[str, Any]], singles: tuple[str, str], relay
 
 def verdict(cells: Sequence[Mapping[str, Any]], devices: Sequence[Mapping[str, str]]) -> dict[str, Any]:
     speedup = math.exp(statistics.fmean(math.log(cell["speedup"]) for cell in cells))
+    rates = [cell["decode_throughput"] for cell in cells if cell.get("decode_throughput")]
     return {
         "multi_gpu": all(device["kind"] == "gpu" for device in devices),
         "speedup": speedup,
         "gap_percent": (1 - speedup) * 100,
+        "decode_gap_percent": (1 - math.exp(statistics.fmean(math.log(r["ratio"]) for r in rates))) * 100
+        if rates else None,
+        "decode_within_5pct": all(abs(r["gap_percent"]) <= 5.0 for r in rates) if rates else None,
         "parity_exact": sum(cell["parity"]["exact"] for cell in cells),
         "parity_prompts": sum(cell["parity"]["prompts"] for cell in cells),
     }
@@ -175,16 +195,29 @@ def verdict(cells: Sequence[Mapping[str, Any]], devices: Sequence[Mapping[str, s
 def render(result: Mapping[str, Any]) -> str:
     total, devices = result["summary"], result["devices"]
     where = " -> ".join(f"{d['name']} ({d['description']})" for d in devices)
+    cells = result["cells"]
+    if total.get("decode_gap_percent") is None and result.get("runs"):
+        # Receipts saved before the decode-throughput metric: rebuild the summary from their runs.
+        cells = summarize(result["runs"], (*result["arms"]["singles"],), result["arms"]["relay"])
+        total = verdict(cells, devices)
     if total["multi_gpu"]:
         head = (f"**Multi-GPU gap: {total['gap_percent']:+.1f}%.** Relay decode ran at {total['speedup']:.3f}x the "
                 "speed of the best single GPU (geometric mean over prompt lengths; positive is behind).")
     else:
         head = ("**Not a GPU gap:** at least one device is not a GPU. This run checks the path; its relay ran at "
                 f"{total['speedup']:.3f}x the speed of the best single device.")
-    lines = [f"### Relay decode: {where}", "", head, "",
-             (f"Token parity with the decode device: {total['parity_exact']} of {total['parity_prompts']} prompts "
-              f"exact. Model `{result['model']}`, {result['max_tokens']} output tokens, commit "
-              f"`{result['commit'][:12]}`, {result['created_at']}."), "",
+    lines = [f"### Relay decode: {where}", "", head]
+    if total.get("decode_gap_percent") is not None:
+        worst = max((abs(c["decode_throughput"]["gap_percent"]), c["decode_throughput"]["gap_percent"])
+                    for c in cells if c.get("decode_throughput"))
+        bar = "within" if total["decode_within_5pct"] else "OUTSIDE"
+        lines.append(
+            f"**Relay decode throughput: {1 - total['decode_gap_percent'] / 100:.3f}x the decode device alone "
+            f"(geometric mean over prompt lengths; worst prompt size {worst[1]:+.1f}%; {bar} the 5% bar).**")
+    lines += ["",
+              (f"Token parity with the decode device: {total['parity_exact']} of {total['parity_prompts']} prompts "
+               f"exact. Model `{result['model']}`, {result['max_tokens']} output tokens, commit "
+               f"`{result['commit'][:12]}`, {result['created_at']}."), "",
              "| Prompt tokens | " + " | ".join(f"{d['name']} alone" for d in devices) +
              " | Relay | Speedup | Gap | KV moved | Move time | Speedup if the move were free | Parity |",
              "|" + "---:|" * (len(devices) + 8)]

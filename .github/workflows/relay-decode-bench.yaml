@@ -10,6 +10,7 @@ on:
     paths:
       - tools/relay_decode_bench.py
       - tools/test_relay_decode_bench.py
+      - tools/relay_decode_family_parity.py
       - composer/src/hccomposer/cli.py
       - composer/src/hccomposer/engine.py
       - composer/src/hccomposer/relay.py
@@ -41,8 +42,7 @@ jobs:
             repo: bartowski/SmolLM2-135M-Instruct-GGUF/resolve/09816acd5d99df7be770d85ea30822623dab342c
             model: SmolLM2-135M-Instruct-Q8_0.gguf
             sha256: 5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83
-          - family: gemma3  # sliding-window attention (which needs --swa-full, see composer/README.md), and a BOS token
-            flags: --swa-full
+          - family: gemma3  # sliding-window attention (the parity test starts it with --swa-full), and a BOS token
             repo: ggml-org/gemma-3-270m-it-GGUF/resolve/e7647be17ae1108f2f605ed061ca0608b171afff
             model: gemma-3-270m-it-Q8_0.gguf
             sha256: 0ef57d2c838458a1952664260dcba38e5bdda37494f3af732f06e4add24068e3
@@ -70,57 +70,34 @@ jobs:
         run: |
           python3 -m pip install pytest
           python3 -m pytest -q tools/test_relay_decode_bench.py
-      - name: Fetch llama.cpp b13001 and the model
+      - name: Fetch llama.cpp b13791 and the model
         run: |
           fetch() { curl -fsSL --retry 3 -O "$1" && echo "$2  $(basename "$1")" | sha256sum -c -; }
-          fetch https://github.com/ggml-org/llama.cpp/releases/download/b13001/llama-b13001-bin-ubuntu-x64.tar.gz \
-            8030e9f4111158b5cdf7e02796689f2376258e6e6f0a63314f7b635ff98f1729
-          mkdir llama && tar -xzf llama-b13001-bin-ubuntu-x64.tar.gz -C llama
+          fetch https://github.com/ggml-org/llama.cpp/releases/download/b13791/llama-b13791-bin-ubuntu-x64.tar.gz \
+            231c2c3a7c6390f41f88a6de35aaa21fc6e6fc969e66981aeb3eecc79ab25884
+          mkdir llama && tar -xzf llama-b13791-bin-ubuntu-x64.tar.gz -C llama
           fetch "https://huggingface.co/${{ matrix.repo }}/$MODEL" ${{ matrix.sha256 }}
       - name: Live relay on two CPU servers, token for token
         run: |
           set -o pipefail
           server=$(find "$PWD/llama" -name llama-server -type f -print -quit)
+          test -x "$server"
+          export LLAMA_SERVER="$server"
+          export RELAY_DECODE_FAMILY="${{ matrix.family }}"
+          export RELAY_DECODE_MODEL="$PWD/$MODEL"
+          export RELAY_DECODE_OUT="$PWD/bench"
           export PYTHONPATH=composer/src
-          failed=0
-          up() { timeout 120 bash -c "until curl -fsS http://127.0.0.1:$1/health > /dev/null 2>&1; do sleep 1; done"; }
-          for kv in f16 q8_0; do
-            records=8,16,48
-            if [ "${{ matrix.family }}" = gemma3 ] && [ "$kv" = f16 ]; then
-              # A known gap, see composer/README.md: 48 records pass the 512-token window, and llama.cpp saves no cell
-              # behind it. The rest restore at other indices, and the CPU kernel splits an f16 sum by index.
-              records=8,16
-              echo "::warning::gemma3 f16: prompts longer than the sliding window are not exact and were not run"
-            fi
-            for via in relay shared; do
-              out=bench/$kv-$via
-              prefill_dir=$PWD/slots/$kv-$via/prefill decode_dir=$PWD/slots/$kv-$via/decode
-              source=(--relay http://127.0.0.1:18091)
-              if [ "$via" = shared ]; then prefill_dir=$decode_dir source=(); fi
-              mkdir -p "$out" "$prefill_dir" "$decode_dir"
-              serve() {
-                "$server" --model "$MODEL" --alias "$MODEL" --host 127.0.0.1 --port "$2" --ctx-size 4096 --parallel 1 \
-                  --threads 4 --flash-attn on --cache-type-k "$kv" --cache-type-v "$kv" ${{ matrix.flags }} \
-                  --slots --slot-save-path "$3" > "$out/$1-server.log" 2>&1 &
-              }
-              serve prefill 18081 "$prefill_dir"
-              serve decode 18082 "$decode_dir"
-              python3 -m hccomposer.cli slot-relay "$prefill_dir" --port 18091 > "$out/relay.log" 2>&1 &
-              if up 18081 && up 18082 && up 18091; then
-                echo "## ${{ matrix.family }}, $kv KV, $via" >> "$GITHUB_STEP_SUMMARY"
-                python3 tools/relay_decode_bench.py --prefill cpu-a=http://127.0.0.1:18081 \
-                  --decode cpu-b=http://127.0.0.1:18082 "${source[@]}" --slot-dir "$decode_dir" --model "$MODEL" \
-                  --device "cpu-a=cpu:hosted runner" --device "cpu-b=cpu:hosted runner" \
-                  --records "$records" --prompts 4 --rounds 1 --max-tokens 48 --require-parity --out "$out/result.json" \
-                  | tee -a "$GITHUB_STEP_SUMMARY" || { echo "::error::${{ matrix.family }} $kv $via is not exact"; failed=1; }
-              else
-                echo "::error::${{ matrix.family }} $kv $via: a server did not start"; tail -20 "$out"/*.log; failed=1
-              fi
-              kill $(jobs -p) 2>/dev/null || true
-              wait || true
-            done
+          # b13791 keeps every SWA cell under --swa-full, so Gemma 3 f16 past the window is exact too.
+          # The parity file asserts token ids for both KV types and both transports. It skips nothing.
+          python3 -m pytest -q tools/relay_decode_family_parity.py --tb=short
+      - name: Record parity in the job summary
+        if: always()
+        run: |
+          shopt -s nullglob
+          for result in bench/*/*/result.json bench/*/result.json; do
+            echo "## $(basename "$(dirname "$result")")" >> "$GITHUB_STEP_SUMMARY"
+            python3 tools/relay_decode_bench.py --render "$result" >> "$GITHUB_STEP_SUMMARY"
           done
-          exit $failed
       - uses: actions/upload-artifact@v4
         if: always()
         with:

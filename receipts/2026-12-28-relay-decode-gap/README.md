@@ -22,6 +22,23 @@ Medians of six runs per arm (three prompts, two runs each, order A B R R B A), 6
 - **The network.** The transfer runs at 266 to 273 MiB/s, about 91% of the 2.5 GbE line rate, and is most of the move time.
 - Against the M1 alone the relay wins at every size, and by more as the prompt grows.
 
+## Decode throughput vs the decode device alone
+
+The decode stage is judged on its own, against the same GPU decoding without the relay: the single-GPU baseline for
+relay decode. Numbers are medians of the same runs as the speed table; decode tok/s is llama-server's own generation
+rate, so the KV move and the prefill are excluded. Positive is the relay decode behind the M1 alone.
+
+| Prompt tokens | M1 alone decode | Relay decode | Gap |
+|---:|---:|---:|---:|
+| 261 | 81.55 tok/s | 84.48 tok/s | −3.6% |
+| 984 | 71.58 tok/s | 70.70 tok/s | +1.2% |
+| 3017 | 54.84 tok/s | 55.06 tok/s | −0.4% |
+| 7126 | 37.12 tok/s | 36.04 tok/s | +2.9% |
+
+Geometric mean 0.999x (+0.06%); worst prompt size −3.6%; **within the 5% bar at every size** — the restored slot does
+not slow the decode GPU measurably. `tools/relay_decode_bench.py` computes this per run (`decode_throughput`) and
+the `relay-decode-bench` CI job prints the bar with the receipt.
+
 ## Token parity
 
 9 of 12 prompts match the M1 alone, token for token. Every arm repeats its own tokens exactly, so the three misses are

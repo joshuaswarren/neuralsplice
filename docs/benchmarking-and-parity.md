@@ -31,7 +31,9 @@ With a neural drafter in the worker the same GB10 path does clear that bar on th
 
 The slot relay lets one GPU prefill and another decode. Its current gap to the best single GPU is **+79.3%** (0.207x), measured with an RTX 3090 prefilling for an Apple M1 over 2.5 GbE. The 3090 alone wins at every prompt length, and the relay beats the M1 alone by 1.06x at 261 prompt tokens and 2.92x at 7126. 9 of 12 prompts match the M1 token for token. Two similar GPUs in one machine have not been measured. [Receipt and limits](../receipts/2026-12-28-relay-decode-gap/README.md).
 
-`tools/relay_decode_bench.py` measures any pair; `--help` has the commands. The `relay-decode-bench` CI job prints the newest committed receipt, then runs the relay on two CPU servers for Qwen3, Llama, Gemma 3 and LFM2 models and fails unless every token equals the decode server's own. One case is left out because it is not exact: Gemma 3 with f16 KV and a prompt longer than its sliding window ([why](../composer/README.md)).
+The decode stage itself keeps the decode device's own rate: through the relay the M1 decoded at 0.999x its standalone throughput (geometric mean; worst prompt size −3.6%), within the 5% bar that CI prints with the receipt.
+
+`tools/relay_decode_bench.py` measures any pair; `--help` has the commands. The `relay-decode-bench` CI job prints the newest committed receipt, then runs the relay on two CPU servers for Qwen3, Llama, Gemma 3 and LFM2, for f16 and q8_0 KV and both transports, and fails unless every token equals the decode server's own. That includes Gemma 3 f16 prompts longer than the sliding window, which needs llama.cpp b13791 or newer with `--swa-full` ([why](../composer/README.md)).
 
 ## Formal proofs
 
