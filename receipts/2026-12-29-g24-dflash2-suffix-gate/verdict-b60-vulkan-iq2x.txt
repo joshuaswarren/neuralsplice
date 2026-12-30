@@ -1,0 +1,18 @@
+prompts paired: 11
+  config_migrate           0.807x
+  incident_timeline        0.861x
+  load_bursts              0.909x
+  log_triage               0.763x
+  priority_matrix          0.754x
+  refactor_plan            0.769x
+  regex_fix                0.742x
+  spec_review              0.822x
+  summary_ranks            0.816x
+  table_extract            0.931x
+  test_gen                 0.840x
+mean ratio 0.820x, 95% bootstrap CI [0.786, 0.855] over 10000 resamples
+perplexity delta: not supplied
+  point_ratio  FAIL
+  ci_low       FAIL
+  perplexity   FAIL
+VERDICT: FAIL (point_ratio, ci_low, perplexity)
