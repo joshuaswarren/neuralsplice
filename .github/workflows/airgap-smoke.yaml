@@ -9,17 +9,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    paths:
-      - 'composer/src/**'
-      - 'composer/pyproject.toml'
-      - 'layer-splice/layersplice/**'
-      - 'layer-splice/native/splice-core/**'
-      - 'oecp/c/**'
-      - 'tools/airgap_smoke.py'
-      - 'tools/test_airgap_smoke.py'
-      - 'tools/ci_g16_egress_receipt.py'
-      - 'tools/test_ci_g16_egress_receipt.py'
-      - '.github/workflows/airgap-smoke.yaml'
 
 permissions:
   contents: read

@@ -126,7 +126,6 @@ def test_workflow_attaches_the_receipt_only_after_a_pass():
     assert text.count("if: always()") == 1  # only the raw report uploads on failure
     assert "continue-on-error" not in text
     assert ": write" not in text
-    for path in ("tools/ci_g16_egress_receipt.py", "tools/test_ci_g16_egress_receipt.py",
-                 ".github/workflows/airgap-smoke.yaml"):
-        assert f"- '{path}'" in text  # edits to the receipt job trigger the job
+    # #630 dropped the paths filter: the egress check, receipt included, runs on every PR
+    assert "paths" not in text.split("pull_request:")[1].split("\npermissions:")[0]
     assert "tools/test_ci_g16_egress_receipt.py" in text.split("Outbound counter tests")[1]
