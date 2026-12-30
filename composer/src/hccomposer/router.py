@@ -42,13 +42,14 @@ import uuid
 from array import array
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TypeVar, assert_never
 
 from hccomposer import chat_stream, native_draft, tensorfold, yasakani
 from hccomposer.convcache import ConversationCache
+from hccomposer.egpu_health import DeviceHealth
 from hccomposer.engine import KV_SLOT, complete_json, complete_native_json, json_object, positive_count, post_json
 from hccomposer.handoff import (
     HANDOFF_MODEL,
@@ -69,6 +70,7 @@ from hccomposer.router_pool import (
     DEFAULT_BATCH_MAX_INFLIGHT_TOKENS,
     DEFAULT_HTTP_POOL,
     ChatAdmissionGate,
+    EgpuThermalError,
     EgpuWorkers,
     EngineRWLock,
     ReplayPrefixResponse,
@@ -257,6 +259,7 @@ class Endpoint:
     prefix_warmup: bool = False
     health_cache_s: float = 0.0
     external_gpu: bool = False
+    egpu_bus: str | None = None
 
 
 class RouteError(Exception):
@@ -473,6 +476,7 @@ class Router:
         kv_quota_tokens: int = 0,
         conversation_cache_mib: float = 0,
         hardware_gated: Mapping[str, str] | None = None,
+        egpu_thermal_threshold: int | None = None,
     ):
         self.handoff = handoff
         self.hardware_gated = dict(hardware_gated or {})
@@ -486,7 +490,12 @@ class Router:
         # mode: the router then plans it instead of gating it out.
         self._specfabric_executor = specfabric_executor
         self._locks = {name: threading.Lock() for name in self.endpoints}
-        self._egpu_workers = EgpuWorkers({name: ep.url for name, ep in self.endpoints.items() if ep.external_gpu})
+        self._egpu_workers = EgpuWorkers(
+            {name: ep.url for name, ep in self.endpoints.items() if ep.external_gpu},
+            buses={name: ep.egpu_bus for name, ep in self.endpoints.items()
+                   if ep.egpu_bus is not None and _loopback_endpoint(ep.url)},
+            thermal_threshold=egpu_thermal_threshold,
+        )
         self._slots: dict[str, sandrunes.SlotPool] = {}
         self.slot_telemetry = sandrunes.SlotTelemetry()
         self._chat_gates: dict[str, ChatAdmissionGate] = {
@@ -602,6 +611,15 @@ class Router:
         except HandoffError as error:
             raise RouteError(502, str(error)) from error
 
+    def probe_egpu_pool(self) -> dict[str, DeviceHealth]:
+        """Sample every external device, even when the optional admission threshold is disabled."""
+        return self._egpu_workers.probe_egpu_pool()
+
+    def _check_egpu_pool(self) -> None:
+        self._egpu_workers.refresh_health()
+        if reason := self._egpu_workers.rejection:
+            raise RouteError(503, reason)
+
     def _endpoint_healthy(self, name: str, endpoint: Endpoint) -> bool:
         if name not in self._health_locks:
             return _healthy(endpoint, HEALTH_TIMEOUT_S)
@@ -637,6 +655,7 @@ class Router:
             healthy = self._endpoint_healthy(engine, endpoint)
         if not healthy:
             raise RouteError(503, f"{engine} not healthy")
+        self._check_egpu_pool()
         ready = None
         sandrunes_grant = False
         with ExitStack() as held:
@@ -658,6 +677,8 @@ class Router:
             # already hold the chat slot here and do not halve their ceiling.
             usage = None
             if engine not in self._chat_gates:
+                # The serial/native reservation may have waited through a thermal change.
+                self._check_egpu_pool()
                 active = self._egpu_workers.acquire(engine)
                 held.callback(self._egpu_workers.release, engine)
                 if sandrunes_grant:
@@ -665,6 +686,8 @@ class Router:
                 SlotAdmission(active).emit(engine)
             try:
                 yield engine, endpoint, ready, usage
+            except EgpuThermalError as error:
+                raise RouteError(503, str(error)) from error
             except RouteError:
                 if pool:
                     pool.invalidate_health()
@@ -1256,6 +1279,8 @@ class Router:
             "kv_prefix_cache": kv,
             "conversation_parking": parking,
         }
+        if self._egpu_workers.health:
+            result["egpu_pool"] = {name: asdict(sample) for name, sample in self._egpu_workers.health.items()}
         if self._chat_gates:
             result["chat_admission"] = {
                 name: gate.stats() for name, gate in sorted(self._chat_gates.items())
@@ -1948,6 +1973,10 @@ def _endpoint(spec: Mapping[str, Any], base: Path | None = None) -> Endpoint:
     else:
         health_cache_s = DEFAULT_BATCH_HEALTH_CACHE_S if max_inflight > 1 else 0.0
     accelerator = spec.get("accelerator")
+    external = isinstance(accelerator, Mapping) and accelerator.get("external") is True
+    bus = accelerator.get("bus") if external else None
+    if bus is not None and not isinstance(bus, str):
+        raise ValueError("accelerator.bus must be a PCI bus address")
     return Endpoint(
         spec["url"].rstrip("/"),
         model,
@@ -1966,7 +1995,8 @@ def _endpoint(spec: Mapping[str, Any], base: Path | None = None) -> Endpoint:
         max_inflight_tokens=max_inflight_tokens,
         prefix_warmup=prefix_warmup,
         health_cache_s=health_cache_s,
-        external_gpu=isinstance(accelerator, Mapping) and accelerator.get("external") is True,
+        external_gpu=external,
+        egpu_bus=bus,
     )
 
 
@@ -1984,6 +2014,9 @@ def load_router(path: Path, conversation_cache_mib: float | None = None) -> Rout
     Optional `"kv_quota_tokens": N` bounds retained root-prefix tokens across sessions (0/absent: count only).
     `"conversation_cache_mib"` sizes the host-RAM conversation parking; the flag wins when given.
     Engine `"accelerator": {"external": true}` marks an eGPU worker, as in Fleet Mesh.
+    Optional top-level `"egpu_thermal_threshold": 0` rejects chat slots when any such worker
+    reports a higher `thermal_throttle_level` on `/health` (also reads `available_vram_bytes`).
+    For loopback workers, set `accelerator.bus` to a PCI address to sample local hardware instead.
     Engine `"sandrunes_slots": {"max_inflight": 2, "unified_kv": true}` opts into HTTP slot admission.
     Set unified_kv only for a unified KV server with PRO_KV off; it is not advertised in L0.
     Use `"llamacpp_slots": {"max_inflight": 2}` for upstream llama.cpp Vulkan instead."""
@@ -2003,6 +2036,7 @@ def load_router(path: Path, conversation_cache_mib: float | None = None) -> Rout
         kv_quota_tokens=int(config.get("kv_quota_tokens", 0)),
         conversation_cache_mib=mib,
         hardware_gated=loaded.blocked_modes,
+        egpu_thermal_threshold=config.get("egpu_thermal_threshold"),
     )
     for name, ep in router.endpoints.items():
         spec = config["engines"][name]

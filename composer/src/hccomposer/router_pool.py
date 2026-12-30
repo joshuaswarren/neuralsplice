@@ -27,7 +27,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from hccomposer import host_profile
+from hccomposer import egpu_health, host_profile
+from hccomposer.egpu_health import DeviceHealth
 from hccomposer.system import run_command
 
 BATCHING_CHAT_FAMILIES = frozenset({"omarchy-mlx", "mlx-lm", "mlx-serve", "omlx"})
@@ -679,13 +680,66 @@ class EngineRWLock:
                 self._cond.notify_all()
 
 
-class EgpuWorkers:
-    """Count busy external worker URLs once per router, not once per model or chat."""
+class EgpuThermalError(RuntimeError):
+    """A pool device is above the configured limit. No slot was granted."""
 
-    def __init__(self, urls: Mapping[str, str]) -> None:
+
+def _worker_health(url: str) -> DeviceHealth:
+    try:
+        with DEFAULT_HTTP_POOL.request("GET", f"{url}/health", timeout_s=0.25) as response:
+            raw = response.read(65537)
+            if response.status == 200 and len(raw) <= 65536:
+                doc = json.loads(raw)
+                if isinstance(doc, dict):
+                    return DeviceHealth.from_health(doc)
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        pass
+    return DeviceHealth()
+
+
+class EgpuWorkers:
+    """Shared eGPU occupancy and health, including idle devices, across a router's gates."""
+
+    def __init__(
+        self, urls: Mapping[str, str], *, buses: Mapping[str, str] | None = None,
+        thermal_threshold: int | None = None,
+    ) -> None:
+        if thermal_threshold is not None and (type(thermal_threshold) is not int or thermal_threshold < 0):
+            raise ValueError("egpu_thermal_threshold must be a non-negative integer")
         self._urls = urls
         self._inflight: Counter[str] = Counter()
         self._lock = threading.Lock()
+        self._threshold = thermal_threshold
+        self._probe_lock = threading.Lock()
+        self._health_until = 0.0
+        self.health: dict[str, DeviceHealth] = {}
+        # A model alias is not another device. Use the first engine name, never a URL, in reports.
+        self._local: dict[str, str] = {}
+        self._remote: dict[str, str] = {}
+        for name, url in urls.items():
+            if buses and name in buses:
+                self._local.setdefault(egpu_health.pci_bus(buses[name]), name)
+            else:
+                self._remote.setdefault(url, name)
+
+    def probe_egpu_pool(self, *, force: bool = True) -> dict[str, DeviceHealth]:
+        """Publish one complete sample. No admission or occupancy lock is held during I/O."""
+        with self._probe_lock:
+            if force or time.monotonic() >= self._health_until:
+                local = egpu_health.probe_local_egpus(set(self._local))
+                readings = {self._local[bus]: device for bus, device in local.items()}
+                readings.update({name: _worker_health(url) for url, name in self._remote.items()})
+                self.health = readings
+                self._health_until = time.monotonic() + THERMAL_TICK_S
+            return self.health.copy()
+
+    def refresh_health(self, *, force: bool = False) -> None:
+        if self._threshold is not None and self._urls:
+            self.probe_egpu_pool(force=force)
+
+    @property
+    def rejection(self) -> str | None:
+        return egpu_health.thermal_rejection(self.health, self._threshold)
 
     def acquire(self, engine: str) -> int:
         with self._lock:
@@ -731,6 +785,7 @@ class _Waiter:
     enqueued_at: float
     event: threading.Event = field(default_factory=threading.Event)
     admission: SlotAdmission | None = None
+    rejection: str | None = None
     cancelled: bool = False
 
 
@@ -769,7 +824,7 @@ class ChatAdmissionGate:
     - Halves concurrent slots on OS thermal pressure or high CPU/GPU temperatures without revoking live leases, and
       re-reads that ceiling every `THERMAL_TICK_S` while chats are active or waiting, so a drop
       reaches the gate within one tick whether or not another chat arrives.
-    - Always admits a solo request when idle (`active_inflight == 0`).
+    - An idle gate admits a solo request over budget, but never bypasses an eGPU thermal rejection.
     - Schedules queued waiters by `(priority, aged_sjf_tokens, seq)`.
     - Coalesces cold shared-prefix stampedes via single-flight warmup.
     - Applies AIMD token-budget backoff on upstream overload (`generation_failed`/500/503).
@@ -824,6 +879,12 @@ class ChatAdmissionGate:
         self.retries_total = 0
 
     def _refresh_thermal_limit(self, *, force: bool = False) -> None:
+        self._egpu_workers.refresh_health(force=force)
+        # A pool veto is independent of the host's softer half-cap, including on single-slot gates.
+        if self._egpu_workers.rejection:
+            with self._lock:
+                self._dispatch_waiters_locked()
+            return
         # Share a bounded OS probe across a burst, outside the admission lock.
         with self._thermal_lock:
             if self.max_inflight == 1 or (not force and time.monotonic() < self._thermal_until):
@@ -834,7 +895,7 @@ class ChatAdmissionGate:
                 remaining = deadline - time.monotonic()
                 return run_command(argv, timeout=remaining) if remaining > 0 else ""
 
-            state = host_profile.thermal_state(run=run, cpu_limit_c=90, gpu_limit_c=85)
+            state = host_profile.thermal_state(run=run, cpu_limit_c=90, gpu_limit_c=egpu_health.GPU_LIMIT_C)
             self._thermal_until = time.monotonic() + THERMAL_TICK_S
             slots = self.max_inflight // 2 if state == host_profile.ThermalState.throttled else self.max_inflight
             with self._lock:
@@ -910,7 +971,10 @@ class ChatAdmissionGate:
         for waiter in self._waiters:
             if waiter.cancelled:
                 continue
-            if self._can_admit(waiter.tokens):
+            if reason := self._egpu_workers.rejection:
+                waiter.rejection = reason
+                waiter.event.set()
+            elif self._can_admit(waiter.tokens):
                 waiter.admission = self._admit_locked(waiter.tokens)
                 waiter.event.set()
             else:
@@ -974,6 +1038,8 @@ class ChatAdmissionGate:
     def _acquire_slot(self, tokens: int, priority: int, timeout_s: float | None) -> SlotAdmission:
         self._refresh_thermal_limit()
         with self._lock:
+            if reason := self._egpu_workers.rejection:
+                raise EgpuThermalError(reason)
             self._start_ticker_locked()
             if not self._waiters and self._can_admit(tokens):
                 return self._admit_locked(tokens)
@@ -985,6 +1051,8 @@ class ChatAdmissionGate:
         with self._lock:
             if waiter.admission is not None:
                 return waiter.admission
+            if waiter.rejection is not None:
+                raise EgpuThermalError(waiter.rejection)
             waiter.cancelled = True
             if waiter in self._waiters:
                 self._waiters.remove(waiter)

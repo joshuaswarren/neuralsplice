@@ -33,6 +33,7 @@ import pytest
 
 from hccomposer import chat_stream, host_profile, router_pool
 from hccomposer import router as router_module
+from hccomposer.egpu_health import DeviceHealth
 from hccomposer.host_profile import thermal_state
 from hccomposer.router import load_router, make_server
 from hccomposer.router_pool import (
@@ -628,6 +629,70 @@ def test_single_flight_prefix_warmup_coalesces_cold_32k_siblings(tmp_path: Path)
         assert cold_prefills == 1
         assert warm_hits == 3
         assert router.metrics()["chat_admission"]["apple"]["prefix_waits_total"] >= 3
+
+
+def test_egpu_pool_uses_local_bus_and_zero_threshold(tmp_path, monkeypatch):
+    route = _make_route(tmp_path, "http://127.0.0.1:9", engine_extra={
+        "max_inflight": 2,
+        "accelerator": {"external": True, "bus": "00000000:0A:00.0"},
+    })
+    local = Mock(return_value={"0000:0a:00.0": DeviceHealth(1, 4096)})
+    monkeypatch.setattr(router_pool.egpu_health, "probe_local_egpus", local)
+    router = load_router(route)
+    with router._chat_gates["apple"].admit(1):
+        local.assert_not_called()  # no implicit probing for legacy configurations
+    assert router.probe_egpu_pool() == {"apple": DeviceHealth(1, 4096)}
+    local.assert_called_once_with({"0000:0a:00.0"})
+    route.write_text(json.dumps({**json.loads(route.read_text()), "egpu_thermal_threshold": 0}))
+    gate = load_router(route)._chat_gates["apple"]
+    with pytest.raises(router_pool.EgpuThermalError, match="exceeds threshold 0"):
+        gate.acquire(1, timeout_s=0)
+    assert gate.stats()["active_egpu_workers"] == 0
+
+
+def test_egpu_pool_health_blocks_chat_before_forwarding_and_recovers(tmp_path, monkeypatch):
+    calls = []
+    docs = {
+        "/a/health": {"thermal_throttle_level": 1, "available_vram_bytes": 0},
+        "/b/health": {"thermal_throttle_level": 2, "available_vram_bytes": 2**32},
+    }
+
+    class Worker(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            calls.append(self.path)
+            raw = json.dumps(docs[self.path]).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    with ExitStack() as stack:
+        base = _start_server(stack, Worker)
+        route = _make_route(tmp_path, base, engine_extra={"max_inflight": 2})
+        config = json.loads(route.read_text())
+        config["egpu_thermal_threshold"] = 1
+        for name, path in (("gpu1", "a"), ("alias", "a"), ("gpu2", "b")):
+            config["engines"][name] = {
+                "url": f"{base}/{path}", "model": name, "accelerator": {"external": True},
+            }
+        route.write_text(json.dumps(config))
+        router = load_router(route)
+        monkeypatch.setattr(router_module, "_healthy", lambda *_: True)
+        for model in (MODEL, "gpu1"):
+            with pytest.raises(router_module.RouteError, match=r"gpu2.*exceeds threshold 1") as exc:
+                router.complete_chat({"model": model})
+            assert exc.value.status == 503
+        assert calls == ["/a/health", "/b/health"]
+        assert router.metrics()["egpu_pool"] == {"gpu1": docs["/a/health"], "gpu2": docs["/b/health"]}
+        assert router.metrics()["chat_admission"]["apple"]["admitted_total"] == 0
+        docs["/b/health"] = {"thermal_throttle_level": 1, "available_vram_bytes": -1}
+        assert router.probe_egpu_pool() == {"gpu1": DeviceHealth(1, 0), "gpu2": DeviceHealth(1, None)}
+        assert router.metrics()["egpu_pool"]["gpu2"]["available_vram_bytes"] is None
+        with router._chat_engine({"model": "gpu1"}):
+            assert router._egpu_workers.active == 1
 
 
 def test_slot_admission_json_tracks_busy_egpu_workers_and_thermal_limit(tmp_path, thermal_probe, capsys, monkeypatch):

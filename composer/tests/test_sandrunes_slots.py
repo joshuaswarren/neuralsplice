@@ -11,6 +11,7 @@ import pytest
 
 from hccomposer import discovery, sandrunes
 from hccomposer.cli import _splice_needs_router
+from hccomposer.egpu_health import DeviceHealth
 from hccomposer.router import RouteError, load_router, make_server
 from test_chat_passthrough import configure
 from test_router import serving
@@ -231,6 +232,39 @@ def test_exclusive_chat_preserves_caller_options(tmp_path, monkeypatch, exclusiv
             assert waiting.wait(WAIT) and not calls
         pinned.result(WAIT)
         assert calls == [{**body, "model": "coder", "stream": False}]
+
+
+def test_thermal_veto_after_sandrunes_wait_is_not_a_slot_grant(tmp_path, monkeypatch):
+    with ExitStack() as stack:
+        path, calls, _ = configure(tmp_path, stack, extra={"egpu_thermal_threshold": 0})
+        config = json.loads(path.read_text())
+        config["engines"]["apple"]["accelerator"] = {"external": True}
+        path.write_text(json.dumps(config))
+        level = 0
+        monkeypatch.setattr("hccomposer.router_pool._worker_health", lambda url: DeviceHealth(level, 4096))
+        router = load_router(path)
+        pool = router._slots["apple"] = sandrunes.SlotPool(1, share=False)
+        waiting = observe_wait(pool, monkeypatch)
+        body = chat("queued", tokens=4)
+
+        with ThreadPoolExecutor(1) as threads:
+            with pool.exclusive():
+                pending = threads.submit(router.complete_chat, body)
+                assert waiting.wait(WAIT)
+                level = 1
+                router.probe_egpu_pool()
+            with pytest.raises(RouteError, match="exceeds threshold 0") as error:
+                pending.result(WAIT)
+        assert error.value.status == 503
+        assert not calls and not pool._active and not router._egpu_workers.active
+        assert router.slot_telemetry.snapshot()["slot_admissions_total"] == 0
+
+        level = 0
+        router.probe_egpu_pool()
+        router.complete_chat(body)
+        stats = router.slot_telemetry.snapshot()
+        assert len(calls) == stats["slot_admissions_total"] == 1
+        assert stats["concurrent_agent_slots"] == 0
 
 
 def test_bad_post_releases_slot_and_invalidates_health(tmp_path, monkeypatch):
