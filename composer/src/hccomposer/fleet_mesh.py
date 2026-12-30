@@ -40,9 +40,10 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
-from contextlib import closing
-from dataclasses import asdict, dataclass, field, replace
+from contextlib import closing, suppress
+from dataclasses import asdict, dataclass, field
 from http.server import ThreadingHTTPServer
+from itertools import chain
 from pathlib import Path
 from typing import Any, Literal
 
@@ -61,6 +62,7 @@ from hccomposer.router_pool import SlotAdmission
 SCHEMA = "neuralsplice.fleet_mesh.v1"
 OECP_VERSION = "1.0"
 AUTO_MODELS = frozenset({"splice", "composer", "auto"})
+_PIN_PREFIX_TOKENS = 4096  # Below 4K, keep the normal latency vs. affinity tradeoff.
 VALID_LINK_KINDS = frozenset({"loopback", "thunderbolt", "10gbe", "ethernet", "wifi", "tailnet", "unknown"})
 VALID_NODE_ROLES = frozenset({"primary", "peer"})
 VALID_ENDPOINT_ROLES = frozenset({"chat", "spillover", "drafter", "oversized", "prefill", "decode"})
@@ -429,7 +431,8 @@ class MeshEndpoint:
         _pos_int(self.max_inflight_tokens, f"endpoint {self.id!r} max_inflight_tokens")
         _pos_int(self.spillover_tokens, f"endpoint {self.id!r} spillover_tokens")
         _pos_int(self.max_context_tokens, f"endpoint {self.id!r} max_context_tokens")
-        if not isinstance(self.weight_preference, (int, float)) or isinstance(self.weight_preference, bool) or not math.isfinite(self.weight_preference):
+        if (not isinstance(self.weight_preference, (int, float)) or isinstance(self.weight_preference, bool)
+                or not math.isfinite(self.weight_preference)):
             raise ValueError(f"endpoint {self.id!r} weight_preference must be finite")
 
     @property
@@ -521,7 +524,10 @@ class MeshEndpoint:
         raw_acc = data.get("accelerator")
         accel = AcceleratorSlot.from_dict(raw_acc) if isinstance(raw_acc, Mapping) else None
         raw_mechs = data.get("spec_mechanisms", ())
-        mechs = tuple(str(m) for m in raw_mechs) if isinstance(raw_mechs, Sequence) and not isinstance(raw_mechs, (str, bytes)) else ()
+        mechs = (
+            tuple(str(m) for m in raw_mechs)
+            if isinstance(raw_mechs, Sequence) and not isinstance(raw_mechs, (str, bytes)) else ()
+        )
         return cls(
             id=str(data["id"]),
             node_id=str(data["node_id"]),
@@ -1056,6 +1062,31 @@ def _prompt_metadata(
     return digest, tokens
 
 
+def _cached_tokens(reply: Mapping[str, Any]) -> int | None:
+    """Per-request evidence only; neither the affinity key nor estimated prompt size proves reuse."""
+    usage = reply.get("usage")
+    usage = usage if isinstance(usage, dict) else {}
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if cached is None and isinstance(timings := reply.get("timings"), dict):
+        cached = timings.get("cache_n")
+    if type(cached) is not int or cached < 0:
+        return None
+    prompt = usage.get("prompt_tokens", cached)
+    return cached if type(prompt) is int and cached <= prompt else None
+
+
+def _cache_frame(event: bytes) -> dict[str, Any]:
+    # Leave ordinary delta frames on the byte-for-byte relay path.
+    if b'"cached_tokens"' not in event and b'"cache_n"' not in event and b'"error"' not in event:
+        return {}
+    try:
+        frame = json.loads(chat_stream._data(event))
+    except (ValueError, RecursionError):
+        return {}
+    return frame if isinstance(frame, dict) else {}
+
+
 # ----------------------------------------------------------- health / links --
 
 
@@ -1283,7 +1314,8 @@ class PeerHealthTracker:
                 if mid and ep.models and mid not in ep.models and mid not in ep.aliases and len(models) > 1:
                     continue
                 tok = entry.get("tokenizer")
-                if isinstance(tok, Mapping) and isinstance(tok.get("vocab_fingerprint"), str) and tok["vocab_fingerprint"]:
+                if (isinstance(tok, Mapping) and isinstance(tok.get("vocab_fingerprint"), str)
+                        and tok["vocab_fingerprint"]):
                     rt.vocab_fingerprint = tok["vocab_fingerprint"]
                 topo = entry.get("state_topology")
                 if isinstance(topo, Mapping) and isinstance(topo.get("kind"), str):
@@ -1596,6 +1628,7 @@ class FleetMeshRouter:
         self._lock = threading.RLock()
         # Bounded LRU: (prefix_hash, model_key) -> (endpoint_id, expires_at)
         self._prefix_affinity: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
+        self._cache = {"prefix_hits": 0, "prefix_tokens_reused": 0}
         self._stats: dict[str, int] = {
             "requests": 0,
             "local_routed": 0,
@@ -1690,6 +1723,8 @@ class FleetMeshRouter:
         if not matched:
             raise MeshError(404, f"no mesh endpoint serves model {requested_model!r}")
 
+        if body.get("cache_prompt") is False:
+            prefix_hash = ""
         p_hash, p_tokens = _prompt_metadata(
             body, headers, need_prefix=prefix_hash is None, need_tokens=prompt_tokens is None
         )
@@ -1778,14 +1813,13 @@ class FleetMeshRouter:
                 score -= 80.0
                 reasons.append(f"exceeds_ctx({p_tokens}>{ep.max_context_tokens})")
 
-            # Prefix affinity bonus only when endpoint is not saturated (and not forcing local OOM).
-            prefix_hit = warm_ep_id == ep.id
-            if prefix_hit and not at_hard_slot_cap and not at_hard_token_cap:
-                if not (node.local and local_spilling):
-                    score += policy.prefix_affinity_bonus
-                    reasons.append("prefix_affinity_hit")
-                else:
-                    reasons.append("prefix_affinity_deferred_busy")
+            prefix_hit = warm_ep_id == ep.id and p_tokens <= ep.max_context_tokens
+            if prefix_hit and (at_hard_slot_cap or at_hard_token_cap or (node.local and over_soft_spill)):
+                prefix_hit = False
+                reasons.append("prefix_affinity_deferred_busy")
+            if prefix_hit:
+                score += policy.prefix_affinity_bonus
+                reasons.append("prefix_affinity_hit")
 
             # Link latency & bandwidth scoring (favors loopback > TB4 > 10GbE > LAN > Tailnet).
             link_bw_gbps = (eff_Bps * 8.0) / 1e9
@@ -1815,7 +1849,9 @@ class FleetMeshRouter:
             detail = "; ".join(unavailable) if unavailable else "no endpoints configured"
             raise MeshError(503, f"no healthy mesh endpoint for {requested_model!r}: {detail}")
 
-        candidates.sort(key=lambda c: (-c.score, c.effective_rtt_ms, c.endpoint.id))
+        # For a long prefill, rank a usable owner ahead of even a lower-latency cold link.
+        pin = p_tokens >= _PIN_PREFIX_TOKENS and policy.prefix_affinity_bonus > 0
+        candidates.sort(key=lambda c: (not (pin and c.prefix_hit), -c.score, c.effective_rtt_ms, c.endpoint.id))
         return MeshRoutePlan(
             requested_model=requested_model,
             prefix_hash=p_hash,
@@ -1884,7 +1920,8 @@ class FleetMeshRouter:
         if not target_ok or target_link is None:
             return _fallback(f"target {target.id} unavailable: {target_reason}")
 
-        if target.native_speculation or target_rt.native_speculation or target.spec_mechanisms or target_rt.spec_mechanisms:
+        if (target.native_speculation or target_rt.native_speculation
+                or target.spec_mechanisms or target_rt.spec_mechanisms):
             mechs = "/".join(dict.fromkeys((*target.spec_mechanisms, *target_rt.spec_mechanisms))) or "native"
             return _fallback(f"delegate_native_speculation: target {target.id} runs native {mechs}")
 
@@ -1923,7 +1960,8 @@ class FleetMeshRouter:
             rtt_ms = self.health.effective_link_rtt_ms(node.id, link)
             if rtt_ms > policy.max_draft_rtt_ms:
                 rejected.append(
-                    f"{draft.id}: link {link.name} rtt {rtt_ms:.2f}ms exceeds max_draft_rtt_ms {policy.max_draft_rtt_ms:.2f}ms"
+                    f"{draft.id}: link {link.name} rtt {rtt_ms:.2f}ms exceeds "
+                    f"max_draft_rtt_ms {policy.max_draft_rtt_ms:.2f}ms"
                 )
                 continue
             if link.effective_Bps < policy.min_draft_bandwidth_Bps:
@@ -2030,10 +2068,8 @@ class FleetMeshRouter:
         try:
             conn.connect()
             if conn.sock is not None:
-                try:
+                with suppress(OSError):
                     conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError:
-                    pass
             path = parsed.path or "/"
             if parsed.query:
                 path = f"{path}?{parsed.query}"
@@ -2062,17 +2098,26 @@ class FleetMeshRouter:
             if conn is not None:
                 conn.close()
 
+    def _record_prefix(self, plan: MeshRoutePlan, cand: MeshCandidate, cached: int | None) -> None:
+        model_key = "auto" if plan.requested_model in AUTO_MODELS else plan.requested_model
+        with self._lock:
+            self._record_prefix_endpoint(plan.prefix_hash, model_key, cand.endpoint.id)
+            if plan.prefix_hash:
+                self._stats["prefix_hits" if cand.prefix_hit else "prefix_misses"] += 1
+            if cached:
+                self._cache["prefix_hits"] += 1
+                self._cache["prefix_tokens_reused"] += cached
+
     def _record_routed(
         self,
-        plan: MeshRoutePlan,
         cand: MeshCandidate,
         link: MeshLink,
         *,
         link_failovers: int,
         node_failovers: int,
     ) -> None:
-        model_key = "auto" if plan.requested_model in AUTO_MODELS else plan.requested_model
-        self._record_prefix_endpoint(plan.prefix_hash, model_key, cand.endpoint.id)
+        # Only probes measure link RTT. A generation includes prefill and possibly the entire decode.
+        self.health.record_endpoint_success(cand.endpoint.id, link.name)
         with self._lock:
             self._stats["requests"] += 1
             if cand.node.local:
@@ -2083,10 +2128,6 @@ class FleetMeshRouter:
                 self._stats["spillovers"] += 1
             if "oversized" in cand.endpoint.roles and not cand.node.local and not cand.is_spillover:
                 self._stats["oversized_routed"] += 1
-            if cand.prefix_hit:
-                self._stats["prefix_hits"] += 1
-            elif plan.prefix_hash:
-                self._stats["prefix_misses"] += 1
             self._stats["link_failovers"] += link_failovers
             self._stats["node_failovers"] += node_failovers
 
@@ -2142,23 +2183,23 @@ class FleetMeshRouter:
             forward = {**body, "model": cand.wire_model, "stream": False}
             fwd_headers = self._forward_headers(cand.endpoint, headers)
             self.health.acquire_slot(cand.endpoint.id, plan.prompt_tokens)
-            t0 = self._clock()
             try:
                 resp = self._open_upstream(url, forward, fwd_headers, timeout_s)
                 try:
                     raw = resp.read()
                 finally:
                     self._close_upstream(resp)
-                rtt_ms = max(0.01, (self._clock() - t0) * 1000.0)
                 parsed = json.loads(raw)
                 if not isinstance(parsed, dict):
                     raise MeshError(502, f"{url}: upstream reply is not a JSON object")
+                if parsed.get("error") is not None:
+                    raise MeshError(502, f"{url}: upstream returned an error")
                 if endpoint_path == "/v1/chat/completions":
                     parsed = chat_stream.checked_answer(parsed)
                 for bad_link, bad_err, _was_refused in pending_link_fails.get(cand.endpoint.id, ()):
                     self.health.record_link_failure(cand.node.id, bad_link.name, bad_err)
-                self.health.record_endpoint_success(cand.endpoint.id, link.name, rtt_ms=rtt_ms)
-                self._record_routed(plan, cand, link, link_failovers=link_failovers, node_failovers=node_failovers)
+                self._record_routed(cand, link, link_failovers=link_failovers, node_failovers=node_failovers)
+                self._record_prefix(plan, cand, _cached_tokens(parsed))
                 parsed = dict(parsed)
                 parsed["splice_mesh"] = {
                     "mode": "fleet-mesh",
@@ -2256,17 +2297,14 @@ class FleetMeshRouter:
             forward = {**body, "model": cand.wire_model, "stream": True}
             fwd_headers = self._forward_headers(cand.endpoint, headers)
             self.health.acquire_slot(cand.endpoint.id, plan.prompt_tokens)
-            t0 = self._clock()
             resp: http.client.HTTPResponse | None = None
             try:
                 resp = self._open_upstream(url, forward, fwd_headers, timeout_s)
                 relay_iter = chat_stream.relay(resp, cand.endpoint.id)
                 first_event = next(relay_iter)
-                rtt_ms = max(0.01, (self._clock() - t0) * 1000.0)
                 for bad_link, bad_err, _was_refused in pending_link_fails.get(cand.endpoint.id, ()):
                     self.health.record_link_failure(cand.node.id, bad_link.name, bad_err)
-                self.health.record_endpoint_success(cand.endpoint.id, link.name, rtt_ms=rtt_ms)
-                self._record_routed(plan, cand, link, link_failovers=link_failovers, node_failovers=node_failovers)
+                self._record_routed(cand, link, link_failovers=link_failovers, node_failovers=node_failovers)
                 resp_headers = {
                     "X-Splice-Mesh-Node": cand.node.id,
                     "X-Splice-Mesh-Endpoint": cand.endpoint.id,
@@ -2279,16 +2317,23 @@ class FleetMeshRouter:
                     first: chat_stream.StreamPart = first_event,
                     it: Iterator[chat_stream.StreamPart] = relay_iter,
                     r: http.client.HTTPResponse = resp,
-                    ep_id: str = cand.endpoint.id,
-                    toks: int = plan.prompt_tokens,
+                    routed: MeshCandidate = cand,
                 ) -> Generator[bytes, None, None]:
+                    cached = 0
+                    failed = False
                     try:
-                        yield bytes(first)
-                        for event in it:
-                            yield bytes(event)
+                        for event in chain((first,), it):
+                            chunk = bytes(event)
+                            if b"[DONE]" in chunk and chat_stream._is_done(chunk) and not failed:
+                                self._record_prefix(plan, routed, cached)
+                            elif frame := _cache_frame(chunk):
+                                failed |= frame.get("error") is not None
+                                if (count := _cached_tokens(frame)) is not None:
+                                    cached = count
+                            yield chunk
                     finally:
                         self._close_upstream(r)
-                        self.health.release_slot(ep_id, toks)
+                        self.health.release_slot(routed.endpoint.id, plan.prompt_tokens)
 
                 return resp_headers, _gen()
             except Exception as exc:
@@ -2358,12 +2403,14 @@ class FleetMeshRouter:
     def stats(self) -> dict[str, Any]:
         with self._lock:
             counters = dict(self._stats)
+            cache = dict(self._cache)
             affinity_entries = len(self._prefix_affinity)
         return {
             "mode": "fleet-mesh",
             "spec_decode_active": False,
             "requests": counters["requests"],
             "spec": {"offered": 0, "accepted": 0},
+            "cache": cache,
             "mesh": {
                 **counters,
                 "prefix_affinity_entries": affinity_entries,
@@ -2478,7 +2525,9 @@ def make_mesh_server(router: FleetMeshRouter, bind: str = "127.0.0.1", port: int
     class MeshHandler(LimitedHandler):
         disable_nagle_algorithm = True
 
-        def _reply(self, status: int, payload: Mapping[str, Any], extra_headers: Mapping[str, str] | None = None) -> None:
+        def _reply(
+            self, status: int, payload: Mapping[str, Any], extra_headers: Mapping[str, str] | None = None
+        ) -> None:
             data = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")

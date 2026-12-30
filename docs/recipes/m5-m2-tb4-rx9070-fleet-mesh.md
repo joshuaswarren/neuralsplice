@@ -118,6 +118,16 @@ Inspection endpoints exposed on the door:
 
 ## Honest telemetry notes
 
+With affinity enabled, prompts of at least 4,096 estimated tokens prefer the
+last successful endpoint for that model and prefix over a faster cold link.
+Health, context limits, slot and KV budgets, and local spillover still apply.
+`cache_prompt: false` bypasses affinity. Streams establish affinity only at `[DONE]`.
+
+In `/v1/splice/stats`, `mesh.prefix_hits` counts returns to a remembered
+endpoint. `cache.prefix_hits` and `cache.prefix_tokens_reused` count only reuse
+reported by the backend through `usage.prompt_tokens_details.cached_tokens`
+or `timings.cache_n`, once per successful request. A routing hit is not proof of reuse.
+
 - Fleet Mesh routing, prefix affinity, and concurrent spillover are **not**
   speculative decoding acceleration. `/v1/splice/stats` always reports
   `mode: "fleet-mesh"`, `spec_decode_active: false`, and `spec: {"offered": 0, "accepted": 0}`.
