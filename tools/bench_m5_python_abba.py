@@ -18,6 +18,7 @@ import sys
 from functools import partial
 from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
 from time import process_time
 from timeit import timeit
 
@@ -43,6 +44,31 @@ def prefix_cases(cases):
             snapshot = cached.tobytes()
             assert _lcp_tokens(snapshot, ids, size) == (size if mismatch is None else mismatch)
             measure(cases, f"prefix/{size}/{label}", partial(_lcp_tokens, snapshot, ids, size), 3000)
+
+
+def snapshot_cases(cases):
+    from oecp.prefix_cache import PrefixCache
+
+    desc = {
+        "oecp_state_version": 1, "model_id": "bench", "vocab_fingerprint": "0x01",
+        "prefix_hash": "sha256:" + "ab" * 32, "pos0": 0, "rope": {"theta": 10000},
+        "default_kv_format": {"encoding": "f16"},
+        "layers": [{"layer": i, "kind": "kv_attn"} for i in range(32)],
+    }
+    payload = bytes(4096)  # Exercise record verification without timing large KV copies.
+    with TemporaryDirectory() as directory:
+        cache = PrefixCache(directory, max_bytes=1 << 20)
+        for size in (32, *CONTEXTS):
+            ids = list(range(size))
+            if not cache.put(desc, "q4", ids, payload):
+                raise RuntimeError("cannot seed prefix cache; check free disk space")
+            lookup = partial(cache.get, desc, "q4", ids)
+            assert lookup() == payload
+            calls = 500 if size == 32 else 30
+            measure(cases, f"snapshot/{size}/hit", lookup, calls)
+            ids[-1] ^= 1
+            assert lookup() is None
+            measure(cases, f"snapshot/{size}/miss", lookup, calls)
 
 
 def frame_cases(cases):
@@ -94,24 +120,29 @@ def stream_cases(cases):
         measure(cases, f"sse/{label}", lambda: sum(map(len, stream())), 140)
 
 
-def sample(root):
+def sample(root, snapshots):
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(str(root / p) for p in IMPORT_PATHS)}
-    return json.loads(subprocess.check_output(
-        [sys.executable, str(Path(__file__).resolve()), "--sample"], cwd=root, env=env,
-    ))
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--sample"]
+    if snapshots:
+        cmd.append("--snapshots")
+    return json.loads(subprocess.check_output(cmd, cwd=root, env=env))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkouts", type=Path, nargs="*")
     parser.add_argument("--quartets", type=int, default=5)
+    parser.add_argument("--snapshots", action="store_true", help="run only OECP disk prefix-cache hits and misses")
     parser.add_argument("--sample", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.sample:
         cases = {}
-        prefix_cases(cases)
-        frame_cases(cases)
-        stream_cases(cases)
+        if args.snapshots:
+            snapshot_cases(cases)
+        else:
+            prefix_cases(cases)
+            frame_cases(cases)
+            stream_cases(cases)
         print(json.dumps(cases))
         return
     if len(args.checkouts) != 2 or args.quartets < 1:
@@ -120,7 +151,7 @@ def main():
     arms = {"A": [], "B": []}
     for _ in range(args.quartets):
         for arm in "ABBA":
-            arms[arm].append(sample(base if arm == "A" else candidate))
+            arms[arm].append(sample(base if arm == "A" else candidate, args.snapshots))
     print("case                           A (µs)      B (µs)      A/B")
     for name in arms["A"][0]:
         a, b = (median(row[name] for row in arms[key]) * 1e6 for key in "AB")

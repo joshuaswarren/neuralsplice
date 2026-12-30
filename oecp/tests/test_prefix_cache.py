@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tracemalloc
 import zlib
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -74,9 +75,26 @@ def test_v1_layout_and_exact_byte_limit(tmp_path):
     assert tokens == hashlib.sha256(struct.pack("<3I", *KEY[2])).digest()
     assert (length, crc, data[header.size :]) == (2, zlib.crc32(payload), payload)
     assert cache.get(*KEY) == payload
+    assert cache.get(DESC, "q4", bytes(KEY[2])) == payload
     assert not cache.put(*KEY, payload + b"!")
     assert cache.put(*KEY, b"")
     assert cache.get(*KEY) == b""
+
+
+@pytest.mark.skipif(sys.byteorder != "little" or array("I").itemsize != 4, reason="requires native little-endian u32")
+@pytest.mark.parametrize("container", [list, tuple])
+def test_long_lookup_uses_one_packed_token_buffer(tmp_path, container):
+    cache = PrefixCache(tmp_path, max_bytes=4096)
+    prefix = range(2**32 - 65536, 2**32)
+    assert cache.put(DESC, "q4", prefix, b"snapshot")
+    ids = container(prefix)
+    tracemalloc.start()
+    try:
+        assert cache.get(DESC, "q4", ids) == b"snapshot"
+        # Allow packed u32s and lookup overhead, but not a second full-size buffer.
+        assert tracemalloc.get_traced_memory()[1] < 2 * 4 * len(ids)
+    finally:
+        tracemalloc.stop()
 
 
 def test_invalid_inputs(tmp_path):
@@ -91,6 +109,9 @@ def test_invalid_inputs(tmp_path):
         cache.put(DESC | {"rope": {"theta": float("nan")}}, "q4", [1], b"test")
     with pytest.raises(TypeError):
         cache.put(*KEY, memoryview(bytes(1024)).cast("I"))
+    for invalid in (-1, 2**32, 1.5):
+        with pytest.raises(struct.error):
+            cache.put(DESC, "q4", [invalid], b"test")
     assert not list(tmp_path.glob("*.kv"))
 
 
