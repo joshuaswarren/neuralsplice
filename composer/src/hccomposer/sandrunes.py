@@ -8,13 +8,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
+from . import chat_stream
 from .discovery import _get_json
 from .recommend import classify_model
 
@@ -61,11 +64,105 @@ def generating(event: bytes) -> bool:
     return False
 
 
+# Search the relay's memoryviews directly; ordinary deltas need no copy or JSON parse.
+_REPORT = re.compile(rb'"(?:completion_tokens|predicted_n|error)"')
+
+
+def output_tokens(reply: Mapping[str, Any]) -> int | None:
+    """Only engine counts, never prompt size, SSE frame count or estimated text tokens."""
+    for block, key in (("usage", "completion_tokens"), ("timings", "predicted_n")):
+        section = reply.get(block)
+        count = section.get(key) if isinstance(section, dict) else None
+        if type(count) is int and 0 <= count < 2**63:
+            return count
+    return None
+
+
+@dataclass
+class SlotUsage:
+    tokens: int | None = None
+
+    def relay(self, events: Iterator[chat_stream.StreamPart]) -> Iterator[chat_stream.StreamPart]:
+        """Usage frames are cumulative. Commit once, and only on a clean [DONE]."""
+        reported = None
+        failed = False
+        for event in events:
+            if _REPORT.search(event):
+                try:
+                    frame = json.loads(chat_stream._data(bytes(event)))
+                except (ValueError, RecursionError):
+                    frame = None
+                if isinstance(frame, dict):
+                    failed |= frame.get("error") is not None
+                    if (count := output_tokens(frame)) is not None:
+                        reported = count
+            if reported is not None and not failed and chat_stream._is_done(event):
+                self.tokens = reported
+            yield event
+
+
+@dataclass
+class _Slot:
+    active: bool = False
+    admissions: int = 0
+    tokens: int = 0
+    seconds: float = 0.0
+
+
+class SlotTelemetry:
+    """One row per concurrent Composer grant, not a claim about SandRunes' physical id_slot."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._slots: dict[str, list[_Slot]] = {}
+
+    @contextmanager
+    def admit(self, engine: str) -> Iterator[SlotUsage]:
+        # Called only while holding a pool grant, so storage is bounded by the pool width.
+        with self._lock:
+            slots = self._slots.setdefault(engine, [])
+            slot = next((s for s in slots if not s.active), None)
+            if slot is None:
+                slot = _Slot()
+                slots.append(slot)
+            slot.active = True
+            slot.admissions += 1
+        usage = SlotUsage()
+        start = time.monotonic()
+        try:
+            yield usage
+        finally:
+            elapsed = time.monotonic() - start
+            with self._lock:
+                slot.active = False
+                if usage.tokens is not None and elapsed > 0:
+                    slot.tokens += usage.tokens
+                    slot.seconds += elapsed
+
+    def snapshot(self) -> dict[str, Any]:
+        """Time-weight each logical slot's measured chats, then average the observed slots equally."""
+        with self._lock:
+            rates = {
+                engine: [s.tokens / s.seconds if s.seconds else None for s in slots]
+                for engine, slots in self._slots.items()
+            }
+            measured = [rate for row in rates.values() for rate in row if rate is not None]
+            all_slots = [slot for slots in self._slots.values() for slot in slots]
+            return {
+                "concurrent_agent_slots": sum(s.active for s in all_slots),
+                "slot_admissions_total": sum(s.admissions for s in all_slots),
+                "completion_tokens_total": sum(s.tokens for s in all_slots),
+                "per_slot_tokens_per_second": rates,
+                "avg_tokens_per_second_per_slot": sum(measured) / len(measured) if measured else None,
+            }
+
+
 class SlotPool:
     """Bound chat readers; a queued handoff/erase takes priority over new readers."""
 
-    def __init__(self, width: int, *, share: bool, replay: bool = False) -> None:
+    def __init__(self, width: int, *, share: bool, replay: bool = False, upstream: bool = False) -> None:
         self.width = width
+        self.upstream = upstream
         self.replay = replay
         self.share = share and not replay
         self._changed = threading.Condition()
@@ -213,7 +310,7 @@ def probe(url: str, model: str, config: Any, timeout: float, *,
     if upstream:
         if "sandrune_multipliers" in props or not isinstance(props.get("default_generation_settings"), Mapping):
             raise ValueError("llamacpp_slots requires upstream llama.cpp /props")
-        return SlotPool(width, share=False, replay=replay)
+        return SlotPool(width, share=False, replay=replay, upstream=True)
     multipliers = props.get("sandrune_multipliers")
     if not isinstance(multipliers, Mapping):
         raise ValueError("sandrunes_slots requires SandRunes /props with total_slots")
