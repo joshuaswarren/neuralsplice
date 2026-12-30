@@ -20,8 +20,9 @@ import time
 import zlib
 from array import array
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import BinaryIO
 
 _FORMAT = (b"OECPKV01", 1)
 _HEADER = struct.Struct("<8sI32s32sQI")  # magic, version, state fingerprint, token SHA-256, size, CRC-32
@@ -78,21 +79,20 @@ def _matches(path: Path, header: bytes, payload: bytes) -> bool:
         return True
 
 
-def _read(path: Path, key: tuple[bytes, bytes], size: int) -> bytes | None:
-    with path.open("rb") as src:
-        header = src.read(_HEADER.size)
-        if len(header) != _HEADER.size:
-            return None
-        *identity, length, crc = _HEADER.unpack(header)
-        if tuple(identity) != (*_FORMAT, *key) or length != size - _HEADER.size:
-            return None
-        payload = src.read(length)
-        if len(payload) != length or zlib.crc32(payload) != crc:
-            return None
-        return payload
+def _read(src: BinaryIO, key: tuple[bytes, bytes], size: int) -> bytes | None:
+    header = src.read(_HEADER.size)
+    if len(header) != _HEADER.size:
+        return None
+    *identity, length, crc = _HEADER.unpack(header)
+    if tuple(identity) != (*_FORMAT, *key) or length != size - _HEADER.size:
+        return None
+    payload = src.read(length)
+    if len(payload) != length or zlib.crc32(payload) != crc:
+        return None
+    return payload
 
 
-def _touch(path: str | Path) -> None:
+def _touch(path: str | Path | int) -> None:
     # Use the same clock for hits and writes, even on kernels with coarse default mtimes.
     now = time.time_ns()
     os.utime(path, ns=(now, now))
@@ -181,9 +181,17 @@ class PrefixCache:
             size = _record_size(path)
             if size is None:
                 return None
-            payload = _read(path, key, size) if size <= self._limit else None
-            if payload is None:
+            if size > self._limit:
                 path.unlink()
+                return None
+            # Writers replace rather than modify snapshots. Pin this inode, not the directory.
+            src = path.open("rb")
+        with src:
+            payload = _read(src, key, size)
+            if payload is not None:
+                _touch(src.fileno())
             else:
-                _touch(path)
+                with self._locked(), suppress(FileNotFoundError):
+                    if os.path.samestat(path.lstat(), os.fstat(src.fileno())):
+                        path.unlink()
             return payload

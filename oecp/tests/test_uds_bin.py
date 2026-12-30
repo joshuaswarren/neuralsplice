@@ -81,13 +81,13 @@ def test_header_encode_decode_and_bounds():
     assert exc.value.code is OECP_ERR_INTEGRITY
 
 
-@pytest.mark.parametrize("as_view", [False, True], ids=["wide-array", "wide-view"])
+@pytest.mark.parametrize("kind", ["wide-array", "wide-view", "bytes"])
 @pytest.mark.parametrize("short_write", [0, 1, UDS_HEADER_SIZE, UDS_HEADER_SIZE + 19, None])
-def test_large_frame_sends_original_buffer_and_completes_short_writes(short_write, as_view):
+def test_large_frame_sends_original_buffer_and_completes_short_writes(short_write, kind):
     # The 19-byte partial body splits an element. Both the header length and
     # the sendall tail offset must count bytes, including for a bare array.
-    source = array.array("I", range(16384))
-    payload = memoryview(source) if as_view else source
+    source = array.array("I", range(2048 if kind == "bytes" else 16384))
+    payload = {"wide-array": source, "wide-view": memoryview(source), "bytes": bytes(source)}[kind]
     wire = bytearray()
     calls = []
 
@@ -95,12 +95,16 @@ def test_large_frame_sends_original_buffer_and_completes_short_writes(short_writ
         def sendmsg(self, parts, ancillary=(), flags=0, address=None):
             calls.append(ancillary)
             header, body = parts
-            assert memoryview(body).obj is source
+            if kind == "wide-array":
+                assert memoryview(body).obj is source
+            else:
+                assert body is payload
             data = header + bytes(body)
             wire.extend(data[:short_write])
             return len(wire)
 
         def sendall(self, part, flags=0):
+            assert part
             wire.extend(part)
 
     with Sender() as sender:
@@ -110,9 +114,20 @@ def test_large_frame_sends_original_buffer_and_completes_short_writes(short_writ
             assert not wire
             return
         send_frame(sender, UdsOpcode.OP_PREFILL, 42, payload=payload)
-    assert len(calls) == 1
+    assert calls == [[]]
     expected = bytes(source)
     assert wire == encode_header(UdsOpcode.OP_PREFILL, 42, 0, len(expected)) + expected
+
+
+def test_large_frame_without_sendmsg_uses_sendall():
+    payload = bytes(UDS_MAX_PAYLOAD)
+    wire = bytearray()
+
+    class Sender:
+        sendall = wire.extend
+
+    send_frame(Sender(), UdsOpcode.OP_PREFILL, 42, payload=payload)
+    assert wire == encode_header(UdsOpcode.OP_PREFILL, 42, 0, len(payload)) + payload
 
 
 @pytest.mark.parametrize("payload", [memoryview(b"abcdef")[::2], array.array("I", [1, 2, 3])])
@@ -140,7 +155,7 @@ def test_cross_family_parity_sends_wide_buffers_exactly_even_with_a_following_fr
     ]
     # 8192+ bytes forces the sendmsg path with a real socket.
     wide = array.array("I", range(4096))
-    for payload in small + [wide]:
+    for payload in [*small, wide, bytes(wide), memoryview(wide)]:
         expected = bytes(payload)
         sender, receiver = socket.socketpair()
         with sender, receiver:
@@ -148,6 +163,20 @@ def test_cross_family_parity_sends_wide_buffers_exactly_even_with_a_following_fr
             send_frame(sender, UdsOpcode.OP_PING, 43)
             assert recv_frame(receiver).payload == expected
             assert recv_frame(receiver).req_id == 43
+
+
+def test_bytes_subclass_cannot_understate_wire_size():
+    class Short(bytes):
+        def __len__(self):
+            return 1
+
+    sender, receiver = socket.socketpair()
+    with sender, receiver:
+        with pytest.raises(OecpError) as exc:
+            send_frame(sender, UdsOpcode.OP_PREFILL, 42, payload=Short(b"abc"), max_payload=2)
+        assert exc.value.code is OECP_ERR_CAPACITY
+        send_frame(sender, UdsOpcode.OP_PING, 43)
+        assert recv_frame(receiver).req_id == 43
 
 
 def test_wide_buffer_limit_counts_bytes_before_sending():

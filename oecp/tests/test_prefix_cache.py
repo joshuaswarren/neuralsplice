@@ -8,6 +8,7 @@ import zlib
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 import pytest
@@ -136,7 +137,7 @@ def test_identity_and_exact_tokens(tmp_path):
     assert cache.get(tail, "q4", KEY[2]) == b"snapshot"
 
 
-@pytest.mark.parametrize("damage", ["magic", "version", "payload", "short_header", "truncated", "extra"])
+@pytest.mark.parametrize("damage", ["magic", "version", "payload", "short_header", "truncated", "extra", "oversize"])
 def test_corruption_is_a_miss(tmp_path, damage):
     cache = PrefixCache(tmp_path, max_bytes=4096)
     assert cache.put(*KEY, b"original")
@@ -148,6 +149,8 @@ def test_corruption_is_a_miss(tmp_path, damage):
         data.pop()
     elif damage == "extra":
         data.extend(b"!")
+    elif damage == "oversize":
+        data.extend(bytes(4096))
     else:
         data[{"magic": 0, "version": 8, "payload": -1}[damage]] ^= 1
     path.write_bytes(data)
@@ -249,6 +252,44 @@ def test_refusal_and_failed_replace_preserve_old_record(tmp_path):
         assert len(list(tmp_path.iterdir())) == 1
         assert cache.get(*KEY) == b"old"
     assert cache.put(*KEY, b"new")
+    assert cache.get(*KEY) == b"new"
+
+
+def test_warm_readers_verify_the_same_snapshot_concurrently(tmp_path, monkeypatch):
+    stores = [PrefixCache(tmp_path, max_bytes=1 << 20) for _ in range(8)]
+    payload = bytes(range(256)) * 256
+    assert stores[0].put(*KEY, payload)
+    readers = Barrier(len(stores), timeout=5)
+    crc32 = zlib.crc32
+
+    def verify(data):
+        readers.wait()
+        return crc32(data)
+
+    monkeypatch.setattr(zlib, "crc32", verify)
+    with ThreadPoolExecutor(max_workers=len(stores)) as workers:
+        assert list(workers.map(lambda store: store.get(*KEY), stores)) == [payload] * len(stores)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_inflight_read_cannot_touch_or_unlink_a_replacement(tmp_path, monkeypatch, corrupt):
+    cache = PrefixCache(tmp_path, max_bytes=4096)
+    assert cache.put(*KEY, b"old")
+    (path,) = tmp_path.glob("*.kv")
+    if corrupt:
+        path.write_bytes(path.read_bytes()[:-1] + b"!")
+    crc32 = zlib.crc32
+
+    def replace_during_verify(data):
+        monkeypatch.setattr(zlib, "crc32", crc32)
+        workers.submit(cache.put, *KEY, b"new").result(timeout=5)
+        os.utime(path, (1, 1))
+        return crc32(data)
+
+    monkeypatch.setattr(zlib, "crc32", replace_during_verify)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        assert cache.get(*KEY) == (None if corrupt else b"old")
+    assert path.stat().st_mtime == 1
     assert cache.get(*KEY) == b"new"
 
 

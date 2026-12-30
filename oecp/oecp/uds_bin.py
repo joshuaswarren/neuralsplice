@@ -176,20 +176,26 @@ def send_frame(
     max_payload: int = UDS_MAX_PAYLOAD,
 ) -> None:
     """Send one OECP-1 binary frame. Keep mutable payloads stable until it returns."""
-    body = memoryview(payload)
-    size = body.nbytes
+    if type(payload) is bytes:  # Subclasses can override len() independently of the buffer.
+        size = len(payload)
+        contiguous = True
+    else:
+        if not isinstance(payload, memoryview):
+            payload = memoryview(payload)
+        size = payload.nbytes
+        contiguous = payload.c_contiguous
     header = encode_header(opcode, req_id, status_or_flags, size, max_payload=max_payload)
-    if not body.c_contiguous:
-        body = memoryview(body.tobytes())
-    pass_fds = fds and hasattr(socket, "SCM_RIGHTS")
-    if not pass_fds and (size < 8192 or not hasattr(sock, "sendmsg")):
+    body = payload if contiguous else bytes(payload)
+    if fds and hasattr(socket, "SCM_RIGHTS"):
+        ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))]
+    elif size < 8192 or not hasattr(sock, "sendmsg"):
         sock.sendall(header + body)
         return
-
-    ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))] if pass_fds else []
+    else:
+        ancillary = []
     sent = sock.sendmsg([header, body], ancillary)
     if sent < len(header) + size:
-        _send_tail(sock, header, body.cast("B"), sent)
+        _send_tail(sock, header, memoryview(body).cast("B"), sent)
 
 
 def _send_tail(sock: socket.socket, header: bytes, body: memoryview, sent: int) -> None:
