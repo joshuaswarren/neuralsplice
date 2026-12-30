@@ -20,6 +20,7 @@ Currently implemented:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import sys
 import time
@@ -28,6 +29,7 @@ import urllib.request
 from typing import Any
 
 from . import OECP_VERSION, OECP_VOCAB_PROBE_V1
+from .discover import probe_tokenize, valid_token_ids
 from .fingerprint import compute_vocab_fingerprint
 from .parallelism import parse_parallelism
 
@@ -66,6 +68,7 @@ class Result:
         self.tests: dict[str, str] = {}
         self.details: dict[str, Any] = {}
         self.failures: list[str] = []
+        self.cache: dict[str, int] = {}
 
     def record(self, tid: str, status: str, detail: str = "") -> None:
         self.tests[tid] = status
@@ -80,55 +83,95 @@ def _models(caps: dict[str, Any]) -> list[dict[str, Any]]:
     return models if isinstance(models, list) else []
 
 
-def t0_1(endpoint: str, caps: dict[str, Any] | None, res: Result, timeout: float) -> None:
-    try:
-        caps = caps if caps is not None else _get_json(endpoint + "/.well-known/oecp", timeout)
-    except Exception as exc:
-        res.record("T0.1", FAIL, f"capabilities unreachable: {exc}")
-        return
-    required = ["oecp_version", "engine", "supported_levels", "transports", "hardware", "models"]
-    missing = [k for k in required if k not in caps]
-    if missing:
-        res.record("T0.1", FAIL, f"missing keys: {missing}")
-        return
-    if caps.get("oecp_version") != OECP_VERSION:
-        res.record("T0.1", FAIL, f"oecp_version {caps.get('oecp_version')!r} != {OECP_VERSION!r}")
-        return
-    models = _models(caps)
-    if not models:
-        res.record("T0.1", FAIL, "models list is empty")
-        return
-    for m in models:
-        for k in ("exactness", "features", "state_topology", "tokenizer"):
-            if k not in m:
-                res.record("T0.1", FAIL, f"model {m.get('model_id')}: missing {k}")
-                return
-        if "parallelism" in m:
-            try:
-                parse_parallelism(m["parallelism"])
-            except ValueError as exc:
-                res.record("T0.1", FAIL, f"model {m.get('model_id')}: {exc}")
-                return
-    try:
-        stats = _get_json(endpoint + "/v1/oecp/stats", timeout)
-    except Exception as exc:
-        res.record("T0.1", FAIL, f"/v1/oecp/stats unreachable: {exc}")
-        return
-    if stats.get("oecp_version") != OECP_VERSION:
-        res.record("T0.1", FAIL, "stats oecp_version mismatch")
-        return
-    res.record("T0.1", PASS, f"{len(models)} model(s), levels={caps.get('supported_levels')}")
+def _cache_counters(stats: Any) -> dict[str, int]:
+    if not isinstance(stats, dict) or stats.get("oecp_version") != OECP_VERSION:
+        raise ValueError("stats oecp_version mismatch")
+    cache = stats.get("cache", {})
+    if not isinstance(cache, dict):
+        raise ValueError("invalid stats.cache")
+    keys = ("prefix_hits", "prefix_tokens_reused", "state_exports", "state_imports")
+    counters = {k: cache[k] for k in keys if k in cache}
+    if any(type(n) is not int or n < 0 for n in counters.values()):
+        raise ValueError("invalid stats.cache counter")
+    return counters
 
 
-def _engine_tokenize(endpoint: str, text: str, timeout: float) -> list[int] | None:
-    for path, payload in (("/tokenize", {"content": text, "add_special": False}), ("/v1/tokenize", {"prompt": text})):
-        status, data = _http(endpoint + path, payload, timeout)
-        if status != 200 or not isinstance(data, dict):
+def _capabilities(endpoint: str, timeout: float) -> dict[str, Any]:
+    for path in ("/.well-known/oecp", "/v1/oecp/capabilities"):
+        try:
+            caps = _get_json(endpoint + path, timeout)
+        except (http.client.HTTPException, OSError, RuntimeError, ValueError):
             continue
-        tokens = data.get("tokens") or data.get("input_ids") or data.get("token_ids")
-        if isinstance(tokens, list) and tokens and all(isinstance(t, int) for t in tokens):
-            return [int(t) for t in tokens]
-    return None
+        if isinstance(caps, dict):
+            return caps
+    raise ValueError("capabilities unreachable")
+
+
+def _check_l0(caps: dict[str, Any]) -> None:
+    if caps.get("oecp_version") != OECP_VERSION:
+        raise ValueError("oecp_version mismatch")
+    for key in ("engine", "transports", "hardware"):
+        if not isinstance(caps.get(key), dict):
+            raise ValueError(f"missing or invalid {key}")
+    levels = caps.get("supported_levels")
+    if not isinstance(levels, list) or 0 not in levels or any(type(level) is not int for level in levels):
+        raise ValueError("invalid supported_levels for L0")
+    if not _models(caps):
+        raise ValueError("models list is empty")
+
+
+def _check_model(model: Any) -> None:
+    if not isinstance(model, dict) or not isinstance(model.get("model_id"), str) or not model["model_id"]:
+        raise ValueError("missing or invalid model_id")
+    for key in ("exactness", "features", "state_topology", "tokenizer"):
+        if not isinstance(model.get(key), dict):
+            raise ValueError(f"model {model['model_id']}: missing or invalid {key}")
+    if "parallelism" in model:
+        try:
+            parse_parallelism(model["parallelism"])
+        except ValueError as exc:
+            raise ValueError(f"model {model['model_id']}: {exc}") from exc
+
+
+def t0_1(endpoint: str, caps: dict[str, Any] | None, res: Result, timeout: float) -> dict[str, Any] | None:
+    try:
+        if caps is None:
+            caps = _capabilities(endpoint, timeout)
+        _check_l0(caps)
+        for model in caps["models"]:
+            _check_model(model)
+        res.cache = _cache_counters(_get_json(endpoint + "/v1/oecp/stats", timeout))
+    except (http.client.HTTPException, OSError, RuntimeError, ValueError) as exc:
+        res.record("T0.1", FAIL, str(exc))
+        return None
+    res.record("T0.1", PASS, f"{len(caps['models'])} model(s), levels={caps['supported_levels']}")
+    return caps
+
+
+def _probe_fingerprint(tok: dict[str, Any]) -> str:
+    vocab = tok.get("vocab_size")
+    version = tok.get("probe_version", 1)
+    if type(version) is not int or version != 1:
+        raise ValueError("unsupported probe_version")
+    if type(vocab) is not int or not 0 < vocab < 2**32:
+        raise ValueError("invalid vocab_size")
+    eos = tok.get("eos_token_ids")
+    probe = tok.get("probe_token_ids")
+    if not valid_token_ids(eos, vocab):
+        raise ValueError("missing or invalid eos_token_ids")
+    if not probe or not valid_token_ids(probe, vocab):
+        raise ValueError("missing or invalid probe_token_ids")
+    return compute_vocab_fingerprint(vocab, eos, probe)
+
+
+def _check_probe(tok: dict[str, Any]) -> list[int]:
+    fp = tok.get("vocab_fingerprint")
+    recomputed = _probe_fingerprint(tok)
+    if fp == recomputed:
+        return tok["probe_token_ids"]
+    if isinstance(fp, str) and recomputed == f"0x{fp.lower()}":
+        raise ValueError(f"advertised {fp!r} missing '0x' prefix (SPEC §3.2 requires {recomputed!r})")
+    raise ValueError(f"advertised vocab_fingerprint {fp} != recomputed {recomputed}")
 
 
 def t0_2(endpoint: str, caps: dict[str, Any], res: Result, timeout: float, model_id: str | None) -> None:
@@ -139,44 +182,19 @@ def t0_2(endpoint: str, caps: dict[str, Any], res: Result, timeout: float, model
         res.record("T0.2", SKIP, "no matching model")
         return
     failures = []
-    checked = 0
     for m in models:
-        tok = m.get("tokenizer") or {}
-        fp = tok.get("vocab_fingerprint")
-        vocab = tok.get("vocab_size")
-        eos = tok.get("eos_token_ids")
-        probe = tok.get("probe_token_ids")
-        missing = []
-        if not fp:
-            missing.append("vocab_fingerprint")
-        if not vocab:
-            missing.append("vocab_size")
-        if not isinstance(eos, list):
-            missing.append("eos_token_ids")
-        if not isinstance(probe, list):
-            missing.append("probe_token_ids")
-        if missing:
-            failures.append(f"{m.get('model_id')}: fingerprint fields incomplete (missing {', '.join(missing)})")
+        try:
+            probe = _check_probe(m.get("tokenizer", {}))
+        except ValueError as exc:
+            failures.append(f"{m.get('model_id')}: {exc}")
             continue
-        recomputed = compute_vocab_fingerprint(int(vocab), eos, probe)
-        checked += 1
-        if recomputed != fp:
-            if isinstance(fp, str) and not fp.startswith("0x") and recomputed == f"0x{fp.lower()}":
-                failures.append(
-                    f"{m.get('model_id')}: advertised {fp!r} missing '0x' prefix (SPEC §3.2 requires {recomputed!r})"
-                )
-            else:
-                failures.append(f"{m.get('model_id')}: advertised {fp} != recomputed {recomputed}")
-            continue
-        live = _engine_tokenize(endpoint, OECP_VOCAB_PROBE_V1, timeout)
-        if live is not None and live != [int(t) for t in probe]:
+        live = probe_tokenize(endpoint, OECP_VOCAB_PROBE_V1, timeout)
+        if live is not None and live != probe:
             failures.append(f"{m.get('model_id')}: live /tokenize ids differ from advertised probe_token_ids")
     if failures:
         res.record("T0.2", FAIL, "; ".join(failures))
-    elif checked == 0:
-        res.record("T0.2", SKIP, "no model advertises a complete fingerprint")
     else:
-        res.record("T0.2", PASS, f"{checked} fingerprint(s) consistent")
+        res.record("T0.2", PASS, f"{len(models)} fingerprint(s) consistent")
 
 
 def _reference_completion(endpoint: str, model_id: str | None, steps: int, timeout: float) -> tuple[str, Any] | None:
@@ -245,22 +263,15 @@ def t1_suite(caps: dict[str, Any], res: Result) -> None:
 
 def run_verify(endpoint: str, model: str | None, steps: int, timeout: float) -> tuple[Result, dict[str, Any] | None]:
     res = Result()
-    caps: dict[str, Any] | None = None
-    try:
-        caps = _get_json(endpoint + "/.well-known/oecp", timeout)
-    except Exception:
-        caps = None
-    t0_1(endpoint, caps, res, timeout)
-    if caps is not None:
-        t0_2(endpoint, caps, res, timeout, model)
-        t0_3(endpoint, caps, res, timeout, steps, model)
-        t1_suite(caps, res)
-    else:
+    caps = t0_1(endpoint, None, res, timeout)
+    if caps is None:
         for tid in ("T0.2", "T0.3", "T0.4", "T1.1", "T1.2", "T1.3", "T1.4", "T1.5"):
-            res.record(tid, SKIP, "capabilities unreachable")
-    # T0.4 needs a live endpoint but not capabilities.
-    if caps is not None:
-        t0_4(endpoint, res, timeout)
+            res.record(tid, SKIP, "L0 validation failed")
+        return res, None
+    t0_2(endpoint, caps, res, timeout, model)
+    t0_3(endpoint, caps, res, timeout, steps, model)
+    t1_suite(caps, res)
+    t0_4(endpoint, res, timeout)
     return res, caps
 
 
@@ -287,8 +298,9 @@ def build_receipt(endpoint: str, caps: dict[str, Any] | None, res: Result, steps
         "engine": {"name": engine.get("name"), "version": engine.get("version"), "build_id": engine.get("build_id")},
         "model_id": mid,
         "vocab_fingerprint": tok.get("vocab_fingerprint"),
-        "certified_levels": sorted(set((caps or {}).get("supported_levels") or [])),
+        "certified_levels": [0] if verdict == "PASS" and res.tests.get("T0.1") == PASS else [],
         "exactness_verified": exactness_verified,
+        "cache": res.cache,
         "verify": {"steps": steps, "ran_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
         "tests": res.tests,
         "details": res.details,

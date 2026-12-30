@@ -105,6 +105,10 @@ class PrefixCache:
         if not isinstance(max_bytes, int) or max_bytes <= 0:
             raise ValueError("max_bytes must be a positive integer")
         self._limit = max_bytes
+        self._stats: dict[str, int] = dict.fromkeys((
+            "prefix_hits", "prefix_misses", "prefix_bytes_read", "prefix_writes",
+            "prefix_write_reuses", "prefix_evictions", "prefix_corruptions",
+        ), 0)
         self._root = Path(directory).absolute()
         self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._locked():
@@ -123,6 +127,11 @@ class PrefixCache:
         finally:
             os.close(fd)
 
+    def stats(self) -> dict[str, int]:
+        """Instance-local counters. Reading a snapshot does not prove an engine imported it."""
+        with self._locked():
+            return self._stats.copy()
+
     def _path(self, key: tuple[bytes, bytes]) -> Path:
         digest = hashlib.sha256(b"".join(key)).hexdigest()
         return self._root / f"oecp-{digest}.kv"
@@ -139,6 +148,7 @@ class PrefixCache:
         if budget < 0:
             for _, path, size in sorted(entries):
                 path.unlink()
+                self._stats["prefix_evictions"] += 1
                 budget += size
                 if budget >= 0:
                     break
@@ -158,6 +168,7 @@ class PrefixCache:
                 return False
             if _record_size(path) == size and _matches(path, header, payload):
                 _touch(path)
+                self._stats["prefix_write_reuses"] += 1
                 return True
             with tempfile.NamedTemporaryFile(dir=self._root, prefix=".oecp-", suffix=".tmp", delete=False) as tmp:
                 try:
@@ -169,6 +180,7 @@ class PrefixCache:
                     self._trim(self._limit - size, replacing=path)
                     os.replace(tmp.name, path)
                     os.fsync(fd)
+                    self._stats["prefix_writes"] += 1
                 finally:
                     Path(tmp.name).unlink(missing_ok=True)
         return True
@@ -179,11 +191,14 @@ class PrefixCache:
         path = self._path(key)
         with self._locked():
             size = _record_size(path)
-            if size is None:
-                return None
-            payload = _read(path, key, size) if size <= self._limit else None
+            payload = _read(path, key, size) if size is not None and size <= self._limit else None
             if payload is None:
-                path.unlink()
+                self._stats["prefix_misses"] += 1
+                if size is not None:
+                    path.unlink()
+                    self._stats["prefix_corruptions"] += 1
             else:
                 _touch(path)
+                self._stats["prefix_hits"] += 1
+                self._stats["prefix_bytes_read"] += len(payload)
             return payload

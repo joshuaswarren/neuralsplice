@@ -1,3 +1,4 @@
+import argparse
 import os
 
 import pytest
@@ -36,7 +37,8 @@ def test_long_prefix_plan_uses_native_worker_and_preserves_context(root, abi_ok,
     monkeypatch.setattr(splice_cli.gpu_budget, "probe_vram_bytes", lambda: None)
     monkeypatch.delenv("LS_SANDRUNE_BIN", raising=False)
     status = splice_cli.main(["serve", "--model", str(model), "--gguf-backend", "sandrune",
-                              "--require-sandrunes-abi", "--n-ctx", str(ctx), "--no-tokenizer", "--dry-run"])
+                              "--require-sandrunes-abi", "--n-ctx", str(ctx), "--load-mode", "dio",
+                              "--no-tokenizer", "--dry-run"])
     if not abi_ok:
         output = capsys.readouterr()
         assert status == 2 and "ABI 1" in output.err and not output.out
@@ -45,7 +47,25 @@ def test_long_prefix_plan_uses_native_worker_and_preserves_context(root, abi_ok,
     report = json.loads(capsys.readouterr().out)
     stage, = report["plan"]["stages"]
     assert stage["engine"] == "sandrune"
+    assert stage["argv"][stage["argv"].index("--load-mode") + 1] == "dio"
     assert stage["argv"][stage["argv"].index("--n-ctx") + 1] == str(ctx)
     assert report["door"][report["door"].index("--n-ctx") + 1] == str(ctx)
     assert report["plan"]["channels"][0]["shape"] == [1, ctx]
     assert report["native_candidates"] == []
+
+
+@pytest.mark.parametrize(("ctx", "dim", "extra", "expected"), [
+    (4096, 128, {}, "f16"),
+    (32768, 128, {}, "q8_0"),
+    (32768, 120, {}, "f16"),  # not a whole number of q8_0 blocks
+    (32768, 128, {"kv": "fp16"}, "f16"),
+    (4096, 128, {"kv_int8": True}, "q8_0"),
+])
+def test_sandrunes_serve_precision(ctx, dim, extra, expected):
+    from layersplice import splice_cli
+
+    profile = auto_router.ModelProfile("fixture.gguf", "gguf", arch="llama", n_layers=16, n_kv=8, head_dim=dim)
+    route = auto_router.Route(mode="monolith", engine="sandrune")
+    flags, _, meta = splice_cli.resolve_kv_cache(profile, route, argparse.Namespace(n_ctx=ctx, **extra))
+    assert meta["k"] == meta["v"] == expected
+    assert flags == ([] if expected == "f16" else ["--cache-type-k", expected, "--cache-type-v", expected])

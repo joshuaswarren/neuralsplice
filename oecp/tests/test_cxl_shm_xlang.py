@@ -29,13 +29,14 @@ from pathlib import Path
 
 import pytest
 
+from oecp.cxl_shm import CxlShmRegion, is_cxl_shm_available
+from oecp.errors import OecpError
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OECP_C_DIR = REPO_ROOT / "oecp" / "c"
 SPLICE_CORE_DIR = REPO_ROOT / "layer-splice" / "native" / "splice-core"
 OECP_SHM_CLI = OECP_C_DIR / "oecp-shm-cli"
 OECP_SHM_TOOL = SPLICE_CORE_DIR / "zig-out" / "bin" / "oecp-shm-tool"
-
-from oecp.cxl_shm import CxlShmRegion, is_cxl_shm_available
 
 
 def _find_zig() -> Path | None:
@@ -190,7 +191,7 @@ def test_fabric_lease_excludes_foreign_owner_across_languages(
         busy_z = _run(zig_tool, "publish", str(shm), "8", "5", b"x".hex())
         assert busy_z["rc"] == 1 and busy_z["out"]["ok"] is False
         assert busy_z["out"]["error"] == "Busy"
-        with pytest.raises(Exception):
+        with pytest.raises(OecpError, match="OECP_ERR_BUSY"):
             py.publish(5, b"x", owner_id=9)
         busy_c = _run(c_cli, "publish", str(shm), "9", "5", b"x".hex())
         assert busy_c["rc"] == 1 and busy_c["out"]["ok"] is False
@@ -227,7 +228,7 @@ def test_crc_integrity_refusal_is_identical_across_languages(
 
     py2 = CxlShmRegion.open(shm)
     try:
-        with pytest.raises(Exception):
+        with pytest.raises(OecpError, match="OECP_ERR_INTEGRITY"):
             py2.read_view(7)
     finally:
         py2.close()

@@ -371,6 +371,7 @@ int main(int argc, char ** argv) {
         return 0;
     }
     int oecp_fd = -1;
+    llama_load_mode load_mode = LLAMA_LOAD_MODE_AUTO;
 #endif
     std::string model_path, session, chan_in, chan_out, ready_file, report;
     int lo = -1, hi = -1;
@@ -426,6 +427,12 @@ int main(int argc, char ** argv) {
         else if (a == "--ready-file") ready_file = need("--ready-file");
 #ifdef BUILD_SANDRUNES
         else if (a == "--oecp-fd")    oecp_fd = connected_unix_fd(need("--oecp-fd"));
+        else if (a == "--load-mode") {
+            const std::string mode = need("--load-mode");
+            if (mode == "dio") load_mode = LLAMA_LOAD_MODE_DIRECT_IO;
+            else if (mode == "mmap") load_mode = LLAMA_LOAD_MODE_MMAP;
+            else die("invalid --load-mode (expected dio or mmap)");
+        }
 #endif
         else if (a == "--report")     report = need("--report");
         else if (a == "--n-ctx")      n_ctx = atoi(need("--n-ctx"));
@@ -490,6 +497,9 @@ int main(int argc, char ** argv) {
     }
     llama_backend_init();
     auto mparams = llama_model_default_params();
+#ifdef BUILD_SANDRUNES
+    if (load_mode != LLAMA_LOAD_MODE_AUTO) mparams.load_mode = load_mode;
+#endif
 #if defined(HAVE_LLAMA_CHONK) && defined(HAVE_LLAMA_COMMON)
     ggml_backend_dev_t devices[2] = {};
     llama_model_tensor_buft_override overrides[2] = {};

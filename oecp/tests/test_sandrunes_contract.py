@@ -25,6 +25,18 @@ def source():
     return root
 
 
+def test_release_prove_compare_stock_dry_run(source, tmp_path):
+    cli = [sys.executable, str(source / "tools/sandrune/sandrunes"), "prove"]
+    receipt = tmp_path / "receipt.json"
+    subprocess.run([*cli, "fixture.gguf", "--compare-stock", "--dry-run", "--out-json", str(receipt)],
+                   cwd=tmp_path, check=True, timeout=30)
+    data = json.loads(receipt.read_text())
+    assert data["schema"] == "sandrune.prove_receipt.v1"
+    assert "--compare-stock" in data["replay_command"].split()
+    assert data["correctness_verdict"] == "UNVERIFIED"
+    subprocess.run([*cli, "--verify", str(receipt)], cwd=tmp_path, check=True, timeout=30)
+
+
 def test_actual_sandrunes_dispatcher(source, tmp_path):
     if sys.platform != "linux":
         pytest.skip("uses GNU linker section GC to drop unused llama dependencies")
@@ -97,7 +109,8 @@ def test_sandrunes_xkv_in_ocxl_round_trip(upstream_codec, tmp_path):
         producer.close()
 
 
-def test_neuralsplice_xkv_reads_across_sandrunes_ocxl(upstream_codec, tmp_path):
+@pytest.mark.parametrize("encoding", ["f16", "q8_0"])
+def test_neuralsplice_xkv_reads_across_sandrunes_ocxl(upstream_codec, tmp_path, encoding):
     pytest.importorskip("numpy")
     sr = upstream_codec
     blob = tmp_path / "xkv.bin"
@@ -112,15 +125,15 @@ import numpy as np
 from xkv import wire
 from xkv.tensor import encode
 
-fmt = wire.TensorFormat('f16')
+fmt = wire.TensorFormat(sys.argv[2])
 parts = []
-writer = wire.Writer(wire.collect(parts), wire.Descriptor('fixture', 1, 1, 2, 2,
+writer = wire.Writer(wire.collect(parts), wire.Descriptor('fixture', 1, 1, 32, 32,
                      'split_half', 1e4, 2, 0, fmt, fmt, next_token=23))
 writer.tokens(np.array([11, 19]))
-writer.layer(0, encode(np.zeros((1, 2, 2)), 'f16'), encode(np.ones((1, 2, 2)), 'f16'), 2)
+writer.layer(0, encode(np.zeros((1, 2, 32)), sys.argv[2]), encode(np.full((1, 2, 32), 127.), sys.argv[2]), 2)
 writer.end()
 Path(sys.argv[1]).write_bytes(b''.join(parts))
-""", str(blob)], env=env, check=True, timeout=10)
+""", str(blob), encoding], env=env, check=True, timeout=10)
     producer = sr.CxlShmRegion.create(arena, 8192, max_slots=8)
     try:
         producer.publish(1, blob.read_bytes(), token_count=2)
@@ -138,7 +151,7 @@ with open(sys.argv[1], 'rb') as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS
     with memoryview(arena)[offset:offset + length] as view:
         seq = wire.read(view)
         assert seq.tokens.tolist() == [11, 19]
-        assert seq.k[0].decode().sum() == 0 and seq.v[0].decode().sum() == 4
+        assert seq.k[0].decode().sum() == 0 and seq.v[0].decode().sum() == 64 * 127
 """, str(arena), str(slot.data_offset), str(slot.payload_len)], env=env, check=True, timeout=10)
     finally:
         producer.close()

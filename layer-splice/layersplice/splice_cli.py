@@ -58,6 +58,7 @@ import time
 import urllib.request
 from contextlib import suppress
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 
 from . import adapters, admission, auto_router, dspark, gpu_budget, llama_kv, persist_state, release_models
@@ -281,7 +282,8 @@ def tune(args) -> int:
         print(f"[splice] {len(doors)} running door{'' if len(doors) == 1 else 's'} re-reading it"
               if doors else "[splice] no door is running; the next `splice serve` or `splice up MODEL` reads it")
     elif doors:
-        print(f"[splice] {len(doors)} running door{'' if len(doors) == 1 else 's'} not signaled (SIGUSR1 unavailable on Windows); "
+        print(f"[splice] {len(doors)} running door{'' if len(doors) == 1 else 's'} not signaled "
+              "(SIGUSR1 unavailable on Windows); "
               "restart `splice serve` or `splice up MODEL` to apply")
     else:
         print("[splice] no door is running; the next `splice serve` or `splice up MODEL` reads it")
@@ -672,7 +674,7 @@ def _strata_ple_bytes(stage: dict) -> int:
     if stage.get("engine") != "strata-q4":
         return 0
     argv = stage["argv"]
-    options = {flag: value for flag, value in zip(argv, argv[1:])
+    options = {flag: value for flag, value in pairwise(argv)
                if flag in ("--ple-gguf", "--ple-io")}
     if options.get("--ple-io") == "direct":
         return 0  # The native worker does not fault the whole table in this mode.
@@ -796,9 +798,8 @@ class Children:
         if not hasattr(os, "getpgid"):
             return None
         with suppress(ProcessLookupError):
-            if os.getpgid(pid) == door:
-                if fd is None or not select.select([fd], [], [], 0)[0]:
-                    return pid, fd
+            if os.getpgid(pid) == door and (fd is None or not select.select([fd], [], [], 0)[0]):
+                return pid, fd
         if fd is not None:
             os.close(fd)
         return None
@@ -1027,6 +1028,12 @@ def _norm_llama_kv(raw: str, flag: str) -> str:
     return val
 
 
+def _sandrune_int8_kv(p: auto_router.ModelProfile, n_ctx: int) -> bool:
+    # SandRunes 1.0 recommend_serve_kv_type keeps tiny caches in f16. Only use whole q8_0 blocks.
+    return (not p.latent_kv and llama_kv.kv_total_bytes(p, n_ctx) > 0.60 * (1 << 30)
+            and llama_kv.kv_total_bytes(p, n_ctx, "q8_0", "q8_0") > 0)
+
+
 def _parked_root_int8_kv(p: auto_router.ModelProfile, n_ctx: int) -> tuple[int, int, int] | None:
     """GGUF-only: symmetric q8_0 KV when the f16 KV footprint at n_ctx exceeds
     the worker's parked-root snapshot budget but q8_0 fits — INT8 KV is what
@@ -1167,7 +1174,10 @@ def resolve_kv_cache(p: auto_router.ModelProfile, r: auto_router.Route, args,
         tk, tv = "q8_0", "q8_0"
     elif kv_mode == "fp16":
         tk, tv = "f16", "f16"
-    elif auto_router.is_iq4_xs(p) is True:
+    elif auto_router.is_iq4_xs(p) is True or (
+        r.engine == "sandrune" and r.mode == "monolith"
+        and _sandrune_int8_kv(p, getattr(args, "n_ctx", 0) or auto_router.default_context(p))
+    ):
         tk, tv = "q8_0", "q8_0"
         auto = True
     elif (parked := _parked_root_int8_kv(
@@ -1559,10 +1569,8 @@ def parity_ids(port, timeout, native):
     # decode, not a cold worker's first-request warm-up — the RTX 5060 Ti door
     # lost its own holdout 2.02s vs 1.15s to startup and handed the port back
     # to plain llama-server (receipts/2026-12-16-5060ti-adaptive-k-mixed).
-    try:
+    with suppress(OSError, ValueError):
         post("v1/completions", dict(body, max_tokens=8))
-    except (OSError, ValueError):
-        pass
     start = time.monotonic_ns()
     reply = post("v1/completions", body)
     elapsed_us = (time.monotonic_ns() - start) // 1000
@@ -1967,11 +1975,12 @@ def serve(args) -> int:
         return 2
     engines = auto_router.probe_engines()
     backend = getattr(args, "gguf_backend", "auto")
-    if getattr(args, "require_sandrunes_abi", False):
-        if backend != "sandrune" or not engines.get(backend, {}).get("sandrunes_abi"):
-            print("[splice] SandRunes OECP needs --gguf-backend sandrune and ABI 1; "
-                  "build ls-worker-sandrune against SandRunes main or set LS_SANDRUNE_BIN", file=sys.stderr)
-            return 2
+    if getattr(args, "require_sandrunes_abi", False) and (
+        backend != "sandrune" or not engines.get(backend, {}).get("sandrunes_abi")
+    ):
+        print("[splice] SandRunes OECP needs --gguf-backend sandrune and ABI 1; "
+              "build ls-worker-sandrune against SandRunes 1.0 or set LS_SANDRUNE_BIN", file=sys.stderr)
+        return 2
     if backend != "auto":
         if p.fmt != "gguf" or args.hot_experts or args.alt_target:
             print("[splice] --gguf-backend needs a GGUF and no --hot-experts/--alt-target", file=sys.stderr)
@@ -2182,6 +2191,11 @@ def serve(args) -> int:
                     "draft_bytes": draft_bytes, "n_ctx": args.n_ctx}
     plan = auto_router.emit_plan(p, r, session, args.n_ctx, args.alt_target,
                                  gpu=gpu_plan)
+    if load_mode := getattr(args, "load_mode", None):
+        if r.engine != "sandrune" or r.mode != "monolith":
+            print("[splice] --load-mode requires a SandRunes worker", file=sys.stderr)
+            return 2
+        plan["stages"][0]["argv"] += ["--load-mode", load_mode]
     if kv_worker_flags:
         model_path = getattr(p, "path", None)
         for st in plan["stages"]:
@@ -2406,7 +2420,8 @@ def run_plan(args, p, r, plan, door_cmd, door_env, tok_port, tok_bin, tok_kind, 
                     with suppress(ProcessLookupError, OSError):
                         door.send_signal(sigusr1)
                 else:
-                    print(f"[splice] power mode changed; restart door to re-read {power_profile} (SIGUSR1 unavailable on Windows)", file=sys.stderr)
+                    print(f"[splice] power mode changed; restart door to re-read {power_profile} "
+                          "(SIGUSR1 unavailable on Windows)", file=sys.stderr)
             with suppress(subprocess.TimeoutExpired):
                 door.wait(timeout=1)
         print(f"[splice] door exited rc={door.returncode}", file=sys.stderr)
@@ -2476,6 +2491,7 @@ def main(argv=None) -> int:
                     help="compiled Neural Conductor package dir; supervises the advisory worker beside the door")
     sv.add_argument("--tier2-backend", default="auto", choices=["auto", "ane", "cpu"],
                     help="advisory worker backend: ANE library when it resolves, else the CPU reference")
+    sv.add_argument("--load-mode", choices=("dio", "mmap"), help="SandRunes worker model loading mode")
     sv.add_argument("--require-sandrunes-abi", action="store_true", help=argparse.SUPPRESS)
     sv.add_argument("--alt-target", default="", choices=LLAMA_TARGETS,
                     help="spawn another full target for the same GGUF (not a draft)")
@@ -2489,13 +2505,14 @@ def main(argv=None) -> int:
                     help="max wait for a replacement worker's ready file (s); defaults to the initial worker's budget")
     sv.add_argument("--ready-wait", type=float, default=None,
                     help="max wait for worker ready files before declaring serving "
-                    "(default 120 s, 300 s for PLE prewarm populate, or 300–1800 s "
+                    "(default 120 s, 300 s for PLE prewarm populate, or 300-1800 s "
                     "for strata-q4 scaled by pack and RAM/mmap PLE size)")
     sv.add_argument("--tokenizer-url", default="",
                     help="external tokenizer base URL (skip sidecar)")
     sv.add_argument("--no-tokenizer", action="store_true")
     sv.add_argument("--strata-vision-url", default="",
-                    help="managed .strata only: loopback base URL for image chat handoff (no userinfo; not this door's port)")
+                    help="managed .strata only: loopback base URL for image chat handoff "
+                    "(no userinfo; not this door's port)")
     sv.add_argument("--draft-op", action="store_true",
                     help="door FLAG_DRAFT worker-internal K-token drafting "
                     "(ls-worker-llamacpp >=21:29 build) — one mailbox call "

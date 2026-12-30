@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
-from .discovery import _get_json
+from .discovery import _get_json, is_sandrune_l0
 from .recommend import classify_model
 
 # Enough shared text to amortize waiting for a cold prefill. Bound the work
@@ -163,15 +163,14 @@ def _native_truncate(url: str, model: str, timeout: float) -> bool:
             caps = _get_json(url + path, timeout)
         except (OSError, ValueError):
             continue
-        engine, levels, models = caps.get("engine"), caps.get("supported_levels"), caps.get("models")
-        if (caps.get("oecp_version") == "1.0" and isinstance(engine, Mapping) and engine.get("name") == "sandrune"
-                and isinstance(levels, list) and any(type(level) is int and level == 0 for level in levels)
-                and isinstance(models, list)):
-            matches = [m for m in models if isinstance(m, Mapping) and m.get("model_id") == model]
-            return (len(matches) == 1 and not _nano(matches[0].get("architecture"))
-                    and isinstance(matches[0].get("exactness"), Mapping)
-                    and matches[0]["exactness"].get("rollback_strategy") == "native_truncate")
-        return False
+        if not is_sandrune_l0(caps) or not isinstance(caps.get("models"), list):
+            return False
+        matches = [m for m in caps["models"] if isinstance(m, Mapping) and m.get("model_id") == model]
+        if len(matches) != 1 or _nano(matches[0].get("architecture")):
+            return False
+        exact = matches[0].get("exactness")
+        return (isinstance(exact, Mapping) and exact.get("rollback_exact") is True
+                and exact.get("rollback_strategy") == "native_truncate")
     return False
 
 
