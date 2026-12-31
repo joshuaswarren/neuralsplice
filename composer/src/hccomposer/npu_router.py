@@ -685,6 +685,7 @@ class _PrefixEntry:
     embedding: np.ndarray
     key: str
     prompt_tokens: int
+    seq: int = 0
 
 
 class SemanticPrefixCache:
@@ -734,6 +735,7 @@ class SemanticPrefixCache:
                 embedding=unit,
                 key=entry_key,
                 prompt_tokens=max(0, int(prompt_tokens)),
+                seq=self._seq,
             )
             self._entries.move_to_end(entry_key)
             self.records += 1
@@ -758,6 +760,7 @@ class SemanticPrefixCache:
         best_key: str | None = None
         best_entry: _PrefixEntry | None = None
         best_sim = -math.inf
+        best_seq = -1
         with self._lock:
             for k, entry in self._entries.items():
                 if allowed is not None and entry.backend not in allowed:
@@ -765,8 +768,9 @@ class SemanticPrefixCache:
                 if entry.embedding.shape != query.shape:
                     continue
                 sim = float(np.dot(query, entry.embedding))
-                if sim >= best_sim:
+                if (sim, entry.seq) > (best_sim, best_seq):
                     best_sim = sim
+                    best_seq = entry.seq
                     best_key = k
                     best_entry = entry
             if best_entry is None or best_key is None:
