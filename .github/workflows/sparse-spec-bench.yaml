@@ -112,8 +112,15 @@ jobs:
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
             draft_sha256: 6fee6aed5c650ee17289e63c30c79cdad8e7ac013eff64a5076d3f5110fd6e6b
-            reference: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-BF16.gguf
-            reference_sha256: 64fd524bfc9d53be67c27a63ddd98df0930883a4bcb855f8bc60470f6c4ef5ee
+            # Every published gemma-4-E2B-it BF16 GGUF (ggml-org, unsloth, bartowski) carries per-block
+            # attention K/V for all 35 blocks; the served graph shares K/V across the last 20
+            # (config num_kv_shared_layers, CI run 52818355140: the wrong graph scored perplexity 217.7
+            # against the target's 84.8). Convert Google's own safetensors with the pinned tree instead:
+            # its converter writes shared_kv_layers and no K/V tensors for the shared blocks, the same
+            # graph the target has. No full-precision twin of this graph is published anywhere.
+            reference: gemma-4-E2B-it-BF16.gguf
+            reference_source: google/gemma-4-E2B-it/resolve/4adf15748de9e1a0097b6274cee9c15836c41c37/model.safetensors
+            reference_source_sha256: 2db5482b20d746879bb3ef79b5203e9075a2e2b98f54ec7c2f281c1477ddc550
           - mode: lease-only
             family: gemma4
             prefix: "4096"
@@ -219,6 +226,11 @@ jobs:
             llama-stock
             llama-src
           key: g24-llama-${{ env.LLAMA_COMMIT }}-${{ hashFiles('layer-splice/native/llama-ls-partial.patch', 'layer-splice/native/ls_managed.h') }}-v1
+      - name: Free the runner disk for the gemma4 conversion (safetensors + BF16 side by side)
+        if: matrix.mode == 'combined' && matrix.reference_source != ''
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/lib/jvm 2>/dev/null || true
+          df -h / | sed 's/^/disk: /'
       - name: Fetch the target, its DFlash2 drafter and (combined) the full-precision reference
         env:
           MODE: ${{ matrix.mode }}
@@ -229,10 +241,40 @@ jobs:
           REFERENCE=$(basename "${{ matrix.reference }}")
           fetch "https://huggingface.co/${{ matrix.target }}" ${{ matrix.target_sha256 }}
           fetch "https://huggingface.co/${{ matrix.draft }}" ${{ matrix.draft_sha256 }}
-          if [ "$MODE" = combined ]; then fetch "https://huggingface.co/${{ matrix.reference }}" ${{ matrix.reference_sha256 }}; fi
+          if [ "$MODE" = combined ] && [ -n "${{ matrix.reference_sha256 }}" ]; then
+            fetch "https://huggingface.co/${{ matrix.reference }}" ${{ matrix.reference_sha256 }}
+          fi
           echo "TARGET=$TARGET" >> "$GITHUB_ENV"
           echo "DRAFT=$DRAFT" >> "$GITHUB_ENV"
           echo "REFERENCE=$REFERENCE" >> "$GITHUB_ENV"
+          echo "REFERENCE_SOURCE=${{ matrix.reference_source }}" >> "$GITHUB_ENV"
+          df -h / | sed 's/^/disk: /'
+      - name: Convert gemma4's full-precision reference from Google's safetensors (the served graph)
+        if: matrix.mode == 'combined' && env.REFERENCE_SOURCE != ''
+        run: |
+          # The pinned tree's converter writes shared_kv_layers and no K/V tensors for the shared
+          # blocks - the same graph the target has, so its perplexity is the target model's own.
+          set -o pipefail
+          src=$(mktemp -d hf-gemma-4-E2B-it.XXXX)
+          fetch() { curl -fsSL --retry 3 -o "$src/$(basename "$1")" "$1" && echo "$2  $src/$(basename "$1")" | sha256sum -c -; }
+          base="https://huggingface.co/${REFERENCE_SOURCE%/*}"
+          commit="${REFERENCE_SOURCE##*/resolve/}"; commit="${commit%%/*}"
+          for f in config.json tokenizer_config.json generation_config.json tokenizer.json; do
+            case "$f" in
+              config.json) sha=1b28f3d2c3100f6c594754b81107428bd7b822a7f48272ca681dae9d2ec38330 ;;
+              tokenizer_config.json) sha=9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633 ;;
+              generation_config.json) sha=d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de ;;
+              tokenizer.json) sha=ab26b2add729e6f645bd869f228f14190a06615538f3be6f7786f33d13d78ad2 ;;
+            esac
+            fetch "$base/resolve/$commit/$f" "$sha"
+          done
+          timeout 900 fetch "https://huggingface.co/$REFERENCE_SOURCE" "${{ matrix.reference_source_sha256 }}"
+          python3 -m pip install -q -r llama-stock/requirements/requirements-convert_hf_to_gguf.txt
+          timeout 1200 python3 llama-stock/convert_hf_to_gguf.py "$src" --outtype bf16 --outfile "$REFERENCE" \
+            2>&1 | tail -5
+          [ -f "$REFERENCE" ] || { echo "::error::the conversion produced no $REFERENCE"; exit 1; }
+          rm -rf "$src"
+          { echo "### Converted reference: $REFERENCE"; sha256sum "$REFERENCE"; } | tee -a "$GITHUB_STEP_SUMMARY"
           df -h / | sed 's/^/disk: /'
       - name: Quality gate, perplexity of the reference and of the target over the held-out set
         if: matrix.mode == 'combined'
@@ -242,6 +284,20 @@ jobs:
           # harness reads both GGUF headers for architecture and precision and the two logs for the numbers.
           set -o pipefail
           mkdir -p bench
+          # The headers name the graph before any tensor is scored: a reference of another attention
+          # layout (CI run 52818355140) is refused here, before the 20-minute perplexity and the ABBA.
+          python3 - <<'EOF'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, '.')
+          from benchmarks.aba_sparse_spec import model_identity
+          ref, tgt = (model_identity(Path(os.environ[k])) for k in ("REFERENCE", "TARGET"))
+          for m in (ref, tgt):
+              print(f"{m['file']}: arch {m['architecture']} kind {m['kind']} attention {m['attention_layout']}")
+          if ref["attention_layout"] != tgt["attention_layout"]:
+              print(f"::error::the reference {ref['file']} is not the target's graph (attention layout differs)")
+              sys.exit(1)
+          EOF
           ppl() {
             timeout 1200 llama-stock/build-ls/bin/llama-perplexity --model "$1" --file benchmarks/eval/heldout.txt \
               --chunks "$EVAL_CHUNKS" --threads 4 > "$2" 2>&1 || { code=$?; echo "::error::$1: llama-perplexity exited $code (124 = over 20 min)"; tail -20 "$2"; exit 1; }
@@ -265,12 +321,15 @@ jobs:
           # the last. Match stock, including in the drafter admission probe.
           stock_opts=()
           worker_opts=(--cpu-last-logits)
-          # LFM3 restores a compacted SWA window (256 live cells). Use the same
-          # unfused attention on both sides rather than different Flash Attention
-          # reduction shapes on the full and restored buffers.
+          # LFM3 is the one SWA-hybrid here. Stock runs --swa-full, so its attention reduces over
+          # every cell in use padded to 256 (llama.cpp get_n_kv); a worker with the default compact
+          # SWA cache would reduce over the window instead - same mathematics, different reduction
+          # shape, floating-point noise that flips greedy tokens (CI run 52822460468: 0/16 exact).
+          # --cpu-no-fa and --cpu-swa-full give the worker the same unfused attention over the same
+          # shapes; the restored root is then bit-identical to the prefix a full prefill evaluated.
           if [ "${{ matrix.family }}" = lfm3 ]; then
             stock_opts+=(--flash-attn off --swa-full)
-            worker_opts+=(--cpu-no-fa)
+            worker_opts+=(--cpu-no-fa --cpu-swa-full)
           fi
           # A, and the door's detokenizer: a stock server with no drafter.
           # Keep the patched libllama out of the stock server's search path.

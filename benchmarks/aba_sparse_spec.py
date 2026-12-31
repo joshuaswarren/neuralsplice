@@ -235,7 +235,9 @@ def model_identity(path):
     """What a target or reference GGUF is, from its header alone: its architecture and its
     precision, the type most of its tensors have (the loader's own rule for a GGUF without
     general.file_type, LFM3's), with every tensor type counted. Never hashes: the runner
-    that fetched the file has verified its sha256."""
+    that fetched the file has verified its sha256. The attention layout is which blocks
+    carry their own K/V: a conversion that predates a shared-KV loader materializes
+    per-block K/V the real graph does not have, and its perplexity is another model's."""
     path = Path(path)
     meta, tensors = _gguf_header(path)
     counts = {}
@@ -243,10 +245,14 @@ def model_identity(path):
         counts[ggml_type] = counts.get(ggml_type, 0) + 1
     dominant = max(counts, key=counts.get)
     kind = _GGML_TYPE.get(dominant, f"ggml type {dominant}")
+    names = {name for name, _ in tensors}
+    blocks = {int(name.split(".")[1]) for name in names if name.startswith("blk.") and name.split(".")[1].isdigit()}
+    own_kv = sorted(block for block in blocks if f"blk.{block}.attn_k.weight" in names)
     return {"file": path.name, "bytes": path.stat().st_size, "architecture": meta.get("general.architecture"),
             "general.name": meta.get("general.name"), "kind": kind,
             "tensor_types": {_GGML_TYPE.get(t, str(t)): n for t, n in sorted(counts.items())},
-            "file_type": meta.get("general.file_type")}
+            "file_type": meta.get("general.file_type"),
+            "attention_layout": {"blocks": len(blocks), "own_kv_blocks": own_kv} if blocks else None}
 
 
 def corpus_workload(path, prefix_len, requests, tokenizer_url):
@@ -308,6 +314,13 @@ def quality_gate(reference, served, *, min_parity, eval_set, overlap=None):
     if reference["model"]["architecture"] != served["model"]["architecture"]:
         reasons.append(f"--reference-model is {reference['model']['architecture']}, not the target's "
                        f"{served['model']['architecture']}: the two perplexities are over different tokens")
+    ref_layout = reference["model"].get("attention_layout")
+    served_layout = served["model"].get("attention_layout")
+    if ref_layout is not None and served_layout is not None and ref_layout != served_layout:
+        reasons.append(f"the {kind} reference {reference['model']['file']} carries its own K/V in "
+                       f"{len(ref_layout['own_kv_blocks'])} of {ref_layout['blocks']} blocks against the target "
+                       f"{served['model']['file']}'s {len(served_layout['own_kv_blocks'])} of {served_layout['blocks']}: "
+                       "it is not the target's graph, and its perplexity is another model's")
     ref_ppl, served_ppl = reference["log"]["ppl"], served["log"]["ppl"]
     if served_ppl < ref_ppl * (1 - REFERENCE_SLACK):
         reasons.append(f"the {kind} reference {reference['model']['file']} scores perplexity {ref_ppl:.4f} against the "

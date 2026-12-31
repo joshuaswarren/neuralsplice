@@ -553,7 +553,19 @@ the overlap check; a manual `workflow_dispatch` run can raise the bar
 CI re-evaluates 128 shared tokens on Qwen3 and Gemma4, and 512 on LFM3,
 plus 256 private tokens in each case. `--cpu-last-logits` matches stock's
 prompt output selection. LFM3 leases at a recurrent prefill boundary and uses
-`--flash-attn off --swa-full` on stock and `--cpu-no-fa` on the worker.
+`--flash-attn off --swa-full` on stock and `--cpu-no-fa --cpu-swa-full` on the
+worker: with stock on a full-size SWA cache, a worker on the default compact
+cache reduces attention over a different padded KV length (llama.cpp pads
+`n_kv` to 256 cells from the cells in use), and the floating-point noise of a
+different reduction shape flips greedy tokens on a hybrid target. The same
+flags on both sides make a restored prefix bit-identical to the prefix a full
+prefill evaluated.
+
+The gate also names the reference's graph before any tensor is scored: the
+target's attention layout (which blocks carry their own K/V) must be the
+reference's. Every published gemma-4-E2B-it BF16 GGUF materializes per-block
+K/V for the 20 blocks the real graph shares (`num_kv_shared_layers`), so the
+workflow converts Google's own safetensors with the pinned tree instead.
 
 [The earlier full-prefix control](../receipts/2026-12-29-g24-sparse-spec-cpu/README.md)
 on a 4-thread hosted CPU passed
@@ -561,9 +573,9 @@ the whole gate on two of three families: Qwen3-1.7B 4.12x and gemma-4-E2B-it
 2.90x, 16/16 token IDs equal to the stateless pass and to the stock server's
 own prompt cache, drafts accepted 64% and 44%. The speed is the prefill not
 redone; decode-only ran at 0.92x to 0.95x with the drafter on the same cores.
-LFM3-1.7B failed with and without the drafter: that full lease was not token-exact
-(`lease-only` 0/16), and stock's own cache also differed from its stateless
-pass (8/16). A 3-row VERIFY pass changed one
+LFM3-1.7B failed with and without the drafter: stock ran a full-size SWA cache
+against the worker's compact one (`lease-only` 0/16), and stock's own cache
+also differed from its stateless pass (8/16). A 3-row VERIFY pass changed one
 gemma4 answer at the CPU start width, so the run sets `LS_VERIFY_LIMIT=1`.
 
 ## Concurrent agent slots at a cool thermal state

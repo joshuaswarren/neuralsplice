@@ -349,20 +349,25 @@ def ppl_log(path, ppl, *, chunks=4, lines=()):
     return path
 
 
-def model_gguf(path, *, arch="qwen3", types=(30, 30, 30, 0), file_type=32):
+def model_gguf(path, *, arch="qwen3", types=(30, 30, 30, 0), file_type=32, own_kv_blocks=(), blocks=()):
     """A GGUF header with general.architecture and, when it has one, general.file_type, over a
-    tensor directory of the given ggml types (30 bf16, 8 q8_0, 0 f32)."""
+    tensor directory of the given ggml types (30 bf16, 8 q8_0, 0 f32), plus per-block attention
+    K/V for the given blocks (the tensors a shared-KV graph's blocks do not carry)."""
     entries = [("general.architecture", 8, _str(arch)), ("general.name", 8, _str("M"))]
     if file_type is not None:
         entries.append(("general.file_type", 4, struct.pack("<I", file_type)))
     body = b"".join(_str(k) + struct.pack("<I", ty) + value for k, ty, value in entries)
-    directory = b"".join(_str(f"t{i}.weight") + struct.pack("<I", 2) + struct.pack("<2Q", 4, 4)
-                         + struct.pack("<I", ty) + struct.pack("<Q", 0) for i, ty in enumerate(types))
-    path.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, len(types), len(entries)) + body + directory + b"\0" * 32)
+    names = [(f"t{i}.weight", ty) for i, ty in enumerate(types)]
+    names += [(f"blk.{block}.attn_norm.weight", 30) for block in blocks]
+    names += [(f"blk.{block}.attn_k.weight", 30) for block in own_kv_blocks]
+    directory = b"".join(_str(name) + struct.pack("<I", 2) + struct.pack("<2Q", 4, 4)
+                         + struct.pack("<I", ty) + struct.pack("<Q", 0) for name, ty in names)
+    path.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, len(names), len(entries)) + body + directory + b"\0" * 32)
 
 
 def quality(tmp_path, *, reference=9.8765, served=9.9902, reference_types=(30, 30, 30, 0), reference_type=32,
-            corpus_line="", reference_chunks=4, served_chunks=4, reference_arch="qwen3"):
+            corpus_line="", reference_chunks=4, served_chunks=4, reference_arch="qwen3",
+            own_kv_blocks=(), target_kv_blocks=(), blocks=()):
     """An eval set disjoint from the speed corpus, a BF16 reference and a Q8_0 target GGUF, and the
     two perplexity logs over the eval set; the flags hand them to the harness. The target keeps
     98.86% of the reference by default."""
@@ -370,8 +375,10 @@ def quality(tmp_path, *, reference=9.8765, served=9.9902, reference_types=(30, 3
     heldout = ["The door holds itself to a floor before the managed path keeps the port.", "x" * 200]
     corpus.write_text("\n".join(["# Speed workload", "y" * 200, corpus_line]) + "\n")
     eval_set.write_text("\n".join(heldout + [corpus_line]) + "\n")
-    model_gguf(tmp_path / "M-BF16.gguf", arch=reference_arch, types=reference_types, file_type=reference_type)
-    model_gguf(tmp_path / "M-Q8_0.gguf", types=(8, 8, 8, 0), file_type=7)
+    model_gguf(tmp_path / "M-BF16.gguf", arch=reference_arch, types=reference_types, file_type=reference_type,
+               own_kv_blocks=own_kv_blocks, blocks=blocks)
+    model_gguf(tmp_path / "M-Q8_0.gguf", types=(8, 8, 8, 0), file_type=7, own_kv_blocks=target_kv_blocks,
+               blocks=blocks)
     return ["--corpus", str(corpus), "--eval-set", str(eval_set), "--target", str(tmp_path / "M-Q8_0.gguf"),
             "--reference-model", str(tmp_path / "M-BF16.gguf"),
             "--ppl-reference", str(ppl_log(tmp_path / "ppl-reference.log", reference, chunks=reference_chunks)),
@@ -455,6 +462,24 @@ def test_a_reference_of_another_architecture_does_not_compare(tmp_path, monkeypa
     assert ("--reference-model is gemma4, not the target's qwen3: the two perplexities are over different tokens"
             in report["reasons"])
     assert report["quality"]["reference"]["model"]["architecture"] == "gemma4"
+
+
+def test_a_reference_of_another_attention_layout_is_not_the_targets_graph(tmp_path, monkeypatch):
+    """CI run 52822460468 (gemma4): the pinned ggml-org BF16 materializes per-block attention
+    K/V for every block against the target's 20 shared-KV blocks, and scores perplexity 217.7
+    against the target's 84.8. The header alone names the graph; the gate refuses it."""
+    flags = quality(tmp_path, own_kv_blocks=range(4), target_kv_blocks=(2, 3), blocks=range(4))
+    code, report, _ = run(tmp_path, monkeypatch, Engine(), *flags)
+    assert code == 1 and report["quality"]["verdict"] == "FAIL"
+    assert ("the BF16 reference M-BF16.gguf carries its own K/V in 4 of 4 blocks against the target "
+            "M-Q8_0.gguf's 2 of 4: it is not the target's graph, and its perplexity is another model's") \
+        in report["reasons"]
+    # the same layout on both sides is not a finding
+    flags = quality(tmp_path, own_kv_blocks=(0, 1, 2), target_kv_blocks=(0, 1, 2))
+    code, report, _ = run(tmp_path, monkeypatch, Engine(), *flags)
+    assert code == 0 and report["quality"]["verdict"] == "PASS"
+    assert not [r for r in report["quality"]["reasons"] if "K/V" in r]
+    assert report["quality"]["reference"]["model"]["attention_layout"] == {"blocks": 3, "own_kv_blocks": [0, 1, 2]}
 
 
 def test_a_reference_worse_than_its_target_is_not_a_reference(tmp_path, monkeypatch):

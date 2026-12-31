@@ -386,7 +386,7 @@ int main(int argc, char ** argv) {
 #endif
     bool draft_chain = false;
     int n_ctx = 16384, n_threads = 0, n_gpu_layers = -1, main_gpu = 0;
-    bool cpu_last_logits = false, cpu_no_fa = false;
+    bool cpu_last_logits = false, cpu_no_fa = false, cpu_swa_full = false;
     LsLlamaKvType kv_type_k = LsLlamaKvType::F16;
     LsLlamaKvType kv_type_v = LsLlamaKvType::F16;
     bool expert_heat = false;
@@ -432,6 +432,7 @@ int main(int argc, char ** argv) {
         else if (a == "--n-ctx")      n_ctx = atoi(need("--n-ctx"));
         else if (a == "--cpu-last-logits") cpu_last_logits = true;
         else if (a == "--cpu-no-fa") cpu_no_fa = true;
+        else if (a == "--cpu-swa-full") cpu_swa_full = true;
         else if (a == "--n-rs-seq")   n_rs_seq = atoi(need("--n-rs-seq"));
         else if (a == "--threads")    n_threads = atoi(need("--threads"));
         else if (a == "--n-gpu-layers") n_gpu_layers = atoi(need("--n-gpu-layers"));
@@ -493,7 +494,7 @@ int main(int argc, char ** argv) {
     }
     // Opt-in CPU controls for a matched stock llama-server comparison. Never
     // override a GPU calibration, a split worker's output rows or quantized KV.
-    if ((cpu_last_logits || cpu_no_fa) &&
+    if ((cpu_last_logits || cpu_no_fa || cpu_swa_full) &&
         (n_gpu_layers != 0 || !first || !last || hop_mode || parts || lo != 0 || hi != -1))
         die("CPU comparison flags require --n-gpu-layers 0 --first --last --layers 0:-1");
     if (cpu_no_fa && ls_llama_kv_needs_flash_attn(kv_type_k, kv_type_v))
@@ -567,6 +568,12 @@ int main(int argc, char ** argv) {
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     if (cpu_no_fa)
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    // Match a stock server's --swa-full: the same SWA cache layout gives the same
+    // padded KV length (llama.cpp pads n_kv to 256 cells from the cells in use), so a
+    // restored prefix reduces attention over the same shape the full prefill did. The
+    // mask still carries the window, so the graph is the same; only the reduction is.
+    if (cpu_swa_full)
+        cparams.swa_full = true;
 #ifdef HAVE_LLAMA_CHONK
     if (chonk_cache) {
         char family[64] = {}, experts[32] = {};
@@ -806,9 +813,9 @@ int main(int argc, char ** argv) {
     // VERIFY rows and the existing MTP exception even in the CPU control.
     const bool prompt_all_rows = chonk_cache || mparams.load_mtp ||
                                  (!cuda && !vulkan && !cpu_last_logits);
-    if (cpu_last_logits || cpu_no_fa)
-        fprintf(stderr, "ls-worker-llamacpp: cpu_prefill_logits=%s no_fa=%d\n",
-                prompt_all_rows ? "all" : "last", (int) cpu_no_fa);
+    if (cpu_last_logits || cpu_no_fa || cpu_swa_full)
+        fprintf(stderr, "ls-worker-llamacpp: cpu_prefill_logits=%s no_fa=%d swa_full=%d\n",
+                prompt_all_rows ? "all" : "last", (int) cpu_no_fa, (int) cpu_swa_full);
     int verify_limit = ls_start_verify_limit(cpu_only, cuda, vulkan);
     // Recurrent multi-row VERIFY can change later greedy tokens even on CPU.
     if (snap_state || bonsai) verify_limit = 1;

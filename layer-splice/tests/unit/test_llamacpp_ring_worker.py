@@ -86,9 +86,10 @@ def plain(start, prompt, n, **kwargs):
 
 
 @pytest.mark.parametrize("opts, expected", [
-    ((), "100 100 0"),
-    (("--cpu-last-logits",), "100 1 0"),
-    (("--cpu-last-logits", "--cpu-no-fa"), "100 1 1"),
+    ((), "100 100 0 0"),
+    (("--cpu-last-logits",), "100 1 0 0"),
+    (("--cpu-last-logits", "--cpu-no-fa"), "100 1 1 0"),
+    (("--cpu-last-logits", "--cpu-no-fa", "--cpu-swa-full"), "100 1 1 1"),
 ])
 def test_cpu_comparison_controls_apply_to_prefill_not_verify(start, tmp_path, opts, expected):
     trace = tmp_path / "outputs"
@@ -103,6 +104,7 @@ def test_cpu_comparison_controls_apply_to_prefill_not_verify(start, tmp_path, op
 
 @pytest.mark.parametrize("opts, message", [
     (("--cpu-last-logits",), "CPU comparison flags require"),
+    (("--cpu-swa-full",), "CPU comparison flags require"),
     (("--n-gpu-layers", "0", "--kv-int8", "--cpu-no-fa"), "conflicts with the selected KV type"),
 ])
 def test_cpu_comparison_rejects_incompatible_worker(binary, opts, message):
