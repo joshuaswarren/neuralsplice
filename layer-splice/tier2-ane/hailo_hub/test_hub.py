@@ -24,7 +24,7 @@ from hailo_hub_client import HailoHubClient, HailoHubError
 def test_tokenizer_parity():
     tok_path = os.environ.get(
         "HAILO_HUB_TOK_JSON",
-        os.path.expanduser("~/scratch/hailo-ugen300/models/tokenizers/tinyclip/tokenizer.json"),
+        os.path.expanduser("~/.local/share/hailo-hub/models/tokenizers/tinyclip/tokenizer.json"),
     )
     if not os.path.isfile(tok_path):
         print(f"SKIP: tokenizer parity ({tok_path} not present)")

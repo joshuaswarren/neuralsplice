@@ -10,8 +10,8 @@
 #   --compile-host x86-host-1         (or HAILO_DFC_COMPILE_HOST env var)
 #   --spark-host target-arm64-host    (or HAILO_DFC_TARGET_HOST env var)
 #   --no-cache-hosts "low-disk-host"  (or HAILO_DFC_NO_CACHE_HOSTS env var)
-#   --staging-dir "$HOME/scratch/hailo-dfc-staging"
-#   --spark-models-dir "$HOME/scratch/hailo-ugen300/models"
+#   --staging-dir "$HOME/.cache/hailo-dfc/staging"
+#   --spark-models-dir '~/.local/share/hailo-hub/models'
 #   --hub-sock /tmp/hailo-hub.sock
 #   --skip-deploy
 #   --dry-run
@@ -24,8 +24,8 @@ FLEET_HOSTS="${HAILO_DFC_HOSTS:-}"
 COMPILE_HOST="${HAILO_DFC_COMPILE_HOST:-}"
 SPARK_HOST="${HAILO_DFC_TARGET_HOST:-}"
 NO_CACHE_HOSTS="${HAILO_DFC_NO_CACHE_HOSTS:-}"
-STAGING_DIR="${HOME}/scratch/hailo-dfc-staging"
-SPARK_MODELS_DIR="~/scratch/hailo-ugen300/models"
+STAGING_DIR="${HAILO_DFC_STAGING_DIR:-${HOME}/.cache/hailo-dfc/staging}"
+SPARK_MODELS_DIR="${HAILO_HUB_MODELS_DIR:-~/.local/share/hailo-hub/models}"
 HUB_SOCK="/tmp/hailo-hub.sock"
 SKIP_DEPLOY=0
 DRY_RUN=0
@@ -105,35 +105,35 @@ if [[ "$SKIP_DEPLOY" -eq 0 && -z "$SPARK_HOST" ]]; then
   exit 2
 fi
 
-echo "==> Installing $WHEEL_NAME into ~/venvs/hailo-dfc across: $FLEET_HOSTS"
+echo "==> Installing $WHEEL_NAME into ~/.local/share/hailo-dfc-venv across: $FLEET_HOSTS"
 for host in $FLEET_HOSTS; do
   echo "--- [$host] syncing wheel & installing DFC ---"
   EXTRA_PIP_FLAGS=""
   if [[ " ${NO_CACHE_HOSTS} " == *" ${host} "* ]]; then
     EXTRA_PIP_FLAGS="--no-cache"
   fi
-  run_cmd ssh -o BatchMode=yes "$host" "mkdir -p ~/venvs ~/scratch/hailo-dfc-wheels"
-  run_cmd scp -q "$WHEEL_PATH" "${host}:~/scratch/hailo-dfc-wheels/${WHEEL_NAME}"
+  run_cmd ssh -o BatchMode=yes "$host" "mkdir -p ~/.local/share ~/.cache/hailo-dfc/wheels"
+  run_cmd scp -q "$WHEEL_PATH" "${host}:~/.cache/hailo-dfc/wheels/${WHEEL_NAME}"
   run_cmd ssh -o BatchMode=yes "$host" bash -s -- "$WHEEL_NAME" "$EXTRA_PIP_FLAGS" <<'REMOTE_INSTALL'
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 WHEEL_NAME="$1"
 EXTRA_PIP_FLAGS="${2:-}"
-uv venv --python 3.11 --allow-existing "$HOME/venvs/hailo-dfc"
+uv venv --python 3.11 --allow-existing "$HOME/.local/share/hailo-dfc-venv"
 # shellcheck disable=SC2086
-uv pip install $EXTRA_PIP_FLAGS --python "$HOME/venvs/hailo-dfc/bin/python" \
+uv pip install $EXTRA_PIP_FLAGS --python "$HOME/.local/share/hailo-dfc-venv/bin/python" \
   onnx numpy scipy protobuf \
-  "$HOME/scratch/hailo-dfc-wheels/${WHEEL_NAME}"
-"$HOME/venvs/hailo-dfc/bin/python" -c "import hailo_sdk_client as h; print('hailo_sdk_client OK:', getattr(h, '__version__', 'installed'))"
+  "$HOME/.cache/hailo-dfc/wheels/${WHEEL_NAME}"
+"$HOME/.local/share/hailo-dfc-venv/bin/python" -c "import hailo_sdk_client as h; print('hailo_sdk_client OK:', getattr(h, '__version__', 'installed'))"
 REMOTE_INSTALL
 done
 
 echo "==> Staging Tier-2 compiler code & ONNX/calibration inputs on $COMPILE_HOST"
-REMOTE_ROOT="~/scratch/hailo-dfc-work"
+REMOTE_ROOT="~/.cache/hailo-dfc/work"
 REMOTE_WORK="${REMOTE_ROOT}/tier2-ane"
 REMOTE_RECEIPTS="${REMOTE_ROOT}/receipts"
-REMOTE_STAGING="~/scratch/hailo-dfc-staging"
-REMOTE_HEFS="~/scratch/hailo-dfc-staging/hefs"
+REMOTE_STAGING="~/.cache/hailo-dfc/staging"
+REMOTE_HEFS="~/.cache/hailo-dfc/staging/hefs"
 
 run_cmd ssh -o BatchMode=yes "$COMPILE_HOST" "mkdir -p ${REMOTE_WORK}/tier2_ane ${REMOTE_RECEIPTS} ${REMOTE_STAGING} ${REMOTE_HEFS}"
 run_cmd scp -q "${SCRIPT_DIR}/hailo_policy.py" "${COMPILE_HOST}:${REMOTE_WORK}/"
@@ -148,11 +148,11 @@ fi
 echo "==> Compiling tier2_tile, coda_kv_scorer, tier2_temporal_arbiter to Hailo-10H .hef on $COMPILE_HOST"
 run_cmd ssh -o BatchMode=yes "$COMPILE_HOST" bash -s <<'REMOTE_COMPILE'
 set -euo pipefail
-cd "$HOME/scratch/hailo-dfc-work/tier2-ane"
-"$HOME/venvs/hailo-dfc/bin/python" hailo_policy.py \
-  --compile-all "$HOME/scratch/hailo-dfc-staging/hefs" \
-  --staging-dir "$HOME/scratch/hailo-dfc-staging"
-ls -lh "$HOME/scratch/hailo-dfc-staging/hefs"/*.hef
+cd "$HOME/.cache/hailo-dfc/work/tier2-ane"
+"$HOME/.local/share/hailo-dfc-venv/bin/python" hailo_policy.py \
+  --compile-all "$HOME/.cache/hailo-dfc/staging/hefs" \
+  --staging-dir "$HOME/.cache/hailo-dfc/staging"
+ls -lh "$HOME/.cache/hailo-dfc/staging/hefs"/*.hef
 REMOTE_COMPILE
 
 LOCAL_HEFS="${STAGING_DIR}/hefs"

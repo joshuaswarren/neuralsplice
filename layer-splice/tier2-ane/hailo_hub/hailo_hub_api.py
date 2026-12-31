@@ -619,7 +619,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8895)
     ap.add_argument("--sock", default="/tmp/hailo-hub.sock")
-    ap.add_argument("--tok-dir", default=os.environ.get("HAILO_HUB_TOK_DIR", os.path.expanduser("~/scratch/hailo-ugen300/models/tokenizers/tinyclip")))
+    ap.add_argument("--tok-dir", default=os.environ.get("HAILO_HUB_TOK_DIR", os.path.expanduser("~/.local/share/hailo-hub/models/tokenizers/tinyclip")))
     ap.add_argument("--no-final-ln", action="store_true")
     args = ap.parse_args()
 
