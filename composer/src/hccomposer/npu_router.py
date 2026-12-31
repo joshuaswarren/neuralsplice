@@ -765,7 +765,7 @@ class SemanticPrefixCache:
                 if entry.embedding.shape != query.shape:
                     continue
                 sim = float(np.dot(query, entry.embedding))
-                if sim > best_sim:
+                if sim >= best_sim:
                     best_sim = sim
                     best_key = k
                     best_entry = entry

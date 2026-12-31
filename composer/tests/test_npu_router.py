@@ -1038,6 +1038,31 @@ def test_failover_records_actual_serving_endpoint_and_all_fail_records_nothing(t
             mesh3.complete_chat(prompt_body)
         assert len(cache3) == 0
         assert cache3.records == 0
+
+        # 4) Warm-cache failover tie-break: pre-warmed m5-primary fails over to m2-rx9070-chat ->
+        #    fresher m2-rx9070-chat wins exact cosine=1.0 tie on best_match() and subsequent route().
+        emb4 = _unit_vec(304)
+        cache4 = SemanticPrefixCache(max_entries=16, similarity_threshold=0.72)
+        cache4.record("m5-primary", emb4, prompt_tokens=1024)
+        npu4 = NpuFleetRouter(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url="http://127.0.0.1:1",
+            tier_backends={"compact": "m5-primary", "flagship": "m5-primary", "coding": "m5-primary"},
+            prefix_cache=cache4,
+            embed_fn=lambda _p: (emb4, 1.5),
+        )
+        mesh4 = fleet_mesh.FleetMeshRouter(
+            _build_cfg(dead_primary.server_address[1], healthy_backup.server_address[1]),
+            npu_router=npu4,
+        )
+        _reply4, hdrs4 = mesh4.complete_chat(prompt_body)
+        assert hdrs4["X-Splice-Mesh-Endpoint"] == "m2-rx9070-chat"
+        match4 = cache4.best_match(emb4)
+        assert match4 is not None
+        assert match4.backend == "m2-rx9070-chat"
+        d_next = npu4.route("What is the capital of France?", context_tokens=1024, record_prefix=False)
+        assert d_next.prefix_backend == "m2-rx9070-chat"
+        assert d_next.target_backend == "m2-rx9070-chat"
     finally:
         for srv in (dead_primary, healthy_backup, dead_backup):
             srv.shutdown()
