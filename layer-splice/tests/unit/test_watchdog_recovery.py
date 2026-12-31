@@ -668,8 +668,8 @@ def test_cross_request_streak_never_leaks_through_none_request_id() -> None:
     assert d1.streak == 2 and d1.action == RecoveryAction.FAILOVER_FLAGSHIP
 
 
-def test_simulated_trajectory_step0_matches_hailo_policy_frame_parity() -> None:
-    # simulate_trajectory uses offsets=[0, 1, 2, ...] where offsets[0] == 0.
+def test_simulated_trajectory_step0_is_strictly_causal_and_matches_hailo_policy() -> None:
+    # simulate_trajectory uses offsets=[0, 1, 2, ...] where offsets[0] == 0 (zero tokens emitted yet).
     trace = simulate_trajectory(42, "cot_spiral", 0)
     assert trace.offsets[0] == 0
     expected_frames, _ = hailo_policy._featurize_arbiter_frames(trace)
@@ -680,7 +680,38 @@ def test_simulated_trajectory_step0_matches_hailo_policy_frame_parity() -> None:
     )
     np.testing.assert_array_equal(built[:, :, :, 32:], expected_frames[:, :, :, 32:])
     np.testing.assert_allclose(built, expected_frames, atol=1e-4, rtol=1e-4)
-    # Specifically verify step 0 token bucket matches tokens[0] % 24 (not bucket 0).
-    expected_bucket = 32 + (int(trace.tokens[0]) % 24)
-    assert np.all(built[0, 0, :, expected_bucket] == 1.0)
+    # At step 0 with offset == 0, all 24 token-bucket channels must be zero (zero future leakage).
+    assert np.all(built[0, 0, :, 32:56] == 0.0)
+    assert np.all(expected_frames[0, 0, :, 32:56] == 0.0)
+
+    # Mutating future tokens[0] must change ZERO values in either builder at step 0, and both stay bit-exact equal.
+    mut_tokens = trace.tokens.copy()
+    mut_tokens[0] = (int(mut_tokens[0]) + 7) % 50000
+    mutated = Trajectory(
+        name=trace.name,
+        regime=trace.regime,
+        features=trace.features.copy(),
+        tokens=mut_tokens,
+        reactive_step=trace.reactive_step,
+        vram_pressure=trace.vram_pressure,
+        kv_occupancy=trace.kv_occupancy.copy(),
+        prompt_tokens=trace.prompt_tokens,
+        hardware_flags=trace.hardware_flags,
+        moe_k_label=trace.moe_k_label.copy(),
+        route_label=trace.route_label.copy(),
+        prefix=list(trace.prefix),
+        offsets=list(trace.offsets),
+        reason=trace.reason,
+        step_loses=trace.step_loses.copy() if trace.step_loses is not None else None,
+        offered_seq=trace.offered_seq.copy() if trace.offered_seq is not None else None,
+        matched_seq=trace.matched_seq.copy() if trace.matched_seq is not None else None,
+    )
+    f_wd_orig = CausalWindowTracker().push(StreamHealthSnapshot.from_trajectory(trace, 0))
+    f_wd_mut = CausalWindowTracker().push(StreamHealthSnapshot.from_trajectory(mutated, 0))
+    f_hp_orig = hailo_policy._featurize_arbiter_frames(trace)[0][:1]
+    f_hp_mut = hailo_policy._featurize_arbiter_frames(mutated)[0][:1]
+
+    np.testing.assert_array_equal(f_wd_orig, f_wd_mut)
+    np.testing.assert_array_equal(f_hp_orig, f_hp_mut)
+    np.testing.assert_array_equal(f_wd_orig, f_hp_orig)
 

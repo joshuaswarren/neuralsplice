@@ -274,9 +274,10 @@ def _featurize_arbiter_frames(trace) -> tuple[np.ndarray, np.ndarray]:
         misses, recurrence = trace.prefix[t]
         prev_loses = float(trace.step_loses[t - 1]) if (t > 0 and trace.step_loses is not None) else 0.0
         for k in range(ARBITER_FRAMES):
-            tok_pos = max(0, min(len(trace.tokens) - 1, offset - (ARBITER_FRAMES - k)))
-            tok = int(trace.tokens[tok_pos])
-            frame[k, 32 + (tok % 24)] = 1.0
+            if offset > 0 and len(trace.tokens) > 0:
+                tok_pos = max(0, min(len(trace.tokens) - 1, offset - (ARBITER_FRAMES - k)))
+                tok = int(trace.tokens[tok_pos])
+                frame[k, 32 + (tok % 24)] = 1.0
             frame[k, 56] = min(1.0, misses / 8.0)
             frame[k, 57] = min(1.0, recurrence / 8.0)
             frame[k, 58] = float(trace.kv_occupancy[t])

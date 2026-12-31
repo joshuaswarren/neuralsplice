@@ -140,8 +140,6 @@ class StreamHealthSnapshot:
         if offset > 0:
             start = max(0, offset - ARBITER_FRAMES)
             recent = tuple(int(tok) for tok in trace.tokens[start:offset])
-        elif len(trace.tokens) > 0:
-            recent = (int(trace.tokens[0]),)
         else:
             recent = ()
         misses, recurrence = trace.prefix[step]
@@ -267,7 +265,8 @@ class CausalWindowTracker:
         prev_loses = 1.0 if snapshot.prev_step_lost else 0.0
 
         for k in range(ARBITER_FRAMES):
-            frame[k, 32 + (tok_win[k] % 24)] = 1.0
+            if tok_win is not None:
+                frame[k, 32 + (tok_win[k] % 24)] = 1.0
             frame[k, 56] = misses_norm
             frame[k, 57] = rec_norm
             frame[k, 58] = kv_occ
@@ -280,9 +279,9 @@ class CausalWindowTracker:
         return np.ascontiguousarray(frame.reshape(1, 1, ARBITER_FRAMES, ARBITER_FEAT_DIM), dtype=np.float32)
 
 
-def _pad_causal_tokens(recent_tokens: tuple[int, ...]) -> tuple[int, ...]:
+def _pad_causal_tokens(recent_tokens: tuple[int, ...]) -> tuple[int, ...] | None:
     if not recent_tokens:
-        return (0,) * ARBITER_FRAMES
+        return None
     tail = recent_tokens[-ARBITER_FRAMES:]
     if len(tail) < ARBITER_FRAMES:
         return (tail[0],) * (ARBITER_FRAMES - len(tail)) + tail
