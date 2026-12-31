@@ -20,6 +20,7 @@ gate readings; slot bookkeeping lives with the engine's allocator.
 
 from __future__ import annotations
 
+import numbers
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any, Protocol
@@ -223,6 +224,9 @@ def rank_pages_for_retirement(
                 timeout_ms=timeout_ms,
                 allow_cpu_fallback=fallback_to_cpu,
             )
-    except (OSError, RuntimeError, TimeoutError, ValueError):
+        raw = list(mask.evicted_indices)
+        if not all(isinstance(i, numbers.Integral) and not isinstance(i, bool) for i in raw):
+            return []
+        return [int(i) for i in raw if low <= int(i) < high]
+    except (AttributeError, OSError, RuntimeError, TimeoutError, TypeError, ValueError):
         return []
-    return [int(i) for i in mask.evicted_indices if low <= int(i) < high]

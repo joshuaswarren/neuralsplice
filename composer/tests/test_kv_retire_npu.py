@@ -237,3 +237,23 @@ def test_slot_retirement_hysteresis_preserved_with_npu_ranking():
     retirer = SlotRetirement(RetirementPolicy(hold_rounds=2))
     assert retirer.observe(retired[0], 0.1, 0.1, 0.9) is Verdict.ARMED
     assert retirer.observe(retired[0], 0.1, 0.1, 0.9) is Verdict.RETIRE
+
+
+@pytest.mark.parametrize(
+    "corrupt_indices",
+    [
+        [4.9],
+        [4, 4.9],
+        [float("nan")],
+        [True],
+        [False, 5],
+        None,
+    ],
+)
+def test_rank_pages_corrupt_non_integral_indices_fail_closed(corrupt_indices):
+    class _CorruptEvictor:
+        def evict_features(self, *args, **kwargs):
+            return _FakeMask(evicted_indices=corrupt_indices)
+
+    feats = [[0.0] * 32 for _ in range(16)]
+    assert rank_pages_for_retirement(feats, evictor=_CorruptEvictor()) == []
