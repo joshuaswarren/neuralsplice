@@ -18,6 +18,7 @@ own KV slot. The feature changes ownership only, not arbitration.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -297,3 +298,85 @@ class HybridDrafterRouter:
         self.depth.reset_for_drafter_switch()
         self.acceptance_ewma = None
         self.probe = None
+
+
+def _prune_candidates_fallback(candidates: list, keep_k: int) -> list:
+    """Pure-Python parent-closure top-K fallback when no NPU pruner is installed."""
+    if keep_k < 0:
+        raise ValueError(f"keep_k must be >= 0, got {keep_k}")
+    if not candidates or keep_k == 0:
+        return []
+    id_to_idx: dict[int, int] = {}
+    for idx, c in enumerate(candidates):
+        bid = getattr(c, "branch_id", idx)
+        if bid in id_to_idx:
+            raise ValueError(f"duplicate branch_id in candidate tree: {bid}")
+        id_to_idx[bid] = idx
+
+    chains: list[list[int]] = []
+    for idx in range(len(candidates)):
+        chain: list[int] = []
+        seen: set[int] = set()
+        cur: int | None = idx
+        while cur is not None:
+            if cur in seen:
+                raise ValueError("cyclic parent_id chain in candidate tree")
+            seen.add(cur)
+            chain.append(cur)
+            pid = getattr(candidates[cur], "parent_id", None)
+            cur = id_to_idx.get(pid) if pid is not None else None
+        chain.reverse()
+        chains.append(chain)
+
+    def _priority(idx: int) -> tuple[int, float, int, int]:
+        c = candidates[idx]
+        score = float(getattr(c, "log_prob", 0.0)) + float(getattr(c, "parent_score", 0.0))
+        depth = int(getattr(c, "depth", 0))
+        bid = int(getattr(c, "branch_id", idx))
+        if not math.isfinite(score):
+            return (1, 0.0, depth, bid)
+        return (0, -score, depth, bid)
+
+    selected: set[int] = set(range(len(candidates))) if keep_k >= len(candidates) else set()
+    if not selected:
+        for idx in sorted(range(len(candidates)), key=_priority):
+            missing = [anc for anc in chains[idx] if anc not in selected]
+            if len(selected) + len(missing) <= keep_k:
+                selected.update(missing)
+                if len(selected) == keep_k:
+                    break
+    return [candidates[idx] for idx in sorted(selected, key=lambda i: (len(chains[i]), _priority(i)))]
+
+
+def prune_draft_tree(
+    candidates,
+    keep_k: int = 8,
+    pruner=None,
+    *,
+    context_entropy: float = 1.0,
+    accept_ema: float = 0.5,
+) -> list:
+    """Prune speculative draft-tree candidates to top-`keep_k` preserving parent connectivity.
+
+    Delegates to an injected `pruner` (an object exposing `.prune(...)` or a
+    callable `(candidates, keep_k) -> iterable`) with fail-open fallback on
+    runtime/timeout/OS errors. When `pruner is None`, runs the deterministic,
+    permutation-invariant parent-closure fallback directly.
+    """
+    items = list(candidates)
+    if keep_k < 0:
+        raise ValueError(f"keep_k must be >= 0, got {keep_k}")
+    if not items or keep_k == 0:
+        return []
+    if pruner is None:
+        return _prune_candidates_fallback(items, keep_k)
+
+    try:
+        if hasattr(pruner, "prune"):
+            res = pruner.prune(
+                items, keep_k=keep_k, context_entropy=context_entropy, accept_ema=accept_ema,
+            )
+            return list(res.kept) if hasattr(res, "kept") else list(res)
+        return list(pruner(items, keep_k))
+    except (TimeoutError, RuntimeError, OSError):
+        return _prune_candidates_fallback(items, keep_k)
