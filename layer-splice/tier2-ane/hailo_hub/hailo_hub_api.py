@@ -473,7 +473,7 @@ def make_handler(state: HubGatewayState):
                     self._handle_route(body)
                 else:
                     self._send_json(404, {"error": f"not found: {parsed.path}"})
-            except ValueError as exc:
+            except (ValueError, wave.Error) as exc:
                 self._send_json(400, {"error": str(exc)})
             except HailoHubError as exc:
                 self._send_json(502, {"error": str(exc), "hub_status": exc.status})

@@ -246,17 +246,18 @@ def export_coda_kv_scorer_onnx(path: Path, params: dict[str, np.ndarray]) -> Non
 
 
 def _featurize_arbiter_frames(trace) -> tuple[np.ndarray, np.ndarray]:
-    """Build (T, 1, 8, 64) NHWC temporal frames and (T, 16) arbiter target logits from one trajectory."""
+    """Build strictly causal (T, 1, 8, 64) NHWC temporal frames and (T, 16) arbiter target logits."""
     feats = trace.features.astype(np.float32)  # (T, 8)
     n_steps = len(feats)
     pad = np.pad(feats, ((ARBITER_FRAMES - 1, 0), (0, 0)), mode='edge')
     frames_list: list[np.ndarray] = []
     targets_list: list[np.ndarray] = []
-    mean_f = feats.mean(axis=0)
-    std_f = np.maximum(feats.std(axis=0), 1e-3)
 
     for t in range(n_steps):
-        win = pad[t:t + ARBITER_FRAMES]  # (8, 8)
+        win = pad[t:t + ARBITER_FRAMES]  # strictly causal past+current window (8, 8)
+        prefix = feats[:t + 1]
+        mean_f = prefix.mean(axis=0)
+        std_f = np.maximum(prefix.std(axis=0), 1e-3)
         norm_w = np.clip((win - mean_f) / std_f, -6.0, 6.0)
         diffs = np.zeros_like(norm_w)
         diffs[1:] = norm_w[1:] - norm_w[:-1]
@@ -271,6 +272,7 @@ def _featurize_arbiter_frames(trace) -> tuple[np.ndarray, np.ndarray]:
 
         offset = trace.offsets[t]
         misses, recurrence = trace.prefix[t]
+        prev_loses = float(trace.step_loses[t - 1]) if (t > 0 and trace.step_loses is not None) else 0.0
         for k in range(ARBITER_FRAMES):
             tok_pos = max(0, min(len(trace.tokens) - 1, offset - (ARBITER_FRAMES - k)))
             tok = int(trace.tokens[tok_pos])
@@ -279,9 +281,9 @@ def _featurize_arbiter_frames(trace) -> tuple[np.ndarray, np.ndarray]:
             frame[k, 57] = min(1.0, recurrence / 8.0)
             frame[k, 58] = float(trace.kv_occupancy[t])
             frame[k, 59] = float(k) / float(ARBITER_FRAMES - 1)
-            frame[k, 60] = float(feats[t, 2])  # accept EMA
-            frame[k, 61] = float(feats[t, 4])  # entropy
-            frame[k, 62] = float(trace.step_loses[t]) if trace.step_loses is not None else 0.0
+            frame[k, 60] = float(feats[t, 2])  # pre-round accept EMA
+            frame[k, 61] = float(feats[t, 4])  # pre-round entropy
+            frame[k, 62] = prev_loses          # strictly causal previous-step outcome
             frame[k, 63] = 1.0
 
         # 16 target logits: [0..2] drafter (DFlash2/MTP/ngram), [3..7] width (0/1/2/4/8),

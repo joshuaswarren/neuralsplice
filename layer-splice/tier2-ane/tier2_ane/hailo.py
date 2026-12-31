@@ -630,6 +630,21 @@ def _parse_hub_slots(status_doc: dict[str, Any]) -> set[str]:
     return out
 
 
+def _hub_slot_sha(status_doc: dict[str, Any], slot: str) -> str | None:
+    raw_slots = status_doc.get('slots', ())
+    if isinstance(raw_slots, dict):
+        meta = raw_slots.get(slot)
+        if isinstance(meta, dict):
+            val = meta.get('hef_sha256')
+            return str(val) if val else None
+    elif isinstance(raw_slots, (list, tuple)):
+        for item in raw_slots:
+            if isinstance(item, dict) and (item.get('slot') or item.get('name')) == slot:
+                val = item.get('hef_sha256')
+                return str(val) if val else None
+    return None
+
+
 class HailoHubClient:
     """Binary Unix-socket client for hailo-hub shared VDevice multiplexing.
 
@@ -828,9 +843,15 @@ class _HubVDevice:
         if not hef:
             raise ValueError('empty HEF')
         slot = self._rt.slot
+        hef_sha = sha256(hef).hexdigest()
         status = self._rt.hub_status()
-        if slot not in _parse_hub_slots(status):
+        slot_present = slot in _parse_hub_slots(status)
+        hub_sha = _hub_slot_sha(status, slot)
+        cached_sha = self._rt._loaded_hef_sha.get(slot)
+        same_hef = slot_present and (hub_sha == hef_sha or (hub_sha is None and cached_sha == hef_sha))
+        if not same_hef:
             self._rt.hub_load(slot, hef)
+            self._rt._loaded_hef_sha[slot] = hef_sha
         model = _HubInferModel(self._rt.client, slot)
         self._models.append(model)
         return model
@@ -852,6 +873,7 @@ class HailoHubRuntime:
         self.client = HailoHubClient(sock_path, timeout_ms=timeout_ms)
         self.sock_path = self.client.sock_path
         self.slot = slot or os.environ.get(HAILO_HUB_SLOT_ENV, '').strip() or DEFAULT_HAILO_HUB_SLOT
+        self._loaded_hef_sha: dict[str, str] = {}
         self.Device = self._DeviceProxy(self)
 
     class _DeviceProxy:

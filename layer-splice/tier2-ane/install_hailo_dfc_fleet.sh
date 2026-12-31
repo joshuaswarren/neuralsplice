@@ -118,7 +118,7 @@ for host in $FLEET_HOSTS; do
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 WHEEL_NAME="$1"
-EXTRA_PIP_FLAGS="$2"
+EXTRA_PIP_FLAGS="${2:-}"
 uv venv --python 3.11 --allow-existing "$HOME/venvs/hailo-dfc"
 # shellcheck disable=SC2086
 uv pip install $EXTRA_PIP_FLAGS --python "$HOME/venvs/hailo-dfc/bin/python" \
@@ -129,13 +129,18 @@ REMOTE_INSTALL
 done
 
 echo "==> Staging Tier-2 compiler code & ONNX/calibration inputs on $COMPILE_HOST"
-REMOTE_WORK="~/scratch/hailo-dfc-work"
+REMOTE_ROOT="~/scratch/hailo-dfc-work"
+REMOTE_WORK="${REMOTE_ROOT}/tier2-ane"
+REMOTE_RECEIPTS="${REMOTE_ROOT}/receipts"
 REMOTE_STAGING="~/scratch/hailo-dfc-staging"
 REMOTE_HEFS="~/scratch/hailo-dfc-staging/hefs"
 
-run_cmd ssh -o BatchMode=yes "$COMPILE_HOST" "mkdir -p ${REMOTE_WORK}/tier2_ane ${REMOTE_STAGING} ${REMOTE_HEFS}"
+run_cmd ssh -o BatchMode=yes "$COMPILE_HOST" "mkdir -p ${REMOTE_WORK}/tier2_ane ${REMOTE_RECEIPTS} ${REMOTE_STAGING} ${REMOTE_HEFS}"
 run_cmd scp -q "${SCRIPT_DIR}/hailo_policy.py" "${COMPILE_HOST}:${REMOTE_WORK}/"
 run_cmd scp -q -r "${SCRIPT_DIR}/tier2_ane" "${COMPILE_HOST}:${REMOTE_WORK}/"
+if [[ -d "${SCRIPT_DIR}/../receipts" ]]; then
+  run_cmd scp -q "${SCRIPT_DIR}/../receipts"/*.jsonl "${COMPILE_HOST}:${REMOTE_RECEIPTS}/" 2>/dev/null || true
+fi
 if [[ -d "$STAGING_DIR" && -f "${STAGING_DIR}/manifest.json" ]]; then
   run_cmd scp -q "${STAGING_DIR}"/*.onnx "${STAGING_DIR}"/*.npy "${STAGING_DIR}/manifest.json" "${COMPILE_HOST}:${REMOTE_STAGING}/"
 fi
@@ -143,7 +148,7 @@ fi
 echo "==> Compiling tier2_tile, coda_kv_scorer, tier2_temporal_arbiter to Hailo-10H .hef on $COMPILE_HOST"
 run_cmd ssh -o BatchMode=yes "$COMPILE_HOST" bash -s <<'REMOTE_COMPILE'
 set -euo pipefail
-cd "$HOME/scratch/hailo-dfc-work"
+cd "$HOME/scratch/hailo-dfc-work/tier2-ane"
 "$HOME/venvs/hailo-dfc/bin/python" hailo_policy.py \
   --compile-all "$HOME/scratch/hailo-dfc-staging/hefs" \
   --staging-dir "$HOME/scratch/hailo-dfc-staging"
@@ -203,7 +208,7 @@ for slot in ('tier2_tile', 'coda_kv_scorer', 'tier2_temporal_arbiter'):
     hef_path = models_dir / f'{slot}.hef'
     if not hef_path.is_file():
         raise FileNotFoundError(hef_path)
-    out, us = hub_req(sock_path, CMD_LOAD, slot, os.fspath(hef_path).encode('utf-8'))
+    out, us = hub_req(sock_path, CMD_LOAD, slot, f'{os.fspath(hef_path)}|float32|float32'.encode('utf-8'))
     print(f'loaded {slot} ({us} us): {out.decode("utf-8", "replace").strip()}')
 
 status_raw, _ = hub_req(sock_path, CMD_LIST)

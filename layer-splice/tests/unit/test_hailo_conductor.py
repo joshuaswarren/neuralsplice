@@ -406,16 +406,23 @@ def test_hailo_hub_runtime_transparent_conductor_and_tier2_worker_fallback(tmp_p
         assert isinstance(rt, HailoHubRuntime)
         assert usb_devices() == [USB]
 
-        # HailoConductorBackend transparently runs through hailo-hub.
-        backend = HailoConductorBackend(pack)
+        # HailoConductorBackend transparently runs through hailo-hub and reloads when HEF changes.
+        backend = HailoConductorBackend(pack, rt=rt)
         x = policy.features(PROMPT, LiveStats())
         with backend.resident(policy.weights, 0, 0) as project:
             scores = project(x)
             np.testing.assert_array_equal(scores, policy.cpu(x).astype(np.float16))
-        # Slot was already resident, so no redundant CMD_LOAD was sent.
-        assert not any(cmd == CMD_LOAD for cmd, _, _ in srv.calls)
+        # First open loads the exact HEF bytes (never trusts an unverified pre-existing slot).
+        assert sum(1 for cmd, _, _ in srv.calls if cmd == CMD_LOAD) == 1
+        assert srv.loaded['tier2_tile'] == b'HEF-tile'
 
-        # Tier2NeuralEngine(--backend hailo-usb) shares the exact same hub transparently.
+        # Re-opening with identical HEF bytes on the same runtime skips redundant CMD_LOAD.
+        with backend.resident(policy.weights, 0, 0) as project:
+            scores = project(x)
+            np.testing.assert_array_equal(scores, policy.cpu(x).astype(np.float16))
+        assert sum(1 for cmd, _, _ in srv.calls if cmd == CMD_LOAD) == 1
+
+        # Tier2NeuralEngine(--backend hailo-usb) with a different HEF reloads the slot automatically.
         pkg = tmp_path / 'tier2_pkg'
         pkg.mkdir()
         ctrl = TemporalNeuralController(
@@ -435,6 +442,7 @@ def test_hailo_hub_runtime_transparent_conductor_and_tier2_worker_fallback(tmp_p
 
         with Tier2NeuralEngine(pkg, backend='hailo-usb') as eng:
             assert eng.backend_kind == TIER2_BACKEND_HAILO_10H_USB
+            assert srv.loaded['tier2_tile'] == b'HEF-tier2'
             logits, exec_us, jobs = eng.forward_vector(x.astype(np.float32))
             assert jobs == 1 and exec_us >= 0.0 and logits.shape == (8,)
             ref_logits, _ = ctrl.forward_raw(x.astype(np.float32)[None, :], quantize_fp16=False)
