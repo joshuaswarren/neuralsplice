@@ -123,17 +123,18 @@ coreglass hawkeye show <chip> <strategy>   # one cell's config + guide
 
 `.github/workflows/coreglass-specs.yaml` runs Coreglass's own spec runner, `coreglass check-specs`,
 on one pinned commit of `joshuaswarren/coreglass` (`COREGLASS_PIN_SHA`) on every push to `main`,
-every pull request, and by hand (`workflow_dispatch`). The bundle is three spec files of schema
+every pull request, and by hand (`workflow_dispatch`). The bundle is the spec files of schema
 `coreglass/spec-pack/v1`: the kernel numerics contracts (`specs/numerics.json`: bit determinism,
 ULP tolerances, the top-k KL ceiling, fp16/fp32 rounding), the GPU register ceilings
-(`specs/gpu-registers.json`) and the Neural Engine anti-hang bounds (`specs/ane-safety.json`:
-timeouts, watchdog, recovery). A violation fails `coreglass-spec-gate`. The job needs Python 3
-and a C++17 compiler (`c++`), not a GPU.
+(`specs/gpu-registers.json`), the Neural Engine anti-hang bounds (`specs/ane-safety.json`:
+timeouts, watchdog, recovery) and the ANE hardware addresses (`specs/ane-hardware.json`).
+A violation fails `coreglass-spec-gate`. The job needs Python 3 and a C++17 compiler (`c++`), not a GPU.
 
 `tools/ci_coreglass_specs.py` runs the runner and refuses the ways the check could pass without
 having checked anything: another commit, a `coreglass` package that is not the checkout's own, a
-bundle without the numerics, anti-hang or GPU register pack, or a runner that passes a planted
-violation of any of the three. It also runs each probe in `REGISTERED_KERNELS` against the PR
+bundle without the numerics, anti-hang, GPU register or ANE hardware pack, an ANE hardware pack
+whose SHA-256 is not `COREGLASS_ANE_HARDWARE_SHA256` (a stale one), or a runner that passes
+a planted violation of any of the four. It also runs each probe in `REGISTERED_KERNELS` against the PR
 checkout. The first, `tools/coreglass_q4_f16.cpp`, measures `ls_q4_f16_row` in the Strata Q4
 worker. Coreglass checks its output bits against `RND-F16-NEAREST-EVEN`. To register another
 kernel, add a probe returning `coreglass/spec-evidence/v1` observations to that mapping. Empty
@@ -150,9 +151,12 @@ python3 tools/ci_coreglass_kernel_proofs.py --write-manifest
 ```
 
 ```sh
-python3 tools/ci_coreglass_specs.py --coreglass ../coreglass --pin "$COREGLASS_PIN_SHA"
+python3 tools/ci_coreglass_specs.py --coreglass ../coreglass --pin "$COREGLASS_PIN_SHA" \
+  --ane-hardware-sha256 "$COREGLASS_ANE_HARDWARE_SHA256"
 ```
 
 To move the pin, pick the commit, run the command above with it, then change `COREGLASS_PIN_SHA`
-in the workflow. The bounds are Coreglass's (`specs/README.md` there has the file format and the
-evidence schema); this repo pins them and copies none of them.
+in the workflow. If `specs/ane-hardware.json` changed, review its diff and set
+`COREGLASS_ANE_HARDWARE_SHA256` to its new `sha256sum`. The bounds are Coreglass's
+(`specs/README.md` there has the file format and the evidence schema); this repo pins them and
+copies none of them.

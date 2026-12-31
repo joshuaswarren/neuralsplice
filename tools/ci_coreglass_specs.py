@@ -2,23 +2,27 @@
 """Check NeuralSplice kernels and the pinned spec v1 bundle with the Coreglass spec runner.
 
 `coreglass check-specs` reads the spec pack in `specs/` of a coreglass checkout and checks it by
-machine, with no GPU: kernel numerics (`numerics.json`), GPU register ceilings (`gpu-registers.json`)
-and Neural Engine anti-hang bounds (`ane-safety.json`). It exits 1 on a violation. This wrapper runs
-that runner on a pinned checkout, so a spec the runner rejects fails NeuralSplice CI as well, and it
-refuses the ways such a gate could pass without having checked anything:
+machine, with no GPU: kernel numerics (`numerics.json`), GPU register ceilings
+(`gpu-registers.json`), Neural Engine anti-hang bounds (`ane-safety.json`) and ANE hardware
+addresses (`ane-hardware.json`). It exits 1 on a violation. This wrapper runs that runner on a
+pinned checkout, so a spec the runner rejects fails NeuralSplice CI as well, and it refuses the ways
+such a gate could pass without having checked anything:
 
 * the checkout is not the pinned commit, so another bundle was judged;
 * the `coreglass` that ran is not the one in the checkout;
 * the bundle is not of schema `coreglass/spec-pack/v1`, or has no kernel-numerics,
-  anti-hang or GPU-register-ceilings pack;
+  anti-hang, GPU-register-ceilings or ANE-hardware pack;
+* the ANE hardware pack is not the reviewed one, by SHA-256: an older pack is still valid, so the
+  runner alone passes a stale one;
 * a registered kernel produces no measurements or the runner does not judge them all;
 * the runner passes a planted violation: a rounding vector that is not nearest-even, a bound the
   code contradicts, an output 2 ULP from its reference, a watchdog range no value is within, a
   timeout the driver refuses, a watchdog petted less than twice per timeout, a metric that was
   never measured, a recovery logged before the timeout it recovers from, a shared-memory budget
-  the code contradicts, a kernel that spills, a register count that evicts warps.
+  the code contradicts, a kernel that spills, a register count that evicts warps, an ANE engine
+  at an address the chip does not have.
 
-    python3 tools/ci_coreglass_specs.py --coreglass DIR [--pin SHA] [--report FILE]
+    python3 tools/ci_coreglass_specs.py --coreglass DIR [--pin SHA] [--ane-hardware-sha256 HEX] [--report FILE]
 
 Exit 0 when the bundle and kernel observations hold and every planted violation is rejected, 1 otherwise.
 """
@@ -26,6 +30,7 @@ Exit 0 when the bundle and kernel observations hold and every planted violation 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import subprocess
@@ -42,8 +47,9 @@ NATIVE = Path(__file__).resolve().parents[1] / "layer-splice" / "native"
 
 # pack -> what it bounds. These are the checks this gate exists for, so a bundle without one of them
 # has not run it. Any other pack is listed under its own name, and still fails the job.
-ROLES = {"numerics": "kernel numerics", "ane-safety": "anti-hang", "gpu-registers": "GPU register ceilings"}
-REQUIRED = ("numerics", "ane-safety", "gpu-registers")
+ROLES = {"numerics": "kernel numerics", "ane-safety": "anti-hang", "gpu-registers": "GPU register ceilings",
+         "ane-hardware": "ANE hardware"}
+REQUIRED = ("numerics", "ane-safety", "gpu-registers", "ane-hardware")
 
 
 class GateError(Exception):
@@ -149,6 +155,8 @@ PLANTED = (
             observation={"values": {"spill_stores_bytes": 8, "spill_loads_bytes": 0}}),
     Control("gpu-registers", "a kernel of 48 registers on sm_86, which keeps every warp with up to 40",
             "evidence", "GPU-OCC-NVIDIA", observation={"class": "sm_86", "registers": 48}),
+    Control("ane-hardware", "a T8103 engine node 0x4000 below its address, 0x26bc04000",
+            "evidence", "ANE-DT-ENGINE-T8103", observation={"values": {"engine_base": 0x26bc00000}}),
 )
 
 
@@ -261,7 +269,7 @@ def about(report, table):
         raise GateError(f"the report says ok with {report['invariants']} valid invariants; the bundle has {rows} rows")
 
 
-def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.stdout):
+def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.stdout, ane_hardware_sha256=None):
     """Run the spec runner on the registered kernels and the pinned bundle, then check the controls."""
     def say(text=""):
         print(text, file=out, flush=True)
@@ -277,6 +285,12 @@ def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.st
     if missing:
         raise GateError(f"the bundle has no {', '.join(missing)} pack, so the checks this gate exists for "
                         f"did not run")
+    if ane_hardware_sha256 is not None:
+        file = table["ane-hardware"][0]
+        digest = hashlib.sha256((specs / file).read_bytes()).hexdigest()
+        if digest != ane_hardware_sha256:
+            raise GateError(f"stale ane-hardware pack: {file} has SHA-256 {digest}, not the reviewed "
+                            f"{ane_hardware_sha256}; review the pack at the new pin, then refresh its digest")
     version = subprocess.run([python, "--version"], capture_output=True, text=True).stdout.strip()
     say(f"coreglass spec gate: {REPOSITORY} at {commit or 'an unversioned tree'}"
         f"{', the pinned commit' if pin else ''}, {version}, "
@@ -347,11 +361,14 @@ def main(argv=None):
                         help=f"a checkout of {REPOSITORY}: its specs/ folder and its runner")
     parser.add_argument("--pin", metavar="SHA",
                         help="the commit the checkout must be at; CI passes the workflow's pin")
+    parser.add_argument("--ane-hardware-sha256", metavar="HEX",
+                        help="the SHA-256 the ANE hardware pack must have; CI passes the workflow's digest")
     parser.add_argument("--report", type=Path, metavar="FILE",
                         help="also write the runner's report of the bundle to this file")
     args = parser.parse_args(argv)
     try:
-        return gate(args.coreglass, args.pin, args.report, out=sys.stdout)
+        return gate(args.coreglass, args.pin, args.report, out=sys.stdout,
+                    ane_hardware_sha256=args.ane_hardware_sha256)
     except GateError as exc:
         print(f"coreglass spec gate: FAIL: {exc}", flush=True)
         return 1
