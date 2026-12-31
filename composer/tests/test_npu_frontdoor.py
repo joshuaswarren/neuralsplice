@@ -1062,4 +1062,6 @@ def test_frame_output_checks_all_choices_and_overflow_sampling_raises() -> None:
         is_greedy_request({"temperature": 0, "top_k": 10**400})
     with pytest.raises(ValueError, match="finite"):
         is_greedy_request({"greedy": True, "temperature": float("inf")})
+    assert fleet_mesh._body_needs_native_buffered_json({"prompt": ["first", "second"]})
+    assert not fleet_mesh._body_needs_native_buffered_json({"prompt": [1, 2, 3]})
 

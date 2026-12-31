@@ -151,6 +151,13 @@ def _body_needs_native_buffered_json(body: Mapping[str, Any]) -> bool:
         return True
     if body.get("top_logprobs") is not None:
         return True
+    prompt = body.get("prompt")
+    if (
+        isinstance(prompt, list)
+        and len(prompt) > 1
+        and not all(isinstance(x, int) and not isinstance(x, bool) for x in prompt)
+    ):
+        return True
     n = body.get("n")
     return isinstance(n, (int, float)) and not isinstance(n, bool) and n > 1
 
