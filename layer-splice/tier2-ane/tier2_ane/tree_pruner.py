@@ -145,17 +145,6 @@ def featurize_candidate_branches(
         return np.zeros((0, TREE_FEAT_DIM), dtype=np.float32)
 
     feats = np.zeros((n, TREE_FEAT_DIM), dtype=np.float32)
-    log_probs = np.empty(n, dtype=np.float32)
-    parent_scores = np.empty(n, dtype=np.float32)
-    local_ents = np.empty(n, dtype=np.float32)
-    depths = np.empty(n, dtype=np.float32)
-
-    sib_counts: dict[int | None, int] = {}
-    child_counts: dict[int, int] = {}
-    for b in branches:
-        sib_counts[b.parent_id] = sib_counts.get(b.parent_id, 0) + 1
-        if b.parent_id is not None:
-            child_counts[b.parent_id] = child_counts.get(b.parent_id, 0) + 1
 
     for i, b in enumerate(branches):
         lp = _check_finite(b.log_prob, 'log_prob')
@@ -168,11 +157,6 @@ def featurize_candidate_branches(
         sib_rank = int(b.sibling_rank)
         if depth < 0 or prefix_len < 0 or sib_rank < 0:
             raise ValueError('depth, prefix_match_len, and sibling_rank must be >= 0')
-
-        log_probs[i] = lp
-        parent_scores[i] = ps
-        local_ents[i] = le
-        depths[i] = float(depth)
 
         # [0..3]: source one-hot (ngram / mtp / dflash2 / convcache).
         src_idx = _SOURCE_INDEX.get(b.source.lower())
@@ -221,9 +205,14 @@ def featurize_candidate_branches(
             feats[i, 34 + src_idx] = prob
             feats[i, 38 + src_idx] = inv_ent
 
-        # [46..47]: causal proposal-tree fanout structure.
-        feats[i, 46] = min(2.0, sib_counts[b.parent_id] / 8.0)
-        feats[i, 47] = min(2.0, child_counts.get(b.branch_id, 0) / 8.0)
+        # [42..47]: strictly prefix-causal branch/parent features (zero dependence
+        # on descendants or other branches in the batch).
+        feats[i, 42] = max(-1.0, min(1.0, (lp_clip - ps) / (4.0 * (1.0 + le))))
+        feats[i, 43] = max(-1.0, min(1.0, ps / (4.0 * (1.0 + max(depth - 1, 0)))))
+        feats[i, 44] = max(-1.0, min(1.0, (ctx_ent - le) / (2.0 * (1.0 + max(ctx_ent, 0.0)))))
+        feats[i, 45] = min(2.0, depth / (1.0 + max(lr, 0.1) * 8.0))
+        feats[i, 46] = min(2.0, math.log1p(sib_rank) / 3.0)
+        feats[i, 47] = min(1.0, (prefix_len + rec) / (4.0 * (1.0 + depth + sib_rank)))
 
         # [48..62]: bounded deterministic token/depth harmonic embedding.
         tok_phase = float((int(b.token_id) * 2654435761) & 0xFFFF) / 65536.0 * (2.0 * math.pi)
@@ -232,15 +221,6 @@ def featurize_candidate_branches(
             feats[i, 48 + k] = math.sin(angle) if (k % 2 == 0) else math.cos(angle)
         feats[i, 63] = 1.0
 
-    # [42..45]: batch-relative causal statistics across the candidate pool.
-    lp_std = float(np.std(log_probs)) + 1e-3
-    ps_std = float(np.std(parent_scores)) + 1e-3
-    le_std = float(np.std(local_ents)) + 1e-3
-    max_depth = max(float(depths.max()), 1.0)
-    feats[:, 42] = np.clip((log_probs - float(log_probs.mean())) / lp_std, -3.0, 3.0) / 3.0
-    feats[:, 43] = np.clip((parent_scores - float(parent_scores.mean())) / ps_std, -3.0, 3.0) / 3.0
-    feats[:, 44] = np.clip((local_ents - float(local_ents.mean())) / le_std, -3.0, 3.0) / 3.0
-    feats[:, 45] = depths / max_depth
     return feats
 
 
@@ -363,7 +343,9 @@ def build_tree_pruner_weights_and_calib(
         + 0.35 * flat_x[:, 16]   # inverse sibling rank
         + 0.25 * flat_x[:, 28]   # rank-weighted probability
         + 0.20 * flat_x[:, 29]   # expected yield length
-        + 0.30 * flat_x[:, 42]   # batch-relative log-prob advantage
+        + 0.30 * flat_x[:, 42]   # entropy-normalized incremental log-prob margin
+        + 0.15 * flat_x[:, 44]   # context-relative entropy advantage
+        + 0.15 * flat_x[:, 47]   # causal history support density
         + 0.15 * flat_x[:, 36]   # dflash2 * prob
         + 0.15 * flat_x[:, 37]   # convcache * prob
         - 0.35 * flat_x[:, 6]    # depth penalty

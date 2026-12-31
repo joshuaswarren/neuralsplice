@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import permutations
 import json
 from pathlib import Path
 import socket
@@ -187,6 +188,35 @@ def test_featurize_candidate_branches_shape_sources_and_bounds():
     # Empty input returns (0, 64) float32 cleanly.
     empty = featurize_candidate_branches([], context_entropy=1.0, accept_ema=0.5)
     assert empty.shape == (0, TREE_FEAT_DIM) and empty.dtype == np.float32
+
+    # Strict prefix causality: adding a child or later sibling never mutates any parent feature.
+    parents_only = [
+        CandidateBranch(
+            branch_id=0, parent_id=None, token_id=101, source='mtp',
+            log_prob=-0.4, depth=0, prefix_match_len=2, token_recurrence=1.5,
+            local_entropy=0.9, sibling_rank=0, parent_score=0.0, length_ratio=0.5,
+        ),
+        CandidateBranch(
+            branch_id=1, parent_id=None, token_id=202, source='dflash2',
+            log_prob=-1.2, depth=0, prefix_match_len=0, token_recurrence=0.2,
+            local_entropy=2.1, sibling_rank=1, parent_score=0.0, length_ratio=0.5,
+        ),
+    ]
+    with_children = parents_only + [
+        CandidateBranch(
+            branch_id=2, parent_id=0, token_id=303, source='ngram',
+            log_prob=-0.1, depth=1, prefix_match_len=6, token_recurrence=4.0,
+            local_entropy=0.3, sibling_rank=0, parent_score=-0.4, length_ratio=1.0,
+        ),
+        CandidateBranch(
+            branch_id=3, parent_id=0, token_id=404, source='convcache',
+            log_prob=-8.5, depth=3, prefix_match_len=1, token_recurrence=0.0,
+            local_entropy=5.5, sibling_rank=1, parent_score=-0.4, length_ratio=1.8,
+        ),
+    ]
+    f_before = featurize_candidate_branches(parents_only, context_entropy=1.3, accept_ema=0.65)
+    f_after = featurize_candidate_branches(with_children, context_entropy=1.3, accept_ema=0.65)
+    np.testing.assert_array_equal(f_before, f_after[:len(parents_only)])
 
     # Non-finite or negative structural inputs are rejected at the boundary.
     with pytest.raises(ValueError, match='finite'):
@@ -450,3 +480,15 @@ def test_hybrid_drafter_prune_draft_tree_integration(tmp_path: Path):
     assert [d.branch_id for d in kept_ducks] == [0, 1]
     assert prune_draft_tree([], keep_k=8) == []
     assert prune_draft_tree(ducks, keep_k=0) == []
+
+    # Permutation invariance with non-finite scores: every permutation of [-5, NaN, -1]
+    # selects the exact same winner (-1) and exact same top-2 ([-1, -5]) ahead of NaN.
+    nan_ducks = [
+        _Duck(10, None, -5.0, 0),
+        _Duck(20, None, float('nan'), 0),
+        _Duck(30, None, -1.0, 0),
+    ]
+    for perm in permutations(nan_ducks):
+        assert [d.branch_id for d in prune_draft_tree(perm, keep_k=1)] == [30]
+        assert [d.branch_id for d in prune_draft_tree(perm, keep_k=2)] == [30, 10]
+        assert [d.branch_id for d in prune_draft_tree(perm, keep_k=3)] == [30, 10, 20]

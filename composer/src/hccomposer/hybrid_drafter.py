@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 
 
 class DrafterKind(Enum):
@@ -327,10 +328,14 @@ def _prune_candidates_fallback(candidates: list, keep_k: int) -> list:
         chain.reverse()
         chains.append(chain)
 
-    def _priority(idx: int) -> tuple[float, int, int, int]:
+    def _priority(idx: int) -> tuple[int, float, int, int]:
         c = candidates[idx]
         score = float(getattr(c, "log_prob", 0.0)) + float(getattr(c, "parent_score", 0.0))
-        return (-score, int(getattr(c, "depth", 0)), int(getattr(c, "branch_id", idx)), idx)
+        depth = int(getattr(c, "depth", 0))
+        bid = int(getattr(c, "branch_id", idx))
+        if not math.isfinite(score):
+            return (1, 0.0, depth, bid)
+        return (0, -score, depth, bid)
 
     selected: set[int] = set(range(len(candidates))) if keep_k >= len(candidates) else set()
     if not selected:
