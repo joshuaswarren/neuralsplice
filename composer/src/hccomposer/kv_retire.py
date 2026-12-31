@@ -20,8 +20,10 @@ gate readings; slot bookkeeping lives with the engine's allocator.
 
 from __future__ import annotations
 
+import numbers
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import Any, Protocol
 
 
 class Verdict(IntEnum):
@@ -124,3 +126,107 @@ class SlotRetirement:
 
     def tracked(self) -> int:
         return len(self._groups)
+
+
+class SparseKvEvictor(Protocol):
+    """Duck-typed sparse-KV eviction protocol (satisfied by NpuSparseKvEvictor)."""
+
+    def evict(
+        self,
+        summaries: Any,
+        query: Any,
+        *,
+        keep_ratio: float = 0.25,
+        keep_k: int | None = None,
+        context_tokens: int = 32768,
+        hit_streaks: Any | None = None,
+        certify: bool = True,
+        sink_pages: int | None = None,
+        recent_pages: int | None = None,
+        timeout_ms: int | None = None,
+        allow_cpu_fallback: bool | None = None,
+    ) -> Any: ...
+
+    def evict_features(
+        self,
+        page_features: Any,
+        *,
+        keep_ratio: float = 0.25,
+        keep_k: int | None = None,
+        sink_pages: int | None = None,
+        recent_pages: int | None = None,
+        timeout_ms: int | None = None,
+        allow_cpu_fallback: bool | None = None,
+    ) -> Any: ...
+
+
+def rank_pages_for_retirement(
+    page_features: Any | None = None,
+    *,
+    keys: Any | None = None,
+    queries: Any | None = None,
+    keep_ratio: float = 0.25,
+    keep_k: int | None = None,
+    sink_pages: int = 4,
+    recent_pages: int = 8,
+    context_tokens: int = 32768,
+    hit_streaks: Any | None = None,
+    timeout_ms: int = 1000,
+    fallback_to_cpu: bool = True,
+    evictor: SparseKvEvictor | None = None,
+) -> list[int]:
+    """Return non-protected cold page indices for retirement via an injected SparseKvEvictor.
+
+    When `keys` and `queries` are supplied, uses certified eviction (`evictor.evict(..., certify=True)`);
+    otherwise scores precomputed `page_features` (`evictor.evict_features`). Fails closed (`[]`)
+    when `evictor` is None or raises on hub errors, timeouts, or corrupt/non-finite outputs, and
+    always enforces caller `sink_pages` / `recent_pages` protection bounds.
+    """
+    if (keys is None) != (queries is None):
+        raise ValueError("keys and queries must be provided together")
+    if keys is None and page_features is None:
+        raise ValueError("provide either (keys, queries) or page_features")
+    if isinstance(sink_pages, bool) or sink_pages < 0:
+        raise ValueError("sink_pages must be non-negative")
+    if isinstance(recent_pages, bool) or recent_pages < 0:
+        raise ValueError("recent_pages must be non-negative")
+    if isinstance(timeout_ms, bool) or timeout_ms <= 0:
+        raise ValueError("timeout_ms must be positive")
+    if evictor is None:
+        return []
+
+    n_pages = len(keys) if keys is not None else len(page_features)
+    low = min(sink_pages, n_pages)
+    high = max(0, n_pages - recent_pages)
+
+    try:
+        if keys is not None:
+            mask = evictor.evict(
+                keys,
+                queries,
+                keep_ratio=keep_ratio,
+                keep_k=keep_k,
+                context_tokens=context_tokens,
+                hit_streaks=hit_streaks,
+                certify=True,
+                sink_pages=sink_pages,
+                recent_pages=recent_pages,
+                timeout_ms=timeout_ms,
+                allow_cpu_fallback=fallback_to_cpu,
+            )
+        else:
+            mask = evictor.evict_features(
+                page_features,
+                keep_ratio=keep_ratio,
+                keep_k=keep_k,
+                sink_pages=sink_pages,
+                recent_pages=recent_pages,
+                timeout_ms=timeout_ms,
+                allow_cpu_fallback=fallback_to_cpu,
+            )
+        raw = list(mask.evicted_indices)
+        if not all(isinstance(i, numbers.Integral) and not isinstance(i, bool) for i in raw):
+            return []
+        return [int(i) for i in raw if low <= int(i) < high]
+    except (AttributeError, OSError, RuntimeError, TimeoutError, TypeError, ValueError):
+        return []
