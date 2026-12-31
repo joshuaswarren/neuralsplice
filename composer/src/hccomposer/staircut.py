@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 # Tile-boundary node counts the published engine cuts at (8/16/24/32 rows
 # including the root row a round always commits).
@@ -108,7 +109,31 @@ class Cut:
     tokens_per_ms: float
 
 
-def best_cut(admission_q: tuple[float, ...] | list[float], table: StairTable, draft_ms: float, commit_ms: float) -> Cut:
+_STOP_DRAFT_ACTIONS = frozenset({"DISABLE_SPEC", "STAIRCUT_EARLY_EXIT", "FAILOVER_FLAGSHIP"})
+
+
+def _recovery_stops_drafting(recovery: Any | None) -> bool:
+    if recovery is None:
+        return False
+    action = getattr(recovery, "action", None)
+    name = getattr(action, "name", action)
+    if name in _STOP_DRAFT_ACTIONS:
+        return True
+    to_flags = getattr(recovery, "to_advisory_flags", None)
+    if callable(to_flags):
+        flags = to_flags()
+        return bool(flags.get("disable_spec") or flags.get("staircut_early_exit") or flags.get("failover_flagship"))
+    return False
+
+
+def best_cut(
+    admission_q: tuple[float, ...] | list[float],
+    table: StairTable,
+    draft_ms: float,
+    commit_ms: float,
+    *,
+    recovery: Any | None = None,
+) -> Cut:
     """Pick the tile-boundary cut with the best expected tokens per ms.
 
     `admission_q` holds the kept-node path probabilities in the drafter's
@@ -119,6 +144,9 @@ def best_cut(admission_q: tuple[float, ...] | list[float], table: StairTable, dr
         raise ValueError("candidate must hold at least one node")
     if any((not math.isfinite(q)) or q < 0 or q > 1 for q in admission_q):
         raise ValueError("node q must lie in [0, 1]")
+    if _recovery_stops_drafting(recovery):
+        effective_draft_ms = 0.0 if table.verify_ms(1) + commit_ms > 0 else draft_ms
+        return Cut(0, 1, 0.0, price_tree(1, 0.0, 0, table, effective_draft_ms, commit_ms))
     prefix = [0.0]
     for q in admission_q:
         prefix.append(prefix[-1] + q)
