@@ -70,7 +70,6 @@ struct llama_context_params {
     uint32_t n_ctx, n_batch, n_ubatch, n_outputs_max_per_seq, n_rs_seq;
     int n_threads, n_threads_batch;
     llama_flash_attn_type flash_attn_type;
-    bool swa_full;
     ggml_type type_k, type_v;
     bool embeddings;
     bool (*cb_eval)(ggml_tensor *, bool, void *);
@@ -218,8 +217,8 @@ inline int32_t llama_process(llama_context * c, llama_process_type, llama_batch_
     static FILE * trace = getenv("FAKE_LLAMA_TRACE") ? fopen(getenv("FAKE_LLAMA_TRACE"), "a") : nullptr;
     if (const char * path = getenv("FAKE_LLAMA_OUTPUT_TRACE")) {
         if (FILE * log = fopen(path, "a")) {
-            fprintf(log, "%d %d %d %d\n", n, (int) std::count(b->out.begin(), b->out.end(), 1),
-                    c->params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED, c->params.swa_full);
+            fprintf(log, "%d %d %d\n", n, (int) std::count(b->out.begin(), b->out.end(), 1),
+                    c->params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED);
             fclose(log);
         }
     }

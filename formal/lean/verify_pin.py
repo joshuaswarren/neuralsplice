@@ -50,10 +50,7 @@ PINS = {
     # target (receipts/2026-12-29-g24-sparse-spec-cpu, gemma-4-E2B-it Q4_0: one answer at index 10).
     # CPU comparison flags select the attention implementation and which prefill
     # logits are projected. VERIFY still requests every row and uses the same COMMIT.
-    # --cpu-swa-full selects the full-size SWA cache layout a stock server runs under
-    # --swa-full: which cells the cache keeps changes the padded KV length the
-    # attention reduces over, never which rows are ingested, verified or committed.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "b86d9675af53d360ce092b2bddc4f3169f68229fee0a119cbc9e48c74cd695bf",
+    "layer-splice/native/ls_worker_llamacpp.cpp": "3394f1f0a982bc20e9b173595d88249fb54d6c005a3a63f0724b67bc1db3ae42",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     # The startup calibration's submit batching (scalar continuation row) is likewise below the

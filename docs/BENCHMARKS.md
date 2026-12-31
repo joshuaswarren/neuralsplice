@@ -553,13 +553,16 @@ the overlap check; a manual `workflow_dispatch` run can raise the bar
 CI re-evaluates 128 shared tokens on Qwen3 and Gemma4, and 512 on LFM3,
 plus 256 private tokens in each case. `--cpu-last-logits` matches stock's
 prompt output selection. LFM3 leases at a recurrent prefill boundary and uses
-`--flash-attn off --swa-full` on stock and `--cpu-no-fa --cpu-swa-full` on the
-worker: with stock on a full-size SWA cache, a worker on the default compact
-cache reduces attention over a different padded KV length (llama.cpp pads
-`n_kv` to 256 cells from the cells in use), and the floating-point noise of a
-different reduction shape flips greedy tokens on a hybrid target. The same
-flags on both sides make a restored prefix bit-identical to the prefix a full
-prefill evaluated.
+`--flash-attn off` on stock and `--cpu-no-fa` on the worker, and stock keeps
+the default compact SWA cache: llama.cpp pads every attention read to 256
+cells from the cells in use, and its seq-state writer keeps only in-window
+cells, so a restored seq always reduces over the 256-cell window — the same
+shape stock's own mid-prefill compaction lands on. A full-size SWA cache on
+either side alone would break that symmetry (`--swa-full` on stock was 0/16;
+adding a matching worker flag stayed 0/16, because the saved image still
+carries only the window). The same unfused attention on both sides and the
+lease at a whole stock prefill batch make a restored prefix bit-identical to
+the prefix a full prefill evaluated.
 
 The gate also names the reference's graph before any tensor is scored: the
 target's attention layout (which blocks carry their own K/V) must be the

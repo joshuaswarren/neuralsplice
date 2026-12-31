@@ -257,8 +257,9 @@ jobs:
           set -o pipefail
           src=$(mktemp -d hf-gemma-4-E2B-it.XXXX)
           fetch() { curl -fsSL --retry 3 -o "$src/$(basename "$1")" "$1" && echo "$2  $src/$(basename "$1")" | sha256sum -c -; }
+          # REFERENCE_SOURCE is <org>/<repo>/resolve/<commit>/model.safetensors: the base below
+          # already ends at the commit, so the small files hang off it directly.
           base="https://huggingface.co/${REFERENCE_SOURCE%/*}"
-          commit="${REFERENCE_SOURCE##*/resolve/}"; commit="${commit%%/*}"
           for f in config.json tokenizer_config.json generation_config.json tokenizer.json; do
             case "$f" in
               config.json) sha=1b28f3d2c3100f6c594754b81107428bd7b822a7f48272ca681dae9d2ec38330 ;;
@@ -266,7 +267,7 @@ jobs:
               generation_config.json) sha=d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de ;;
               tokenizer.json) sha=ab26b2add729e6f645bd869f228f14190a06615538f3be6f7786f33d13d78ad2 ;;
             esac
-            fetch "$base/resolve/$commit/$f" "$sha"
+            fetch "$base/$f" "$sha"
           done
           timeout 900 fetch "https://huggingface.co/$REFERENCE_SOURCE" "${{ matrix.reference_source_sha256 }}"
           python3 -m pip install -q -r llama-stock/requirements/requirements-convert_hf_to_gguf.txt
@@ -321,15 +322,19 @@ jobs:
           # the last. Match stock, including in the drafter admission probe.
           stock_opts=()
           worker_opts=(--cpu-last-logits)
-          # LFM3 is the one SWA-hybrid here. Stock runs --swa-full, so its attention reduces over
-          # every cell in use padded to 256 (llama.cpp get_n_kv); a worker with the default compact
-          # SWA cache would reduce over the window instead - same mathematics, different reduction
-          # shape, floating-point noise that flips greedy tokens (CI run 52822460468: 0/16 exact).
-          # --cpu-no-fa and --cpu-swa-full give the worker the same unfused attention over the same
-          # shapes; the restored root is then bit-identical to the prefix a full prefill evaluated.
+          # LFM3 is the one SWA-hybrid here, and both sides must see the same attention reduction
+          # shapes. llama.cpp pads n_kv to 256 cells from the cells in use, and its seq-state writer
+          # keeps only unmasked (in-window) cells, so a restored seq's SWA cache always holds the
+          # window (256 cells) whatever the cache size is. Stock must therefore run the default
+          # compact SWA cache - its own mid-prefill compaction lands on the same 256-cell window the
+          # restore brings back, and both arms reduce over identical padded shapes. A full-size cache
+          # on either side alone would break that (CI run 52994744668: --swa-full on stock vs the
+          # worker's compact cache was 0/16; the same run with --cpu-swa-full also stayed 0/16
+          # because the image still carries the window). Unfused attention on both sides keeps the
+          # reduction itself identical too.
           if [ "${{ matrix.family }}" = lfm3 ]; then
-            stock_opts+=(--flash-attn off --swa-full)
-            worker_opts+=(--cpu-no-fa --cpu-swa-full)
+            stock_opts+=(--flash-attn off)
+            worker_opts+=(--cpu-no-fa)
           fi
           # A, and the door's detokenizer: a stock server with no drafter.
           # Keep the patched libllama out of the stock server's search path.
