@@ -1050,3 +1050,12 @@ def test_mesh_server_npu_endpoints_and_ready_healthcheck(tmp_path: Path):
             finally:
                 server.shutdown()
                 t.join(timeout=2.0)
+
+
+def test_frame_output_checks_all_choices_and_overflow_sampling_raises() -> None:
+    assert fleet_mesh._frame_has_output_payload({"choices": [{"delta": {}}, {"delta": {"tool_calls": [{"index": 0}]}}]})
+    assert not fleet_mesh._frame_has_output_payload({"choices": [{"delta": {}}, {"delta": {}}]})
+    for key in ("temperature", "top_p", "top_k"):
+        with pytest.raises(ValueError, match="finite"):
+            is_greedy_request({key: 10**400})
+

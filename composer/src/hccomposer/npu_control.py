@@ -1011,27 +1011,22 @@ def is_greedy_request(body: Mapping[str, Any]) -> bool:
     """Strict 0-ULP greedy safety guard: True whenever sampling is deterministic."""
     if body.get("greedy") is True or body.get("do_sample") is False:
         return True
-    temp = body.get("temperature")
-    if temp is not None and not isinstance(temp, bool):
+    for key, op in (("temperature", "le0"), ("top_p", "le0"), ("top_k", "eq1")):
+        raw = body.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
         try:
-            if float(temp) <= 0.0:
-                return True
-        except (TypeError, ValueError, OverflowError):
-            pass
-    top_p = body.get("top_p")
-    if top_p is not None and not isinstance(top_p, bool):
-        try:
-            if float(top_p) <= 0.0:
-                return True
-        except (TypeError, ValueError, OverflowError):
-            pass
-    top_k = body.get("top_k")
-    if top_k is not None and not isinstance(top_k, bool):
-        try:
-            if float(top_k) == 1.0:
-                return True
-        except (TypeError, ValueError, OverflowError):
-            pass
+            val = float(raw)
+        except OverflowError as exc:
+            raise ValueError(f"{key} must be a finite number") from exc
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(val):
+            raise ValueError(f"{key} must be a finite number")
+        if op == "le0" and val <= 0.0:
+            return True
+        if op == "eq1" and val == 1.0:
+            return True
     return False
 
 

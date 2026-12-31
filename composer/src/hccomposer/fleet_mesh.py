@@ -115,15 +115,19 @@ def _frame_delta_text(frame: Mapping[str, Any]) -> str:
 def _frame_has_output_payload(frame: Mapping[str, Any]) -> bool:
     """True when an SSE frame emits any assistant output (text, reasoning, or tool/function calls)."""
     choices = frame.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+    if not isinstance(choices, list) or not choices:
         return False
-    c0 = choices[0]
-    delta = c0.get("delta")
-    if isinstance(delta, Mapping):
-        for key in ("content", "reasoning_content", "tool_calls", "function_call"):
-            if delta.get(key):
-                return True
-    return bool(c0.get("text"))
+    for choice in choices:
+        if not isinstance(choice, Mapping):
+            continue
+        delta = choice.get("delta")
+        if isinstance(delta, Mapping):
+            for key in ("content", "reasoning_content", "tool_calls", "function_call"):
+                if delta.get(key):
+                    return True
+        if choice.get("text"):
+            return True
+    return False
 
 
 def _reply_text(parsed: Mapping[str, Any]) -> str:
@@ -2498,7 +2502,11 @@ class FleetMeshRouter:
             return False
         if _header_flag(headers, "X-Splice-NPU-Watchdog") is False:
             return False
-        if self.npu_watchdog.is_greedy(body):
+        try:
+            greedy = self.npu_watchdog.is_greedy(body)
+        except ValueError as exc:
+            raise MeshError(400, f"invalid sampling parameter: {exc}") from None
+        if greedy:
             self.npu_watchdog.note_greedy_bypass()
             return False
         return True
