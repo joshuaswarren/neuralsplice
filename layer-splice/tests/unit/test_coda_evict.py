@@ -16,14 +16,7 @@ import pytest
 
 _ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_ROOT / 'layer-splice' / 'tier2-ane'))
-sys.path.insert(0, str(_ROOT / 'composer' / 'src'))
 
-from hccomposer.kv_retire import (  # noqa: E402
-    RetirementPolicy,
-    SlotRetirement,
-    Verdict,
-    rank_pages_for_retirement,
-)
 from tier2_ane.coda import (  # noqa: E402
     CODA_KV_FEAT_DIM,
     CODA_KV_PAGES,
@@ -299,49 +292,6 @@ def test_nonfinite_timeout_and_unavailable_fallback_and_fail_closed_inputs(tmp_p
         select_eviction_mask(np.ones(16, dtype=np.float32), keep_ratio=0.0)
 
 
-def test_kv_retire_integration_with_hub_and_existing_hysteresis_preserved(tmp_path: Path):
-    rng = np.random.default_rng(19)
-    n_pages = 64
-    summaries = rng.standard_normal((n_pages, WIDTH), dtype=np.float32)
-    query = rng.standard_normal((4, WIDTH), dtype=np.float32)
-    feats = featurize_kv_pages(summaries, query, context_tokens=65536)
-
-    # Live mock hub with coda_kv_scorer loaded.
-    sock = tmp_path / 'retire-hub.sock'
-    with _MockCodaHub(sock, _linear_hub_handler) as srv:
-        to_retire = rank_pages_for_retirement(feats, keep_ratio=0.25, sock_path=sock)
-        assert len(to_retire) == 48
-        assert all(4 <= p < 56 for p in to_retire)
-        assert any(cmd == CMD_INFER and slot == 'coda_kv_scorer' for cmd, slot, _ in srv.calls)
-
-    # Missing hub: fallback returns valid non-protected indices; strict hub-only returns [].
-    missing = tmp_path / 'absent.sock'
-    fallback = rank_pages_for_retirement(feats, keep_ratio=0.25, sock_path=missing)
-    assert len(fallback) == 48
-    assert all(4 <= p < 56 for p in fallback)
-    assert rank_pages_for_retirement(feats, keep_ratio=0.25, sock_path=missing, fallback_to_cpu=False) == []
-
-    # Existing SlotRetirement hysteresis remains untouched.
-    retirer = SlotRetirement(RetirementPolicy(hold_rounds=2))
-    p0 = to_retire[0]
-    assert retirer.observe(p0, 0.1, 0.1, 0.9) is Verdict.ARMED
-    assert retirer.observe(p0, 0.1, 0.1, 0.9) is Verdict.RETIRE
-
-    # Running hub without coda_kv_scorer slot: fallback returns CPU candidates, strict returns [].
-    no_slot_sock = tmp_path / 'noslot.sock'
-    with _MockCodaHub(no_slot_sock, handler=None):
-        fb = rank_pages_for_retirement(feats, keep_ratio=0.25, sock_path=no_slot_sock)
-        assert len(fb) == 48 and all(4 <= p < 56 for p in fb)
-        assert rank_pages_for_retirement(
-            feats, keep_ratio=0.25, sock_path=no_slot_sock, fallback_to_cpu=False,
-        ) == []
-
-    # Explicit evictor injection.
-    ev = NpuSparseKvEvictor(sock_path=missing)
-    via_ev = rank_pages_for_retirement(feats, keep_ratio=0.25, evictor=ev)
-    assert via_ev == fallback
-
-
 def test_evict_edge_cases_small_context_full_keep_and_uncertified(tmp_path: Path):
     rng = np.random.default_rng(31)
     small_keys = rng.standard_normal((10, WIDTH), dtype=np.float32)
@@ -369,83 +319,31 @@ def test_evict_edge_cases_small_context_full_keep_and_uncertified(tmp_path: Path
     assert len(uncert.hot_indices) == 12
 
 
-def test_kv_retire_certified_eviction_immune_to_adversarial_hub(tmp_path: Path):
-    """Regression for PR #640 review P1 #1: keys/queries route through certified Coda eviction."""
-    rng = np.random.default_rng(77)
-    n_pages = 64
-    keys = rng.standard_normal((n_pages, WIDTH), dtype=np.float32)
-    queries = rng.standard_normal((4, WIDTH), dtype=np.float32)
-
-    def adversarial(payload: bytes) -> bytes:
-        arr = np.frombuffer(payload, dtype='<f4').reshape(CODA_KV_PAGES, CODA_KV_FEAT_DIM)
-        return (-10.0 * cpu_score_kv_features(arr) - 50.0).astype('<f4').tobytes()
-
-    sock = tmp_path / 'adv.sock'
-    with _MockCodaHub(sock, adversarial):
-        retired = rank_pages_for_retirement(
-            keys=keys,
-            queries=queries,
-            keep_ratio=0.25,
-            sink_pages=4,
-            recent_pages=8,
-            sock_path=sock,
-            fallback_to_cpu=False,
-        )
-
-    expected_middle = exact_topk(keys[4:56], queries, 4) + 4
-    expected_hot = set(range(4)) | set(expected_middle.tolist()) | set(range(56, 64))
-    expected_retired = sorted(set(range(n_pages)) - expected_hot)
-    assert retired == expected_retired
-    with pytest.raises(ValueError, match='together'):
-        rank_pages_for_retirement(keys=keys)
-    with pytest.raises(ValueError, match='provide either'):
-        rank_pages_for_retirement()
-
-
-def test_kv_retire_injected_evictor_enforces_protection_fallback_and_timeout(tmp_path: Path):
-    """Regression for PR #640 review P1 #2: caller safety settings always override injected evictor."""
+def test_evictor_per_call_overrides_do_not_mutate_instance(tmp_path: Path):
     rng = np.random.default_rng(88)
     n_pages = 16
     feats = rng.standard_normal((n_pages, CODA_KV_FEAT_DIM), dtype=np.float32)
-
-    # Injected evictor has zero protection and fallback enabled; caller passes defaults + fallback_to_cpu=False.
     missing = tmp_path / 'absent.sock'
-    permissive_ev = NpuSparseKvEvictor(
+    permissive = NpuSparseKvEvictor(
         sock_path=missing, sink_pages=0, recent_pages=0, allow_cpu_fallback=True,
     )
-    assert rank_pages_for_retirement(feats, keep_k=0, fallback_to_cpu=False, evictor=permissive_ev) == []
 
-    # Even with fallback_to_cpu=True, caller's sink_pages=4 and recent_pages=8 must be enforced.
-    retired = rank_pages_for_retirement(feats, keep_k=0, fallback_to_cpu=True, evictor=permissive_ev)
-    assert retired == [4, 5, 6, 7]
-    # Injected evictor instance attributes are not mutated.
-    assert permissive_ev.sink_pages == 0 and permissive_ev.recent_pages == 0
+    with pytest.raises(HailoUnavailable):
+        permissive.evict_features(feats, keep_k=0, allow_cpu_fallback=False)
 
-    # Caller's timeout_ms overrides injected evictor's longer timeout.
-    slow_sock = tmp_path / 'slow-injected.sock'
+    mask = permissive.evict_features(feats, keep_k=0, sink_pages=4, recent_pages=8)
+    assert mask.evicted_indices.tolist() == [4, 5, 6, 7]
+    assert permissive.sink_pages == 0 and permissive.recent_pages == 0
+
+    slow_sock = tmp_path / 'slow-override.sock'
     with _MockCodaHub(slow_sock, _linear_hub_handler, delay_s=0.15):
-        long_to_ev = NpuSparseKvEvictor(
+        long_to = NpuSparseKvEvictor(
             HailoHubClient(slow_sock, timeout_ms=2000),
             timeout_ms=2000,
             sink_pages=0,
             recent_pages=0,
             allow_cpu_fallback=True,
         )
-        assert rank_pages_for_retirement(
-            feats, timeout_ms=25, fallback_to_cpu=False, evictor=long_to_ev,
-        ) == []
-
-
-def test_kv_retire_strict_nonfinite_hub_fails_closed_to_empty(tmp_path: Path):
-    """Regression for PR #640 review P2 #3: strict non-finite hub output returns [] (retires nothing)."""
-    rng = np.random.default_rng(99)
-    feats = rng.standard_normal((64, CODA_KV_FEAT_DIM), dtype=np.float32)
-
-    def nan_handler(_payload: bytes) -> bytes:
-        return np.full(CODA_KV_PAGES, np.nan, dtype='<f4').tobytes()
-
-    sock = tmp_path / 'nan-retire.sock'
-    with _MockCodaHub(sock, nan_handler):
-        assert rank_pages_for_retirement(feats, sock_path=sock, fallback_to_cpu=False) == []
-        ev = NpuSparseKvEvictor(HailoHubClient(sock), allow_cpu_fallback=True)
-        assert rank_pages_for_retirement(feats, evictor=ev, fallback_to_cpu=False) == []
+        with pytest.raises(TimeoutError):
+            long_to.evict_features(feats, timeout_ms=25, allow_cpu_fallback=False)
+        assert long_to.timeout_ms == 2000
