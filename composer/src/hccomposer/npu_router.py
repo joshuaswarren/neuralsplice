@@ -918,6 +918,40 @@ class RouteDecision:
     sticky_hit: bool = False
 
 
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+
+
+def parse_npu_tier_endpoints(env: Mapping[str, str] | None = None) -> dict[str, str] | None:
+    """Parse ``SPLICE_NPU_TIER_ENDPOINTS`` as JSON object or ``tier=ep,...`` pairs."""
+    source = os.environ if env is None else env
+    raw = str(source.get("SPLICE_NPU_TIER_ENDPOINTS", "") or "").strip()
+    if not raw:
+        return None
+    out: dict[str, str] = {}
+    if raw.startswith("{"):
+        parsed = json.loads(raw)
+        if not isinstance(parsed, Mapping):
+            raise ValueError("SPLICE_NPU_TIER_ENDPOINTS JSON must be an object")
+        for k, v in parsed.items():
+            ks, vs = str(k).strip(), str(v).strip()
+            if not ks or not vs:
+                raise ValueError("SPLICE_NPU_TIER_ENDPOINTS keys and values must be non-empty")
+            out[ks] = vs
+    else:
+        for item in raw.split(","):
+            part = item.strip()
+            if not part:
+                continue
+            if "=" not in part:
+                raise ValueError(f"invalid SPLICE_NPU_TIER_ENDPOINTS entry: {part!r}")
+            k, v = part.split("=", 1)
+            ks, vs = k.strip(), v.strip()
+            if not ks or not vs:
+                raise ValueError(f"invalid SPLICE_NPU_TIER_ENDPOINTS entry: {part!r}")
+            out[ks] = vs
+    return out or None
+
+
 class NpuFleetRouter:
     """Semantic prefix + Hailo-10H Augur cost router with fail-open CPU fallback."""
 
@@ -955,6 +989,53 @@ class NpuFleetRouter:
         self._infer_fn = infer_fn
         self._socket_client = HailoHubSocketClient(hub_sock, timeout_s=timeout_s)
         self._thread_state = threading.local()
+        self._stats_lock = threading.Lock()
+        self._requests = 0
+        self._npu_calls = 0
+        self._cpu_fallbacks = 0
+        self._sticky_hits = 0
+        self._tier_counts: dict[str, int] = {t: 0 for t in TIER_NAMES}
+        self._npu_ms_total = 0.0
+        self._embed_ms_total = 0.0
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> NpuFleetRouter | None:
+        """Build an ``NpuFleetRouter`` when ``SPLICE_NPU_ROUTER`` is truthy, else ``None``."""
+        source = os.environ if env is None else env
+        flag = str(source.get("SPLICE_NPU_ROUTER", "") or "").strip().lower()
+        if flag not in _TRUTHY_ENV:
+            return None
+        hub_sock = str(source.get("SPLICE_HAILO_HUB_SOCK", "") or "").strip() or "/tmp/hailo-hub.sock"
+        hub_url = str(source.get("SPLICE_NPU_HUB_URL", "") or "").strip() or "http://127.0.0.1:8895"
+        thresh_raw = str(source.get("SPLICE_NPU_PREFIX_THRESHOLD", "") or "").strip()
+        threshold = float(thresh_raw) if thresh_raw else 0.72
+        if not math.isfinite(threshold) or not -1.0 <= threshold <= 1.0:
+            raise ValueError(f"SPLICE_NPU_PREFIX_THRESHOLD must be in [-1, 1], got {thresh_raw!r}")
+        tier_endpoints = parse_npu_tier_endpoints(source)
+        return cls(
+            hub_sock=hub_sock,
+            hub_http_url=hub_url,
+            tier_backends=tier_endpoints,
+            prefix_sim_threshold=threshold,
+        )
+
+    def telemetry(self) -> dict[str, Any]:
+        with self._stats_lock:
+            return {
+                "enabled": True,
+                "hub_sock": self.hub_sock,
+                "hub_http_url": self.hub_http_url,
+                "augur_slot": self.augur_slot,
+                "prefix_sim_threshold": self.prefix_sim_threshold,
+                "requests": self._requests,
+                "npu_calls": self._npu_calls,
+                "cpu_fallbacks": self._cpu_fallbacks,
+                "sticky_hits": self._sticky_hits,
+                "tier_counts": dict(self._tier_counts),
+                "npu_ms_total": round(self._npu_ms_total, 3),
+                "embed_ms_total": round(self._embed_ms_total, 3),
+                "prefix_cache": self.prefix_cache.stats(),
+            }
 
     def _fetch_embedding(self, prompt: str) -> tuple[np.ndarray | None, float]:
         if self._embed_fn is not None:
@@ -1087,6 +1168,18 @@ class NpuFleetRouter:
 
         if record_prefix and use_prefix_cache and emb is not None:
             self.prefix_cache.record(target_backend, emb, prompt_tokens=context_tokens)
+
+        with self._stats_lock:
+            self._requests += 1
+            if source == "npu":
+                self._npu_calls += 1
+                self._npu_ms_total += float(augur_us) / 1000.0
+            else:
+                self._cpu_fallbacks += 1
+            if sticky_hit:
+                self._sticky_hits += 1
+            self._tier_counts[tier] = self._tier_counts.get(tier, 0) + 1
+            self._embed_ms_total += float(embed_ms)
 
         return RouteDecision(
             tier=tier,

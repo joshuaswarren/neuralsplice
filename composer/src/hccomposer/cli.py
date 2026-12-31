@@ -956,7 +956,7 @@ def _splice_serve(args: argparse.Namespace) -> int:
         route = json.loads(args.config.read_text(encoding="utf-8"))
         if fleet_mesh.is_fleet_mesh_config(route):
             mesh_cfg = fleet_mesh.FleetMeshConfig.from_dict(route)
-            mesh_router = fleet_mesh.FleetMeshRouter(mesh_cfg)
+            mesh_router = fleet_mesh.FleetMeshRouter.from_env_defaults(mesh_cfg)
             models_out = mesh_router.models_list()
             with fleet_mesh.make_mesh_server(mesh_router, args.bind, args.port) as server:
                 port = server.server_address[1]
@@ -2266,21 +2266,35 @@ def _parser() -> argparse.ArgumentParser:
     m_init.add_argument("--m5-host", default="127.0.0.1")
     m_init.add_argument("--m5-port", type=_port, default=18082)
     m_init.add_argument("--m2-tb4-host", default="m2-tb4.example", help="M2 Max direct Thunderbolt 4 IP/host")
-    m_init.add_argument("--m2-10gbe-host", default="m2-lan.example", help="M2 Max 10GbE LAN fallback IP/host (empty to disable)")
+    m_init.add_argument(
+        "--m2-10gbe-host", default="m2-lan.example", help="M2 Max 10GbE LAN fallback IP/host (empty to disable)"
+    )
     m_init.add_argument("--m2-unified-port", type=_port, default=18082)
     m_init.add_argument("--m2-rx9070-port", type=_port, default=18084)
     m_init.add_argument("--m2-rx9070-draft-port", type=_port, default=18085)
     m_init.add_argument("--primary-model", default="Qwen4-35B-A3B-4bit")
-    m_init.add_argument("--alias", action="append", default=[], help="OpenAI model alias (repeatable; default splice/assistant)")
-    m_init.add_argument("--oversized-model", action="append", default=[], help="peer-only oversized model served on M2 Max unified RAM")
-    m_init.add_argument("--rx9070-model", action="append", default=[], help="model served for concurrent chat/spillover on RX 9070 eGPU")
-    m_init.add_argument("--drafter-model", default="Qwen4-1.7B-Q4_K_M", help="speculative drafter model on RX 9070 eGPU")
+    m_init.add_argument(
+        "--alias", action="append", default=[], help="OpenAI model alias (repeatable; default splice/assistant)"
+    )
+    m_init.add_argument(
+        "--oversized-model", action="append", default=[], help="peer-only oversized model served on M2 Max unified RAM"
+    )
+    m_init.add_argument(
+        "--rx9070-model", action="append", default=[], help="model served for concurrent chat/spillover on RX 9070 eGPU"
+    )
+    m_init.add_argument(
+        "--drafter-model", default="Qwen4-1.7B-Q4_K_M", help="speculative drafter model on RX 9070 eGPU"
+    )
     m_init.add_argument("--no-drafter", action="store_true", help="omit the RX 9070 drafter endpoint")
-    m_init.add_argument("--vocab-fingerprint", default="", help="OECP-1.0 SHA-256 vocab fingerprint shared by target & drafter")
+    m_init.add_argument(
+        "--vocab-fingerprint", default="", help="OECP-1.0 SHA-256 vocab fingerprint shared by target & drafter"
+    )
     m_init.add_argument("--out", type=Path, help="write the generated mesh config JSON to this path")
     m_init.set_defaults(run=_mesh_init)
 
-    m_status = mesh_cmds.add_parser("status", help="probe and inspect Fleet Mesh link/endpoint health and OECP L0 state")
+    m_status = mesh_cmds.add_parser(
+        "status", help="probe and inspect Fleet Mesh link/endpoint health and OECP L0 state"
+    )
     m_status.add_argument("config", type=Path, help="Fleet Mesh topology JSON (or route.json with a fleet_mesh block)")
     m_status.add_argument("--no-probe", action="store_true", help="skip live HTTP probes and print configured state")
     m_status.set_defaults(run=_mesh_status)
@@ -2293,7 +2307,9 @@ def _parser() -> argparse.ArgumentParser:
     m_plan.add_argument("--priority", default="p1", help="p0/interactive, p1/normal, p2/low, p3/background")
     m_plan.add_argument("--prefix-hash", default="", help="optional 16-char prefix affinity hash")
     m_plan.add_argument("--no-probe", action="store_true", help="skip live HTTP probes before planning")
-    m_plan.add_argument("--allow-unverified-vocab", action="store_true", help="allow drafter plan without OECP vocab_fingerprint")
+    m_plan.add_argument(
+        "--allow-unverified-vocab", action="store_true", help="allow drafter plan without OECP vocab_fingerprint"
+    )
     m_plan.set_defaults(run=_mesh_plan)
 
     m_serve = mesh_cmds.add_parser("serve", help="run the Fleet Mesh OpenAI + OECP L0 front door")
