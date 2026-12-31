@@ -69,8 +69,10 @@ CMD_LIST = 0
 CMD_INFER = 1
 CMD_WHISPER = 2
 CMD_LOAD = 3
+CMD_INFER_BATCH = 5
 REQ_HDR = struct.Struct("<BHI")
 RESP_HDR = struct.Struct("<BII")
+_MAX_HUB_RESP_BYTES = 64 * 1024 * 1024
 
 _CODE_PATTERNS = re.compile(
     r"\b("
@@ -841,52 +843,70 @@ class HailoHubSocketError(RuntimeError):
 
 
 class HailoHubSocketClient:
-    """Thread-local persistent Unix-domain client for ``hailo_hub_core``."""
+    """Lock-guarded persistent Unix-domain client for ``hailo_hub_core``.
+
+    Reuses a single keep-alive ``AF_UNIX`` connection across threads and
+    requests, transparently reconnecting once when a reused socket hits
+    EOF/reset (supporting both keep-alive and 1-shot servers).
+    """
 
     def __init__(self, sock_path: str = "/tmp/hailo-hub.sock", timeout_s: float = 2.0) -> None:
         self.sock_path = sock_path
         self.timeout_s = timeout_s
-        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._batch_supported = True
 
-    def _get_sock(self) -> socket.socket:
-        sock = getattr(self._local, "sock", None)
-        if sock is None:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(self.timeout_s)
+    def _connect_locked(self) -> socket.socket:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout_s)
+        try:
             sock.connect(self.sock_path)
-            self._local.sock = sock
+        except BaseException:
+            with suppress(OSError):
+                sock.close()
+            raise
+        self._sock = sock
         return sock
 
-    def close(self) -> None:
-        sock = getattr(self._local, "sock", None)
+    def _close_locked(self) -> None:
+        sock = self._sock
+        self._sock = None
         if sock is not None:
             with suppress(OSError):
                 sock.close()
-            self._local.sock = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+            self._batch_supported = True
 
     def _call(self, cmd: int, name: str = "", payload: bytes = b"") -> tuple[bytes, int]:
         name_b = name.encode("utf-8")
         frame = REQ_HDR.pack(cmd, len(name_b), len(payload)) + name_b
-        last_err: Exception | None = None
-        for attempt in range(2):
-            try:
-                sock = self._get_sock()
-                sock.sendall(frame)
-                if payload:
-                    sock.sendall(payload)
-                hdr = _recv_exact(sock, RESP_HDR.size)
-                status, out_len, infer_us = RESP_HDR.unpack(hdr)
-                data = _recv_exact(sock, out_len)
-                if status != 0:
-                    raise HailoHubSocketError(status, data.decode("utf-8", errors="replace"))
-                return data, infer_us
-            except (BrokenPipeError, ConnectionResetError, ConnectionError, OSError) as exc:
-                self.close()
-                last_err = exc
-                if attempt == 1:
+        with self._lock:
+            for attempt in range(2):
+                reused = self._sock is not None
+                try:
+                    sock = self._sock if reused else self._connect_locked()
+                    sock.sendall(frame)
+                    if payload:
+                        sock.sendall(payload)
+                    hdr = _recv_exact(sock, RESP_HDR.size)
+                    status, out_len, infer_us = RESP_HDR.unpack(hdr)
+                    if out_len > _MAX_HUB_RESP_BYTES:
+                        raise ConnectionError(f"hailo-hub response exceeds limit: {out_len}")
+                    data = _recv_exact(sock, out_len)
+                    if status != 0:
+                        raise HailoHubSocketError(status, data.decode("utf-8", errors="replace"))
+                    return data, infer_us
+                except HailoHubSocketError:
                     raise
-        assert last_err is not None
-        raise last_err
+                except (BrokenPipeError, ConnectionResetError, ConnectionError, EOFError, OSError):
+                    self._close_locked()
+                    if not reused or attempt == 1:
+                        raise
+            raise ConnectionError("hailo-hub socket call failed")
 
     def list_slots(self) -> dict[str, Any]:
         data, _ = self._call(CMD_LIST)
@@ -894,6 +914,41 @@ class HailoHubSocketClient:
 
     def infer(self, slot: str, raw_input: bytes) -> tuple[bytes, int]:
         return self._call(CMD_INFER, slot, raw_input)
+
+    def infer_batch(self, slot: str, inputs: Sequence[bytes]) -> tuple[list[bytes], int]:
+        """Run ``CMD_INFER_BATCH`` (cmd=5) for >1 inputs, falling back to sequential ``CMD_INFER``."""
+        items = list(inputs)
+        if not items:
+            return [], 0
+        if len(items) == 1:
+            raw, infer_us = self.infer(slot, items[0])
+            return [raw], infer_us
+
+        with self._lock:
+            try_batch = self._batch_supported
+
+        if try_batch:
+            payload = struct.pack("<I", len(items)) + b"".join(items)
+            try:
+                raw_all, total_us = self._call(CMD_INFER_BATCH, slot, payload)
+            except HailoHubSocketError:
+                with self._lock:
+                    self._batch_supported = False
+            else:
+                if len(raw_all) == 0 or (len(raw_all) % len(items)) != 0:
+                    raise ValueError(
+                        f"CMD_INFER_BATCH output length {len(raw_all)} incompatible with batch size {len(items)}"
+                    )
+                stride = len(raw_all) // len(items)
+                return [raw_all[i * stride : (i + 1) * stride] for i in range(len(items))], total_us
+
+        outputs: list[bytes] = []
+        total_us = 0
+        for item in items:
+            raw, infer_us = self.infer(slot, item)
+            outputs.append(raw)
+            total_us += int(infer_us)
+        return outputs, total_us
 
     def load_slot(self, slot: str, hef_path: str, in_fmt: str = "float32", out_fmt: str = "float32") -> dict[str, Any]:
         spec = f"{hef_path}|{in_fmt}|{out_fmt}".encode()

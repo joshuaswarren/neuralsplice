@@ -21,29 +21,44 @@ times out:
 
 from __future__ import annotations
 
+import http.client
+import json
 import math
 import os
 import re
 import threading
 import time
-from collections import Counter, deque
+import urllib.error
+import urllib.request
+from collections import Counter, OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any
 
 import numpy as np
 
 from hccomposer.hybrid_drafter import prune_draft_tree
-from hccomposer.npu_router import HailoHubSocketClient, HailoHubSocketError
+from hccomposer.npu_router import (
+    CMD_INFER_BATCH as CMD_INFER_BATCH,
+)
+from hccomposer.npu_router import (
+    HailoHubSocketClient,
+    HailoHubSocketError,
+)
 
 DEFAULT_HAILO_HUB_SOCK = "/tmp/hailo-hub.sock"
+DEFAULT_HAILO_HUB_URL = "http://127.0.0.1:8895"
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV = frozenset({"0", "false", "no", "off"})
 
 # Invention #1 (coda_kv_scorer.hef): [1, 64, 1, 32] -> [1, 64, 1, 1]
 CODA_KV_SLOT = "coda_kv_scorer"
 CODA_KV_PAGES = 64
 CODA_KV_FEAT_DIM = 32
 _CODA_MAX_CONTEXT = 262144.0
+_EMBED_BATCH_SIZE = 32
+_MAX_EMBED_HTTP_BYTES = 16 * 1024 * 1024
 
 # Invention #2 (draft_tree_pruner.hef): [1, 64, 1, 64] -> [1, 64, 1, 1]
 TREE_PRUNER_SLOT = "draft_tree_pruner"
@@ -390,13 +405,156 @@ def _rebuild_compacted_text(pages: Sequence[str], keep_mask: Sequence[bool]) -> 
     return "\n\n".join(out)
 
 
+def _infer_padded_batches(
+    client: HailoHubSocketClient,
+    slot: str,
+    feats: np.ndarray,
+    batch_rows: int,
+) -> tuple[np.ndarray, int]:
+    """Run batch-padded ``[1, batch_rows, 1, feat_dim]`` inference via ``CMD_INFER_BATCH``."""
+    n_rows, feat_dim = feats.shape
+    out = np.empty(n_rows, dtype=np.float32)
+    buf = np.zeros((1, batch_rows, 1, feat_dim), dtype="<f4")
+    expected_bytes = batch_rows * 4
+    counts: list[int] = []
+    payloads: list[bytes] = []
+    for start in range(0, n_rows, batch_rows):
+        chunk = feats[start : start + batch_rows]
+        count = len(chunk)
+        buf.fill(0.0)
+        buf[0, :count, 0, :] = chunk
+        counts.append(count)
+        payloads.append(buf.tobytes())
+    raw_chunks, total_us = client.infer_batch(slot, payloads)
+    if len(raw_chunks) != len(counts):
+        raise ValueError(f"unexpected {slot} batch count: {len(raw_chunks)} != {len(counts)}")
+    pos = 0
+    for raw, count in zip(raw_chunks, counts, strict=True):
+        if len(raw) != expected_bytes:
+            raise ValueError(f"unexpected {slot} output bytes: {len(raw)} != {expected_bytes}")
+        scores = np.frombuffer(raw, dtype="<f4").reshape(batch_rows)
+        if not np.isfinite(scores[:count]).all():
+            raise ValueError(f"non-finite {slot} scores")
+        out[pos : pos + count] = scores[:count]
+        pos += count
+    return out, int(total_us)
+
+
+class _PageEmbeddingCache:
+    """Bounded thread-safe LRU cache mapping ``sha256(text)`` -> unit-L2 float32 embedding."""
+
+    def __init__(self, max_entries: int = 2048) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 0:
+            raise ValueError(f"embed_cache_max_entries must be a non-negative integer, got {max_entries!r}")
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[bytes, np.ndarray] = OrderedDict()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def get_many(self, keys: Sequence[bytes]) -> list[np.ndarray | None]:
+        if self.max_entries == 0 or not keys:
+            return [None] * len(keys)
+        out: list[np.ndarray | None] = []
+        with self._lock:
+            for key in keys:
+                vec = self._entries.get(key)
+                if vec is not None:
+                    self._entries.move_to_end(key)
+                out.append(vec)
+        return out
+
+    def put_many(self, items: Sequence[tuple[bytes, np.ndarray]]) -> None:
+        if self.max_entries == 0 or not items:
+            return
+        with self._lock:
+            for key, vec in items:
+                self._entries[key] = vec
+                self._entries.move_to_end(key)
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+
+
+def _parse_embeddings_response(raw_bytes: bytes, expected_count: int) -> list[np.ndarray] | None:
+    """Parse and validate an OpenAI-compatible ``/v1/embeddings`` JSON body, returning unit vectors."""
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(doc, Mapping):
+        return None
+    data = doc.get("data")
+    if not isinstance(data, list) or len(data) != expected_count:
+        return None
+
+    ordered: list[np.ndarray | None] = [None] * expected_count
+    dim: int | None = None
+    for pos, entry in enumerate(data):
+        if not isinstance(entry, Mapping):
+            return None
+        idx_raw = entry.get("index", pos)
+        if isinstance(idx_raw, bool) or not isinstance(idx_raw, int) or not 0 <= idx_raw < expected_count:
+            return None
+        if ordered[idx_raw] is not None:
+            return None
+        raw_emb = entry.get("embedding")
+        if not isinstance(raw_emb, list) or not raw_emb:
+            return None
+        try:
+            arr = np.asarray(raw_emb, dtype=np.float32)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if arr.ndim != 1 or arr.size == 0 or not np.isfinite(arr).all():
+            return None
+        norm = float(np.linalg.norm(arr))
+        if not math.isfinite(norm) or norm <= 1e-12:
+            return None
+        if dim is None:
+            dim = int(arr.size)
+        elif int(arr.size) != dim:
+            return None
+        unit = (arr / norm).astype(np.float32, copy=False)
+        unit.setflags(write=False)
+        ordered[idx_raw] = unit
+
+    if any(v is None for v in ordered):
+        return None
+    return [v for v in ordered if v is not None]
+
+
+def _blend_hybrid_middle_scores(
+    mid_coda: np.ndarray,
+    mid_feats: np.ndarray,
+    mid_sem: np.ndarray,
+    semantic_weight: float,
+) -> np.ndarray:
+    """Blend ``coda_kv_scorer`` structural score, lexical TF-IDF, and TinyCLIP cosine similarity."""
+    coda_min = float(mid_coda.min())
+    coda_span = max(float(mid_coda.max()) - coda_min, 0.5)
+    coda_norm = (mid_coda - coda_min) / coda_span
+
+    lex_sim = np.clip(0.65 * mid_feats[:, 19] + 0.35 * mid_feats[:, 29], 0.0, 1.0)
+    struct_lex = 0.70 * coda_norm + 0.30 * lex_sim
+
+    sem_pos = np.clip(mid_sem, 0.0, 1.0)
+    sem_min = float(sem_pos.min())
+    sem_span = max(float(sem_pos.max()) - sem_min, 0.25)
+    sem_norm = (sem_pos - sem_min) / sem_span
+
+    w = float(semantic_weight)
+    return ((1.0 - w) * struct_lex + w * sem_norm).astype(np.float32)
+
+
 class NpuSparseKvCompactor:
-    """Invention #1: Hailo-10H ``coda_kv_scorer`` sparse-KV eviction and prompt compactor."""
+    """Invention #1: Hailo-10H hybrid semantic (TinyCLIP) + ``coda_kv_scorer`` sparse-KV compactor."""
 
     def __init__(
         self,
         *,
         hub_sock: str = DEFAULT_HAILO_HUB_SOCK,
+        hub_http_url: str | None = None,
         slot: str = CODA_KV_SLOT,
         enabled: bool = True,
         min_chars: int = 16000,
@@ -404,13 +562,27 @@ class NpuSparseKvCompactor:
         sink_pages: int = 2,
         recent_pages: int = 4,
         max_pages: int = 256,
+        semantic_weight: float = 0.55,
+        embed_cache_max_entries: int = 2048,
         timeout_s: float = 2.0,
     ) -> None:
         if not math.isfinite(keep_ratio) or not 0.0 < keep_ratio <= 1.0:
             raise ValueError(f"keep_ratio must be in (0, 1], got {keep_ratio!r}")
         if sink_pages < 0 or recent_pages < 0 or min_chars < 0 or max_pages < 1:
             raise ValueError("sink_pages, recent_pages, min_chars must be >= 0 and max_pages >= 1")
+        sem_w = _check_finite(semantic_weight, "semantic_weight")
+        if not 0.0 <= sem_w <= 1.0:
+            raise ValueError(f"semantic_weight must be in [0, 1], got {semantic_weight!r}")
+        clean_url: str | None = None
+        if hub_http_url is not None:
+            stripped = str(hub_http_url).strip().rstrip("/")
+            if stripped:
+                if not stripped.startswith(("http://", "https://")):
+                    raise ValueError(f"hub_http_url must start with http:// or https://, got {hub_http_url!r}")
+                clean_url = stripped
+
         self.hub_sock = hub_sock
+        self.hub_http_url = clean_url
         self.slot = slot
         self.enabled = bool(enabled)
         self.min_chars = int(min_chars)
@@ -418,7 +590,11 @@ class NpuSparseKvCompactor:
         self.sink_pages = int(sink_pages)
         self.recent_pages = int(recent_pages)
         self.max_pages = int(max_pages)
+        self.semantic_weight = sem_w
+        self.timeout_s = float(timeout_s)
         self._client = HailoHubSocketClient(hub_sock, timeout_s=timeout_s)
+        self._embed_cache = _PageEmbeddingCache(max_entries=embed_cache_max_entries)
+        self._embed_batch_supported = True
         self._lock = threading.Lock()
         self._requests = 0
         self._compacted_requests = 0
@@ -428,41 +604,152 @@ class NpuSparseKvCompactor:
         self._pages_evicted_total = 0
         self._chars_saved_total = 0
         self._npu_ms_total = 0.0
+        self._semantic_calls = 0
+        self._embed_cache_hits = 0
+        self._embed_cache_misses = 0
+        self._semantic_ms_total = 0.0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> NpuSparseKvCompactor | None:
         source = os.environ if env is None else env
         if not _env_truthy(source, "SPLICE_NPU_KV_EVICT"):
             return None
+        sem_flag = str(source.get("SPLICE_NPU_KV_SEMANTIC", "") or "").strip().lower()
+        raw_url = str(source.get("SPLICE_NPU_HUB_URL", "") or "").strip()
+        if sem_flag in _FALSY_ENV:
+            hub_url: str | None = None
+        elif sem_flag in _TRUTHY_ENV:
+            hub_url = raw_url or DEFAULT_HAILO_HUB_URL
+        else:
+            hub_url = raw_url or None
         return cls(
             hub_sock=str(source.get("SPLICE_HAILO_HUB_SOCK", "") or "").strip() or DEFAULT_HAILO_HUB_SOCK,
+            hub_http_url=hub_url,
             min_chars=_env_int(source, "SPLICE_NPU_KV_EVICT_MIN_CHARS", 16000, min_val=0),
             keep_ratio=_env_float(source, "SPLICE_NPU_KV_EVICT_KEEP_RATIO", 0.35, min_val=0.01, max_val=1.0),
             sink_pages=_env_int(source, "SPLICE_NPU_KV_EVICT_SINK_PAGES", 2, min_val=0),
             recent_pages=_env_int(source, "SPLICE_NPU_KV_EVICT_RECENT_PAGES", 4, min_val=0),
+            semantic_weight=_env_float(source, "SPLICE_NPU_KV_SEMANTIC_WEIGHT", 0.55, min_val=0.0, max_val=1.0),
         )
 
+    def _post_embedding_request(self, payload_input: str | list[str], expected_count: int) -> list[np.ndarray] | None:
+        assert self.hub_http_url is not None
+        req = urllib.request.Request(
+            f"{self.hub_http_url}/v1/embeddings",
+            data=json.dumps({"input": payload_input}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            raw = resp.read(_MAX_EMBED_HTTP_BYTES + 1)
+        if len(raw) > _MAX_EMBED_HTTP_BYTES:
+            return None
+        return _parse_embeddings_response(raw, expected_count)
+
+    def _fetch_embeddings(self, texts: Sequence[str]) -> list[np.ndarray] | None:
+        if not self.hub_http_url or not texts:
+            return None
+        all_vecs: list[np.ndarray] = []
+        dim: int | None = None
+        for start in range(0, len(texts), _EMBED_BATCH_SIZE):
+            chunk = list(texts[start : start + _EMBED_BATCH_SIZE])
+            vecs: list[np.ndarray] | None = None
+            with self._lock:
+                try_batch = self._embed_batch_supported
+            if len(chunk) > 1 and try_batch:
+                try:
+                    vecs = self._post_embedding_request(chunk, len(chunk))
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (400, 422):
+                        with self._lock:
+                            self._embed_batch_supported = False
+                    else:
+                        return None
+                except (OSError, ValueError, TypeError, urllib.error.URLError, http.client.HTTPException):
+                    return None
+                else:
+                    if vecs is None:
+                        return None
+            if vecs is None:
+                vecs = []
+                for item in chunk:
+                    try:
+                        single = self._post_embedding_request(item, 1)
+                    except (OSError, ValueError, TypeError, urllib.error.URLError, http.client.HTTPException):
+                        return None
+                    if single is None:
+                        return None
+                    vecs.append(single[0])
+            for v in vecs:
+                if dim is None:
+                    dim = int(v.size)
+                elif int(v.size) != dim:
+                    return None
+            all_vecs.extend(vecs)
+        return all_vecs
+
+    def _compute_semantic_scores(
+        self,
+        query: str,
+        pages: Sequence[str],
+        middle_indices: Sequence[int],
+    ) -> tuple[np.ndarray | None, float]:
+        if not self.hub_http_url or self.semantic_weight <= 0.0 or not middle_indices:
+            return None, 0.0
+        t0 = time.perf_counter()
+        all_texts = [query, *(pages[i] for i in middle_indices)]
+        keys = [sha256(txt.encode("utf-8")).digest() for txt in all_texts]
+        cached = self._embed_cache.get_many(keys)
+
+        hits = 0
+        misses = 0
+        missing_by_key: dict[bytes, str] = {}
+        for key, txt, vec in zip(keys, all_texts, cached, strict=True):
+            if vec is not None:
+                hits += 1
+            else:
+                misses += 1
+                if key not in missing_by_key:
+                    missing_by_key[key] = txt
+
+        fetched_map: dict[bytes, np.ndarray] = {}
+        if missing_by_key:
+            miss_keys = list(missing_by_key.keys())
+            miss_texts = [missing_by_key[k] for k in miss_keys]
+            fetched = self._fetch_embeddings(miss_texts)
+            if fetched is None:
+                return None, 0.0
+            pairs = list(zip(miss_keys, fetched, strict=True))
+            self._embed_cache.put_many(pairs)
+            fetched_map = dict(pairs)
+
+        resolved: list[np.ndarray] = []
+        for key, vec in zip(keys, cached, strict=True):
+            item = vec if vec is not None else fetched_map.get(key)
+            if item is None:
+                return None, 0.0
+            resolved.append(item)
+
+        q_vec = resolved[0]
+        if any(v.shape != q_vec.shape for v in resolved[1:]):
+            return None, 0.0
+
+        sem_scores = np.zeros(len(pages), dtype=np.float32)
+        for page_idx, p_vec in zip(middle_indices, resolved[1:], strict=True):
+            sem_scores[page_idx] = float(np.clip(np.dot(q_vec, p_vec), -1.0, 1.0))
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with self._lock:
+            self._semantic_calls += 1
+            self._embed_cache_hits += hits
+            self._embed_cache_misses += misses
+            self._semantic_ms_total += elapsed_ms
+        return sem_scores, elapsed_ms
+
     def _score_batches(self, feats: np.ndarray) -> tuple[np.ndarray, int, str]:
-        n_pages = len(feats)
         if self.hub_sock and os.path.exists(self.hub_sock):
             try:
-                out = np.empty(n_pages, dtype=np.float32)
-                total_us = 0
-                buf = np.zeros((1, CODA_KV_PAGES, 1, CODA_KV_FEAT_DIM), dtype="<f4")
-                expected_bytes = CODA_KV_PAGES * 4
-                for start in range(0, n_pages, CODA_KV_PAGES):
-                    chunk = feats[start : start + CODA_KV_PAGES]
-                    count = len(chunk)
-                    buf.fill(0.0)
-                    buf[0, :count, 0, :] = chunk
-                    raw, infer_us = self._client.infer(self.slot, buf.tobytes())
-                    if len(raw) != expected_bytes:
-                        raise ValueError(f"unexpected {self.slot} output bytes: {len(raw)} != {expected_bytes}")
-                    scores = np.frombuffer(raw, dtype="<f4").reshape(CODA_KV_PAGES)
-                    if not np.isfinite(scores[:count]).all():
-                        raise ValueError(f"non-finite {self.slot} scores")
-                    out[start : start + count] = scores[:count]
-                    total_us += int(infer_us)
+                out, total_us = _infer_padded_batches(self._client, self.slot, feats, CODA_KV_PAGES)
                 return out, total_us, "hailo-hub"
             except (OSError, HailoHubSocketError, ValueError):
                 pass
@@ -476,8 +763,9 @@ class NpuSparseKvCompactor:
         keep_k: int | None = None,
         sink_pages: int | None = None,
         recent_pages: int | None = None,
+        semantic_scores: np.ndarray | Sequence[float] | None = None,
     ) -> dict[str, Any]:
-        """Score ``(N, 32)`` page features and return protected top-K eviction mask."""
+        """Score ``(N, 32)`` page features (optionally blended with semantic similarity) and return eviction mask."""
         t0 = time.perf_counter()
         try:
             feats = np.asarray(page_features, dtype=np.float32)
@@ -487,6 +775,15 @@ class NpuSparseKvCompactor:
             raise ValueError(f"page_features must have shape (N, {CODA_KV_FEAT_DIM}) with N > 0")
         if not np.isfinite(feats).all():
             raise ValueError("page_features must be finite")
+
+        sem_arr: np.ndarray | None = None
+        if semantic_scores is not None:
+            try:
+                sem_arr = np.asarray(semantic_scores, dtype=np.float32)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"invalid semantic_scores: {exc}") from None
+            if sem_arr.ndim != 1 or len(sem_arr) != len(feats) or not np.isfinite(sem_arr).all():
+                raise ValueError(f"semantic_scores must be finite 1D length {len(feats)}")
 
         eff_ratio = self.keep_ratio if keep_ratio is None else _check_finite(keep_ratio, "keep_ratio")
         if keep_k is not None:
@@ -519,7 +816,13 @@ class NpuSparseKvCompactor:
         if middle_k >= len(middle_idx):
             keep_mask[middle_idx] = True
         elif middle_k > 0:
-            order = np.lexsort((middle_idx, -scores[middle_idx]))[:middle_k]
+            if sem_arr is not None and self.semantic_weight > 0.0:
+                rank_scores = _blend_hybrid_middle_scores(
+                    scores[middle_idx], feats[middle_idx], sem_arr[middle_idx], self.semantic_weight
+                )
+            else:
+                rank_scores = scores[middle_idx]
+            order = np.lexsort((middle_idx, -rank_scores))[:middle_k]
             keep_mask[middle_idx[order]] = True
 
         hot = np.flatnonzero(keep_mask)
@@ -550,7 +853,7 @@ class NpuSparseKvCompactor:
         *,
         force: bool | None = None,
     ) -> tuple[Mapping[str, Any], dict[str, Any]]:
-        """Compact an overlong prompt/message block via ``coda_kv_scorer``, or bypass in <1 us."""
+        """Compact an overlong prompt/message block via hybrid semantic + ``coda_kv_scorer``, or bypass in <1 us."""
         if force is False or (force is None and not self.enabled):
             return body, {"evicted": False, "bypassed": True}
 
@@ -577,7 +880,17 @@ class NpuSparseKvCompactor:
             recent_pages=eff_recent,
             context_tokens=max(1024, len(text) // 4),
         )
-        res = self.evict_pages(feats, recent_pages=eff_recent)
+        n_pages = len(pages)
+        target_keep = min(n_pages, max(1, math.ceil(n_pages * self.keep_ratio)))
+        mid_start = min(self.sink_pages, n_pages)
+        mid_end = max(mid_start, n_pages - eff_recent)
+        middle_indices = range(mid_start, mid_end)
+        sem_scores: np.ndarray | None = None
+        sem_ms = 0.0
+        if target_keep < n_pages and len(middle_indices) > 0:
+            sem_scores, sem_ms = self._compute_semantic_scores(query, pages, middle_indices)
+
+        res = self.evict_pages(feats, recent_pages=eff_recent, semantic_scores=sem_scores)
         keep_mask = list(res["keep_mask"])
         if keep_mask and not keep_mask[-1]:
             keep_mask[-1] = True
@@ -611,6 +924,8 @@ class NpuSparseKvCompactor:
             "backend": res["backend"],
             "infer_us": res["infer_us"],
             "total_ms": res["total_ms"],
+            "semantic_used": sem_scores is not None,
+            "semantic_ms": round(sem_ms, 3),
         }
 
     def telemetry(self) -> dict[str, Any]:
@@ -618,11 +933,13 @@ class NpuSparseKvCompactor:
             return {
                 "enabled": self.enabled,
                 "hub_sock": self.hub_sock,
+                "hub_http_url": self.hub_http_url,
                 "slot": self.slot,
                 "min_chars": self.min_chars,
                 "keep_ratio": self.keep_ratio,
                 "sink_pages": self.sink_pages,
                 "recent_pages": self.recent_pages,
+                "semantic_weight": self.semantic_weight,
                 "requests": self._requests,
                 "compacted_requests": self._compacted_requests,
                 "bypassed_requests": self._bypassed_requests,
@@ -631,6 +948,11 @@ class NpuSparseKvCompactor:
                 "pages_evicted_total": self._pages_evicted_total,
                 "chars_saved_total": self._chars_saved_total,
                 "npu_ms_total": round(self._npu_ms_total, 3),
+                "semantic_calls": self._semantic_calls,
+                "embed_cache_hits": self._embed_cache_hits,
+                "embed_cache_misses": self._embed_cache_misses,
+                "semantic_ms_total": round(self._semantic_ms_total, 3),
+                "embed_cache_entries": len(self._embed_cache),
             }
 
 
@@ -907,26 +1229,9 @@ class NpuTreePrunerClient:
         )
 
     def _score_batches(self, feats: np.ndarray) -> tuple[np.ndarray, int, str]:
-        n = len(feats)
         if self.hub_sock and os.path.exists(self.hub_sock):
             try:
-                out = np.empty(n, dtype=np.float32)
-                total_us = 0
-                buf = np.zeros((1, TREE_MAX_BRANCHES, 1, TREE_FEAT_DIM), dtype="<f4")
-                expected_bytes = TREE_MAX_BRANCHES * 4
-                for start in range(0, n, TREE_MAX_BRANCHES):
-                    chunk = feats[start : start + TREE_MAX_BRANCHES]
-                    count = len(chunk)
-                    buf.fill(0.0)
-                    buf[0, :count, 0, :] = chunk
-                    raw, infer_us = self._client.infer(self.slot, buf.tobytes())
-                    if len(raw) != expected_bytes:
-                        raise ValueError(f"unexpected {self.slot} output bytes: {len(raw)} != {expected_bytes}")
-                    scores = np.frombuffer(raw, dtype="<f4").reshape(TREE_MAX_BRANCHES)
-                    if not np.isfinite(scores[:count]).all():
-                        raise ValueError(f"non-finite {self.slot} scores")
-                    out[start : start + count] = scores[:count]
-                    total_us += int(infer_us)
+                out, total_us = _infer_padded_batches(self._client, self.slot, feats, TREE_MAX_BRANCHES)
                 return out, total_us, "hailo-hub"
             except (OSError, HailoHubSocketError, ValueError):
                 pass

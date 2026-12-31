@@ -1,0 +1,582 @@
+"""Tests for hybrid semantic (TinyCLIP) + coda_kv_scorer sparse-KV eviction and Unix-socket pooling."""
+
+from __future__ import annotations
+
+import copy
+import http.server
+import json
+import os
+import socket
+import struct
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from hccomposer.npu_control import (
+    CMD_INFER_BATCH,
+    CODA_KV_FEAT_DIM,
+    CODA_KV_PAGES,
+    CODA_KV_SLOT,
+    NpuSparseKvCompactor,
+    cpu_score_kv_features,
+    split_text_pages,
+)
+from hccomposer.npu_router import (
+    CMD_INFER,
+    REQ_HDR,
+    RESP_HDR,
+    HailoHubSocketClient,
+)
+
+
+def _recv_exact(conn: socket.socket, n: int) -> bytes:
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        r = conn.recv_into(view[got:])
+        if r == 0:
+            raise ConnectionError("closed")
+        got += r
+    return bytes(buf)
+
+
+class _ConfigurableMockHub:
+    """Mock Hailo Unix-socket hub configurable for keep-alive vs 1-shot and CMD_INFER_BATCH support."""
+
+    def __init__(
+        self,
+        sock_path: Path,
+        *,
+        one_shot: bool = False,
+        support_batch: bool = True,
+    ) -> None:
+        self.sock_path = sock_path
+        self.one_shot = one_shot
+        self.support_batch = support_batch
+        self.accept_count = 0
+        self.cmds: list[tuple[int, str, int]] = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if sock_path.exists():
+            sock_path.unlink()
+        self._srv.bind(os.fspath(sock_path))
+        self._srv.listen(16)
+        self._srv.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self) -> _ConfigurableMockHub:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        self._srv.close()
+        if self.sock_path.exists():
+            self.sock_path.unlink()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with self._lock:
+                self.accept_count += 1
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _score_coda_chunk(self, chunk: bytes) -> bytes:
+        arr = np.frombuffer(chunk, dtype="<f4").reshape(CODA_KV_PAGES, CODA_KV_FEAT_DIM)
+        return cpu_score_kv_features(arr).astype("<f4").tobytes()
+
+    def _handle(self, conn: socket.socket) -> None:
+        item_bytes = CODA_KV_PAGES * CODA_KV_FEAT_DIM * 4
+        with conn:
+            conn.settimeout(1.0)
+            while not self._stop.is_set():
+                try:
+                    hdr = _recv_exact(conn, REQ_HDR.size)
+                except (ConnectionError, TimeoutError, OSError):
+                    break
+                cmd, name_len, payload_len = REQ_HDR.unpack(hdr)
+                slot = _recv_exact(conn, name_len).decode("utf-8")
+                payload = _recv_exact(conn, payload_len)
+                with self._lock:
+                    self.cmds.append((cmd, slot, payload_len))
+
+                if cmd == CMD_INFER and slot == CODA_KV_SLOT and payload_len == item_bytes:
+                    out = self._score_coda_chunk(payload)
+                    conn.sendall(RESP_HDR.pack(0, len(out), 350) + out)
+                elif cmd == CMD_INFER_BATCH and slot == CODA_KV_SLOT:
+                    if not self.support_batch:
+                        err = b"unknown cmd=5"
+                        conn.sendall(RESP_HDR.pack(1, len(err), 0) + err)
+                    else:
+                        (count,) = struct.unpack("<I", payload[:4])
+                        body = payload[4:]
+                        assert len(body) == count * item_bytes
+                        outs = [
+                            self._score_coda_chunk(body[i * item_bytes : (i + 1) * item_bytes])
+                            for i in range(count)
+                        ]
+                        out = b"".join(outs)
+                        conn.sendall(RESP_HDR.pack(0, len(out), 350 * count) + out)
+                else:
+                    err = f"bad cmd/slot {cmd}:{slot}".encode()
+                    conn.sendall(RESP_HDR.pack(1, len(err), 0) + err)
+
+                if self.one_shot:
+                    break
+
+
+@contextmanager
+def _serve_embeddings(
+    embed_fn,
+    *,
+    reject_list_input: bool = False,
+    raw_override: tuple[int, bytes] | None = None,
+):
+    requests_log: list[dict[str, Any]] = []
+    lock = threading.Lock()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0"))
+            raw_req = self.rfile.read(n)
+            req_doc = json.loads(raw_req.decode("utf-8"))
+            with lock:
+                requests_log.append(req_doc)
+
+            if raw_override is not None:
+                code, payload = raw_override
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            inp = req_doc.get("input")
+            if reject_list_input and isinstance(inp, list):
+                err = json.dumps({"error": "only single string input supported"}).encode()
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+
+            texts = [inp] if isinstance(inp, str) else list(inp)
+            data = []
+            for idx, txt in enumerate(texts):
+                vec = np.asarray(embed_fn(txt), dtype=np.float32)
+                data.append({"object": "embedding", "index": idx, "embedding": [float(x) for x in vec]})
+            body = json.dumps(
+                {
+                    "object": "list",
+                    "model": "tinyclip_mock",
+                    "data": data,
+                    "infer_ms": 1.5 * len(texts),
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}", requests_log
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)
+
+
+def _make_long_doc_with_needles(*, n_pages: int = 28) -> tuple[str, str, str]:
+    """Build a >16K-char prompt with a zero-keyword-overlap semantic needle and an exact-keyword needle."""
+    filler_pages = [
+        f"Archive entry {i:03d}: ordinary meteorological barometric humidity observation station log "
+        + ("routine atmospheric pressure reading nominal baseline " * 9)
+        for i in range(n_pages)
+    ]
+    filler_pages[0] = "SINK_HEADER_0: System calibration rules and safety verification directives."
+    filler_pages[1] = "SINK_HEADER_1: Record every hardware parameter accurately."
+    # Zero keyword overlap with query: "What cooling paste identifier did the manifold assembly require?"
+    semantic_needle = (
+        "THERMAL_SPEC_NOTE: Apply thermal grease compound KRYO-9921 thinly across bronze flange joints "
+        "before torquing fasteners to 4.75 Newton-meters."
+    )
+    filler_pages[5] = semantic_needle
+    # Exact keyword needle for a second check
+    keyword_needle = (
+        "AUXILIARY_LOG: The manifold assembly valve clearance tolerance is 0.14 millimeters under load."
+    )
+    filler_pages[10] = keyword_needle
+    filler_pages[-1] = "RECENT_TAIL_FINAL: Summarize findings for engineering review."
+    return "\n\n".join(filler_pages), semantic_needle, keyword_needle
+
+
+def _topic_embed(text: str) -> np.ndarray:
+    """Deterministic 8-D semantic space mapping cooling-paste query & thermal-grease needle together."""
+    low = text.lower()
+    if any(k in low for k in ("cooling paste", "thermal grease", "kryo-9921")):
+        return np.array([0.96, 0.25, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    if "valve clearance" in low or "manifold" in low:
+        return np.array([0.10, 0.10, 0.95, 0.20, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    return np.array([0.0, 0.0, 0.05, 0.05, 0.95, 0.25, 0.10, 0.05], dtype=np.float32)
+
+
+def test_zero_keyword_overlap_semantic_needle_kept_and_keyword_needle_preserved(tmp_path: Path):
+    doc, semantic_needle, keyword_needle = _make_long_doc_with_needles(n_pages=28)
+    query = "What cooling paste identifier did the manifold assembly require?"
+    # Confirm literally zero word overlap between query and semantic_needle!
+    q_words = set(query.lower().replace("?", "").split())
+    n_words = set(semantic_needle.lower().replace(":", "").replace(".", "").split())
+    assert q_words.isdisjoint(n_words)
+
+    body = {
+        "model": "compact-4b",
+        "messages": [
+            {"role": "system", "content": doc},
+            {"role": "user", "content": query},
+        ],
+    }
+
+    sock_path = tmp_path / "hub.sock"
+    with _ConfigurableMockHub(sock_path) as _hub, _serve_embeddings(_topic_embed) as (hub_url, reqs):
+        # 1. Baseline lexical-only compactor misses the zero-keyword-overlap semantic needle at page 5.
+        lex_only = NpuSparseKvCompactor(
+            hub_sock=os.fspath(sock_path),
+            hub_http_url=None,
+            min_chars=4000,
+            keep_ratio=0.30,
+            sink_pages=2,
+            recent_pages=4,
+        )
+        lex_out, lex_stats = lex_only.compact_request(body)
+        assert lex_stats["evicted"] is True
+        assert lex_stats["semantic_used"] is False
+        assert "KRYO-9921" not in lex_out["messages"][0]["content"]
+
+        # 2. Hybrid semantic + coda_kv_scorer preserves BOTH the zero-overlap needle AND exact-keyword needle!
+        hybrid = NpuSparseKvCompactor(
+            hub_sock=os.fspath(sock_path),
+            hub_http_url=hub_url,
+            semantic_weight=0.55,
+            min_chars=4000,
+            keep_ratio=0.30,
+            sink_pages=2,
+            recent_pages=4,
+        )
+        orig_snapshot = copy.deepcopy(body)
+        hyb_out, hyb_stats = hybrid.compact_request(body)
+        assert body == orig_snapshot
+        assert hyb_stats["evicted"] is True
+        assert hyb_stats["semantic_used"] is True
+        assert hyb_stats["backend"] == "hailo-hub"
+        assert hyb_stats["pages_evicted"] >= 16
+        compacted = hyb_out["messages"][0]["content"]
+        assert "SINK_HEADER_0" in compacted
+        assert "SINK_HEADER_1" in compacted
+        assert "RECENT_TAIL_FINAL" in compacted
+        assert "KRYO-9921" in compacted
+        assert "valve clearance tolerance" in compacted
+        assert len(reqs) == 1  # single batched POST /v1/embeddings for query + 22 middle pages
+
+        tele = hybrid.telemetry()
+        assert tele["semantic_calls"] == 1
+        assert tele["embed_cache_hits"] == 0
+        assert tele["embed_cache_misses"] > 0
+        assert tele["semantic_ms_total"] >= 0.0
+        assert keyword_needle in compacted
+
+
+def test_embedding_lru_cache_hits_batching_and_single_string_fallback(tmp_path: Path):
+    doc, _, _ = _make_long_doc_with_needles(n_pages=28)
+    body = {
+        "model": "compact-4b",
+        "messages": [
+            {"role": "system", "content": doc},
+            {"role": "user", "content": "What cooling paste identifier did the manifold assembly require?"},
+        ],
+    }
+    pages = split_text_pages(doc, target_chars=384, max_pages=256)
+    n_middle = len(pages) - 2 - 4
+
+    with _serve_embeddings(_topic_embed) as (hub_url, reqs):
+        comp = NpuSparseKvCompactor(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url=hub_url,
+            min_chars=4000,
+            keep_ratio=0.30,
+            sink_pages=2,
+            recent_pages=4,
+            embed_cache_max_entries=2048,
+        )
+        # Call 1: cold cache -> 1 batched HTTP call for query + all middle pages.
+        _, s1 = comp.compact_request(body)
+        assert s1["semantic_used"] is True
+        assert len(reqs) == 1
+        t1 = comp.telemetry()
+        assert t1["semantic_calls"] == 1
+        assert t1["embed_cache_hits"] == 0
+        assert t1["embed_cache_misses"] == 1 + n_middle
+
+        # Call 2: exact same prompt -> 0 HTTP calls, 100% cache hits!
+        _, s2 = comp.compact_request(body)
+        assert s2["semantic_used"] is True
+        assert len(reqs) == 1  # zero new HTTP calls!
+        t2 = comp.telemetry()
+        assert t2["semantic_calls"] == 2
+        assert t2["embed_cache_hits"] == 1 + n_middle
+        assert t2["embed_cache_misses"] == 1 + n_middle
+
+        # Call 3: new follow-up query over the same document -> only 1 new query text sent over HTTP!
+        body_turn2 = {
+            "model": "compact-4b",
+            "messages": [
+                {"role": "system", "content": doc},
+                {"role": "user", "content": "Which flange compound was required for thermal transfer?"},
+            ],
+        }
+        _, s3 = comp.compact_request(body_turn2)
+        assert s3["semantic_used"] is True
+        assert len(reqs) == 2
+        assert isinstance(reqs[-1]["input"], str) or len(reqs[-1]["input"]) == 1
+        t3 = comp.telemetry()
+        assert t3["embed_cache_hits"] == 1 + 2 * n_middle
+        assert t3["embed_cache_misses"] == 2 + n_middle
+
+    # Verify batch chunking <= 32 texts per HTTP request on a 45-page document.
+    big_doc, _, _ = _make_long_doc_with_needles(n_pages=46)
+    big_body = {
+        "model": "compact-4b",
+        "messages": [
+            {"role": "system", "content": big_doc},
+            {"role": "user", "content": "What cooling paste identifier was needed?"},
+        ],
+    }
+    with _serve_embeddings(_topic_embed) as (hub_url, reqs):
+        comp_big = NpuSparseKvCompactor(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url=hub_url,
+            min_chars=4000,
+            keep_ratio=0.30,
+            sink_pages=2,
+            recent_pages=4,
+        )
+        out_big, stats_big = comp_big.compact_request(big_body)
+        assert stats_big["semantic_used"] is True
+        assert "KRYO-9921" in out_big["messages"][0]["content"]
+        assert len(reqs) >= 2
+        for r in reqs:
+            inp = r["input"]
+            assert (1 if isinstance(inp, str) else len(inp)) <= 32
+
+    # Verify graceful sequential fallback when hub only accepts single-string `input`.
+    with _serve_embeddings(_topic_embed, reject_list_input=True) as (hub_url, reqs):
+        comp_seq = NpuSparseKvCompactor(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url=hub_url,
+            min_chars=4000,
+            keep_ratio=0.30,
+            sink_pages=2,
+            recent_pages=4,
+            embed_cache_max_entries=8,
+        )
+        out_seq, stats_seq = comp_seq.compact_request(body)
+        assert stats_seq["semantic_used"] is True
+        assert "KRYO-9921" in out_seq["messages"][0]["content"]
+        assert any(isinstance(r["input"], str) for r in reqs)
+        # Bounded LRU capacity is strictly respected.
+        assert comp_seq.telemetry()["embed_cache_entries"] == 8
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unreachable",
+        "http_500",
+        "malformed_json",
+        "overflow_int",
+        "nan_value",
+        "wrong_count",
+        "zero_vector",
+    ],
+)
+def test_semantic_http_failures_fail_open_cleanly(tmp_path: Path, case: str):
+    doc, _, _ = _make_long_doc_with_needles(n_pages=28)
+    body = {
+        "model": "compact-4b",
+        "messages": [
+            {"role": "system", "content": doc},
+            {"role": "user", "content": "What is the manifold assembly valve clearance tolerance?"},
+        ],
+    }
+    sock_path = tmp_path / "hub.sock"
+
+    raw_cases: dict[str, tuple[int, bytes]] = {
+        "http_500": (500, b'{"error":"internal error"}'),
+        "malformed_json": (200, b"{not valid json"),
+        "overflow_int": (200, ('{"data":[{"index":0,"embedding":[' + ("1" + "0" * 400) + "]}").encode() + b"}"),
+        "nan_value": (200, b'{"data":[{"index":0,"embedding":[NaN, 1.0]}]}'),
+        "wrong_count": (200, b'{"data":[{"index":0,"embedding":[1.0, 0.0]}]}'),
+        "zero_vector": (200, b'{"data":[{"index":0,"embedding":[0.0, 0.0, 0.0]}]}'),
+    }
+
+    with _ConfigurableMockHub(sock_path) as _hub:
+        if case == "unreachable":
+            comp = NpuSparseKvCompactor(
+                hub_sock=os.fspath(sock_path),
+                hub_http_url="http://127.0.0.1:1",
+                min_chars=4000,
+                keep_ratio=0.35,
+                sink_pages=2,
+                recent_pages=4,
+                timeout_s=0.3,
+            )
+            out, stats = comp.compact_request(body)
+        else:
+            with _serve_embeddings(_topic_embed, raw_override=raw_cases[case]) as (hub_url, _):
+                comp = NpuSparseKvCompactor(
+                    hub_sock=os.fspath(sock_path),
+                    hub_http_url=hub_url,
+                    min_chars=4000,
+                    keep_ratio=0.35,
+                    sink_pages=2,
+                    recent_pages=4,
+                    timeout_s=0.5,
+                )
+                out, stats = comp.compact_request(body)
+
+        assert stats["evicted"] is True
+        assert stats["backend"] == "hailo-hub"
+        assert stats["semantic_used"] is False
+        assert "SINK_HEADER_0" in out["messages"][0]["content"]
+        assert "RECENT_TAIL_FINAL" in out["messages"][0]["content"]
+        assert "valve clearance tolerance" in out["messages"][0]["content"]
+        assert comp.telemetry()["semantic_calls"] == 0
+
+
+def test_persistent_socket_reuse_oneshot_reconnect_and_cmd_infer_batch_fallback(tmp_path: Path):
+    rng = np.random.default_rng(12345)
+    feats_small = rng.uniform(0.0, 1.0, (24, CODA_KV_FEAT_DIM)).astype(np.float32)
+    feats_multi = rng.uniform(0.0, 1.0, (140, CODA_KV_FEAT_DIM)).astype(np.float32)  # 3 x 64-page batches
+
+    # 1. Keep-alive hub with CMD_INFER_BATCH=5: single persistent socket reused across threads & calls!
+    sock_ka = tmp_path / "ka.sock"
+    with _ConfigurableMockHub(sock_ka, one_shot=False, support_batch=True) as hub:
+        comp = NpuSparseKvCompactor(hub_sock=os.fspath(sock_ka), keep_ratio=0.4)
+        # Run across separate threads to prove locked persistent pool reuses ONE socket across threads.
+        results: list[dict[str, Any]] = []
+        errors: list[Exception] = []
+
+        def _worker() -> None:
+            try:
+                results.append(comp.evict_pages(feats_small))
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        assert not errors
+        assert len(results) == 4
+        assert all(r["backend"] == "hailo-hub" for r in results)
+        assert hub.accept_count == 1  # single persistent Unix socket reused across all 4 threads!
+
+        # Multi-batch (>64 pages) uses CMD_INFER_BATCH = 5 in ONE round-trip on the SAME socket!
+        res_batch = comp.evict_pages(feats_multi, keep_ratio=0.35)
+        assert res_batch["backend"] == "hailo-hub"
+        assert res_batch["n_pages"] == 140
+        assert hub.accept_count == 1
+        assert any(cmd == CMD_INFER_BATCH and slot == CODA_KV_SLOT for cmd, slot, _ in hub.cmds)
+
+        # Verify scores match CPU reference exactly.
+        ref_comp = NpuSparseKvCompactor(hub_sock=os.fspath(tmp_path / "absent.sock"), keep_ratio=0.35)
+        res_ref = ref_comp.evict_pages(feats_multi, keep_ratio=0.35)
+        assert res_batch["keep_mask"] == res_ref["keep_mask"]
+
+    # 2. 1-shot hub (closes socket after every single response): transparent 1-shot reconnect succeeds!
+    sock_os = tmp_path / "oneshot.sock"
+    with _ConfigurableMockHub(sock_os, one_shot=True, support_batch=False) as hub_os:
+        comp_os = NpuSparseKvCompactor(hub_sock=os.fspath(sock_os), keep_ratio=0.4)
+        for _ in range(3):
+            r = comp_os.evict_pages(feats_small)
+            assert r["backend"] == "hailo-hub"
+        assert hub_os.accept_count == 3
+
+    # 3. Older keep-alive hub rejecting CMD_INFER_BATCH (status=1): falls back cleanly to sequential CMD_INFER=1!
+    sock_old = tmp_path / "old.sock"
+    with _ConfigurableMockHub(sock_old, one_shot=False, support_batch=False) as hub_old:
+        comp_old = NpuSparseKvCompactor(hub_sock=os.fspath(sock_old), keep_ratio=0.35)
+        r1 = comp_old.evict_pages(feats_multi, keep_ratio=0.35)
+        assert r1["backend"] == "hailo-hub"
+        batch_attempts_1 = [c for c in hub_old.cmds if c[0] == CMD_INFER_BATCH]
+        infer_calls_1 = [c for c in hub_old.cmds if c[0] == CMD_INFER]
+        assert len(batch_attempts_1) == 1
+        assert len(infer_calls_1) == 3  # 140 pages -> 3 batches of 64
+
+        # Second multi-batch call remembers batch unsupported on this connection (no wasted CMD_INFER_BATCH).
+        r2 = comp_old.evict_pages(feats_multi, keep_ratio=0.35)
+        assert r2["backend"] == "hailo-hub"
+        assert r2["keep_mask"] == r1["keep_mask"]
+        assert len([c for c in hub_old.cmds if c[0] == CMD_INFER_BATCH]) == 1
+        assert len([c for c in hub_old.cmds if c[0] == CMD_INFER]) == 6
+        assert hub_old.accept_count == 1
+
+    # Direct client close() is idempotent.
+    client = HailoHubSocketClient(os.fspath(tmp_path / "absent.sock"))
+    client.close()
+    client.close()
+
+
+def test_from_env_semantic_configuration_and_validation():
+    assert NpuSparseKvCompactor.from_env({}) is None
+
+    c_lex = NpuSparseKvCompactor.from_env({"SPLICE_NPU_KV_EVICT": "1"})
+    assert c_lex is not None
+    assert c_lex.hub_http_url is None
+
+    c_sem = NpuSparseKvCompactor.from_env({"SPLICE_NPU_KV_EVICT": "1", "SPLICE_NPU_KV_SEMANTIC": "1"})
+    assert c_sem is not None
+    assert c_sem.hub_http_url == "http://127.0.0.1:8895"
+    assert c_sem.semantic_weight == pytest.approx(0.55)
+
+    c_url = NpuSparseKvCompactor.from_env(
+        {"SPLICE_NPU_KV_EVICT": "1", "SPLICE_NPU_HUB_URL": "http://127.0.0.1:9911/"}
+    )
+    assert c_url is not None
+    assert c_url.hub_http_url == "http://127.0.0.1:9911"
+
+    c_off = NpuSparseKvCompactor.from_env(
+        {
+            "SPLICE_NPU_KV_EVICT": "1",
+            "SPLICE_NPU_KV_SEMANTIC": "0",
+            "SPLICE_NPU_HUB_URL": "http://127.0.0.1:9911",
+        }
+    )
+    assert c_off is not None
+    assert c_off.hub_http_url is None
+
+    with pytest.raises(ValueError, match="semantic_weight"):
+        NpuSparseKvCompactor(semantic_weight=1.5)
+    with pytest.raises(ValueError, match="hub_http_url"):
+        NpuSparseKvCompactor(hub_http_url="file:///etc/passwd")
