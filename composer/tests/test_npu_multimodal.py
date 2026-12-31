@@ -765,3 +765,115 @@ def test_non_native_stream_invokes_hub_exactly_once(tmp_path: Path):
         assert err_calls[0][:2] == ("POST", "/v1/audio/transcriptions")
         assert door_err.telemetry()["fail_open_count"] == 1
         assert chunks2[-1] == "data: [DONE]\n\n"
+
+
+def test_specfabric_fallback_after_hub_failure_makes_one_media_attempt():
+    """Regression: SpecFabric fallback recursively calls complete() — when
+    the NPU hub fails open, fallback must NOT re-run pre-splice a second time."""
+
+    class BoomSpec:
+        def run(self, *args: Any, **kwargs: Any) -> Any:
+            raise RouteError(502, "spec leg dead")
+
+    class FallbackEngine(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            ans = json.dumps({
+                "id": "c-fb",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "qwen-apple",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "fallback ok"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(ans)))
+            self.end_headers()
+            self.wfile.write(ans)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    class _EP:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.model = "qwen-apple"
+            self.aliases = ()
+            self.xkv = False
+            self.family = ""
+
+    class SpecFallbackRouter:
+        def __init__(self, eng_url: str) -> None:
+            self.modes = {
+                "single:apple": (object(), "fp1"),
+                "specfabric:b60->apple via shm": (object(), "fp2"),
+            }
+            self.endpoints: dict[str, Any] = {"apple": _EP(eng_url)}
+            self._quarantined: set[str] = set()
+            self._specfabric_executor = True
+
+        def uses_handoff(self, model: str) -> bool:
+            return False
+
+        def _healthy_engines(self) -> set[str]:
+            return {"apple"}
+
+        def _best_single(self, request: Any, model: str, failed: str) -> str:
+            return "single:apple"
+
+        def complete(self, body: dict[str, Any]) -> dict[str, Any]:
+            if body.get("decide_only"):
+                if body.get("model") == "single:apple":
+                    return {"mode": "single:apple", "prompt_tokens": 8, "forced": True}
+                return {
+                    "mode": "specfabric:b60->apple via shm",
+                    "prompt_tokens": 8,
+                    "forced": False,
+                    "specfabric": {"draft": {"url": "http://d"}, "target": {"url": "http://t"}},
+                }
+            return {
+                "model": "single:apple",
+                "choices": [{"index": 0, "text": "fallback ok", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 2},
+            }
+
+    hub_err, err_calls = _fake_hub(status_code=500)
+    eng_srv = ThreadingHTTPServer(("127.0.0.1", 0), FallbackEngine)
+    with serving(hub_err) as hub_url, serving(eng_srv) as eng_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url)
+        splice = Splice(
+            SpecFallbackRouter(eng_url),  # type: ignore[arg-type]
+            spec=BoomSpec(),
+            apply_template=lambda url, m: "templated",
+            npu_multimodal=door,
+        )
+        req = {
+            "model": "specfabric:b60->apple via shm",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "listen"},
+                    {"type": "input_audio", "input_audio": {"data": _sample_b64(), "format": "wav"}},
+                ],
+            }],
+            "max_tokens": 16,
+        }
+        # 1. complete() fallback makes exactly ONE hub attempt, not two.
+        resp = splice.complete(req)
+        assert resp["choices"][0]["message"]["content"] == "fallback ok"
+        assert resp["splice"]["fallback"]["from"] == "specfabric:b60->apple via shm"
+        assert len(err_calls) == 1
+        assert door.telemetry()["fail_open_count"] == 1
+
+        # 2. stream() through the same SpecFabric fallback also makes exactly ONE attempt.
+        err_calls.clear()
+        chunks: list[str] = []
+        splice.stream(req, chunks.append)
+        assert len(err_calls) == 1
+        assert door.telemetry()["fail_open_count"] == 2
+        assert chunks[-1] == "data: [DONE]\n\n"

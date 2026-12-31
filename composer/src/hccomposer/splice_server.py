@@ -778,6 +778,7 @@ class Splice:
         self._npu_multimodal = (
             npu_multimodal if npu_multimodal is not None else NpuMultimodalPreSplice.from_env()
         )
+        self._presplice_local = threading.local()
         self._pool = _UpstreamPool()
         self._health_ttl_s = health_ttl_s
         self._health_lock = threading.Lock()
@@ -1185,7 +1186,10 @@ class Splice:
         headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         self.validate(body)
-        body, presplice_stats = self._presplice_body(body)
+        if getattr(self._presplice_local, "active", False):
+            presplice_stats = PreSpliceStats()
+        else:
+            body, presplice_stats = self._presplice_body(body)
         max_tokens = int(body.get("max_tokens", 16))
         model = str(body.get("model", SPLICE_MODEL))
         if model == HANDOFF_MODEL and self._router.uses_handoff(model):
@@ -1234,10 +1238,17 @@ class Splice:
                 from hccomposer.planner import Request
                 single = self._router._best_single(Request(decision["prompt_tokens"], max_tokens),
                                                    AUTO if model in AUTO_MODELS else model, label)
-                result = self.complete({**body, "model": single}, on_text,
-                                       headers=headers)
+                prev_active = getattr(self._presplice_local, "active", False)
+                self._presplice_local.active = True
+                try:
+                    result = self.complete({**body, "model": single}, on_text,
+                                           headers=headers)
+                finally:
+                    self._presplice_local.active = prev_active
                 result["model"] = model
                 result["splice"]["fallback"] = {"from": label, "error": str(error)}
+                if not presplice_stats.bypassed and isinstance(result.get("splice"), dict):
+                    result["splice"].setdefault("npu_presplice", presplice_stats.to_dict())
                 return result
             usage: dict[str, int] = {"prompt_tokens": int(decision["prompt_tokens"])}
             if outcome.token_ids:
