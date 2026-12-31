@@ -1,0 +1,648 @@
+"""Tests for Invention #3: NPU Multimodal Pre-Splice Door."""
+from __future__ import annotations
+
+import base64
+import copy
+import http.server
+import json
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from hccomposer.npu_multimodal import (
+    DEFAULT_HUB_URL,
+    ENV_HUB_URL,
+    MAX_BASE64_BYTES,
+    NpuMultimodalPreSplice,
+    PreSpliceStats,
+    has_multimodal_parts,
+    imagenet_label,
+)
+from hccomposer.router import RouteError, load_router
+from hccomposer.splice_server import Splice
+from test_router import serving
+
+
+def _fake_hub(
+    *,
+    transcript: str = "hello from whisper",
+    detections: list[dict[str, Any]] | None = None,
+    predictions: list[dict[str, Any]] | None = None,
+    status_code: int = 200,
+    health_code: int = 200,
+    embed_dim: int = 512,
+):
+    """Build a local HTTP mock for hailo-hub and return (server, recorded_calls)."""
+    calls: list[tuple[str, str, dict[str, Any] | None]] = []
+    lock = threading.Lock()
+    dets = (
+        [
+            {"class_id": 0, "label": "person", "score": 0.90},
+            {"class_id": 5, "label": "bus", "score": 0.89},
+            {"class_id": 0, "label": "person", "score": 0.88},
+            {"class_id": 0, "label": "person", "score": 0.87},
+            {"class_id": 0, "label": "person", "score": 0.55},
+        ]
+        if detections is None
+        else detections
+    )
+    preds = [{"class_id": 654, "score": 0.8902}] if predictions is None else predictions
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            with lock:
+                calls.append(("GET", self.path, None))
+            if self.path == "/health":
+                self._send(health_code, {"status": "ok"} if health_code == 200 else {"status": "down"})
+                return
+            self._send(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n)) if n else {}
+            with lock:
+                calls.append(("POST", self.path, body))
+            if status_code != 200:
+                self._send(status_code, {"error": "hub error"})
+                return
+            if self.path == "/v1/audio/transcriptions":
+                self._send(200, {"text": transcript, "infer_ms": 12.5, "model": "Whisper-Base"})
+            elif self.path == "/v1/vision/detect":
+                self._send(200, {"model": "yolov8s", "count": len(dets), "detections": dets, "infer_ms": 22.1})
+            elif self.path == "/v1/vision/classify":
+                self._send(200, {"model": "resnet_v1_50", "predictions": preds, "infer_ms": 7.0})
+            elif self.path == "/v1/vision/embed":
+                self._send(
+                    200,
+                    {"model": "clip_vit_b_16_image_encoder", "dim": embed_dim, "embedding": [0.0], "infer_ms": 19.5},
+                )
+            else:
+                self._send(404, {"error": "not found"})
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    return ThreadingHTTPServer(("127.0.0.1", 0), Handler), calls
+
+
+def _unused_port_url() -> str:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    return f"http://127.0.0.1:{port}"
+
+
+def _sample_b64(payload: bytes = b"fake-media-bytes") -> str:
+    return base64.b64encode(payload).decode("ascii")
+
+
+def test_pure_text_fast_path_zero_network_calls():
+    srv, calls = _fake_hub()
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url)
+        text_payload = {
+            "model": "splice",
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "What is 2 + 2?"},
+            ],
+            "max_tokens": 16,
+        }
+        rewritten, stats = door.presplice(text_payload)
+        assert rewritten is text_payload
+        assert stats == PreSpliceStats(audio_parts=0, image_parts=0, npu_ms=0.0, bypassed=True)
+        assert calls == []
+
+        # Text-only list content also bypasses with zero network calls.
+        list_text = {
+            "model": "splice",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        }
+        assert has_multimodal_parts(list_text) is False
+        rewritten2, stats2 = door.presplice(list_text)
+        assert rewritten2 is list_text
+        assert stats2.bypassed is True
+        assert calls == []
+
+        # Completions payload without messages also bypasses.
+        cmpl = {"model": "splice", "prompt": "once upon a time"}
+        rewritten3, stats3 = door.presplice(cmpl)
+        assert rewritten3 is cmpl
+        assert stats3.bypassed is True
+        assert calls == []
+        assert door.telemetry()["fast_path_bypassed"] == 3
+
+
+@pytest.mark.parametrize("audio_fmt", ["wav", "f32"])
+def test_input_audio_rewrite_wav_and_f32(audio_fmt: str):
+    srv, calls = _fake_hub(transcript="  The quick brown fox jumps over the lazy dog.  ")
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url)
+        b64 = _sample_b64(b"\x00\x00\x80\x3f" * 16)
+        payload = {
+            "model": "Inkling-2-Mini",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Summarize what was said:"},
+                        {"type": "input_audio", "input_audio": {"data": b64, "format": audio_fmt}},
+                    ],
+                }
+            ],
+        }
+        snapshot = copy.deepcopy(payload)
+        rewritten, stats = door.presplice(payload)
+
+        assert payload == snapshot  # caller payload never mutated in place
+        assert stats.bypassed is False
+        assert stats.audio_parts == 1
+        assert stats.image_parts == 0
+        assert stats.npu_ms >= 0.0
+        assert len(calls) == 1
+        method, path, sent = calls[0]
+        assert (method, path) == ("POST", "/v1/audio/transcriptions")
+        assert sent == {"audio_b64": b64, "format": audio_fmt}
+
+        content = rewritten["messages"][0]["content"]
+        assert isinstance(content, str)
+        assert content == (
+            "Summarize what was said:\n"
+            "[Audio transcript (Hailo-10H Whisper): The quick brown fox jumps over the lazy dog.]"
+        )
+
+
+def test_image_url_data_uri_detect_and_classify_rewrite():
+    srv, calls = _fake_hub()
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url)
+        b64 = _sample_b64(b"\xff\xd8\xff\xe0fakejpeg")
+        payload = {
+            "model": "Inkling-2-Mini",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe this photo."},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ],
+                }
+            ],
+        }
+        rewritten, stats = door.presplice(payload)
+        assert stats.bypassed is False
+        assert stats.audio_parts == 0
+        assert stats.image_parts == 1
+        assert [c[1] for c in calls] == ["/v1/vision/detect", "/v1/vision/classify"]
+        assert calls[0][2] == {"image_b64": b64}
+        assert calls[1][2] == {"image_b64": b64, "top_k": 5}
+
+        content = rewritten["messages"][0]["content"]
+        assert content == (
+            "Describe this photo.\n"
+            "[Image analysis (Hailo-10H): scene=minibus (0.89); objects=person x4, bus x1]"
+        )
+
+
+def test_image_url_with_optional_embed_and_hub_label_override():
+    srv, calls = _fake_hub(
+        detections=[],
+        predictions=[{"class_id": 9999, "label": "custom_scene", "score": 0.77}],
+        embed_dim=512,
+    )
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url, include_embed=True)
+        b64 = _sample_b64(b"pngbytes")
+        payload = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}],
+                }
+            ]
+        }
+        rewritten, stats = door.presplice(payload)
+        assert stats.image_parts == 1
+        assert [c[1] for c in calls] == ["/v1/vision/detect", "/v1/vision/classify", "/v1/vision/embed"]
+        assert rewritten["messages"][0]["content"] == (
+            "[Image analysis (Hailo-10H): scene=custom_scene (0.77); objects=none; embed_dim=512]"
+        )
+
+
+def test_combined_audio_and_image_presplice():
+    srv, calls = _fake_hub(transcript="All aboard the shuttle.")
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url)
+        img_b64 = _sample_b64(b"jpg-bytes")
+        aud_b64 = _sample_b64(b"pcm-bytes")
+        payload = {
+            "model": "Inkling-2-Mini",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Combine the image and clip:"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                        {"type": "input_audio", "input_audio": {"data": aud_b64, "format": "f32"}},
+                    ],
+                }
+            ],
+        }
+        rewritten, stats = door.presplice(payload)
+        assert stats.bypassed is False
+        assert stats.image_parts == 1
+        assert stats.audio_parts == 1
+        assert [c[1] for c in calls] == ["/v1/vision/detect", "/v1/vision/classify", "/v1/audio/transcriptions"]
+        assert rewritten["messages"][0]["content"] == (
+            "Combine the image and clip:\n"
+            "[Image analysis (Hailo-10H): scene=minibus (0.89); objects=person x4, bus x1]\n"
+            "[Audio transcript (Hailo-10H Whisper): All aboard the shuttle.]"
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://169.254.169.254/latest/meta-data/",
+        "https://example.com/photo.jpg",
+        "file:///etc/passwd",
+        "ftp://internal/img.png",
+        "data:text/plain;base64,aGVsbG8=",
+        "data:image/png,raw-not-base64",
+        "",
+    ],
+)
+def test_ssrf_and_non_data_image_urls_rejected_before_hub_call(bad_url: str):
+    srv, calls = _fake_hub()
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url)
+        payload = {
+            "messages": [
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": bad_url}}]}
+            ]
+        }
+        with pytest.raises(ValueError):
+            door.presplice(payload)
+        assert calls == []
+        assert door.telemetry()["rejected_count"] == 1
+
+
+def test_audio_ssrf_url_and_bad_format_rejected():
+    srv, calls = _fake_hub()
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url)
+        with pytest.raises(ValueError):
+            door.presplice({
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "input_audio",
+                        "input_audio": {"data": "http://127.0.0.1/a.wav", "format": "wav"},
+                    }],
+                }]
+            })
+        with pytest.raises(ValueError):
+            door.presplice({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {"data": _sample_b64(), "format": "ogg"}}],
+                }]
+            })
+        assert calls == []
+
+
+def test_oversized_base64_and_invalid_base64_rejected():
+    srv, calls = _fake_hub()
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url, max_base64_bytes=64)
+        oversized = "A" * 68  # valid base64 length > 64
+        with pytest.raises(ValueError, match="exceeds"):
+            door.presplice({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{oversized}"}}],
+                }]
+            })
+        with pytest.raises(ValueError, match="exceeds"):
+            door.presplice({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {"data": oversized, "format": "wav"}}],
+                }]
+            })
+        # Also verify the default 32 MB ceiling rejects a >32 MB string without decoding.
+        default_door = NpuMultimodalPreSplice(hub_url=hub_url)
+        too_big = "A" * (MAX_BASE64_BYTES + 4)
+        with pytest.raises(ValueError, match="exceeds"):
+            default_door.presplice({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {"data": too_big, "format": "f32"}}],
+                }]
+            })
+        # Invalid base64 characters rejected cleanly.
+        with pytest.raises(ValueError, match="base64"):
+            door.presplice({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,!!!not-b64!!!"}}],
+                }]
+            })
+        assert calls == []
+
+
+def test_fail_open_when_hub_unreachable_or_errors():
+    dead_url = _unused_port_url()
+    door = NpuMultimodalPreSplice(hub_url=dead_url, timeout_s=1.0)
+    payload = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "hello"},
+                    {"type": "input_audio", "input_audio": {"data": _sample_b64(), "format": "wav"}},
+                ],
+            }
+        ]
+    }
+    rewritten, stats = door.presplice(payload)
+    assert rewritten is payload
+    assert stats.bypassed is True
+    assert stats.audio_parts == 0
+    assert stats.image_parts == 0
+    assert door.telemetry()["fail_open_count"] == 1
+
+    # HTTP 500 from hub also fails open cleanly.
+    srv, _ = _fake_hub(status_code=500)
+    with serving(srv) as hub_url:
+        door500 = NpuMultimodalPreSplice(hub_url=hub_url)
+        rewritten2, stats2 = door500.presplice(payload)
+        assert rewritten2 is payload
+        assert stats2.bypassed is True
+        assert door500.telemetry()["fail_open_count"] == 1
+
+
+def test_from_env_modes_and_disabled():
+    off = NpuMultimodalPreSplice.from_env({ENV_HUB_URL: "0"})
+    assert off.enabled is False
+    payload = {
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "input_audio", "input_audio": {"data": _sample_b64(), "format": "wav"}}],
+        }]
+    }
+    rewritten, stats = off.presplice(payload)
+    assert rewritten is payload and stats.bypassed is True
+
+    explicit = NpuMultimodalPreSplice.from_env({ENV_HUB_URL: "http://127.0.0.1:9999/"})
+    assert explicit.enabled is True
+    assert explicit.hub_url == "http://127.0.0.1:9999"
+
+    auto = NpuMultimodalPreSplice.from_env({})
+    assert auto.enabled is True
+    assert auto.hub_url == DEFAULT_HUB_URL
+
+    # Auto-probe mode succeeds when /health returns 200 ok.
+    srv, calls = _fake_hub(transcript="auto probe works")
+    with serving(srv) as hub_url:
+        probed = NpuMultimodalPreSplice(hub_url=hub_url, probe_health=True)
+        rw, st = probed.presplice(payload)
+        assert st.bypassed is False and st.audio_parts == 1
+        assert calls[0][:2] == ("GET", "/health")
+        assert "auto probe works" in rw["messages"][0]["content"]
+
+
+def test_imagenet_label_resolution():
+    assert imagenet_label(654) == "minibus"
+    assert imagenet_label(281) == "tabby"
+    assert imagenet_label(0) == "tench"
+    assert imagenet_label(999) == "toilet tissue"
+    assert imagenet_label(12345) == "class_12345"
+
+
+def _make_text_only_splice(tmp_path: Path, engine_url: str, npu_door: NpuMultimodalPreSplice) -> Splice:
+    plan = {
+        "model": {"n_layers": 32, "n_heads": 32, "n_kv_heads": 8, "head_dim": 128, "kv_bytes_per_elem": 2},
+        "engines": {"text": {"prefill_s": [0, 0.002, 0], "decode_s": [0.05, 0]}},
+        "links": {},
+        "modes": [{"type": "single", "engine": "text"}],
+    }
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    (tmp_path / "ledger").mkdir(exist_ok=True)
+    route = {
+        "plan": "plan.json",
+        "ledger": "ledger",
+        "engines": {"text": {"url": engine_url, "model": "text-only-llm"}},
+    }
+    route_path = tmp_path / "route.json"
+    route_path.write_text(json.dumps(route))
+    return Splice(load_router(route_path), npu_multimodal=npu_door)
+
+
+def test_splice_server_integration_complete_stream_and_ssrf(tmp_path: Path):
+    received_bodies: list[dict[str, Any]] = []
+
+    class TextOnlyEngine(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                data = json.dumps({"object": "list", "data": [{"id": "text-only-llm"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            received_bodies.append(body)
+            # Enforce that a strict text-only engine only ever receives string content!
+            for msg in body.get("messages", []):
+                assert isinstance(msg["content"], str), f"non-string content reached text-only LLM: {msg}"
+            if body.get("stream"):
+                sse = (
+                    b'data: {"id":"c1","object":"chat.completion.chunk","created":1,'
+                    b'"model":"text-only-llm","choices":[{"index":0,'
+                    b'"delta":{"content":"saw a minibus"},"finish_reason":null}]}\n\n'
+                    b'data: {"id":"c1","object":"chat.completion.chunk","created":1,'
+                    b'"model":"text-only-llm","choices":[{"index":0,'
+                    b'"delta":{},"finish_reason":"stop"}]}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+                return
+            ans = json.dumps({
+                "id": "c1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "text-only-llm",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "bus and voice"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(ans)))
+            self.end_headers()
+            self.wfile.write(ans)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    hub_srv, hub_calls = _fake_hub(transcript="boarding gate four")
+    eng_srv = ThreadingHTTPServer(("127.0.0.1", 0), TextOnlyEngine)
+    with serving(hub_srv) as hub_url, serving(eng_srv) as eng_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url)
+        splice = _make_text_only_splice(tmp_path, eng_url, door)
+
+        # 1. Pure-text request hits zero hub endpoints.
+        plain = splice.complete({
+            "model": "text-only-llm",
+            "messages": [{"role": "user", "content": "plain hello"}],
+            "max_tokens": 16,
+        })
+        assert plain["choices"][0]["message"]["content"] == "bus and voice"
+        assert "npu_presplice" not in plain["splice"]
+        assert hub_calls == []
+
+        # 2. Multimodal non-streaming request is rewritten before reaching text-only engine.
+        mm_req = {
+            "model": "text-only-llm",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What do you see and hear?"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{_sample_b64()}"}},
+                        {"type": "input_audio", "input_audio": {"data": _sample_b64(), "format": "f32"}},
+                    ],
+                }
+            ],
+            "max_tokens": 32,
+        }
+        resp = splice.complete(mm_req)
+        assert resp["choices"][0]["message"]["content"] == "bus and voice"
+        assert resp["splice"]["npu_presplice"]["audio_parts"] == 1
+        assert resp["splice"]["npu_presplice"]["image_parts"] == 1
+        assert resp["splice"]["npu_presplice"]["bypassed"] is False
+        sent_text = received_bodies[-1]["messages"][0]["content"]
+        assert "[Image analysis (Hailo-10H): scene=minibus (0.89); objects=person x4, bus x1]" in sent_text
+        assert "[Audio transcript (Hailo-10H Whisper): boarding gate four]" in sent_text
+
+        # 3. Multimodal streaming request also gets pre-spliced before reaching text-only engine.
+        chunks: list[str] = []
+        splice.stream(mm_req, chunks.append)
+        assert any("saw a minibus" in c for c in chunks)
+        assert chunks[-1] == "data: [DONE]\n\n"
+        stream_text = received_bodies[-1]["messages"][0]["content"]
+        assert "[Audio transcript (Hailo-10H Whisper): boarding gate four]" in stream_text
+
+        # 4. SSRF image URL returns HTTP 400 RouteError.
+        with pytest.raises(RouteError) as err:
+            splice.complete({
+                "model": "text-only-llm",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": "http://169.254.169.254/secret"}}],
+                }],
+                "max_tokens": 16,
+            })
+        assert err.value.status == 400
+
+
+def test_splice_server_fails_open_when_hub_is_down(tmp_path: Path):
+    seen_payloads: list[dict[str, Any]] = []
+
+    class PermissiveEngine(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                data = json.dumps({"object": "list", "data": [{"id": "mm-llm"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            seen_payloads.append(body)
+            ans = json.dumps({
+                "id": "c2",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "mm-llm",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                ],
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(ans)))
+            self.end_headers()
+            self.wfile.write(ans)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    eng_srv = ThreadingHTTPServer(("127.0.0.1", 0), PermissiveEngine)
+    with serving(eng_srv) as eng_url:
+        plan = {
+            "model": {"n_layers": 32, "n_heads": 32, "n_kv_heads": 8, "head_dim": 128, "kv_bytes_per_elem": 2},
+            "engines": {"mm": {"prefill_s": [0, 0.002, 0], "decode_s": [0.05, 0]}},
+            "links": {},
+            "modes": [{"type": "single", "engine": "mm"}],
+        }
+        (tmp_path / "plan.json").write_text(json.dumps(plan))
+        (tmp_path / "ledger").mkdir(exist_ok=True)
+        route_path = tmp_path / "route.json"
+        route_path.write_text(json.dumps({
+            "plan": "plan.json",
+            "ledger": "ledger",
+            "engines": {"mm": {"url": eng_url, "model": "mm-llm"}},
+        }))
+        dead_door = NpuMultimodalPreSplice(hub_url=_unused_port_url(), timeout_s=1.0)
+        splice = Splice(load_router(route_path), npu_multimodal=dead_door)
+        req = {
+            "model": "mm-llm",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "still works"},
+                    {"type": "input_audio", "input_audio": {"data": _sample_b64(), "format": "wav"}},
+                ],
+            }],
+            "max_tokens": 16,
+        }
+        resp = splice.complete(req)
+        assert resp["choices"][0]["message"]["content"] == "ok"
+        assert "npu_presplice" not in resp["splice"]
+        assert dead_door.telemetry()["fail_open_count"] == 1
+        assert isinstance(seen_payloads[-1]["messages"][0]["content"], list)
