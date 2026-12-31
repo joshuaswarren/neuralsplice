@@ -28,6 +28,9 @@ env:
   # A full commit of joshuaswarren/coreglass. To move it: pick a commit, run the gate locally
   # (python3 tools/ci_coreglass_specs.py --coreglass <checkout> --pin <commit>), then change it here.
   COREGLASS_PIN_SHA: 945c2ea542bfe1e6d2eb7935bab711382cc64553
+  # sha256sum of specs/ane-hardware.json at that commit. A pin whose pack differs is stale and fails;
+  # refresh this only after reviewing the pack's diff.
+  COREGLASS_ANE_HARDWARE_SHA256: db6a439235f50b27dda11eddf256b205bc441c9b7f4c8295938eae2f99e420f1
 
 jobs:
   # Proof receipts are content pins, not a substitute for the Lean proof job in gates.yaml:
@@ -78,6 +81,7 @@ jobs:
           python3 tools/ci_coreglass_specs.py \
             --coreglass "${RUNNER_TEMP:?}/coreglass" \
             --pin "$COREGLASS_PIN_SHA" \
+            --ane-hardware-sha256 "$COREGLASS_ANE_HARDWARE_SHA256" \
             --report "$RUNNER_TEMP/coreglass-spec-report.json"
 
       - uses: actions/upload-artifact@v4

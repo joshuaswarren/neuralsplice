@@ -12,6 +12,8 @@ such a gate could pass without having checked anything:
 * the `coreglass` that ran is not the one in the checkout;
 * the bundle is not of schema `coreglass/spec-pack/v1`, or has no kernel-numerics,
   anti-hang, GPU-register-ceilings or ANE-hardware pack;
+* the ANE hardware pack is not the reviewed one, by SHA-256: an older pack is still valid, so the
+  runner alone passes a stale one;
 * a registered kernel produces no measurements or the runner does not judge them all;
 * the runner passes a planted violation: a rounding vector that is not nearest-even, a bound the
   code contradicts, an output 2 ULP from its reference, a watchdog range no value is within, a
@@ -20,7 +22,7 @@ such a gate could pass without having checked anything:
   the code contradicts, a kernel that spills, a register count that evicts warps, an ANE engine
   at an address the chip does not have.
 
-    python3 tools/ci_coreglass_specs.py --coreglass DIR [--pin SHA] [--report FILE]
+    python3 tools/ci_coreglass_specs.py --coreglass DIR [--pin SHA] [--ane-hardware-sha256 HEX] [--report FILE]
 
 Exit 0 when the bundle and kernel observations hold and every planted violation is rejected, 1 otherwise.
 """
@@ -28,6 +30,7 @@ Exit 0 when the bundle and kernel observations hold and every planted violation 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import subprocess
@@ -266,7 +269,7 @@ def about(report, table):
         raise GateError(f"the report says ok with {report['invariants']} valid invariants; the bundle has {rows} rows")
 
 
-def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.stdout):
+def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.stdout, ane_hardware_sha256=None):
     """Run the spec runner on the registered kernels and the pinned bundle, then check the controls."""
     def say(text=""):
         print(text, file=out, flush=True)
@@ -282,6 +285,12 @@ def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.st
     if missing:
         raise GateError(f"the bundle has no {', '.join(missing)} pack, so the checks this gate exists for "
                         f"did not run")
+    if ane_hardware_sha256 is not None:
+        file = table["ane-hardware"][0]
+        digest = hashlib.sha256((specs / file).read_bytes()).hexdigest()
+        if digest != ane_hardware_sha256:
+            raise GateError(f"stale ane-hardware pack: {file} has SHA-256 {digest}, not the reviewed "
+                            f"{ane_hardware_sha256}; review the pack at the new pin, then refresh its digest")
     version = subprocess.run([python, "--version"], capture_output=True, text=True).stdout.strip()
     say(f"coreglass spec gate: {REPOSITORY} at {commit or 'an unversioned tree'}"
         f"{', the pinned commit' if pin else ''}, {version}, "
@@ -352,11 +361,14 @@ def main(argv=None):
                         help=f"a checkout of {REPOSITORY}: its specs/ folder and its runner")
     parser.add_argument("--pin", metavar="SHA",
                         help="the commit the checkout must be at; CI passes the workflow's pin")
+    parser.add_argument("--ane-hardware-sha256", metavar="HEX",
+                        help="the SHA-256 the ANE hardware pack must have; CI passes the workflow's digest")
     parser.add_argument("--report", type=Path, metavar="FILE",
                         help="also write the runner's report of the bundle to this file")
     args = parser.parse_args(argv)
     try:
-        return gate(args.coreglass, args.pin, args.report, out=sys.stdout)
+        return gate(args.coreglass, args.pin, args.report, out=sys.stdout,
+                    ane_hardware_sha256=args.ane_hardware_sha256)
     except GateError as exc:
         print(f"coreglass spec gate: FAIL: {exc}", flush=True)
         return 1

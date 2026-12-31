@@ -7,6 +7,7 @@ cover the gate, not Coreglass. The real runner runs on the real bundle in
 .github/workflows/coreglass-specs.yaml; to run it here, point COREGLASS_CHECKOUT at a checkout.
 """
 
+import hashlib
 import io
 import json
 import os
@@ -429,6 +430,18 @@ def test_the_bundle_must_carry_the_checks_the_gate_exists_for(checkout, pack):
     assert "PASS" not in log
 
 
+def test_a_valid_but_stale_ane_hardware_pack_is_refused(checkout):
+    path = checkout / "specs" / "ane-hardware.json"
+    reviewed = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert attempt(checkout, ane_hardware_sha256=reviewed)[0] == 0
+    path.write_text(json.dumps({**ANE_HARDWARE, "title": "an older revision"}))
+    assert attempt(checkout)[0] == 0, "the runner alone accepts the older pack"
+    code, log = attempt(checkout, ane_hardware_sha256=reviewed)
+    assert code is None and "stale ane-hardware pack: ane-hardware.json has SHA-256" in log
+    assert gate.main(["--coreglass", str(checkout), "--ane-hardware-sha256", reviewed]) == 1
+    assert gate.main(["--coreglass", str(checkout), "--ane-hardware-sha256", ""]) == 1, "an unset digest"
+
+
 def test_every_required_pack_has_a_planted_violation():
     """A pack the gate requires but never plants on could go unjudged and still read as ok."""
     assert set(gate.REQUIRED) == set(gate.ROLES) == {control.pack for control in gate.PLANTED}
@@ -491,6 +504,8 @@ def test_the_workflow_runs_the_gate_on_the_commit_it_pins():
     assert 'coreglass.git "$COREGLASS_PIN_SHA"' in text
     gate_step = text.split("- name: Coreglass spec runner", 1)[1].split("\n      - uses:", 1)[0]
     assert "tools/ci_coreglass_specs.py" in gate_step and '--pin "$COREGLASS_PIN_SHA"' in gate_step
+    assert re.search(r"^\s+COREGLASS_ANE_HARDWARE_SHA256: [0-9a-f]{64}$", text, re.M)
+    assert '--ane-hardware-sha256 "$COREGLASS_ANE_HARDWARE_SHA256"' in gate_step
     assert "continue-on-error" not in gate_step, "a spec violation must fail the check"
     assert re.search(r"^on:\n  push:\n    branches: \[main\]\n  pull_request:\n  workflow_dispatch:", text, re.M)
     assert "\n  coreglass-spec-gate:\n" in text
