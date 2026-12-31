@@ -74,7 +74,7 @@ _FACTOID_START_RE = re.compile(
     re.IGNORECASE,
 )
 _UNIT_CONV_RE = re.compile(
-    r"\b\d+(?:\.\d+)?\s*(?:°?\s*[cf]|celsius|fahrenheit|kelvin|km|kilometers?|miles?|mi|"
+    r"\b\d+(?:\.\d+)?[ \t]*(?:°[ \t]*[cf]|[cf]|celsius|fahrenheit|kelvin|km|kilometers?|miles?|mi|"
     r"meters?|m|cm|mm|feet|ft|inches?|in|kg|kilograms?|pounds?|lbs?|oz|grams?|g|"
     r"liters?|gallons?|gb|mb|kb|tb|bytes?|hours?|minutes?|seconds?|usd|eur|gbp|jpy)\b",
     re.IGNORECASE,
