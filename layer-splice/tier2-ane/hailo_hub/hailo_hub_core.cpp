@@ -50,7 +50,6 @@ constexpr size_t MAX_POOL_CTXS   = 16;
 
 std::atomic<bool> g_stop{false};
 std::atomic<int>  g_listen_fd{-1};
-std::atomic<uint64_t> g_stage_seq{0};
 
 void on_signal(int) {
     g_stop.store(true);
@@ -768,18 +767,31 @@ public:
             for (char c : slot_name) {
                 safe.push_back((std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-') ? c : '_');
             }
-            uint64_t seq = g_stage_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-            hef = "/tmp/hailo-hub-slot-" + safe + "-" + std::to_string(::getpid()) + "-" + std::to_string(seq) + ".hef";
-            staged_cleanup.path = hef;
-            std::ofstream ofs(hef, std::ios::binary | std::ios::trunc);
-            if (!ofs) {
-                err = "failed to stage raw HEF bytes to " + hef;
+            std::string tmpl = "/tmp/hailo-hub-slot-" + safe + "-XXXXXX.hef";
+            std::vector<char> path_buf(tmpl.begin(), tmpl.end());
+            path_buf.push_back('\0');
+            int fd = ::mkstemps(path_buf.data(), 4);
+            if (fd < 0) {
+                err = "failed to create exclusive temp HEF file";
                 return ST_HAILO_ERROR;
             }
-            ofs.write(spec.data(), static_cast<std::streamsize>(spec.size()));
-            ofs.close();
-            if (!ofs) {
-                err = "failed writing raw HEF bytes to " + hef;
+            hef.assign(path_buf.data());
+            staged_cleanup.path = hef;
+            const char* p = spec.data();
+            size_t rem = spec.size();
+            while (rem > 0) {
+                ssize_t w = ::write(fd, p, rem);
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    ::close(fd);
+                    err = "failed writing raw HEF bytes to " + hef;
+                    return ST_HAILO_ERROR;
+                }
+                p += static_cast<size_t>(w);
+                rem -= static_cast<size_t>(w);
+            }
+            if (::close(fd) != 0) {
+                err = "failed closing staged HEF file " + hef;
                 return ST_HAILO_ERROR;
             }
             in_fmt = "float32";
