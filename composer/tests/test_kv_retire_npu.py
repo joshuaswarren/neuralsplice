@@ -1,13 +1,11 @@
-"""Unit tests for hccomposer.kv_retire NPU eviction hook (lane-isolated, zero cross-lane imports)."""
+"""Unit tests for hccomposer.kv_retire NPU eviction protocol (strictly lane-isolated)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from types import SimpleNamespace
 
 import pytest
 
-from hccomposer import kv_retire
 from hccomposer.kv_retire import (
     RetirementPolicy,
     SlotRetirement,
@@ -22,7 +20,7 @@ class _FakeMask:
 
 
 class _FakeEvictor:
-    """Duck-typed NpuSparseKvEvictor double honoring per-call safety overrides."""
+    """Duck-typed SparseKvEvictor double honoring per-call safety overrides."""
 
     def __init__(
         self,
@@ -33,6 +31,7 @@ class _FakeEvictor:
         allow_cpu_fallback: bool = True,
         raise_exc: Exception | None = None,
         delay_ms: int = 0,
+        ignore_protection: bool = False,
     ) -> None:
         self.sink_pages = sink_pages
         self.recent_pages = recent_pages
@@ -40,6 +39,7 @@ class _FakeEvictor:
         self.allow_cpu_fallback = allow_cpu_fallback
         self.raise_exc = raise_exc
         self.delay_ms = delay_ms
+        self.ignore_protection = ignore_protection
         self.calls: list[tuple[str, dict]] = []
 
     def _compute(
@@ -62,6 +62,8 @@ class _FakeEvictor:
             raise TimeoutError("simulated hub timeout")
         if self.raise_exc is not None and not eff_fallback:
             raise self.raise_exc
+        if self.ignore_protection:
+            return _FakeMask(evicted_indices=list(range(n_pages)))
 
         protected = set(range(min(eff_sink, n_pages)))
         if eff_recent > 0:
@@ -69,8 +71,7 @@ class _FakeEvictor:
         target_keep = min(n_pages, keep_k) if keep_k is not None else max(1, int(n_pages * keep_ratio))
         middle = [i for i in range(n_pages) if i not in protected]
         middle_keep = max(0, target_keep - len(protected))
-        evicted = middle[middle_keep:]
-        return _FakeMask(evicted_indices=evicted)
+        return _FakeMask(evicted_indices=middle[middle_keep:])
 
     def evict(
         self,
@@ -171,6 +172,19 @@ def test_rank_pages_certified_evict_when_keys_and_queries_supplied():
         rank_pages_for_retirement(evictor=ev)
 
 
+def test_rank_pages_none_evictor_fails_closed_and_validates_bounds():
+    feats = [[0.0] * 32 for _ in range(32)]
+    assert rank_pages_for_retirement(feats, evictor=None) == []
+    assert rank_pages_for_retirement(keys=[[0.0] * 4] * 16, queries=[[1.0] * 4], evictor=None) == []
+
+    with pytest.raises(ValueError, match="sink_pages"):
+        rank_pages_for_retirement(feats, sink_pages=-1, evictor=None)
+    with pytest.raises(ValueError, match="recent_pages"):
+        rank_pages_for_retirement(feats, recent_pages=-1, evictor=None)
+    with pytest.raises(ValueError, match="timeout_ms"):
+        rank_pages_for_retirement(feats, timeout_ms=0, evictor=None)
+
+
 def test_rank_pages_injected_evictor_enforces_caller_protection_fallback_and_timeout():
     feats = [[0.0] * 32 for _ in range(16)]
     permissive = _FakeEvictor(
@@ -188,6 +202,10 @@ def test_rank_pages_injected_evictor_enforces_caller_protection_fallback_and_tim
     retired = rank_pages_for_retirement(feats, keep_k=0, fallback_to_cpu=True, evictor=permissive)
     assert retired == [4, 5, 6, 7]
     assert permissive.sink_pages == 0 and permissive.recent_pages == 0
+
+    # Even a buggy evictor that ignores sink/recent cannot retire protected pages.
+    buggy = _FakeEvictor(ignore_protection=True)
+    assert rank_pages_for_retirement(feats, sink_pages=4, recent_pages=8, evictor=buggy) == [4, 5, 6, 7]
 
     # Caller's timeout_ms=25 overrides injected evictor's timeout_ms=2000.
     slow = _FakeEvictor(timeout_ms=2000, allow_cpu_fallback=True, delay_ms=150)
@@ -210,42 +228,10 @@ def test_rank_pages_strict_errors_fail_closed_to_empty(exc: Exception):
     assert rank_pages_for_retirement(feats, fallback_to_cpu=False, evictor=failing) == []
 
 
-def test_rank_pages_loader_wiring_and_missing_tier2_fallback(monkeypatch):
+def test_slot_retirement_hysteresis_preserved_with_npu_ranking():
     feats = [[0.0] * 32 for _ in range(64)]
-
-    # Absent tier2_ane returns [] cleanly.
-    monkeypatch.setattr(kv_retire, "_load_coda_evict", lambda: None)
-    assert rank_pages_for_retirement(feats) == []
-
-    # Present loader wires constructor params and keeps SlotRetirement untouched.
-    captured: dict = {}
-
-    def _make_evictor(**kwargs):
-        captured.update(kwargs)
-        return _FakeEvictor(
-            sink_pages=kwargs["sink_pages"],
-            recent_pages=kwargs["recent_pages"],
-            timeout_ms=kwargs["timeout_ms"],
-            allow_cpu_fallback=kwargs["allow_cpu_fallback"],
-        )
-
-    monkeypatch.setattr(kv_retire, "_load_coda_evict", lambda: SimpleNamespace(NpuSparseKvEvictor=_make_evictor))
-    retired = rank_pages_for_retirement(
-        feats,
-        keep_ratio=0.25,
-        sock_path="/tmp/test-hub.sock",
-        slot="coda_kv_scorer",
-        timeout_ms=250,
-        fallback_to_cpu=False,
-    )
-    assert captured == {
-        "sock_path": "/tmp/test-hub.sock",
-        "slot": "coda_kv_scorer",
-        "timeout_ms": 250,
-        "sink_pages": 4,
-        "recent_pages": 8,
-        "allow_cpu_fallback": False,
-    }
+    ev = _FakeEvictor()
+    retired = rank_pages_for_retirement(feats, keep_ratio=0.25, evictor=ev)
     assert len(retired) == 48 and all(4 <= p < 56 for p in retired)
 
     retirer = SlotRetirement(RetirementPolicy(hold_rounds=2))

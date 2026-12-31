@@ -20,11 +20,9 @@ gate readings; slot bookkeeping lives with the engine's allocator.
 
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass
 from enum import IntEnum
-from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 
 class Verdict(IntEnum):
@@ -129,22 +127,36 @@ class SlotRetirement:
         return len(self._groups)
 
 
-def _load_coda_evict() -> Any | None:
-    try:
-        from tier2_ane import coda_evict
-        return coda_evict
-    except ImportError:
-        sibling = Path(__file__).resolve().parents[3] / "layer-splice" / "tier2-ane"
-        if sibling.is_dir():
-            sibling_str = str(sibling)
-            if sibling_str not in sys.path:
-                sys.path.insert(0, sibling_str)
-            try:
-                from tier2_ane import coda_evict
-                return coda_evict
-            except ImportError:
-                return None
-        return None
+class SparseKvEvictor(Protocol):
+    """Duck-typed sparse-KV eviction protocol (satisfied by NpuSparseKvEvictor)."""
+
+    def evict(
+        self,
+        summaries: Any,
+        query: Any,
+        *,
+        keep_ratio: float = 0.25,
+        keep_k: int | None = None,
+        context_tokens: int = 32768,
+        hit_streaks: Any | None = None,
+        certify: bool = True,
+        sink_pages: int | None = None,
+        recent_pages: int | None = None,
+        timeout_ms: int | None = None,
+        allow_cpu_fallback: bool | None = None,
+    ) -> Any: ...
+
+    def evict_features(
+        self,
+        page_features: Any,
+        *,
+        keep_ratio: float = 0.25,
+        keep_k: int | None = None,
+        sink_pages: int | None = None,
+        recent_pages: int | None = None,
+        timeout_ms: int | None = None,
+        allow_cpu_fallback: bool | None = None,
+    ) -> Any: ...
 
 
 def rank_pages_for_retirement(
@@ -158,42 +170,37 @@ def rank_pages_for_retirement(
     recent_pages: int = 8,
     context_tokens: int = 32768,
     hit_streaks: Any | None = None,
-    sock_path: str | Path | None = None,
-    slot: str = "coda_kv_scorer",
     timeout_ms: int = 1000,
     fallback_to_cpu: bool = True,
-    evictor: Any | None = None,
+    evictor: SparseKvEvictor | None = None,
 ) -> list[int]:
-    """Return non-protected cold page indices for retirement via NpuSparseKvEvictor.
+    """Return non-protected cold page indices for retirement via an injected SparseKvEvictor.
 
-    When `keys` and `queries` are supplied, uses certified Coda eviction (`evictor.evict`);
-    otherwise scores precomputed `page_features` (`evictor.evict_features`). Always enforces
-    caller `sink_pages`, `recent_pages`, `timeout_ms`, and `fallback_to_cpu` even on an
-    injected evictor, and fails closed (`[]`) on hub errors, timeouts, or corrupt scores.
+    When `keys` and `queries` are supplied, uses certified eviction (`evictor.evict(..., certify=True)`);
+    otherwise scores precomputed `page_features` (`evictor.evict_features`). Fails closed (`[]`)
+    when `evictor` is None or raises on hub errors, timeouts, or corrupt/non-finite outputs, and
+    always enforces caller `sink_pages` / `recent_pages` protection bounds.
     """
     if (keys is None) != (queries is None):
         raise ValueError("keys and queries must be provided together")
     if keys is None and page_features is None:
         raise ValueError("provide either (keys, queries) or page_features")
+    if isinstance(sink_pages, bool) or sink_pages < 0:
+        raise ValueError("sink_pages must be non-negative")
+    if isinstance(recent_pages, bool) or recent_pages < 0:
+        raise ValueError("recent_pages must be non-negative")
+    if isinstance(timeout_ms, bool) or timeout_ms <= 0:
+        raise ValueError("timeout_ms must be positive")
+    if evictor is None:
+        return []
 
-    if evictor is not None:
-        ev = evictor
-    else:
-        mod = _load_coda_evict()
-        if mod is None:
-            return []
-        ev = mod.NpuSparseKvEvictor(
-            sock_path=sock_path,
-            slot=slot,
-            timeout_ms=timeout_ms,
-            sink_pages=sink_pages,
-            recent_pages=recent_pages,
-            allow_cpu_fallback=fallback_to_cpu,
-        )
+    n_pages = len(keys) if keys is not None else len(page_features)
+    low = min(sink_pages, n_pages)
+    high = max(0, n_pages - recent_pages)
 
     try:
         if keys is not None:
-            mask = ev.evict(
+            mask = evictor.evict(
                 keys,
                 queries,
                 keep_ratio=keep_ratio,
@@ -207,7 +214,7 @@ def rank_pages_for_retirement(
                 allow_cpu_fallback=fallback_to_cpu,
             )
         else:
-            mask = ev.evict_features(
+            mask = evictor.evict_features(
                 page_features,
                 keep_ratio=keep_ratio,
                 keep_k=keep_k,
@@ -218,4 +225,4 @@ def rank_pages_for_retirement(
             )
     except (OSError, RuntimeError, TimeoutError, ValueError):
         return []
-    return [int(i) for i in mask.evicted_indices]
+    return [int(i) for i in mask.evicted_indices if low <= int(i) < high]
