@@ -20,8 +20,11 @@ gate readings; slot bookkeeping lives with the engine's allocator.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from enum import IntEnum
+from pathlib import Path
+from typing import Any
 
 
 class Verdict(IntEnum):
@@ -124,3 +127,56 @@ class SlotRetirement:
 
     def tracked(self) -> int:
         return len(self._groups)
+
+
+def _load_coda_evict() -> Any | None:
+    try:
+        from tier2_ane import coda_evict
+        return coda_evict
+    except ImportError:
+        sibling = Path(__file__).resolve().parents[3] / "layer-splice" / "tier2-ane"
+        if sibling.is_dir():
+            sibling_str = str(sibling)
+            if sibling_str not in sys.path:
+                sys.path.insert(0, sibling_str)
+            try:
+                from tier2_ane import coda_evict
+                return coda_evict
+            except ImportError:
+                return None
+        return None
+
+
+def rank_pages_for_retirement(
+    page_features: Any,
+    *,
+    keep_ratio: float = 0.25,
+    keep_k: int | None = None,
+    sink_pages: int = 4,
+    recent_pages: int = 8,
+    sock_path: str | Path | None = None,
+    slot: str = "coda_kv_scorer",
+    timeout_ms: int = 1000,
+    fallback_to_cpu: bool = True,
+    evictor: Any | None = None,
+) -> list[int]:
+    """Return non-protected cold page indices ranked for retirement via NpuSparseKvEvictor."""
+    if evictor is not None:
+        mask = evictor.evict_features(page_features, keep_ratio=keep_ratio, keep_k=keep_k)
+        return [int(i) for i in mask.evicted_indices]
+    mod = _load_coda_evict()
+    if mod is None:
+        return []
+    ev = mod.NpuSparseKvEvictor(
+        sock_path=sock_path,
+        slot=slot,
+        timeout_ms=timeout_ms,
+        sink_pages=sink_pages,
+        recent_pages=recent_pages,
+        allow_cpu_fallback=fallback_to_cpu,
+    )
+    try:
+        mask = ev.evict_features(page_features, keep_ratio=keep_ratio, keep_k=keep_k)
+    except (OSError, RuntimeError, TimeoutError):
+        return []
+    return [int(i) for i in mask.evicted_indices]
