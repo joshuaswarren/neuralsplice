@@ -261,15 +261,27 @@ jobs:
           # REFERENCE_SOURCE is <org>/<repo>/resolve/<commit>/model.safetensors: the base below
           # already ends at the commit, so the small files hang off it directly.
           base="https://huggingface.co/${REFERENCE_SOURCE%/*}"
-          for f in config.json tokenizer_config.json generation_config.json tokenizer.json; do
+          for f in config.json generation_config.json tokenizer.json; do
             case "$f" in
               config.json) sha=1b28f3d2c3100f6c594754b81107428bd7b822a7f48272ca681dae9d2ec38330 ;;
-              tokenizer_config.json) sha=9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633 ;;
               generation_config.json) sha=d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de ;;
               tokenizer.json) sha=ab26b2add729e6f645bd869f228f14190a06615538f3be6f7786f33d13d78ad2 ;;
             esac
             fetch "$base/$f" "$sha"
           done
+          # tokenizer_config.json: verified by sha, then stripped of extra_special_tokens (a list
+          # here) before the conversion - transformers 4.57.6 expects a mapping for it and the
+          # GGUF tokenizer comes from tokenizer.json, not from this file.
+          fetch "$base/tokenizer_config.json" 9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633
+          python3 - "$src" <<'EOF'
+          import json, sys
+          from pathlib import Path
+          p = Path(sys.argv[1]) / "tokenizer_config.json"
+          cfg = json.loads(p.read_text())
+          cfg.pop("extra_special_tokens", None)
+          p.write_text(json.dumps(cfg))
+          print(f"stripped extra_special_tokens from {p}")
+          EOF
           fetch "https://huggingface.co/$REFERENCE_SOURCE" "${{ matrix.reference_source_sha256 }}"
           python3 -m pip install -q -r llama-stock/requirements/requirements-convert_hf_to_gguf.txt
           timeout 1200 python3 llama-stock/convert_hf_to_gguf.py "$src" --outtype bf16 --outfile "$REFERENCE" \

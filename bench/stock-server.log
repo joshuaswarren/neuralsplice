@@ -1,0 +1,23 @@
+0.00.009.548 I srv  llama_server: initializing ...
+0.00.020.393 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.031.191 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.035.269 I srv    load_model: loading model '/tmp/LFM3-1.7B-Q8_0.gguf'
+0.29.345.658 W llama_kv_cache: the V embeddings have different sizes across layers and FA is not enabled - padding V cache to 512
+0.29.404.607 W llama_kv_cache: the V embeddings have different sizes across layers and FA is not enabled - padding V cache to 512
+0.29.425.850 I cmn          init: llama threadpool init, n_threads = 2
+0.30.204.486 I srv    load_model: initializing, n_slots = 1, n_ctx_slot = 4096, kv_unified = 'false'
+0.30.388.734 W srv          init: chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)
+0.30.393.962 I srv  server_run_i: model loaded
+0.30.398.192 I srv  server_on_li: listening on http://127.0.0.1:8080
+0.35.263.008 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.35.263.196 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+1.47.807.183 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =    764, progress = 0.60, t =  72.53 s / 10.53 tokens per second
+2.42.389.185 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   1276, progress = 1.00, t = 127.13 s / 10.04 tokens per second
+2.54.067.683 I slot print_timing: id  0 | task 0 | prompt eval time =  127669.37 ms /  1280 tokens (   99.74 ms per token,    10.03 tokens per second)
+2.54.067.710 I slot print_timing: id  0 | task 0 |        eval time =   11134.77 ms /    64 tokens (  176.74 ms per token,     5.66 tokens per second)
+2.54.067.712 I slot print_timing: id  0 | task 0 |       total time =  138804.14 ms /  1344 tokens
+2.54.067.720 I slot print_timing: id  0 | task 0 |    graphs reused =         63
+2.54.067.722 I slot print_timing: id  0 | task 0 |   graph reallocs =          0    /     0        (same size) / (changed size)
+2.54.067.838 I slot      release: id  0 | task 0 | stop processing: n_tokens = 1343, truncated = 0
+5.20.219.793 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 1.000 (> 0.100 thold), f_keep = 0.953
+5.20.219.864 I slot launch_slot_: id  0 | task 67 | processing task, is_child = 0
