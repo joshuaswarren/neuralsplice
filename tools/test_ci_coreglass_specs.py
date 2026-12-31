@@ -67,7 +67,16 @@ GPU_REGISTERS = {
          "source": "stand-in", "full_occupancy_registers": {"86": 40}},
     ],
 }
-STAND_IN_FILES = {"numerics.json": NUMERICS, "ane-safety.json": ANE_SAFETY, "gpu-registers.json": GPU_REGISTERS}
+ANE_HARDWARE = {
+    "schema": SCHEMA, "pack": "ane-hardware", "title": "ANE hardware address facts per chip",
+    "invariants": [
+        {"id": "ANE-DT-ENGINE-T8103", "kind": "limits", "statement": "T8103 engine node address",
+         "prov": "documented", "source": "stand-in",
+         "metrics": {"engine_base": {"min": 0x26bc04000, "max": 0x26bc04000}}},
+    ],
+}
+STAND_IN_FILES = {"numerics.json": NUMERICS, "ane-safety.json": ANE_SAFETY, "gpu-registers.json": GPU_REGISTERS,
+                  "ane-hardware.json": ANE_HARDWARE}
 INVARIANTS = sum(len(pack["invariants"]) for pack in STAND_IN_FILES.values())
 
 
@@ -79,7 +88,7 @@ INVARIANTS = sum(len(pack["invariants"]) for pack in STAND_IN_FILES.values())
 #   EVIDENCE_CRASHES     refuses an evidence file with a usage error (exit 2)
 #   WRONG_KIND           reports an evidence violation under another kind
 #   EXIT0_WITH_VIOLATION lists the violation and still exits 0
-#   LIES_ABOUT_BUNDLE    reports one pack of a three-pack bundle
+#   LIES_ABOUT_BUNDLE    reports one pack of a four-pack bundle
 #   MISCOUNTS            reports too few valid invariants
 #   DROPS_RESULT         silently omits the last kernel verdict
 STAND_IN = '''
@@ -396,9 +405,9 @@ def test_a_report_with_something_that_is_not_a_violation_in_its_list_is_refused(
 
 
 @pytest.mark.parametrize("marker, how", [
-    ("LIES_ABOUT_BUNDLE", "it names ane-safety (ane-safety.json); the bundle is ane-safety (ane-safety.json), "
-                          "gpu-registers (gpu-registers.json), numerics (numerics.json)"),
-    ("MISCOUNTS", "says ok with 1 valid invariants; the bundle has 11 rows"),
+    ("LIES_ABOUT_BUNDLE", "it names ane-hardware (ane-hardware.json); the bundle is ane-hardware (ane-hardware.json), "
+                          "ane-safety (ane-safety.json), gpu-registers (gpu-registers.json), numerics (numerics.json)"),
+    ("MISCOUNTS", "says ok with 1 valid invariants; the bundle has 12 rows"),
 ])
 def test_a_report_that_is_not_about_the_bundle_that_was_read_cannot_pass(checkout, marker, how):
     (checkout / "coreglass" / marker).touch()
@@ -412,7 +421,7 @@ def test_two_spec_files_cannot_claim_one_pack(checkout):
     assert code is None and "gpu-registers.json claims the pack gpu-registers that again.json also claims" in log
 
 
-@pytest.mark.parametrize("pack", ["numerics", "ane-safety", "gpu-registers"])
+@pytest.mark.parametrize("pack", ["numerics", "ane-safety", "gpu-registers", "ane-hardware"])
 def test_the_bundle_must_carry_the_checks_the_gate_exists_for(checkout, pack):
     (checkout / "specs" / f"{pack}.json").unlink()
     code, log = attempt(checkout)
@@ -464,7 +473,7 @@ def test_the_report_file_holds_the_runners_report_of_the_bundle(checkout, tmp_pa
     doc = json.loads(report.read_text())
     assert doc["schema"] == "coreglass/spec-check/v1" and doc["ok"] is True
     assert doc["invariants"] == INVARIANTS
-    assert [p["pack"] for p in doc["packs"]] == ["ane-safety", "gpu-registers", "numerics"]
+    assert [p["pack"] for p in doc["packs"]] == ["ane-hardware", "ane-safety", "gpu-registers", "numerics"]
 
 
 def test_main_gives_ci_the_exit_code(capsys, checkout):

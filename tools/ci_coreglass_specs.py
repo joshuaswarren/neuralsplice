@@ -2,21 +2,22 @@
 """Check NeuralSplice kernels and the pinned spec v1 bundle with the Coreglass spec runner.
 
 `coreglass check-specs` reads the spec pack in `specs/` of a coreglass checkout and checks it by
-machine, with no GPU: kernel numerics (`numerics.json`), GPU register ceilings (`gpu-registers.json`)
-and Neural Engine anti-hang bounds (`ane-safety.json`). It exits 1 on a violation. This wrapper runs
-that runner on a pinned checkout, so a spec the runner rejects fails NeuralSplice CI as well, and it
+machine, with no GPU: kernel numerics (`numerics.json`), GPU register ceilings (`gpu-registers.json`),
+Neural Engine anti-hang bounds (`ane-safety.json`) and ANE hardware addresses (`ane-hardware.json`).
+It exits 1 on a violation. This wrapper runs that runner on a pinned checkout, so a spec the runner rejects fails NeuralSplice CI as well, and it
 refuses the ways such a gate could pass without having checked anything:
 
 * the checkout is not the pinned commit, so another bundle was judged;
 * the `coreglass` that ran is not the one in the checkout;
 * the bundle is not of schema `coreglass/spec-pack/v1`, or has no kernel-numerics,
-  anti-hang or GPU-register-ceilings pack;
+  anti-hang, GPU-register-ceilings or ANE-hardware pack;
 * a registered kernel produces no measurements or the runner does not judge them all;
 * the runner passes a planted violation: a rounding vector that is not nearest-even, a bound the
   code contradicts, an output 2 ULP from its reference, a watchdog range no value is within, a
   timeout the driver refuses, a watchdog petted less than twice per timeout, a metric that was
   never measured, a recovery logged before the timeout it recovers from, a shared-memory budget
-  the code contradicts, a kernel that spills, a register count that evicts warps.
+  the code contradicts, a kernel that spills, a register count that evicts warps, an ANE engine
+  at an address the chip does not have.
 
     python3 tools/ci_coreglass_specs.py --coreglass DIR [--pin SHA] [--report FILE]
 
@@ -42,8 +43,9 @@ NATIVE = Path(__file__).resolve().parents[1] / "layer-splice" / "native"
 
 # pack -> what it bounds. These are the checks this gate exists for, so a bundle without one of them
 # has not run it. Any other pack is listed under its own name, and still fails the job.
-ROLES = {"numerics": "kernel numerics", "ane-safety": "anti-hang", "gpu-registers": "GPU register ceilings"}
-REQUIRED = ("numerics", "ane-safety", "gpu-registers")
+ROLES = {"numerics": "kernel numerics", "ane-safety": "anti-hang", "gpu-registers": "GPU register ceilings",
+         "ane-hardware": "ANE hardware"}
+REQUIRED = ("numerics", "ane-safety", "gpu-registers", "ane-hardware")
 
 
 class GateError(Exception):
@@ -149,6 +151,8 @@ PLANTED = (
             observation={"values": {"spill_stores_bytes": 8, "spill_loads_bytes": 0}}),
     Control("gpu-registers", "a kernel of 48 registers on sm_86, which keeps every warp with up to 40",
             "evidence", "GPU-OCC-NVIDIA", observation={"class": "sm_86", "registers": 48}),
+    Control("ane-hardware", "a T8103 engine node 0x4000 below its address, 0x26bc04000",
+            "evidence", "ANE-DT-ENGINE-T8103", observation={"values": {"engine_base": 0x26bc00000}}),
 )
 
 

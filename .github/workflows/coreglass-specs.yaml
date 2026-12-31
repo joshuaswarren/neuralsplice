@@ -2,9 +2,9 @@ name: Coreglass spec v1
 
 # The Coreglass spec v1 bundle, checked by Coreglass's own runner. specs/ of one pinned commit of
 # joshuaswarren/coreglass holds the kernel numerics contracts (numerics.json), the GPU register
-# ceilings (gpu-registers.json) and the Neural Engine anti-hang bounds (ane-safety.json), and the
-# same commit holds the runner, `coreglass check-specs`. A violation, or a gate that cannot show it
-# ran the pinned bundle and the pinned runner, fails this check. tools/ci_coreglass_specs.py also
+# ceilings (gpu-registers.json), the Neural Engine anti-hang bounds (ane-safety.json) and the ANE
+# hardware addresses (ane-hardware.json), and the same commit holds the runner,
+# `coreglass check-specs`. A violation, or a gate that cannot show it ran the pinned bundle and the pinned runner, fails this check. tools/ci_coreglass_specs.py also
 # plants a violation of each kind on every run and requires the runner to reject it, so the log
 # shows the pipeline failing on a spec violation, not only passing on a clean bundle.
 #
@@ -26,7 +26,7 @@ permissions:
 env:
   # A full commit of joshuaswarren/coreglass. To move it: pick a commit, run the gate locally
   # (python3 tools/ci_coreglass_specs.py --coreglass <checkout> --pin <commit>), then change it here.
-  COREGLASS_PIN_SHA: 39ecda635054f77ac95ae20d3bc1b8136989382a
+  COREGLASS_PIN_SHA: 945c2ea542bfe1e6d2eb7935bab711382cc64553
 
 jobs:
   # Proof receipts are content pins, not a substitute for the Lean proof job in gates.yaml:
