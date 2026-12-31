@@ -759,6 +759,10 @@ public:
         std::string hef;
         std::string in_fmt = "auto";
         std::string out_fmt = "auto";
+        struct TempUnlink {
+            std::string path;
+            ~TempUnlink() { if (!path.empty()) ::unlink(path.c_str()); }
+        } staged_cleanup;
         if (spec.size() > 512 || spec.find('\0') != std::string::npos) {
             std::string safe;
             for (char c : slot_name) {
@@ -766,6 +770,7 @@ public:
             }
             uint64_t seq = g_stage_seq.fetch_add(1, std::memory_order_relaxed) + 1;
             hef = "/tmp/hailo-hub-slot-" + safe + "-" + std::to_string(::getpid()) + "-" + std::to_string(seq) + ".hef";
+            staged_cleanup.path = hef;
             std::ofstream ofs(hef, std::ios::binary | std::ios::trunc);
             if (!ofs) {
                 err = "failed to stage raw HEF bytes to " + hef;
