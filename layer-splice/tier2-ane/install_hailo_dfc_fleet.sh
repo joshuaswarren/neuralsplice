@@ -6,9 +6,10 @@
 #   ./install_hailo_dfc_fleet.sh /path/to/hailo_dataflow_compiler-5.3.0-cp311-cp311-linux_x86_64.whl
 #
 # Options:
-#   --hosts "offload-build jarvis-ml main-orchestrator-ts"
-#   --compile-host offload-build
-#   --spark-host spark-lan
+#   --hosts "x86-host-1 x86-host-2"   (or HAILO_DFC_HOSTS env var)
+#   --compile-host x86-host-1         (or HAILO_DFC_COMPILE_HOST env var)
+#   --spark-host target-arm64-host    (or HAILO_DFC_TARGET_HOST env var)
+#   --no-cache-hosts "low-disk-host"  (or HAILO_DFC_NO_CACHE_HOSTS env var)
 #   --staging-dir "$HOME/scratch/hailo-dfc-staging"
 #   --spark-models-dir "$HOME/scratch/hailo-ugen300/models"
 #   --hub-sock /tmp/hailo-hub.sock
@@ -19,9 +20,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WHEEL_PATH=""
-FLEET_HOSTS="offload-build jarvis-ml main-orchestrator-ts"
-COMPILE_HOST="offload-build"
-SPARK_HOST="spark-lan"
+FLEET_HOSTS="${HAILO_DFC_HOSTS:-}"
+COMPILE_HOST="${HAILO_DFC_COMPILE_HOST:-}"
+SPARK_HOST="${HAILO_DFC_TARGET_HOST:-}"
+NO_CACHE_HOSTS="${HAILO_DFC_NO_CACHE_HOSTS:-}"
 STAGING_DIR="${HOME}/scratch/hailo-dfc-staging"
 SPARK_MODELS_DIR="~/scratch/hailo-ugen300/models"
 HUB_SOCK="/tmp/hailo-hub.sock"
@@ -46,7 +48,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --hosts) FLEET_HOSTS="$2"; shift 2 ;;
     --compile-host) COMPILE_HOST="$2"; shift 2 ;;
-    --spark-host) SPARK_HOST="$2"; shift 2 ;;
+    --spark-host|--target-host) SPARK_HOST="$2"; shift 2 ;;
+    --no-cache-hosts) NO_CACHE_HOSTS="$2"; shift 2 ;;
     --staging-dir) STAGING_DIR="$2"; shift 2 ;;
     --spark-models-dir) SPARK_MODELS_DIR="$2"; shift 2 ;;
     --hub-sock) HUB_SOCK="$2"; shift 2 ;;
@@ -86,11 +89,27 @@ if [[ "$WHEEL_NAME" != hailo_dataflow_compiler-*.whl ]]; then
   exit 1
 fi
 
+if [[ -z "$FLEET_HOSTS" ]]; then
+  echo "error: specify x86 build hosts via --hosts or HAILO_DFC_HOSTS" >&2
+  usage >&2
+  exit 2
+fi
+
+if [[ -z "$COMPILE_HOST" ]]; then
+  COMPILE_HOST="$(awk '{print $1}' <<<"$FLEET_HOSTS")"
+fi
+
+if [[ "$SKIP_DEPLOY" -eq 0 && -z "$SPARK_HOST" ]]; then
+  echo "error: specify target Hailo-10H host via --target-host/--spark-host or HAILO_DFC_TARGET_HOST (or pass --skip-deploy)" >&2
+  usage >&2
+  exit 2
+fi
+
 echo "==> Installing $WHEEL_NAME into ~/venvs/hailo-dfc across: $FLEET_HOSTS"
 for host in $FLEET_HOSTS; do
   echo "--- [$host] syncing wheel & installing DFC ---"
   EXTRA_PIP_FLAGS=""
-  if [[ "$host" == "main-orchestrator-ts" ]]; then
+  if [[ " ${NO_CACHE_HOSTS} " == *" ${host} "* ]]; then
     EXTRA_PIP_FLAGS="--no-cache"
   fi
   run_cmd ssh -o BatchMode=yes "$host" "mkdir -p ~/venvs ~/scratch/hailo-dfc-wheels"
