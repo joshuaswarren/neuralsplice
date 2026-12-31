@@ -2630,11 +2630,12 @@ def choose_backend_with_npu(
         )
     except Exception:
         return plan, None
+    sticky_active = bool(getattr(decision, "sticky_hit", False)) and decision.prefix_backend is not None
     preferred_id = (
-        tier_endpoints.get(decision.tier)
-        if tier_endpoints and decision.prefix_backend is None
-        else None
-    ) or decision.target_backend
+        decision.prefix_backend
+        if sticky_active
+        else (tier_endpoints.get(decision.tier) if tier_endpoints else None) or decision.target_backend
+    )
     chosen_idx = next((i for i, c in enumerate(plan.candidates) if c.endpoint.id == preferred_id), None)
     if chosen_idx is None or chosen_idx == 0:
         final_plan = plan

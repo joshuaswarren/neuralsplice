@@ -747,3 +747,97 @@ def test_fleet_mesh_router_init_wires_npu_router_for_complete_and_stream(tmp_pat
         coding_srv.server_close()
 
 
+def test_choose_backend_with_npu_preserves_tier_override_when_stickiness_rejected(tmp_path: Path):
+    cfg = fleet_mesh.m5_m2_rx9070_topology(
+        primary_model="Qwen4-35B-A3B-4bit",
+        rx9070_models=("Qwen4-35B-A3B-4bit",),
+    )
+    mesh = fleet_mesh.FleetMeshRouter(cfg)
+    cache = SemanticPrefixCache(max_entries=16, similarity_threshold=0.72)
+    emb = _unit_vec(123)
+
+    # Force coding tier while explicitly rejecting stickiness (kv_sticky_bonus = -1.0).
+    def _infer_no_sticky(_feat: np.ndarray) -> tuple[np.ndarray, float]:
+        logits = np.array([-1.0, -1.0, 2.5, -1.0, 1.5, -1.0, 1.0, -1.0], dtype=np.float32)
+        return logits, 250.0
+
+    npu = NpuFleetRouter(
+        hub_sock=os.fspath(tmp_path / "absent.sock"),
+        hub_http_url="http://127.0.0.1:1",
+        tier_backends={"compact": "m5-primary", "flagship": "m5-primary", "coding": "m5-primary"},
+        prefix_cache=cache,
+        embed_fn=lambda _p: (emb, 2.0),
+        infer_fn=_infer_no_sticky,
+    )
+    body = {
+        "model": "Qwen4-35B-A3B-4bit",
+        "messages": [{"role": "user", "content": "Debug this Python traceback and write pytest tests."}],
+    }
+    overrides = {"coding": "m2-rx9070-chat"}
+
+    # Even if cache holds a warm match on m5-primary, rejected stickiness must still honor tier_endpoints!
+    cache.record("m5-primary", emb, key="stale-warm", prompt_tokens=512)
+    plan1, d1 = fleet_mesh.choose_backend_with_npu(mesh, body, npu_router=npu, tier_endpoints=overrides)
+    assert d1 is not None
+    assert d1.prefix_backend == "m5-primary"
+    assert d1.sticky_hit is False
+    assert plan1.chosen.endpoint.id == "m2-rx9070-chat"
+
+    # Identical repeat request also stays consistently on m2-rx9070-chat.
+    plan2, d2 = fleet_mesh.choose_backend_with_npu(mesh, body, npu_router=npu, tier_endpoints=overrides)
+    assert d2 is not None
+    assert d2.sticky_hit is False
+    assert plan2.chosen.endpoint.id == "m2-rx9070-chat"
+
+
+def test_oversized_json_integers_in_embedding_and_infer_ms_fail_open(tmp_path: Path):
+    huge = 10**400
+    payloads = [
+        f'{{"data":[{{"embedding":[{huge}, 1.0, 2.0]}}],"infer_ms":5.0}}'.encode(),
+        f'{{"data":[{{"embedding":[0.6, 0.8]}}],"infer_ms":{huge}}}'.encode(),
+    ]
+    idx = {"i": 0}
+
+    class _HugeIntHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(n)
+            raw = payloads[idx["i"] % len(payloads)]
+            idx["i"] += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HugeIntHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        router = NpuFleetRouter(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url=f"http://127.0.0.1:{srv.server_address[1]}",
+            timeout_s=1.0,
+        )
+        # 1) 10**400 inside embedding -> fails open cleanly (no OverflowError), embed_ms == 0.0.
+        d1 = router.route("Debug this Python traceback and write pytest unit tests.", context_tokens=512)
+        assert d1.source == "cpu-fallback"
+        assert d1.embed_ms == 0.0
+        assert d1.tier == "coding"
+
+        # 2) 10**400 inside infer_ms -> valid embedding preserved, infer_ms falls back to wall clock (no OverflowError).
+        d2 = router.route("Debug this Python traceback and write pytest unit tests.", context_tokens=512)
+        assert d2.source == "cpu-fallback"
+        assert d2.embed_ms >= 0.0
+        assert d2.tier == "coding"
+        assert len(router.prefix_cache) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)
+
+
+

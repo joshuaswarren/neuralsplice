@@ -911,6 +911,7 @@ class RouteDecision:
     source: str
     scores: tuple[float, ...] = ()
     prefix_backend: str | None = None
+    sticky_hit: bool = False
 
 
 class NpuFleetRouter:
@@ -983,13 +984,23 @@ class NpuFleetRouter:
         if not isinstance(raw_emb, list) or not raw_emb:
             return None, 0.0
         try:
-            vec = _l2_normalize(np.asarray(raw_emb, dtype=np.float32))
-        except (ValueError, TypeError):
+            arr = np.asarray(raw_emb, dtype=np.float32)
+        except (ValueError, TypeError, OverflowError):
             return None, 0.0
-        if vec.size == 0 or float(np.linalg.norm(vec)) <= 1e-12:
+        if arr.size == 0 or not np.isfinite(arr).all():
+            return None, 0.0
+        vec = _l2_normalize(arr)
+        if float(np.linalg.norm(vec)) <= 1e-12:
             return None, 0.0
         raw_ms = doc.get("infer_ms", wall_ms)
-        embed_ms = float(raw_ms) if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool) else wall_ms
+        embed_ms = wall_ms
+        if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool):
+            try:
+                cand_ms = float(raw_ms)
+                if math.isfinite(cand_ms) and cand_ms >= 0.0:
+                    embed_ms = cand_ms
+            except (ValueError, TypeError, OverflowError):
+                embed_ms = wall_ms
         return vec, embed_ms
 
     def _score_augur(self, feat: np.ndarray) -> tuple[np.ndarray, float, str]:
@@ -1053,7 +1064,8 @@ class NpuFleetRouter:
         kv_sticky_ok = bool(logits[7] > 0.0)
 
         target_backend = self.tier_backends.get(tier, tier)
-        if prefix_backend is not None and prefix_sim >= self.prefix_sim_threshold and kv_sticky_ok:
+        sticky_hit = bool(prefix_backend is not None and prefix_sim >= self.prefix_sim_threshold and kv_sticky_ok)
+        if sticky_hit and prefix_backend is not None:
             target_backend = prefix_backend
 
         if available_backends is not None:
@@ -1078,4 +1090,5 @@ class NpuFleetRouter:
             source=source,
             scores=tuple(round(float(v), 5) for v in logits),
             prefix_backend=prefix_backend,
+            sticky_hit=sticky_hit,
         )
