@@ -74,14 +74,15 @@ _FACTOID_START_RE = re.compile(
     re.IGNORECASE,
 )
 _UNIT_CONV_RE = re.compile(
-    r"\b\d+(?:\.\d+)?[ \t]*(?:°[ \t]*[cf]|[cf]|celsius|fahrenheit|kelvin|km|kilometers?|miles?|mi|"
+    r"\b\d+(?:\.\d+)?[ \t\u00a0]*(?:°[ \t\u00a0]*[cf]|[cf]|celsius|fahrenheit|kelvin|km|kilometers?|miles?|mi|"
     r"meters?|m|cm|mm|feet|ft|inches?|in|kg|kilograms?|pounds?|lbs?|oz|grams?|g|"
     r"liters?|gallons?|gb|mb|kb|tb|bytes?|hours?|minutes?|seconds?|usd|eur|gbp|jpy)\b",
     re.IGNORECASE,
 )
 _SIMPLE_ARITH_RE = re.compile(
-    r"^\s*(?:what\s+is\s+|calculate\s+|compute\s+)?\d+(?:\.\d+)?\s*(?:[+\-*/x\xd7\xf7]|plus|minus|times|divided\s+by)\s*"
-    r"\d+(?:\.\d+)?(?:\s*[+\-*/x\xd7\xf7]\s*\d+(?:\.\d+)?)?\s*\??\s*$",
+    r"^(?:what[ \t\u00a0]+is[ \t\u00a0]+|calculate[ \t\u00a0]+|compute[ \t\u00a0]+)?\d+(?:\.\d+)?[ \t\u00a0]*"
+    r"(?:[+\-*/x\xd7\xf7]|plus|minus|times|divided[ \t\u00a0]+by)[ \t\u00a0]*"
+    r"\d+(?:\.\d+)?(?:[ \t\u00a0]*[+\-*/x\xd7\xf7][ \t\u00a0]*\d+(?:\.\d+)?)?[ \t\u00a0]*\??$",
     re.IGNORECASE,
 )
 _GREETING_RE = re.compile(
@@ -315,7 +316,7 @@ def featurize_thinking_prompt(
     minimal_hits = len(_MINIMAL_KW_RE.findall(text))
     low_hits = len(_LOW_KW_RE.findall(text))
     unit_conv = 1.0 if (_UNIT_CONV_RE.search(text) is not None and word_count <= 28) else 0.0
-    simple_arith = 1.0 if _SIMPLE_ARITH_RE.match(text) is not None else 0.0
+    simple_arith = 1.0 if _SIMPLE_ARITH_RE.match(text.strip()) is not None else 0.0
     greeting = 1.0 if _GREETING_RE.match(text) is not None else 0.0
     bullet_lines = len(_BULLET_LINE_RE.findall(text))
     explicit_short = 1.0 if _EXPLICIT_SHORT_RE.search(text) is not None else 0.0
