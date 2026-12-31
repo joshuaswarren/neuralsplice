@@ -162,3 +162,94 @@ class Coda:
             return np.sort(pages[0])
         candidates = np.concatenate(pages)
         return np.sort(candidates[_best(candidates, np.concatenate(scores), self.k)])
+
+
+CODA_KV_PAGES = 64
+CODA_KV_FEAT_DIM = 32
+_CODA_MAX_CONTEXT = 262144.0
+
+
+def featurize_kv_pages(
+    summaries: np.ndarray,
+    query: np.ndarray,
+    *,
+    context_tokens: int = 32768,
+    hit_streaks: np.ndarray | None = None,
+) -> np.ndarray:
+    """Build (N_pages, 32) float32 importance features for Coda sparse-KV scoring (32K-262K ctx)."""
+    keys = _matrix(summaries, 'summaries')
+    q = _matrix(query, 'query')
+    n_pages = len(keys)
+    q_mean = q.mean(axis=0)
+    q_norm = float(np.linalg.norm(q_mean)) + 1e-6
+
+    feats = np.zeros((n_pages, CODA_KV_FEAT_DIM), dtype=np.float32)
+    # [0..15]: 16 block-wise positive query-key dot projections (16 dims per block).
+    prod_blocks = (keys.reshape(n_pages, 16, 16) * q_mean.reshape(1, 16, 16)).sum(axis=2)
+    feats[:, 0:16] = np.clip(np.maximum(prod_blocks, 0.0) / q_norm, -8.0, 8.0)
+
+    # [16..23]: multi-head dot-product and norm statistics.
+    head_dots = keys @ q.T
+    pos_dots = np.maximum(head_dots, 0.0)
+    key_norms = np.linalg.norm(keys, axis=1) + 1e-6
+    feats[:, 16] = np.clip(pos_dots.mean(axis=1) / q_norm, 0.0, 8.0)
+    feats[:, 17] = np.clip(pos_dots.max(axis=1) / q_norm, 0.0, 8.0)
+    feats[:, 18] = np.clip(head_dots.min(axis=1) / q_norm, -8.0, 8.0)
+    feats[:, 19] = np.clip(head_dots.mean(axis=1) / (key_norms * q_norm), -1.0, 1.0)
+    feats[:, 20] = np.clip(np.log1p(key_norms), 0.0, 8.0)
+    feats[:, 21] = (head_dots > 0).mean(axis=1).astype(np.float32)
+    feats[:, 22] = np.clip(keys.mean(axis=1), -4.0, 4.0)
+    feats[:, 23] = np.clip(keys.std(axis=1), 0.0, 4.0)
+
+    # [24..31]: context position, sink/recency anchors, and lifecycle cues across 32K-262K.
+    idx = np.arange(n_pages, dtype=np.float32)
+    denom = float(max(n_pages - 1, 1))
+    feats[:, 24] = idx / denom
+    feats[:, 25] = np.log1p((n_pages - 1) - idx) / np.float32(np.log1p(_CODA_MAX_CONTEXT))
+    feats[:, 26] = (idx < 4).astype(np.float32)
+    feats[:, 27] = (idx >= max(0, n_pages - 8)).astype(np.float32)
+    feats[:, 28] = np.float32(np.clip(np.log2(max(context_tokens, 1024) / 1024.0) / 8.0, 0.0, 1.5))
+    if hit_streaks is not None:
+        streaks = np.asarray(hit_streaks, dtype=np.float32)
+        if streaks.shape != (n_pages,):
+            raise ValueError(f'hit_streaks must have shape ({n_pages},)')
+        feats[:, 29] = np.clip(streaks / 16.0, 0.0, 1.0)
+    feats[:, 30] = np.argsort(np.argsort(key_norms)).astype(np.float32) / denom
+    feats[:, 31] = 1.0
+    return feats
+
+
+def score_pages_via_hub(
+    client,
+    page_features: np.ndarray,
+    *,
+    slot: str = 'coda_kv_scorer',
+    timeout_ms: int | None = None,
+) -> tuple[np.ndarray, int]:
+    """Score (N_pages, 32) KV pages in 64-page NHWC batches over hailo-hub to amortize USB RTT."""
+    feats = np.asarray(page_features, dtype=np.float32)
+    if feats.ndim != 2 or feats.shape[1] != CODA_KV_FEAT_DIM or len(feats) == 0:
+        raise ValueError(f'page_features must have shape (N, {CODA_KV_FEAT_DIM}) with N > 0')
+    if not np.isfinite(feats).all():
+        raise ValueError('page_features must be finite')
+
+    n_pages = len(feats)
+    out = np.empty(n_pages, dtype=np.float32)
+    total_us = 0
+    buf = np.zeros((1, CODA_KV_PAGES, 1, CODA_KV_FEAT_DIM), dtype='<f4')
+    expected_bytes = CODA_KV_PAGES * 4
+
+    for start in range(0, n_pages, CODA_KV_PAGES):
+        chunk = feats[start:start + CODA_KV_PAGES]
+        count = len(chunk)
+        buf.fill(0.0)
+        buf[0, :count, 0, :] = chunk
+        raw, infer_us = client.hub_infer(slot, buf, timeout_ms=timeout_ms)
+        if len(raw) != expected_bytes:
+            raise ValueError(f'unexpected coda_kv_scorer output bytes: got {len(raw)}, expected {expected_bytes}')
+        scores = np.frombuffer(raw, dtype='<f4').reshape(CODA_KV_PAGES)
+        if not np.isfinite(scores[:count]).all():
+            raise ValueError('non-finite coda_kv_scorer output')
+        out[start:start + count] = scores[:count]
+        total_us += infer_us
+    return out, total_us
