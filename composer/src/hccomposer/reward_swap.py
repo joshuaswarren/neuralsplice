@@ -9,7 +9,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from hccomposer import policy_tune
 
@@ -126,6 +126,16 @@ def _validate_limits(latency: float | None, vram: int | None) -> None:
         raise ValueError("VRAM limits must be finite nonnegative integers")
 
 
+def _requests_flagship_failover(recovery: Any | None) -> bool:
+    if recovery is None:
+        return False
+    action = getattr(recovery, "action", None)
+    if getattr(action, "name", None) == "FAILOVER_FLAGSHIP" or action == "FAILOVER_FLAGSHIP":
+        return True
+    to_flags = getattr(recovery, "to_advisory_flags", None)
+    return bool(callable(to_flags) and to_flags().get("failover_flagship"))
+
+
 def select(
     engines: list[Measurement],
     *,
@@ -133,6 +143,8 @@ def select(
     reward: Literal["latency", "vram"],
     latency_limit_s: float | None = None,
     vram_limit_bytes: int | None = None,
+    recovery: Any | None = None,
+    flagship_name: str | None = None,
 ) -> Verdict:
     """Select one exactly equivalent engine; lower latency/VRAM break each other's ties."""
     reference = _validate(reference_output, reward)
@@ -155,6 +167,13 @@ def select(
             rejected[engine.name] = "dominated"
     if not frontier:
         return Verdict(None, (), rejected)
+    if flagship_name is not None and _requests_flagship_failover(recovery):
+        flagship = next((engine for engine in admitted if engine.name == flagship_name), None)
+        if flagship is not None:
+            rejected.pop(flagship.name, None)
+            if flagship not in frontier:
+                frontier.append(flagship)
+            return Verdict(flagship.name, tuple(engine.name for engine in frontier), rejected)
     chosen = min(frontier, key=lambda engine: _reward_key(engine, reward))
     return Verdict(chosen.name, tuple(engine.name for engine in frontier), rejected)
 
