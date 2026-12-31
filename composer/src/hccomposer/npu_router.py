@@ -1036,18 +1036,23 @@ class NpuFleetRouter:
         context_tokens: int = 0,
         available_backends: Collection[str] | None = None,
         record_prefix: bool = True,
+        use_prefix_cache: bool = True,
     ) -> RouteDecision:
         """Compute an end-to-end semantic prefix + Augur cost route decision."""
         emb, embed_ms = self._fetch_embedding(prompt)
         self._thread_state.last_embedding = emb
-        match = self.prefix_cache.lookup(
-            emb,
-            allowed_backends=available_backends,
-            min_similarity=self.prefix_sim_threshold,
-        )
-        best_any = match or self.prefix_cache.best_match(emb, allowed_backends=available_backends)
-        prefix_sim = best_any.similarity if best_any is not None else 0.0
-        prefix_backend = match.backend if match is not None else None
+        if use_prefix_cache:
+            match = self.prefix_cache.lookup(
+                emb,
+                allowed_backends=available_backends,
+                min_similarity=self.prefix_sim_threshold,
+            )
+            best_any = match or self.prefix_cache.best_match(emb, allowed_backends=available_backends)
+            prefix_sim = best_any.similarity if best_any is not None else 0.0
+            prefix_backend = match.backend if match is not None else None
+        else:
+            prefix_sim = 0.0
+            prefix_backend = None
 
         feat = featurize_prompt_for_augur(
             prompt,
@@ -1076,7 +1081,7 @@ class NpuFleetRouter:
                 else:
                     target_backend = avail[0]
 
-        if record_prefix and emb is not None:
+        if record_prefix and use_prefix_cache and emb is not None:
             self.prefix_cache.record(target_backend, emb, prompt_tokens=context_tokens)
 
         return RouteDecision(

@@ -840,4 +840,41 @@ def test_oversized_json_integers_in_embedding_and_infer_ms_fail_open(tmp_path: P
         t.join(timeout=2.0)
 
 
+def test_choose_backend_with_npu_respects_cache_prompt_false(tmp_path: Path):
+    cfg = fleet_mesh.m5_m2_rx9070_topology(
+        primary_model="Qwen4-35B-A3B-4bit",
+        rx9070_models=("Qwen4-35B-A3B-4bit",),
+    )
+    mesh = fleet_mesh.FleetMeshRouter(cfg)
+    cache = SemanticPrefixCache(max_entries=16, similarity_threshold=0.72)
+    emb = _unit_vec(211)
+    # Seed warm prefix on m5-primary; normally an identical embedding would stick there.
+    cache.record("m5-primary", emb, key="warm-m5", prompt_tokens=4096)
+    records_before = cache.records
+
+    npu = NpuFleetRouter(
+        hub_sock=os.fspath(tmp_path / "absent.sock"),
+        hub_http_url="http://127.0.0.1:1",
+        tier_backends={"compact": "m5-primary", "flagship": "m5-primary", "coding": "m5-primary"},
+        prefix_cache=cache,
+        embed_fn=lambda _p: (emb, 2.0),
+    )
+    body = {
+        "model": "Qwen4-35B-A3B-4bit",
+        "cache_prompt": False,
+        "messages": [{"role": "user", "content": "Debug this Python traceback and write pytest unit tests."}],
+    }
+    plan, decision = fleet_mesh.choose_backend_with_npu(
+        mesh, body, npu_router=npu, tier_endpoints={"coding": "m2-rx9070-chat"}
+    )
+    assert decision is not None
+    assert decision.sticky_hit is False
+    assert decision.prefix_backend is None
+    assert decision.semantic_prefix_sim == 0.0
+    assert plan.chosen.endpoint.id == "m2-rx9070-chat"
+    assert cache.hits == 0
+    assert cache.records == records_before
+
+
+
 

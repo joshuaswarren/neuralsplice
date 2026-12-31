@@ -2620,6 +2620,7 @@ def choose_backend_with_npu(
         return plan, None
     avail_ids = [c.endpoint.id for c in plan.candidates]
     queue_depths = {c.endpoint.id: router.health.runtime(c.endpoint.id).inflight for c in plan.candidates}
+    cache_enabled = body.get("cache_prompt") is not False
     try:
         decision = npu_router.route(
             prompt,
@@ -2627,10 +2628,15 @@ def choose_backend_with_npu(
             context_tokens=plan.prompt_tokens,
             available_backends=avail_ids,
             record_prefix=False,
+            use_prefix_cache=cache_enabled,
         )
     except Exception:
         return plan, None
-    sticky_active = bool(getattr(decision, "sticky_hit", False)) and decision.prefix_backend is not None
+    sticky_active = (
+        cache_enabled
+        and bool(getattr(decision, "sticky_hit", False))
+        and decision.prefix_backend is not None
+    )
     preferred_id = (
         decision.prefix_backend
         if sticky_active
@@ -2649,7 +2655,7 @@ def choose_backend_with_npu(
             candidates=reordered,
             unavailable=plan.unavailable,
         )
-    if body.get("cache_prompt") is not False:
+    if cache_enabled:
         thread_state = getattr(npu_router, "_thread_state", None)
         last_emb = getattr(thread_state, "last_embedding", None)
         prefix_cache = getattr(npu_router, "prefix_cache", None)
