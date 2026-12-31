@@ -20,6 +20,9 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import socket
+import stat
+import struct
 import subprocess
 import sys
 from threading import Lock
@@ -37,6 +40,16 @@ HAILO_USB_IDS = frozenset({'0b05:1d6f'})
 DEFAULT_HAILO_TIMEOUT_MS = 1000
 DEFAULT_VERIFY_BUDGET_MS = 15.0
 DEFAULT_MIN_ANE_CMA_BYTES = 0
+DEFAULT_HAILO_HUB_SOCK = '/tmp/hailo-hub.sock'
+HAILO_HUB_SOCK_ENV = 'HAILO_HUB_SOCK'
+DEFAULT_HAILO_HUB_SLOT = 'tier2_tile'
+HAILO_HUB_SLOT_ENV = 'HAILO_HUB_SLOT'
+CMD_LIST = 0
+CMD_INFER = 1
+CMD_WHISPER = 2
+CMD_LOAD = 3
+_HUB_REQ_HDR = struct.Struct('<BHI')
+_HUB_RESP_HDR = struct.Struct('<BII')
 _HAILO_MAX_DEVICE_ID_LENGTH = 32
 _HAILO_SCAN_MAX_DEVICES = 32
 _SHIM_SOURCE = Path(__file__).with_name('hailo_shim.cpp')
@@ -568,8 +581,348 @@ class FakeHailoRuntime:
         return _FakeVDev()
 
 
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    if n == 0:
+        return b''
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            raise RuntimeError(f'hailo-hub connection closed with {remaining} bytes remaining (truncated)')
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks)
+
+
+def resolve_hailo_hub_sock(sock_path: str | Path | None = None) -> Path:
+    """Resolve hailo-hub Unix domain socket path from explicit arg, HAILO_HUB_SOCK, or default."""
+    if sock_path is not None:
+        return Path(sock_path)
+    env = os.environ.get(HAILO_HUB_SOCK_ENV, '').strip()
+    if env:
+        return Path(env)
+    return Path(DEFAULT_HAILO_HUB_SOCK)
+
+
+def hailo_hub_available(sock_path: str | Path | None = None) -> bool:
+    """Return True when the resolved hailo-hub Unix domain socket exists."""
+    target = resolve_hailo_hub_sock(sock_path)
+    try:
+        return stat.S_ISSOCK(target.stat().st_mode)
+    except OSError:
+        return False
+
+
+def _parse_hub_slots(status_doc: dict[str, Any]) -> set[str]:
+    raw_slots = status_doc.get('slots', ())
+    if isinstance(raw_slots, dict):
+        return {str(k) for k in raw_slots}
+    out: set[str] = set()
+    if isinstance(raw_slots, (list, tuple)):
+        for item in raw_slots:
+            if isinstance(item, str):
+                out.add(item)
+            elif isinstance(item, dict):
+                name = item.get('slot') or item.get('name')
+                if name:
+                    out.add(str(name))
+    return out
+
+
+def _hub_slot_sha(status_doc: dict[str, Any], slot: str) -> str | None:
+    raw_slots = status_doc.get('slots', ())
+    if isinstance(raw_slots, dict):
+        meta = raw_slots.get(slot)
+        if isinstance(meta, dict):
+            val = meta.get('hef_sha256')
+            return str(val) if val else None
+    elif isinstance(raw_slots, (list, tuple)):
+        for item in raw_slots:
+            if isinstance(item, dict) and (item.get('slot') or item.get('name')) == slot:
+                val = item.get('hef_sha256')
+                return str(val) if val else None
+    return None
+
+
+class HailoHubClient:
+    """Binary Unix-socket client for hailo-hub shared VDevice multiplexing.
+
+    Wire framing (little-endian):
+      Request:  struct.pack('<BHI', cmd, len(slot_bytes), len(payload_bytes)) + slot_bytes + payload_bytes
+      Response: struct.pack('<BII', status, out_len, infer_us) + out_bytes  (status == 0 is OK)
+    """
+
+    def __init__(
+        self,
+        sock_path: str | Path | None = None,
+        *,
+        timeout_ms: int = DEFAULT_HAILO_TIMEOUT_MS,
+    ) -> None:
+        if timeout_ms <= 0:
+            raise ValueError('timeout_ms must be positive')
+        self.sock_path = resolve_hailo_hub_sock(sock_path)
+        self.timeout_ms = int(timeout_ms)
+
+    def request(
+        self,
+        cmd: int,
+        slot: str | bytes = b'',
+        payload: bytes = b'',
+        *,
+        timeout_ms: int | None = None,
+    ) -> tuple[bytes, int]:
+        slot_bytes = slot.encode('utf-8') if isinstance(slot, str) else bytes(slot)
+        payload_bytes = bytes(payload)
+        if not (0 <= cmd <= 0xFF):
+            raise ValueError(f'invalid hailo-hub cmd: {cmd}')
+        if len(slot_bytes) > 0xFFFF:
+            raise ValueError(f'slot name too long: {len(slot_bytes)}')
+        if len(payload_bytes) > 0xFFFFFFFF:
+            raise ValueError(f'payload too large: {len(payload_bytes)}')
+        t_ms = self.timeout_ms if timeout_ms is None else int(timeout_ms)
+        if t_ms <= 0:
+            raise ValueError('timeout_ms must be positive')
+
+        frame = _HUB_REQ_HDR.pack(cmd, len(slot_bytes), len(payload_bytes)) + slot_bytes + payload_bytes
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(t_ms / 1000.0)
+            try:
+                sock.connect(os.fspath(self.sock_path))
+            except (FileNotFoundError, ConnectionRefusedError, PermissionError) as exc:
+                raise HailoUnavailable(f'cannot connect to hailo-hub at {self.sock_path}: {exc}') from exc
+            sock.sendall(frame)
+            resp_hdr = _recv_exact(sock, _HUB_RESP_HDR.size)
+            status, out_len, infer_us = _HUB_RESP_HDR.unpack(resp_hdr)
+            out_bytes = _recv_exact(sock, out_len)
+        except socket.timeout as exc:
+            raise TimeoutError(f'hailo-hub timeout ({t_ms}ms) on cmd={cmd} slot={slot!r}') from exc
+        finally:
+            sock.close()
+
+        if status != 0:
+            detail = out_bytes.decode('utf-8', errors='replace').strip()
+            raise RuntimeError(
+                f'hailo-hub cmd={cmd} slot={slot!r} failed (status={status}): {detail or "no detail"}'
+            )
+        return out_bytes, int(infer_us)
+
+    def hub_status(self, *, timeout_ms: int | None = None) -> dict[str, Any]:
+        out_bytes, infer_us = self.request(CMD_LIST, b'', b'', timeout_ms=timeout_ms)
+        if not out_bytes:
+            return {'slots': [], 'infer_us': infer_us}
+        text = out_bytes.decode('utf-8', errors='replace').strip()
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            slots = [line.strip() for line in text.splitlines() if line.strip()]
+            return {'slots': slots, 'raw': text, 'infer_us': infer_us}
+        if isinstance(parsed, dict):
+            parsed.setdefault('infer_us', infer_us)
+            parsed.setdefault('slots', [])
+            return parsed
+        if isinstance(parsed, list):
+            return {'slots': parsed, 'infer_us': infer_us}
+        return {'slots': [], 'value': parsed, 'infer_us': infer_us}
+
+    def hub_infer(
+        self,
+        slot: str,
+        payload: bytes | np.ndarray,
+        *,
+        timeout_ms: int | None = None,
+    ) -> tuple[bytes, int]:
+        if isinstance(payload, np.ndarray):
+            raw = np.ascontiguousarray(payload, dtype='<f4').tobytes()
+        else:
+            raw = bytes(payload)
+        return self.request(CMD_INFER, slot, raw, timeout_ms=timeout_ms)
+
+    def hub_load(
+        self,
+        slot: str,
+        hef_or_path: bytes | str | Path,
+        *,
+        timeout_ms: int | None = None,
+    ) -> tuple[bytes, int]:
+        if isinstance(hef_or_path, (str, Path)):
+            payload = os.fspath(hef_or_path).encode('utf-8')
+        else:
+            payload = bytes(hef_or_path)
+        return self.request(CMD_LOAD, slot, payload, timeout_ms=timeout_ms)
+
+
+class _HubConfiguredInferModel:
+    def __init__(self, model: _HubInferModel, in_name: str, out_name: str) -> None:
+        self._model = model
+        self._in_name = in_name
+        self._out_name = out_name
+        self.last_infer_us = 0
+
+    def __enter__(self) -> _HubConfiguredInferModel:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def create_bindings(self, inputs: dict[str, np.ndarray], outputs: dict[str, np.ndarray]):
+        return inputs[self._in_name], outputs[self._out_name]
+
+    def run(self, bindings: list[tuple[np.ndarray, np.ndarray]], timeout: int = DEFAULT_HAILO_TIMEOUT_MS) -> None:
+        if self._model._closed:
+            raise RuntimeError('infer model closed')
+        x, y = bindings[0]
+        x_bytes = np.ascontiguousarray(x, dtype='<f4').tobytes()
+        out_bytes, infer_us = self._model._client.hub_infer(
+            self._model._slot, x_bytes, timeout_ms=max(1, int(timeout)),
+        )
+        expected = y.size * 4
+        if len(out_bytes) != expected:
+            raise ValueError(
+                f'unexpected hailo-hub output bytes for slot={self._model._slot!r}: '
+                f'got {len(out_bytes)}, expected {expected}'
+            )
+        y[...] = np.frombuffer(out_bytes, dtype='<f4').reshape(y.shape)
+        self.last_infer_us = infer_us
+
+
+class _HubInferModel:
+    def __init__(
+        self,
+        client: HailoHubClient,
+        slot: str,
+        *,
+        in_shape: tuple[int, ...] = (1, 1, WIDTH),
+        out_shape: tuple[int, ...] = (1, 1, WIDTH),
+    ) -> None:
+        self._client = client
+        self._slot = slot
+        self._closed = False
+        self._in = _NativeStream('query', in_shape)
+        self._out = _NativeStream('scores', out_shape)
+        self.inputs = [self._in]
+        self.outputs = [self._out]
+
+    def set_batch_size(self, batch_size: int) -> None:
+        if batch_size != 1:
+            raise ValueError('hailo-hub runtime supports batch_size=1 only')
+
+    def input(self) -> _NativeStream:
+        return self._in
+
+    def output(self) -> _NativeStream:
+        return self._out
+
+    def configure(self) -> _HubConfiguredInferModel:
+        if self._closed:
+            raise RuntimeError('infer model closed')
+        return _HubConfiguredInferModel(self, self._in.name, self._out.name)
+
+    def close(self) -> None:
+        self._closed = True
+
+
+class _HubVDevice:
+    def __init__(self, rt: HailoHubRuntime, device_ids: list[str]) -> None:
+        if len(device_ids) != 1:
+            raise ValueError('expected exactly one Hailo USB device_id')
+        self._rt = rt
+        self._device_id = device_ids[0]
+        self._models: list[_HubInferModel] = []
+
+    def __enter__(self) -> _HubVDevice:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        for model in self._models:
+            model.close()
+        self._models.clear()
+
+    def create_infer_model(self, hef: bytes) -> _HubInferModel:
+        if not hef:
+            raise ValueError('empty HEF')
+        hef_sha = sha256(hef).hexdigest()
+        # Content-addressed immutable slot name binds every CMD_INFER atomically to this HEF digest
+        # so concurrent clients opening different packs can never overwrite each other's weights.
+        slot = f'{self._rt.slot}@{hef_sha[:16]}'
+        status = self._rt.hub_status()
+        slot_present = slot in _parse_hub_slots(status)
+        hub_sha = _hub_slot_sha(status, slot)
+        if not (slot_present and hub_sha == hef_sha):
+            self._rt.hub_load(slot, hef)
+        model = _HubInferModel(self._rt.client, slot)
+        self._models.append(model)
+        return model
+
+
+class HailoHubRuntime:
+    """Duck-typed HailoRT runtime sharing one UGen300 VDevice through hailo-hub."""
+
+    FormatType = _NativeFormatType
+    __version__ = '5.3.0'
+
+    def __init__(
+        self,
+        sock_path: str | Path | None = None,
+        *,
+        slot: str | None = None,
+        timeout_ms: int = DEFAULT_HAILO_TIMEOUT_MS,
+    ) -> None:
+        self.client = HailoHubClient(sock_path, timeout_ms=timeout_ms)
+        self.sock_path = self.client.sock_path
+        self.slot = slot or os.environ.get(HAILO_HUB_SLOT_ENV, '').strip() or DEFAULT_HAILO_HUB_SLOT
+        self.Device = self._DeviceProxy(self)
+
+    class _DeviceProxy:
+        def __init__(self, owner: HailoHubRuntime) -> None:
+            self._owner = owner
+
+        def scan(self) -> list[str]:
+            status = self._owner.hub_status()
+            dev = status.get('device_id')
+            if isinstance(dev, str) and dev.startswith('usb/'):
+                return [dev]
+            devs = status.get('devices')
+            if isinstance(devs, list):
+                usb = [str(d) for d in devs if isinstance(d, str) and d.startswith('usb/')]
+                if usb:
+                    return usb
+            return ['usb/hailo-hub']
+
+    def VDevice(self, *, device_ids: list[str]) -> _HubVDevice:
+        return _HubVDevice(self, device_ids)
+
+    def hub_status(self, *, timeout_ms: int | None = None) -> dict[str, Any]:
+        return self.client.hub_status(timeout_ms=timeout_ms)
+
+    def hub_infer(
+        self,
+        slot: str,
+        payload: bytes | np.ndarray,
+        *,
+        timeout_ms: int | None = None,
+    ) -> tuple[bytes, int]:
+        return self.client.hub_infer(slot, payload, timeout_ms=timeout_ms)
+
+    def hub_load(
+        self,
+        slot: str,
+        hef_or_path: bytes | str | Path,
+        *,
+        timeout_ms: int | None = None,
+    ) -> tuple[bytes, int]:
+        return self.client.hub_load(slot, hef_or_path, timeout_ms=timeout_ms)
+
+
 def runtime():
-    """Return `hailo_platform` when installed, else native `libhailort.so` runtime."""
+    """Return `HailoHubRuntime` when hailo-hub socket is present, else `hailo_platform` or `NativeHailoRuntime`."""
+    env_sock = os.environ.get(HAILO_HUB_SOCK_ENV, '').strip()
+    if env_sock:
+        if hailo_hub_available(env_sock):
+            return HailoHubRuntime(env_sock)
+    elif 'hailo_platform' not in sys.modules and hailo_hub_available(DEFAULT_HAILO_HUB_SOCK):
+        return HailoHubRuntime(DEFAULT_HAILO_HUB_SOCK)
     # Respect explicit test masking (`sys.modules['hailo_platform'] = None`).
     if 'hailo_platform' in sys.modules and sys.modules['hailo_platform'] is None:
         raise HailoUnavailable('cannot load HailoRT: hailo_platform disabled')
@@ -605,11 +958,13 @@ def hailo_usb_available(
     check_runtime: bool = True,
     rt: Any = None,
 ) -> bool:
-    """Return True when an operational, accessible Hailo-10H USB device is attached.
+    """Return True when an operational, accessible Hailo-10H USB device or hailo-hub socket is present.
 
-    Uses sysfs only (zero USB ioctls/opens); when `check_runtime` is True, checks
-    that either `hailo_platform` or `libhailort.so` 5.3/5.5 is loadable.
+    Uses sysfs/stat only (zero USB ioctls/opens); when `check_runtime` is True, checks
+    that `hailo-hub`, `hailo_platform`, or `libhailort.so` 5.3/5.5 is loadable.
     """
+    if rt is None and root == Path('/') and hailo_hub_available():
+        return True
     devices = discover_hailo_usb(root)
     if not any(d.state == 'operational' and d.accessible for d in devices):
         return False
