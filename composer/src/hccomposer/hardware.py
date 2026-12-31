@@ -17,7 +17,7 @@ from typing import Literal
 
 from hccomposer.system import CommandRunner, run_command
 
-Vendor = Literal["apple", "nvidia", "amd", "intel", "qualcomm", "unknown"]
+Vendor = Literal["apple", "nvidia", "amd", "intel", "qualcomm", "hailo", "unknown"]
 Source = Literal["sysfs", "nvidia-smi", "vulkan", "system_profiler", "sysctl"]
 
 PCI_VENDORS: dict[int, Vendor] = {
@@ -347,12 +347,60 @@ def _sysfs_npus(root: Path) -> list[Accelerator]:
     return npus
 
 
+HAILO_USB_IDS: frozenset[str] = frozenset({"0b05:1d6f"})
+
+
+def _sysfs_usb_npus(root: Path) -> list[Accelerator]:
+    npus = []
+    for node in sorted((root / "sys/bus/usb/devices").glob("*")):
+        if node.name.startswith("usb") or ":" in node.name:
+            continue
+        vid = (_read(node / "idVendor") or "").lower()
+        pid = (_read(node / "idProduct") or "").lower()
+        if not (vid and pid):
+            continue
+        vid_pid = f"{vid}:{pid}"
+        product = _read(node / "product") or ""
+        manufacturer = _read(node / "manufacturer") or ""
+        label = f"{manufacturer} {product}".lower()
+        if vid_pid not in HAILO_USB_IDS and "hailo" not in label and "ugen300" not in label:
+            continue
+        busnum, devnum = _read(node / "busnum"), _read(node / "devnum")
+        if busnum and busnum.isdigit() and devnum and devnum.isdigit():
+            bus = f"usb/{int(busnum):03d}:{int(devnum):03d}"
+        else:
+            bus = node.name
+        loader = "loader" in product.lower()
+        speed = _read(node / "speed")
+        speed_tag = f" ({speed}M)" if speed and speed.replace(".", "", 1).isdigit() else ""
+        if loader:
+            driver = "hailo-usb-loader"
+            name = f"Hailo-10H USB (loader){speed_tag}"
+        else:
+            driver = "hailo-usb"
+            model = product or ("UGen300" if vid_pid == "0b05:1d6f" else "HAILO10H")
+            name = f"Hailo-10H USB ({model}){speed_tag}"
+        npus.append(
+            Accelerator(
+                kind="npu",
+                vendor="hailo",
+                name=name,
+                driver=driver,
+                unified_memory=False,
+                bus=bus,
+                pci_id=vid_pid,
+                sources=("sysfs",),
+            )
+        )
+    return npus
+
+
 def _linux_accelerators(root: Path, run: CommandRunner, notes: list[str]) -> list[Accelerator]:
     gpus = _sysfs_gpus(root)
     _add_kfd(gpus, root)
     _add_nvidia_smi(gpus, run, notes)
     _add_vulkan(gpus, run, notes)
-    return gpus + _sysfs_npus(root)
+    return gpus + _sysfs_npus(root) + _sysfs_usb_npus(root)
 
 
 def _macos_gpu(reported: dict[str, object]) -> Accelerator:

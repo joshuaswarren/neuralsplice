@@ -781,3 +781,103 @@ def test_trained_veto_head_drives_disable_spec_through_infer_snapshot(tmp_path):
     adv2 = engine.infer_snapshot(snap2, ttl_steps=4, epoch=1)
     assert adv2.preemptive_action != TIER2_ACTION_DISABLE_SPEC
     engine.close()
+
+
+def test_tier2_engine_hailo_usb_backend_and_fail_open_to_cpu(tmp_path: Path, monkeypatch):
+    from tier2_ane.hailo import FakeHailoRuntime, HailoUnavailable, tile_manifest
+    from tier2_ane.shm_bridge import (
+        TIER2_BACKEND_HAILO_10H_USB,
+        TIER2_HDR_FLAG_ANE_HARDWARE,
+    )
+
+    pkg = tmp_path / "hailo_pkg"
+    pkg.mkdir()
+    rng = np.random.default_rng(7)
+    w1 = (rng.standard_normal((256, 256)) * 0.05).astype(np.float32)
+    w2 = (rng.standard_normal((256, 256)) * 0.05).astype(np.float32)
+    w3 = (rng.standard_normal((256, 256)) * 0.05).astype(np.float32)
+    model = TemporalNeuralController(
+        W1=w1,
+        W2=w2,
+        W3=w3,
+        feat_mean=np.zeros(8, np.float32),
+        feat_std=np.ones(8, np.float32),
+        temporal=None,
+    )
+    model.enforce_invariants()
+    model.save(pkg / "weights.npz")
+    w1_t = np.ascontiguousarray(model.W1.T, dtype=np.float16)
+    hef = b"fake-tier2-hef"
+    (pkg / "tile.hef").write_bytes(hef)
+    (pkg / "tile.json").write_text(json.dumps(tile_manifest(w1_t, hef)))
+
+    x = (rng.standard_normal(256) * 0.5).astype(np.float16)
+    x[255] = np.float16(1.0)
+    logits_cpu, _ = model.forward_raw(x.astype(np.float32)[None, :], quantize_fp16=False)
+    logits_cpu = logits_cpu[0]
+
+    # Explicit hailo-usb runs W1.T on Hailo + ReLU/W2/W3 on host and matches CPU reference.
+    fake_rt = FakeHailoRuntime(w1_t, device_ids=["usb/002:005"], unplug_after=2)
+    monkeypatch.setattr("tier2_ane.ane_runtime.ane_device_available", lambda: False)
+    engine = Tier2NeuralEngine(pkg, backend="hailo-usb", hailo_rt=fake_rt)
+    try:
+        assert engine.backend_kind == TIER2_BACKEND_HAILO_10H_USB
+        assert engine.jobs_per_inference == 1
+        logits_hailo, _, jobs1 = engine.forward_vector(x)
+        assert jobs1 == 1 and logits_hailo.shape == (8,) and np.isfinite(logits_hailo).all()
+        np.testing.assert_allclose(logits_hailo, logits_cpu, atol=1e-2)
+        # Second call triggers simulated USB unplug -> fails open cleanly to CPU!
+        logits2, _, jobs2 = engine.forward_vector(x)
+        assert jobs2 == 0 and engine.backend_kind == TIER2_BACKEND_CPU_REF
+        np.testing.assert_allclose(logits2, logits_cpu, atol=1e-5)
+    finally:
+        engine.close()
+
+    # Auto mode selects hailo-usb when ANE is absent and Hailo USB + pack are present.
+    fake_rt2 = FakeHailoRuntime(w1_t, device_ids=["usb/002:005"])
+    monkeypatch.setattr("tier2_ane.ane_runtime.hailo_usb_available", lambda **_kw: True)
+    with Tier2NeuralEngine(pkg, backend="auto", hailo_rt=fake_rt2) as auto_eng:
+        assert auto_eng.backend_kind == TIER2_BACKEND_HAILO_10H_USB
+
+    # Temporal package refuses explicit hailo-usb and falls back to CPU in auto without touching USB.
+    temp_pkg = _veto_pkg(tmp_path / "temporal_pkg", veto_bias=0.0)
+    temp_w = np.ascontiguousarray(
+        TemporalNeuralController.load(temp_pkg / "weights.npz").W1.T, dtype=np.float16
+    )
+    (temp_pkg / "tile.hef").write_bytes(hef)
+    (temp_pkg / "tile.json").write_text(json.dumps(tile_manifest(temp_w, hef)))
+    untouched_rt = FakeHailoRuntime(temp_w, device_ids=["usb/002:005"])
+    with pytest.raises(HailoUnavailable, match="temporal"):
+        Tier2NeuralEngine(temp_pkg, backend="hailo-usb", hailo_rt=untouched_rt)
+    with Tier2NeuralEngine(temp_pkg, backend="auto", hailo_rt=untouched_rt) as temp_auto:
+        assert temp_auto.backend_kind == TIER2_BACKEND_CPU_REF
+        assert temp_auto.jobs_per_inference == 0
+    assert untouched_rt.calls == 0
+
+    # Tier2Worker clears TIER2_HDR_FLAG_ANE_HARDWARE in SHM when hailo-usb degrades to CPU.
+    shm_path = tmp_path / "hailo_worker.shm"
+    producer = Tier2ShmClient.create(shm_path)
+    fake_rt3 = FakeHailoRuntime(w1_t, device_ids=["usb/002:005"], unplug_after=2)
+    monkeypatch.setattr("tier2_ane.worker.Tier2NeuralEngine", lambda p, backend="auto": Tier2NeuralEngine(
+        p, backend=backend, hailo_rt=fake_rt3,
+    ))
+    worker = Tier2Worker(shm_path, pkg, backend="hailo-usb", persist=False)
+    def _hdr_flags() -> int:
+        return int(producer._reg.header.flags)
+
+    try:
+        assert bool(_hdr_flags() & TIER2_HDR_FLAG_ANE_HARDWARE) is True
+        producer.push_telemetry_window(np.zeros((16, 8), np.float32), 1)
+        assert worker.step_once() is True
+        assert bool(_hdr_flags() & TIER2_HDR_FLAG_ANE_HARDWARE) is True
+        producer.push_telemetry_window(np.zeros((16, 8), np.float32), 2)
+        assert worker.step_once() is True
+        assert worker.engine.backend_kind == TIER2_BACKEND_CPU_REF
+        assert bool(_hdr_flags() & TIER2_HDR_FLAG_ANE_HARDWARE) is False
+    finally:
+        worker.close()
+        producer.close()
+
+    # Invalid backend name is rejected cleanly.
+    with pytest.raises(ValueError, match="backend"):
+        Tier2NeuralEngine(pkg, backend="bogus")

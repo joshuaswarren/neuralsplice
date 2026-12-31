@@ -518,14 +518,28 @@ class DoorCmd(unittest.TestCase):
         self.assertIn("not accelerated", err)
 
     def test_tier2_worker_argv_and_env(self):
-        args = _args(tier2_shm="/private/t2.shm", tier2_pkg="/pkg/h13",
-                     tier2_backend="cpu")
-        cmd = splice_cli.tier2_argv(args)
-        self.assertEqual(cmd[1:3], ["-m", "tier2_ane.worker"])
-        s = " ".join(cmd)
-        for flag in ("--shm /private/t2.shm", "--pkg /pkg/h13", "--backend cpu"):
-            self.assertIn(flag, s)
+        for backend in ("cpu", "hailo-usb"):
+            args = _args(tier2_shm="/private/t2.shm", tier2_pkg="/pkg/h13",
+                         tier2_backend=backend)
+            cmd = splice_cli.tier2_argv(args)
+            self.assertEqual(cmd[1:3], ["-m", "tier2_ane.worker"])
+            s = " ".join(cmd)
+            for flag in ("--shm /private/t2.shm", "--pkg /pkg/h13", f"--backend {backend}"):
+                self.assertIn(flag, s)
         self.assertIn("tier2-ane", splice_cli.tier2_env()["PYTHONPATH"])
+
+    def test_tier2_cli_accepts_hailo_usb_backend(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "weights.npz").write_bytes(b"")
+            with mock.patch.object(splice_cli, "serve", return_value=0) as mocked_serve:
+                rc = splice_cli.main([
+                    "serve", "--model", "model.gguf",
+                    "--tier2-shm", str(Path(td) / "t2.shm"),
+                    "--tier2-pkg", td,
+                    "--tier2-backend", "hailo-usb",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(mocked_serve.call_args.args[0].tier2_backend, "hailo-usb")
 
     def test_tier2_worker_requires_shm_and_package(self):
         self.assertIn("requires --tier2-shm",

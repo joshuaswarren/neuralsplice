@@ -127,9 +127,10 @@ class Tier2Worker:
             self.state_path = None
         if self.state_path is not None:
             self._load_state()
+        self._hw_active = self.engine.backend_kind != TIER2_BACKEND_CPU_REF
         self.shm.set_worker_status(
             online=True,
-            ane_hardware=self.engine.backend_kind != TIER2_BACKEND_CPU_REF,
+            ane_hardware=self._hw_active,
         )
 
     def _load_state(self) -> None:
@@ -167,6 +168,10 @@ class Tier2Worker:
         if snap is None or snap.telem_seq == self.last_telem_seq:
             return False
         adv = self.engine.infer_snapshot(snap, ttl_steps=self.ttl_steps, epoch=self.epoch)
+        hw_now = self.engine.backend_kind != TIER2_BACKEND_CPU_REF
+        if hw_now != self._hw_active:
+            self._hw_active = hw_now
+            self.shm.set_worker_status(online=True, ane_hardware=hw_now)
         # A new request resets valid_steps. Never combine evidence from disjoint windows.
         if self.last_step <= snap.latest_step - snap.valid_steps:
             self.hyst.streak = 0
@@ -241,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--model-module",
                      help="Python file defining create_engine(backend=...) "
                           "(Seam-4 custom advisory model)")
-    ap.add_argument("--backend", default="auto", choices=["auto", "ane", "cpu"])
+    ap.add_argument("--backend", default="auto", choices=["auto", "ane", "hailo-usb", "cpu"])
     ap.add_argument("--cadence-ms", type=float, default=1.0)
     ap.add_argument("--max-inferences", type=int, default=None)
     ap.add_argument("--state", default=None,

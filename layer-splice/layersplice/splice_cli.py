@@ -2474,8 +2474,8 @@ def main(argv=None) -> int:
     sv.add_argument("--tier2-shm", default="", help="Neural Conductor advisory page (fresh path; forces door)")
     sv.add_argument("--tier2-pkg", default="",
                     help="compiled Neural Conductor package dir; supervises the advisory worker beside the door")
-    sv.add_argument("--tier2-backend", default="auto", choices=["auto", "ane", "cpu"],
-                    help="advisory worker backend: ANE library when it resolves, else the CPU reference")
+    sv.add_argument("--tier2-backend", default="auto", choices=["auto", "ane", "hailo-usb", "cpu"],
+                    help="advisory worker backend: Apple ANE, Hailo-10H USB, or CPU reference")
     sv.add_argument("--require-sandrunes-abi", action="store_true", help=argparse.SUPPRESS)
     sv.add_argument("--alt-target", default="", choices=LLAMA_TARGETS,
                     help="spawn another full target for the same GGUF (not a draft)")
