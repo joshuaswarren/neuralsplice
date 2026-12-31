@@ -11,7 +11,7 @@
 #   --spark-host target-arm64-host    (or HAILO_DFC_TARGET_HOST env var)
 #   --no-cache-hosts "low-disk-host"  (or HAILO_DFC_NO_CACHE_HOSTS env var)
 #   --staging-dir "$HOME/.cache/hailo-dfc/staging"
-#   --spark-models-dir "$HOME/.local/share/hailo-hub/models"
+#   --spark-models-dir '~/.local/share/hailo-hub/models'
 #   --hub-sock /tmp/hailo-hub.sock
 #   --skip-deploy
 #   --dry-run
