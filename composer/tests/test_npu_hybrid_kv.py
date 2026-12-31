@@ -9,6 +9,7 @@ import os
 import socket
 import struct
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -413,6 +414,8 @@ def test_embedding_lru_cache_hits_batching_and_single_string_fallback(tmp_path: 
         "unreachable",
         "http_500",
         "malformed_json",
+        "deep_recursion",
+        "bool_and_str",
         "overflow_int",
         "nan_value",
         "wrong_count",
@@ -433,6 +436,8 @@ def test_semantic_http_failures_fail_open_cleanly(tmp_path: Path, case: str):
     raw_cases: dict[str, tuple[int, bytes]] = {
         "http_500": (500, b'{"error":"internal error"}'),
         "malformed_json": (200, b"{not valid json"),
+        "deep_recursion": (200, (b"[" * 5000) + (b"]" * 5000)),
+        "bool_and_str": (200, b'{"data":[{"index":0,"embedding":[true,"2"]}]}'),
         "overflow_int": (200, ('{"data":[{"index":0,"embedding":[' + ("1" + "0" * 400) + "]}").encode() + b"}"),
         "nan_value": (200, b'{"data":[{"index":0,"embedding":[NaN, 1.0]}]}'),
         "wrong_count": (200, b'{"data":[{"index":0,"embedding":[1.0, 0.0]}]}'),
@@ -580,3 +585,165 @@ def test_from_env_semantic_configuration_and_validation():
         NpuSparseKvCompactor(semantic_weight=1.5)
     with pytest.raises(ValueError, match="hub_http_url"):
         NpuSparseKvCompactor(hub_http_url="file:///etc/passwd")
+
+
+def test_reused_socket_timeout_does_not_replay_and_transient_batch_error_preserves_batch(tmp_path: Path):
+    item_bytes = CODA_KV_PAGES * CODA_KV_FEAT_DIM * 4
+    sock_path = tmp_path / "flaky.sock"
+    stop = threading.Event()
+    received: list[tuple[int, str]] = []
+    lock = threading.Lock()
+    state = {"slow_next": False, "fail_batch_transient": True}
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(os.fspath(sock_path))
+    srv.listen(8)
+    srv.settimeout(0.1)
+
+    def _serve() -> None:
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+
+            def _handle(c: socket.socket) -> None:
+                with c:
+                    c.settimeout(1.0)
+                    while not stop.is_set():
+                        try:
+                            hdr = _recv_exact(c, REQ_HDR.size)
+                        except (ConnectionError, TimeoutError, OSError):
+                            break
+                        cmd, name_len, payload_len = REQ_HDR.unpack(hdr)
+                        slot = _recv_exact(c, name_len).decode("utf-8")
+                        payload = _recv_exact(c, payload_len)
+                        with lock:
+                            received.append((cmd, slot))
+                            slow = state["slow_next"]
+                            if slow:
+                                state["slow_next"] = False
+                            fail_transient = cmd == CMD_INFER_BATCH and state["fail_batch_transient"]
+                            if fail_transient:
+                                state["fail_batch_transient"] = False
+                        if slow:
+                            time.sleep(0.35)
+                            break
+                        if cmd == CMD_INFER:
+                            out = np.zeros(CODA_KV_PAGES, dtype="<f4").tobytes()
+                            c.sendall(RESP_HDR.pack(0, len(out), 100) + out)
+                        elif cmd == CMD_INFER_BATCH:
+                            if fail_transient:
+                                err = b"hailo transient busy"
+                                c.sendall(RESP_HDR.pack(4, len(err), 0) + err)
+                            else:
+                                (count,) = struct.unpack("<I", payload[:4])
+                                out = np.zeros(CODA_KV_PAGES * count, dtype="<f4").tobytes()
+                                c.sendall(RESP_HDR.pack(0, len(out), 100 * count) + out)
+
+            threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        # 1. Timeout on a REUSED socket closes socket and raises immediately without replaying the call!
+        client = HailoHubSocketClient(os.fspath(sock_path), timeout_s=0.1)
+        payload = b"\x00" * item_bytes
+        client.infer(CODA_KV_SLOT, payload)  # establishes persistent socket
+        with lock:
+            state["slow_next"] = True
+            count_before = len(received)
+        with pytest.raises(TimeoutError):
+            client.infer(CODA_KV_SLOT, payload)
+        with lock:
+            assert len(received) == count_before + 1  # strictly 1 attempt, no replay on timeout!
+        # Next call reconnects cleanly and succeeds.
+        raw, _ = client.infer(CODA_KV_SLOT, payload)
+        assert len(raw) == CODA_KV_PAGES * 4
+
+        # 2. Transient status=4 on CMD_INFER_BATCH does NOT disable _batch_supported permanently!
+        rng = np.random.default_rng(77)
+        feats_multi = rng.uniform(0.0, 1.0, (130, CODA_KV_FEAT_DIM)).astype(np.float32)
+        comp = NpuSparseKvCompactor(hub_sock=os.fspath(sock_path), keep_ratio=0.35, timeout_s=0.5)
+        r_transient = comp.evict_pages(feats_multi)
+        assert r_transient["backend"] == "cpu-fallback"  # failed open on transient status=4
+        r_recovered = comp.evict_pages(feats_multi)
+        assert r_recovered["backend"] == "hailo-hub"
+        with lock:
+            batch_cmds = [c for c in received if c[0] == CMD_INFER_BATCH]
+            assert len(batch_cmds) == 2  # still used CMD_INFER_BATCH on second call!
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
+        srv.close()
+        if sock_path.exists():
+            sock_path.unlink()
+
+
+def test_dimension_switch_clears_cache_without_contamination_and_zero_middle_budget_skips_http(tmp_path: Path):
+    doc, _, _ = _make_long_doc_with_needles(n_pages=20)
+    query1 = "What cooling paste identifier did the manifold assembly require?"
+    query2 = "Which bronze flange compound was specified?"
+    mode = {"dim": 8}
+
+    def _dynamic_embed(text: str) -> np.ndarray:
+        base = _topic_embed(text)
+        if mode["dim"] == 8:
+            return base
+        return np.concatenate([base, base]).astype(np.float32)
+
+    with _serve_embeddings(_dynamic_embed) as (hub_url, reqs):
+        # 1. Protected pages (2 sink + 4 recent = 6) consume keep_k (ceil(20 * 0.25) = 5): skip HTTP completely!
+        comp_tight = NpuSparseKvCompactor(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url=hub_url,
+            min_chars=4000,
+            keep_ratio=0.25,
+            sink_pages=2,
+            recent_pages=4,
+        )
+        body_tight = {
+            "model": "compact-4b",
+            "messages": [{"role": "system", "content": doc}, {"role": "user", "content": query1}],
+        }
+        _, stats_tight = comp_tight.compact_request(body_tight)
+        assert stats_tight["evicted"] is True
+        assert stats_tight["semantic_used"] is False
+        assert len(reqs) == 0  # zero wasted HTTP calls when remaining_budget <= 0!
+        assert comp_tight.telemetry()["semantic_calls"] == 0
+
+        # 2. Dimension switch mid-process clears stale cache instead of mixing 8-D and 16-D vectors!
+        comp = NpuSparseKvCompactor(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url=hub_url,
+            min_chars=4000,
+            keep_ratio=0.45,
+            sink_pages=2,
+            recent_pages=4,
+        )
+        body1 = {
+            "model": "compact-4b",
+            "messages": [{"role": "system", "content": doc}, {"role": "user", "content": query1}],
+        }
+        out1, s1 = comp.compact_request(body1)
+        assert s1["semantic_used"] is True
+        assert "KRYO-9921" in out1["messages"][0]["content"]
+        assert comp.telemetry()["embed_cache_entries"] > 0
+
+        # Hub switches to 16-D embeddings; new query triggers mismatch against cached 8-D pages.
+        mode["dim"] = 16
+        body2 = {
+            "model": "compact-4b",
+            "messages": [{"role": "system", "content": doc}, {"role": "user", "content": query2}],
+        }
+        _, s2 = comp.compact_request(body2)
+        assert s2["semantic_used"] is False  # failed open cleanly
+        assert comp.telemetry()["embed_cache_entries"] == 0  # stale 8-D cache evicted, zero mixed-dim contamination!
+
+        # Next call repopulates cleanly at 16-D and succeeds!
+        out3, s3 = comp.compact_request(body1)
+        assert s3["semantic_used"] is True
+        assert "KRYO-9921" in out3["messages"][0]["content"]
+        assert comp.telemetry()["embed_cache_entries"] > 0

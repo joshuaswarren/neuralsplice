@@ -842,6 +842,23 @@ class HailoHubSocketError(RuntimeError):
         self.message = message
 
 
+def _is_unsupported_batch_error(exc: HailoHubSocketError) -> bool:
+    if exc.status != 1:
+        return False
+    msg = exc.message.lower()
+    return any(
+        tok in msg
+        for tok in (
+            "unknown cmd",
+            "unsupported cmd",
+            "unsupported command",
+            "invalid cmd",
+            "invalid command",
+            "bad cmd",
+        )
+    )
+
+
 class HailoHubSocketClient:
     """Lock-guarded persistent Unix-domain client for ``hailo_hub_core``.
 
@@ -902,10 +919,16 @@ class HailoHubSocketClient:
                     return data, infer_us
                 except HailoHubSocketError:
                     raise
-                except (BrokenPipeError, ConnectionResetError, ConnectionError, EOFError, OSError):
+                except TimeoutError:
+                    self._close_locked()
+                    raise
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionError, EOFError):
                     self._close_locked()
                     if not reused or attempt == 1:
                         raise
+                except OSError:
+                    self._close_locked()
+                    raise
             raise ConnectionError("hailo-hub socket call failed")
 
     def list_slots(self) -> dict[str, Any]:
@@ -931,7 +954,9 @@ class HailoHubSocketClient:
             payload = struct.pack("<I", len(items)) + b"".join(items)
             try:
                 raw_all, total_us = self._call(CMD_INFER_BATCH, slot, payload)
-            except HailoHubSocketError:
+            except HailoHubSocketError as exc:
+                if not _is_unsupported_batch_error(exc):
+                    raise
                 with self._lock:
                     self._batch_supported = False
             else:

@@ -449,10 +449,16 @@ class _PageEmbeddingCache:
         self.max_entries = max_entries
         self._lock = threading.Lock()
         self._entries: OrderedDict[bytes, np.ndarray] = OrderedDict()
+        self._dim: int | None = None
 
     def __len__(self) -> int:
         with self._lock:
             return len(self._entries)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._dim = None
 
     def get_many(self, keys: Sequence[bytes]) -> list[np.ndarray | None]:
         if self.max_entries == 0 or not keys:
@@ -469,7 +475,14 @@ class _PageEmbeddingCache:
     def put_many(self, items: Sequence[tuple[bytes, np.ndarray]]) -> None:
         if self.max_entries == 0 or not items:
             return
+        dims = {int(vec.size) for _, vec in items}
+        if len(dims) != 1:
+            return
+        new_dim = next(iter(dims))
         with self._lock:
+            if self._entries and self._dim != new_dim:
+                self._entries.clear()
+            self._dim = new_dim
             for key, vec in items:
                 self._entries[key] = vec
                 self._entries.move_to_end(key)
@@ -481,7 +494,7 @@ def _parse_embeddings_response(raw_bytes: bytes, expected_count: int) -> list[np
     """Parse and validate an OpenAI-compatible ``/v1/embeddings`` JSON body, returning unit vectors."""
     try:
         doc = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
         return None
     if not isinstance(doc, Mapping):
         return None
@@ -501,6 +514,8 @@ def _parse_embeddings_response(raw_bytes: bytes, expected_count: int) -> list[np
             return None
         raw_emb = entry.get("embedding")
         if not isinstance(raw_emb, list) or not raw_emb:
+            return None
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw_emb):
             return None
         try:
             arr = np.asarray(raw_emb, dtype=np.float32)
@@ -713,11 +728,22 @@ class NpuSparseKvCompactor:
                     missing_by_key[key] = txt
 
         fetched_map: dict[bytes, np.ndarray] = {}
+        cached_dims = {vec.shape for vec in cached if vec is not None}
+        if len(cached_dims) > 1:
+            self._embed_cache.clear()
+            return None, 0.0
         if missing_by_key:
             miss_keys = list(missing_by_key.keys())
             miss_texts = [missing_by_key[k] for k in miss_keys]
             fetched = self._fetch_embeddings(miss_texts)
             if fetched is None:
+                return None, 0.0
+            fetched_dims = {vec.shape for vec in fetched}
+            if len(fetched_dims) != 1:
+                return None, 0.0
+            if cached_dims and fetched_dims != cached_dims:
+                # Hub model/dimension changed: evict stale cached dims and fail open without mixing dims.
+                self._embed_cache.clear()
                 return None, 0.0
             pairs = list(zip(miss_keys, fetched, strict=True))
             self._embed_cache.put_many(pairs)
@@ -885,9 +911,11 @@ class NpuSparseKvCompactor:
         mid_start = min(self.sink_pages, n_pages)
         mid_end = max(mid_start, n_pages - eff_recent)
         middle_indices = range(mid_start, mid_end)
+        protected_count = n_pages - len(middle_indices)
+        remaining_budget = target_keep - protected_count
         sem_scores: np.ndarray | None = None
         sem_ms = 0.0
-        if target_keep < n_pages and len(middle_indices) > 0:
+        if 0 < remaining_budget < len(middle_indices):
             sem_scores, sem_ms = self._compute_semantic_scores(query, pages, middle_indices)
 
         res = self.evict_pages(feats, recent_pages=eff_recent, semantic_scores=sem_scores)
