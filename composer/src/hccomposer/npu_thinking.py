@@ -689,7 +689,7 @@ def inject_thinking_decision(
     out = dict(body)
     family = str(endpoint_family or "").strip().lower()
     if family == "llamacpp":
-        pass
+        out.pop("reasoning_effort", None)
     elif family == "tensorfold":
         out["reasoning_effort"] = "none" if decision.effort == "minimal" else decision.effort
     else:
