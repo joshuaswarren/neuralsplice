@@ -847,11 +847,8 @@ class _HubVDevice:
         status = self._rt.hub_status()
         slot_present = slot in _parse_hub_slots(status)
         hub_sha = _hub_slot_sha(status, slot)
-        cached_sha = self._rt._loaded_hef_sha.get(slot)
-        same_hef = slot_present and (hub_sha == hef_sha or (hub_sha is None and cached_sha == hef_sha))
-        if not same_hef:
+        if not (slot_present and hub_sha == hef_sha):
             self._rt.hub_load(slot, hef)
-            self._rt._loaded_hef_sha[slot] = hef_sha
         model = _HubInferModel(self._rt.client, slot)
         self._models.append(model)
         return model
@@ -873,7 +870,6 @@ class HailoHubRuntime:
         self.client = HailoHubClient(sock_path, timeout_ms=timeout_ms)
         self.sock_path = self.client.sock_path
         self.slot = slot or os.environ.get(HAILO_HUB_SLOT_ENV, '').strip() or DEFAULT_HAILO_HUB_SLOT
-        self._loaded_hef_sha: dict[str, str] = {}
         self.Device = self._DeviceProxy(self)
 
     class _DeviceProxy:

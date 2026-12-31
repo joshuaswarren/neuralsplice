@@ -1,6 +1,7 @@
 """Hardware-free HailoRT contract tests and held-out policy replay."""
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
 import socket
@@ -296,9 +297,18 @@ class _MockHailoHubServer:
                 truncate = self.truncate_next
                 self.truncate_next = False
                 if cmd == CMD_LIST:
+                    slot_names = sorted(set(self.handlers) | set(self.loaded))
+                    slots_meta = {
+                        name: (
+                            {'hef_sha256': hashlib.sha256(self.loaded[name]).hexdigest()}
+                            if name in self.loaded
+                            else {}
+                        )
+                        for name in slot_names
+                    }
                     body = json.dumps({
                         'device_id': self.device_id,
-                        'slots': sorted(set(self.handlers) | set(self.loaded)),
+                        'slots': slots_meta,
                     }).encode('utf-8')
                     status, infer_us = 0, 12
                 elif cmd == CMD_LOAD:
@@ -416,11 +426,22 @@ def test_hailo_hub_runtime_transparent_conductor_and_tier2_worker_fallback(tmp_p
         assert sum(1 for cmd, _, _ in srv.calls if cmd == CMD_LOAD) == 1
         assert srv.loaded['tier2_tile'] == b'HEF-tile'
 
-        # Re-opening with identical HEF bytes on the same runtime skips redundant CMD_LOAD.
+        # Re-opening with identical HEF bytes when hub reports matching hef_sha256 skips CMD_LOAD.
         with backend.resident(policy.weights, 0, 0) as project:
             scores = project(x)
             np.testing.assert_array_equal(scores, policy.cpu(x).astype(np.float16))
         assert sum(1 for cmd, _, _ in srv.calls if cmd == CMD_LOAD) == 1
+
+        # Two-client regression: Client B overwrites slot with different weights -> Client A must reload A.
+        rt_b = HailoHubRuntime(sock_path)
+        with rt_b.VDevice(device_ids=[USB]) as vdev_b:
+            vdev_b.create_infer_model(b'HEF-other-client')
+        assert srv.loaded['tier2_tile'] == b'HEF-other-client'
+        with backend.resident(policy.weights, 0, 0) as project:
+            scores = project(x)
+            np.testing.assert_array_equal(scores, policy.cpu(x).astype(np.float16))
+        assert srv.loaded['tier2_tile'] == b'HEF-tile'
+        assert sum(1 for cmd, _, _ in srv.calls if cmd == CMD_LOAD) == 3
 
         # Tier2NeuralEngine(--backend hailo-usb) with a different HEF reloads the slot automatically.
         pkg = tmp_path / 'tier2_pkg'
