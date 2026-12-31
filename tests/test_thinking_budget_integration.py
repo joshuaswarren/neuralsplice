@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -69,6 +71,25 @@ def test_bit_identical_features_weights_and_predictions_across_lanes():
     ]
     for body in payloads:
         assert thinking_budget.extract_thinking_prompt_fields(body) == npu_thinking.extract_thinking_prompt_fields(body)
+
+
+def test_default_weights_are_bit_portable_across_openblas_thread_counts():
+    script = (
+        "import hashlib, sys; "
+        f"sys.path[:0] = [{str(_ROOT / 'layer-splice' / 'tier2-ane')!r}, {str(_ROOT / 'composer' / 'src')!r}]; "
+        "from tier2_ane import thinking_budget as t2; "
+        "from hccomposer import npu_thinking as hc; "
+        "h = lambda w: hashlib.sha256(b''.join(a.tobytes() for a in (w.w1, w.b1, w.w2, w.b2))).hexdigest(); "
+        "print(h(t2.default_thinking_budget_weights()), h(hc.default_thinking_budget_weights()))"
+    )
+    digests = []
+    for threads in ("1", "4"):
+        env = {**os.environ, "OPENBLAS_NUM_THREADS": threads}
+        out = subprocess.check_output([sys.executable, "-c", script], env=env, text=True).strip()
+        h_t2, h_hc = out.split()
+        assert h_t2 == h_hc
+        digests.append(h_t2)
+    assert digests[0] == digests[1]
 
 
 def test_composer_npu_thinking_has_zero_cross_lane_imports():

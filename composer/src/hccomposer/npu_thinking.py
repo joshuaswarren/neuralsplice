@@ -14,10 +14,13 @@ caller did not explicitly set either field.
 
 from __future__ import annotations
 
+import base64
 import math
 import os
 import re
+import struct
 import threading
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -29,6 +32,10 @@ from hccomposer.npu_router import HailoHubSocketClient, HailoHubSocketError
 
 DEFAULT_HAILO_HUB_SOCK = "/tmp/hailo-hub.sock"
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+DEFAULT_TIMEOUT_MS = 250.0
+MIN_TIMEOUT_MS = 1.0
+MAX_TIMEOUT_MS = 60_000.0
+MAX_SLOT_BYTES = 0xFFFF
 
 THINKING_BUDGET_SLOT = "thinking_budget"
 THINKING_FEAT_DIM = 64
@@ -50,12 +57,12 @@ _ACRONYM_RE = re.compile(r"\b[A-Z]{2,6}\b")
 _IDENT_RE = re.compile(r"\b(?:[a-z]+_[a-z0-9_]+|[a-z]+[A-Z][A-Za-z0-9]*)\b")
 _CODE_PUNCT_RE = re.compile(r"[{}\[\]();<>]|->|=>|::|==|!=|//|/\*|\*/|```")
 _MATH_OP_RE = re.compile(r"[+\-*/=^<>]")
-_BULLET_LINE_RE = re.compile(r"(?:^|\n)\s*(?:[-*•]|\d+[.)])\s+")
+_BULLET_LINE_RE = re.compile(r"(?m)^[ \t]*(?:[-*•]|\d+[.)])[ \t]+")
 _NUMBERED_STEP_RE = re.compile(
-    r"(?:^|\n)\s*\d+[.)]\s+|\b(?:step\s+\d+|first|second|third|finally)\b",
+    r"(?m)^[ \t]*\d+[.)][ \t]+|\b(?:step[ \t]+\d+|first|second|third|finally)\b",
     re.IGNORECASE,
 )
-_INDENTED_CODE_RE = re.compile(r"(?:^|\n)(?: {4}|\t)\S")
+_INDENTED_CODE_RE = re.compile(r"(?m)^(?: {4}|\t)\S")
 _QUOTED_TEXT_RE = re.compile(r'"[^"\n]{8,}"|\'[^\'\n]{8,}\'|«[^»]{8,}»')
 
 _FACTOID_START_RE = re.compile(
@@ -510,441 +517,145 @@ def effort_from_logits(logits: Sequence[float] | np.ndarray) -> tuple[str, float
     return EFFORT_LEVELS[idx], float(probs[idx])
 
 
-# -------------------------------------------- Balanced 2,000-Prompt Corpus --
+# ------------------------------------------------- Frozen FP32 MLP Weights --
 
-_MINIMAL_BASE: tuple[str, ...] = (
-    "What is the capital of Portugal?",
-    "What is the capital of Japan?",
-    "What is the capital of Iceland?",
-    "Who wrote Pride and Prejudice?",
-    "Who painted the Mona Lisa?",
-    "Who invented the telephone?",
-    "What year did the Apollo 11 mission land on the Moon?",
-    "What is the chemical symbol for gold?",
-    "What is the boiling point of water at sea level?",
-    "How many continents are on Earth?",
-    "How many days are in a leap year?",
-    "Where is the Eiffel Tower located?",
-    "What is the currency of Switzerland?",
-    "What does HTTP stand for?",
-    "What does DNS stand for?",
-    "Convert 72 Fahrenheit to Celsius.",
-    "Convert 10 kilometers to miles.",
-    "Convert 5 kilograms to pounds.",
-    "Convert 2500 MB to GB.",
-    "Convert 3.5 hours to minutes.",
-    'Translate "good morning" to Spanish.',
-    'Translate "thank you very much" to French.',
-    'Translate "where is the train station" to German.',
-    "Define osmosis in one sentence.",
-    "Define photosynthesis in one sentence.",
-    "Give a synonym for concise.",
-    "Give an antonym for abundant.",
-    "Is 29 a prime number? Yes or no.",
-    "Is Mercury closer to the Sun than Venus? True or false.",
-    "What is 17 + 25?",
-    "What is 14 * 8?",
-    "Compute 144 / 12.",
-    "What is 95 - 38?",
-    "Spell accommodation.",
-    "Name the largest ocean on Earth.",
-    "Which planet is known as the Red Planet?",
-    "Hello!",
-    "Thanks!",
-    "Good morning!",
-    "What time zone is Lisbon in?",
-)
-
-_LOW_BASE: tuple[str, ...] = (
-    "Summarize the key takeaways of this quarterly team update in three bullet points.",
-    'Rewrite this customer reply so it sounds warmer and more concise: "We cannot ship before Monday."',
-    "Draft a polite four-sentence email declining a Friday afternoon status meeting.",
-    "Explain how HTTPS certificates work in simple terms for a newcomer.",
-    "Explain what a reverse proxy does in plain language.",
-    "Compare TCP and UDP briefly in plain language with one everyday example.",
-    "Give me five quick weeknight dinner ideas using chicken, rice, and vegetables.",
-    "List four practical tips for giving a clear five-minute lightning talk.",
-    "Outline a short agenda for a 30-minute project kickoff call.",
-    'Paraphrase this paragraph for a general audience: "Latency tails dominate user perception during peak traffic."',
-    "Polish the tone of this release note so it reads clearly and briefly.",
-    "Summarize the pros and cons of remote standups in five bullet points.",
-    "Give me three engaging subject line ideas for a monthly product newsletter.",
-    "Explain the difference between RAM and SSD storage in simple terms.",
-    "Draft a brief thank-you note to a colleague who covered my on-call shift.",
-    "Proofread this short bio and tighten repetitive wording.",
-    "Create a short packing checklist for a three-day work conference.",
-    "Give an overview of how version control branches help small teams collaborate.",
-    "List three questions to ask during a customer discovery interview.",
-    "Write a friendly two-paragraph welcome message for a new team member.",
-    "Explain how browser cookies work in plain language for a beginner.",
-    "Summarize the main difference between unit tests and integration tests briefly.",
-    "Rephrase this technical blurb so a non-engineer can follow it easily.",
-    "Give me four simple ways to structure a weekly engineering update.",
-    "Create a brief outline for a blog post about keyboard shortcuts.",
-    "Draft a concise out-of-office auto-reply for a week-long vacation.",
-    "List five healthy desk snacks that need no refrigeration.",
-    "Compare relational databases and document stores briefly in plain language.",
-    "Write a short meeting recap covering decisions made and next steps.",
-    "Explain why solar eclipses happen in simple terms.",
-    "Suggest three polite ways to follow up on an unanswered scheduling email.",
-    "Give a quick overview of how DNS lookup works for a beginner.",
-    "List four low-cost team lunch ideas for ten people.",
-    "Summarize this short article about urban cycling lanes in four bullet points.",
-    "Draft a brief changelog entry announcing dark mode support.",
-    "Rewrite this FAQ answer to be half as long while keeping the same meaning.",
-)
-
-_MEDIUM_BASE: tuple[str, ...] = (
-    "Write a Python function to merge overlapping intervals and include pytest unit tests for edge cases.",
-    "Implement a thread-safe LRU cache class in Python with O(1) get and put operations.",
-    "Here is a Python Traceback showing KeyError in parse_config line 42; fix this bug and add a regression test.",
-    "Write a PostgreSQL query using a window function to compute a 7-day rolling revenue average per account.",
-    (
-        "Design an idempotent REST API webhook endpoint with signature verification, retry backoff, and JSON schema "
-        "validation."
-    ),
-    "Implement a token-bucket rate limiter middleware in TypeScript with async storage hooks.",
-    (
-        "Refactor this synchronous CSV parser into a streaming Python generator with bounded memory and line-number "
-        "tracking."
-    ),
-    "Debug why this Rust async handler drops frames under concurrent WebSocket clients and fix the borrow issue.",
-    "Write a SQL migration adding a composite index and foreign key constraint without locking active reads.",
-    "Implement a CLI flag parser in Go that handles subcommands, environment fallbacks, and strict validation.",
-    "Fix this JavaScript regex parser that suffers from catastrophic backtracking on malformed quoted strings.",
-    "Write a Dockerfile and multi-stage build pipeline for a FastAPI service with health checks and non-root user.",
-    "Debug this TypeError: cannot read properties of undefined in our React pagination hook and write a unit test.",
-    "Write a CTE query in SQLite to find the top 3 orders per customer ordered by created_at descending.",
-    "Implement exponential backoff with full jitter for an HTTP client wrapper in Python using only stdlib.",
-    "Write a bash script that rotates compressed log archives safely while preserving the latest 7 files.",
-    "Design a GraphQL pagination schema using opaque cursors and explain how to handle concurrent inserts.",
-    "Fix this off-by-one bug in binary_search_range and verify boundary conditions for empty and duplicate arrays.",
-    "Write a Rust struct serializer to compact JSON that handles optional fields and deterministic key ordering.",
-    "Create a worker pool queue in Python that enforces per-tenant concurrency limits and clean shutdown.",
-    "Debug this failing pytest integration test where mock_http_server leaks open sockets across runs.",
-    "Write a PostgreSQL upsert query using ON CONFLICT DO UPDATE while preserving original created_at timestamps.",
-    "Implement a zero-copy ring buffer parser for length-prefixed binary frames in C++ with unit tests.",
-    (
-        "Refactor this legacy Flask endpoint into an async handler with structured error responses and OAuth2 token "
-        "checks."
-    ),
-    "Fix a memory leak in our Python image thumbnail worker where file descriptors remain open after exceptions.",
-    "Write a Kubernetes liveness and readiness probe configuration for a gRPC backend with graceful drain.",
-    "Implement a deterministic topological sort function that detects cycles and reports the offending node chain.",
-    "Write a SQL query joining events, sessions, and users to calculate weekly cohort retention rates.",
-    "Debug why this git diff patch fails to apply cleanly and write a helper script to validate line endings.",
-    "Design a cache invalidation strategy for a product catalog REST API backed by Postgres and Redis.",
-    "Write a Python decorator that validates JSON request schemas and enforces strict type coercion.",
-    "Implement a streaming NDJSON encoder and decoder in TypeScript that handles partial TCP chunks.",
-    "Fix this ValueError raised when parsing ISO-8601 timestamps with fractional seconds and UTC offsets.",
-    "Write a unit test suite covering timeout retries, circuit breaking, and 502 failover in an HTTP proxy.",
-    "Implement a trie-based autocomplete index in Python that returns top-k matches in deterministic order.",
-    "Write a SQL window function query to detect session gaps longer than 30 minutes per user_id.",
-)
-
-_HIGH_BASE: tuple[str, ...] = (
-    (
-        "Prove by strong induction that every integer n >= 2 factors uniquely into primes, and explicitly show where "
-        "Euclid lemma is needed."
-    ),
-    (
-        "Diagnose a linearizability violation under split-brain network partitions in a Raft quorum when stale "
-        "leaders reuse fencing tokens."
-    ),
-    (
-        "Analyze register allocation pressure, warp occupancy, shared-memory bank conflicts, and roofline "
-        "bottlenecks for a fused CUDA attention kernel."
-    ),
-    (
-        "Prove that the halting problem is undecidable by diagonalization and construct a polynomial-time reduction "
-        "to show Rice theorem."
-    ),
-    (
-        "Derive the Karush-Kuhn-Tucker conditions and Hessian curvature of a strongly convex Lagrangian with L1-L2 "
-        "regularization."
-    ),
-    (
-        "Diagnose a subtle data race in a lock-free Michael-Scott queue under acquire-release memory ordering and "
-        "the ABA problem with epoch reclamation."
-    ),
-    (
-        "Analyze active-active multi-region consensus trade-offs under cascading backpressure, replication lag, and "
-        "tail latency spikes from first principles."
-    ),
-    (
-        "Find all continuous real functions f(x) satisfying f(x + y) = f(x) * f(y) and prove uniqueness rigorously "
-        "step by step."
-    ),
-    (
-        "Design an MLIR/LLVM IR pass for loop tiling and kernel fusion while proving alias analysis soundness and "
-        "preventing register spilling."
-    ),
-    (
-        "Prove that every planar graph is 5-colorable by induction on vertices and identify the exact Kempe chain "
-        "swap step."
-    ),
-    (
-        "Analyze why a two-phase commit coordinator suffers blocking under network partitions and compare its "
-        "liveness and safety invariants against Paxos."
-    ),
-    (
-        "Derive the exact asymptotic tight bound of the recurrence T(n) = 2T(n/2) + n log n using both a recursion "
-        "tree and induction."
-    ),
-    (
-        "Diagnose false sharing, cache line ping-ponging, and TLB shootdowns in a multi-socket slab allocator under "
-        "NUMA contention."
-    ),
-    (
-        "Prove that a Markov chain that is finite, irreducible, and aperiodic converges to a unique stationary "
-        "distribution and bound its mixing time."
-    ),
-    (
-        "Construct a formal counterexample showing why snapshot isolation allows write skew anomalies whereas strict "
-        "serializability prevents them."
-    ),
-    (
-        "Analyze quantization error propagation in a 16-bit fixed-point tensor core GEMM pipeline and derive an "
-        "upper bound on accumulated drift."
-    ),
-    (
-        "Prove that 3-SAT reduces in polynomial time to Independent Set and verify both directions of the necessary "
-        "and sufficient equivalence."
-    ),
-    (
-        "Diagnose a futex deadlock and priority inversion bug in a C++ work-stealing runtime using happens-before "
-        "memory ordering proofs."
-    ),
-    (
-        "Derive the Bayesian posterior distribution and conjugate prior update for a hierarchical Poisson-Gamma "
-        "stochastic process step by step."
-    ),
-    (
-        "Design a zero-downtime sharding and rebalancing protocol for a distributed key-value store preserving "
-        "linearizability during range splits."
-    ),
-    (
-        "Prove that the eigenvalues of every real symmetric matrix are real and that eigenvectors for distinct "
-        "eigenvalues are orthogonal."
-    ),
-    (
-        "Analyze compiler SSA form construction, dominator frontiers, and escape analysis interactions when lowering "
-        "closures to stack allocations."
-    ),
-    (
-        "Evaluate the convergence rate of accelerated Nesterov gradient descent on L-smooth convex functions and "
-        "derive the Lyapunov invariant."
-    ),
-    (
-        "Diagnose a Jepsen-style Byzantine fault mode in PBFT view changes when quorum intersections overlap across "
-        "asynchronous network partitions."
-    ),
-    "Derive the generating function for Catalan numbers and prove the closed-form binomial identity rigorously.",
-    (
-        "Analyze SIMD vectorization hazards, branch misprediction penalties, and instruction scheduling stalls in a "
-        "quantized dot-product inner loop."
-    ),
-    (
-        "Prove that the alternating group A_5 is simple using conjugacy class sizes and normal subgroup order "
-        "divisibility."
-    ),
-    (
-        "Analyze CAP theorem trade-offs and CRDT merge semilattice invariants for a conflict-free collaborative "
-        "document engine under partitions."
-    ),
-    (
-        "Solve the second-order linear differential equation y'' - 4y' + 4y = e^{2x} and verify stability via "
-        "Laplace transform."
-    ),
-    (
-        "Diagnose tail latency amplification in a distributed fan-out architecture under correlated garbage "
-        "collector pauses and queue backpressure."
-    ),
-    (
-        "Prove Cauchy-Schwarz inequality in an arbitrary inner product space and characterize the exact condition "
-        "for equality."
-    ),
-    (
-        "Design a wait-free hazard pointer reclamation protocol and prove memory safety across concurrent CAS loops "
-        "without seq_cst fences."
-    ),
-    "Derive the Fourier transform of a Gaussian kernel and prove Parseval identity step by step.",
-    (
-        "Analyze pipeline stalls, PTX/SASS register pressure, and memory coalescing efficiency for warp-level "
-        "reductions on modern GPUs."
-    ),
-    "Prove via pigeonhole principle and Ramsey bounds that any 2-coloring of K_6 contains a monochromatic triangle.",
-    (
-        "Diagnose a livelock in optimistic concurrency control under hot-key contention and prove a fairness "
-        "invariant for backoff scheduling."
-    ),
-)
-
-_MINIMAL_MODS: tuple[str, ...] = (
-    "",
-    " Just the answer.",
-    " One sentence.",
-    " Briefly.",
-    " Short answer only.",
-)
-_LOW_MODS: tuple[str, ...] = (
-    "",
-    " Keep it concise and easy to scan.",
-    " Use bullet points where helpful.",
-    " Aim for a friendly, clear tone.",
-    " Keep it to about one short paragraph.",
-)
-_MEDIUM_MODS: tuple[str, ...] = (
-    "",
-    " Handle edge cases cleanly and keep memory bounded.",
-    " Must be thread-safe and deterministic.",
-    "\n```python\ndef process(items):\n    return [x.strip() for x in items]\n```",
-    " Include input validation and clear error handling.",
-)
-_HIGH_MODS: tuple[str, ...] = (
-    "",
-    " Show all steps rigorously and state every assumption and invariant.",
-    " Analyze failure modes, tight bounds, and counterexamples step by step.",
-    "\nGiven invariant P(n) and constraint x^2 + y^2 <= R^2, derive the exact bound.",
-    " Prove both safety and liveness under asynchronous partitions.",
+_FROZEN_WEIGHTS_B64 = (
+    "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"
 )
 
 
 @lru_cache(maxsize=1)
 def default_thinking_budget_weights() -> ThinkingBudgetWeights:
-    """Return bit-identical FP32 weights matching ``thinking_budget.hef``."""
-    n_per_class = 500
-    seed = 20261231
-    rng = np.random.default_rng(seed)
-    banks = (_MINIMAL_BASE, _LOW_BASE, _MEDIUM_BASE, _HIGH_BASE)
-    mods = (_MINIMAL_MODS, _LOW_MODS, _MEDIUM_MODS, _HIGH_MODS)
-
-    total = n_per_class * THINKING_OUT_DIM
-    feats = np.empty((total, THINKING_FEAT_DIM), dtype=np.float32)
-    labels = np.empty(total, dtype=np.int64)
-
-    idx = 0
-    for sample_i in range(n_per_class):
-        for cls_id in range(THINKING_OUT_DIM):
-            base = banks[cls_id][sample_i % len(banks[cls_id])]
-            mod = mods[cls_id][(sample_i // len(banks[cls_id]) + cls_id) % len(mods[cls_id])]
-            prompt = f"{base}{mod}"
-
-            if cls_id == 0:
-                msg_n = int(rng.choice([1, 1, 1, 2]))
-                max_tok = int(rng.choice([16, 32, 64, 128])) if (sample_i % 3 == 0) else None
-                sys_p = "" if (sample_i % 2 == 0) else "Answer concisely."
-            elif cls_id == 1:
-                msg_n = int(rng.choice([1, 1, 2, 3]))
-                max_tok = int(rng.choice([128, 256, 512])) if (sample_i % 3 == 0) else None
-                sys_p = "" if (sample_i % 2 == 0) else "You are a helpful writing assistant."
-            elif cls_id == 2:
-                msg_n = int(rng.choice([1, 2, 3, 4]))
-                max_tok = int(rng.choice([512, 1024, 2048])) if (sample_i % 3 == 0) else None
-                sys_p = "" if (sample_i % 2 == 0) else "You are a senior software engineer."
-            else:
-                msg_n = int(rng.choice([1, 2, 3, 5, 6]))
-                max_tok = int(rng.choice([1024, 2048, 4096])) if (sample_i % 3 == 0) else None
-                sys_p = "" if (sample_i % 2 == 0) else "Think step by step and verify every claim."
-
-            vec = featurize_thinking_prompt(
-                prompt,
-                system_prompt=sys_p,
-                message_count=msg_n,
-                max_tokens=max_tok,
-            )
-            if sample_i >= len(banks[cls_id]):
-                jitter = rng.normal(0.0, 0.015, THINKING_FEAT_DIM).astype(np.float32)
-                for disc in (9, 10, 11, 12, 13, 18, 19, 20, 22, 23, 30, 45, 54, 55, 56, 57, 61, 62, 63):
-                    jitter[disc] = 0.0
-                vec = np.clip(vec + jitter, -2.5, 2.5).astype(np.float32)
-                vec[63] = 1.0
-
-            feats[idx] = vec
-            labels[idx] = cls_id
-            idx += 1
-
-    w_rng = np.random.default_rng(seed + 17)
-    w1 = np.zeros((THINKING_HIDDEN_DIM, THINKING_FEAT_DIM), dtype=np.float32)
-    b1 = np.full(THINKING_HIDDEN_DIM, 0.15, dtype=np.float32)
-
-    basis_specs: tuple[tuple[int, float, float], ...] = (
-        (1, 0.8, 0.1),
-        (4, 0.9, 0.1),
-        (9, 1.0, 0.1),
-        (10, 0.8, 0.1),
-        (16, 1.0, 0.1),
-        (17, 1.0, 0.1),
-        (18, 1.0, 0.1),
-        (19, 1.0, 0.1),
-        (20, 1.0, 0.1),
-        (24, 1.0, 0.1),
-        (25, 1.0, 0.1),
-        (26, 1.0, 0.1),
-        (27, 1.0, 0.1),
-        (31, 1.0, 0.1),
-        (32, 0.9, 0.1),
-        (34, 1.0, 0.1),
-        (35, 1.0, 0.1),
-        (37, 1.0, 0.1),
-        (38, 1.0, 0.1),
-        (39, 1.0, 0.1),
-        (46, 0.9, 0.1),
-        (47, 0.9, 0.1),
-        (48, 0.9, 0.1),
-        (49, 0.9, 0.1),
-    )
-    for row_idx, (col_idx, scale, bias) in enumerate(basis_specs):
-        w1[row_idx, col_idx] = scale
-        b1[row_idx] = bias
-    w1[24:, :] = w_rng.normal(0.0, 0.12, (THINKING_HIDDEN_DIM - 24, THINKING_FEAT_DIM)).astype(np.float32)
-    b1[24:] = 0.20
-
-    w2 = w_rng.normal(0.0, 0.10, (THINKING_OUT_DIM, THINKING_HIDDEN_DIM)).astype(np.float32)
-    b2 = np.zeros(THINKING_OUT_DIM, dtype=np.float32)
-
-    n = float(len(feats))
-    one_hot = np.zeros((len(feats), THINKING_OUT_DIM), dtype=np.float32)
-    one_hot[np.arange(len(feats)), labels] = 1.0
-
-    params = [w1, b1, w2, b2]
-    m_state = [np.zeros_like(p) for p in params]
-    v_state = [np.zeros_like(p) for p in params]
-    lr = 0.035
-    wd = 4e-3
-    beta1, beta2, eps = 0.9, 0.999, 1e-8
-
-    for step in range(1, 181):
-        z1 = feats @ w1.T + b1
-        h1 = np.maximum(z1, 0.0)
-        logits = h1 @ w2.T + b2
-        shifted = logits - np.max(logits, axis=1, keepdims=True)
-        exps = np.exp(shifted)
-        probs = exps / np.sum(exps, axis=1, keepdims=True)
-
-        d_logits = (probs - one_hot) / n
-        gw2 = d_logits.T @ h1 + wd * w2
-        gb2 = np.sum(d_logits, axis=0)
-        dh1 = d_logits @ w2
-        dz1 = dh1 * (z1 > 0.0)
-        gw1 = dz1.T @ feats + wd * w1
-        gb1 = np.sum(dz1, axis=0)
-
-        grads = (gw1, gb1, gw2, gb2)
-        b1_corr = 1.0 - (beta1 ** step)
-        b2_corr = 1.0 - (beta2 ** step)
-        for idx_p, (p, g) in enumerate(zip(params, grads, strict=True)):
-            m_state[idx_p] = beta1 * m_state[idx_p] + (1.0 - beta1) * g
-            v_state[idx_p] = beta2 * v_state[idx_p] + (1.0 - beta2) * (g * g)
-            m_hat = m_state[idx_p] / b1_corr
-            v_hat = v_state[idx_p] / b2_corr
-            p -= lr * m_hat / (np.sqrt(v_hat) + eps)
-
+    """Return bit-portable frozen FP32 weights matching ``thinking_budget.hef`` across all BLAS builds."""
+    raw = zlib.decompress(base64.b64decode(_FROZEN_WEIGHTS_B64))
+    arr = np.frombuffer(raw, dtype="<f4")
+    n_w1 = THINKING_HIDDEN_DIM * THINKING_FEAT_DIM
+    n_b1 = THINKING_HIDDEN_DIM
+    n_w2 = THINKING_OUT_DIM * THINKING_HIDDEN_DIM
+    n_b2 = THINKING_OUT_DIM
+    expected = n_w1 + n_b1 + n_w2 + n_b2
+    if arr.size != expected:
+        raise ValueError(f"frozen weights length mismatch: {arr.size} != {expected}")
+    o1 = n_w1
+    o2 = o1 + n_b1
+    o3 = o2 + n_w2
     return ThinkingBudgetWeights(
-        w1=np.ascontiguousarray(w1[:, :, None, None], dtype=np.float32),
-        b1=np.ascontiguousarray(b1, dtype=np.float32),
-        w2=np.ascontiguousarray(w2[:, :, None, None], dtype=np.float32),
-        b2=np.ascontiguousarray(b2, dtype=np.float32),
+        w1=np.ascontiguousarray(arr[:o1].reshape(THINKING_HIDDEN_DIM, THINKING_FEAT_DIM, 1, 1), dtype=np.float32),
+        b1=np.ascontiguousarray(arr[o1:o2].copy(), dtype=np.float32),
+        w2=np.ascontiguousarray(arr[o2:o3].reshape(THINKING_OUT_DIM, THINKING_HIDDEN_DIM, 1, 1), dtype=np.float32),
+        b2=np.ascontiguousarray(arr[o3:].copy(), dtype=np.float32),
     )
 
 
@@ -970,11 +681,11 @@ class NpuThinkingBudgetPredictor:
         weights: ThinkingBudgetWeights | None = None,
         infer_fn: Callable[[str, bytes], tuple[bytes, int]] | None = None,
     ) -> None:
-        if not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0.0:
+        if isinstance(timeout_s, bool) or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0.0:
             raise ValueError(f"timeout_s must be finite and > 0, got {timeout_s!r}")
         self.hub_sock = str(hub_sock)
         self.slot = str(slot)
-        self.timeout_s = float(timeout_s)
+        self.timeout_s = min(max(float(timeout_s), MIN_TIMEOUT_MS / 1000.0), MAX_TIMEOUT_MS / 1000.0)
         self.enabled = bool(enabled)
         self._weights = weights or default_thinking_budget_weights()
         self._infer_fn = infer_fn
@@ -995,10 +706,17 @@ class NpuThinkingBudgetPredictor:
             return None
         hub_sock = str(source.get("SPLICE_HAILO_HUB_SOCK", "") or "").strip() or DEFAULT_HAILO_HUB_SOCK
         slot = str(source.get("SPLICE_NPU_THINKING_SLOT", "") or "").strip() or THINKING_BUDGET_SLOT
+        if len(slot.encode("utf-8")) > MAX_SLOT_BYTES:
+            slot = THINKING_BUDGET_SLOT
         timeout_raw = str(source.get("SPLICE_NPU_THINKING_TIMEOUT_MS", "") or "").strip()
-        timeout_ms = float(timeout_raw) if timeout_raw else 250.0
-        if not math.isfinite(timeout_ms) or timeout_ms <= 0.0:
-            raise ValueError(f"SPLICE_NPU_THINKING_TIMEOUT_MS must be finite and > 0, got {timeout_raw!r}")
+        timeout_ms = DEFAULT_TIMEOUT_MS
+        if timeout_raw:
+            try:
+                parsed_ms = float(timeout_raw)
+            except ValueError:
+                parsed_ms = float("nan")
+            if math.isfinite(parsed_ms) and MIN_TIMEOUT_MS <= parsed_ms <= MAX_TIMEOUT_MS:
+                timeout_ms = parsed_ms
         return cls(
             hub_sock=hub_sock,
             slot=slot,
@@ -1010,6 +728,8 @@ class NpuThinkingBudgetPredictor:
         payload = np.ascontiguousarray(feat, dtype="<f4").tobytes()
         expected_bytes = THINKING_OUT_DIM * 4
         try:
+            if len(self.slot.encode("utf-8")) > MAX_SLOT_BYTES:
+                raise ValueError(f"slot name exceeds {MAX_SLOT_BYTES} bytes")
             if self._infer_fn is not None:
                 raw, infer_us = self._infer_fn(self.slot, payload)
             else:
@@ -1020,7 +740,7 @@ class NpuThinkingBudgetPredictor:
             if not np.isfinite(logits).all():
                 raise ValueError("non-finite logits from hailo-hub")
             return logits, int(infer_us), "npu"
-        except (HailoHubSocketError, OSError, TimeoutError, ValueError, RuntimeError):
+        except (HailoHubSocketError, OSError, TimeoutError, OverflowError, ValueError, struct.error, RuntimeError):
             logits = thinking_budget_mlp_forward(feat, self._weights)
             return logits, 0, "cpu"
 

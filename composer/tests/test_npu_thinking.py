@@ -9,6 +9,7 @@ import os
 import socket
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
@@ -245,10 +246,38 @@ def test_from_env_and_no_numpy_guard(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert pred.slot == THINKING_BUDGET_SLOT
     assert pred.timeout_s == pytest.approx(0.15)
 
-    with pytest.raises(ValueError, match="SPLICE_NPU_THINKING_TIMEOUT_MS"):
-        NpuThinkingBudgetPredictor.from_env(
-            {"SPLICE_NPU_THINKING_BUDGET": "1", "SPLICE_NPU_THINKING_TIMEOUT_MS": "0"}
+    # Invalid / out-of-range timeout or oversized slot falls back safely to defaults (no OverflowError).
+    for bad_timeout in ("1e33", "0", "-5", "nan", "not-a-number"):
+        pred_fb = NpuThinkingBudgetPredictor.from_env(
+            {"SPLICE_NPU_THINKING_BUDGET": "1", "SPLICE_NPU_THINKING_TIMEOUT_MS": bad_timeout}
         )
+        assert pred_fb is not None
+        assert pred_fb.timeout_s == pytest.approx(0.25)
+
+    pred_huge_slot = NpuThinkingBudgetPredictor.from_env(
+        {"SPLICE_NPU_THINKING_BUDGET": "1", "SPLICE_NPU_THINKING_SLOT": "x" * 65536}
+    )
+    assert pred_huge_slot is not None
+    assert pred_huge_slot.slot == THINKING_BUDGET_SLOT
+
+    # Direct constructor clamps oversized timeout and fails open on 65,536-byte slot without struct.error.
+    pred_clamped = NpuThinkingBudgetPredictor(hub_sock=sock, timeout_s=1e33)
+    assert pred_clamped.timeout_s == pytest.approx(60.0)
+    dec_clamped = pred_clamped.predict("What is the capital of Portugal?")
+    assert dec_clamped.source == "cpu" and dec_clamped.effort == "minimal"
+
+    pred_bad_slot = NpuThinkingBudgetPredictor(hub_sock=sock, slot="x" * 65536)
+    dec_bad_slot = pred_bad_slot.predict("What is the capital of Portugal?")
+    assert dec_bad_slot.source == "cpu" and dec_bad_slot.effort == "minimal"
+
+    # Consecutive newlines must not trigger quadratic regex backtracking (<50 ms for 8,000 newlines).
+    from hccomposer.npu_thinking import featurize_thinking_prompt
+
+    t0 = time.perf_counter()
+    feat_nl = featurize_thinking_prompt("\n" * 8000)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert feat_nl.shape == (THINKING_FEAT_DIM,) and np.isfinite(feat_nl).all()
+    assert elapsed_ms < 50.0, f"expected <50 ms for 8000 newlines, got {elapsed_ms:.2f} ms"
 
     # Pure stdlib guard: from_env_defaults with empty env never imports numpy or npu_thinking.
     cfg = _single_endpoint_config(18001)

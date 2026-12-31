@@ -7,6 +7,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -289,6 +290,15 @@ def test_tier2_predictor_hub_and_fail_open_cpu_fallback(tmp_path: Path):
                 pred_strict = Tier2ThinkingBudgetPredictor(sock_path=bad_sock, fail_open=False)
                 with pytest.raises((RuntimeError, ValueError, OSError)):
                     pred_strict.predict('What is the capital of Portugal?')
+
+
+def test_featurization_consecutive_newlines_is_linear_time():
+    text = '\n' * 8000
+    t0 = time.perf_counter()
+    feat = featurize_thinking_prompt(text)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert feat.shape == (THINKING_FEAT_DIM,) and np.isfinite(feat).all()
+    assert elapsed_ms < 50.0, f'expected <50 ms for 8000 newlines, got {elapsed_ms:.2f} ms'
 
 
 def test_weight_and_effort_validation_errors():
