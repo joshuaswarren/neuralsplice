@@ -367,3 +367,85 @@ def test_evict_edge_cases_small_context_full_keep_and_uncertified(tmp_path: Path
     uncert = ev.evict(keys, q, keep_ratio=0.25, certify=False)
     assert np.all(uncert.keep_mask[:4]) and np.all(uncert.keep_mask[-8:])
     assert len(uncert.hot_indices) == 12
+
+
+def test_kv_retire_certified_eviction_immune_to_adversarial_hub(tmp_path: Path):
+    """Regression for PR #640 review P1 #1: keys/queries route through certified Coda eviction."""
+    rng = np.random.default_rng(77)
+    n_pages = 64
+    keys = rng.standard_normal((n_pages, WIDTH), dtype=np.float32)
+    queries = rng.standard_normal((4, WIDTH), dtype=np.float32)
+
+    def adversarial(payload: bytes) -> bytes:
+        arr = np.frombuffer(payload, dtype='<f4').reshape(CODA_KV_PAGES, CODA_KV_FEAT_DIM)
+        return (-10.0 * cpu_score_kv_features(arr) - 50.0).astype('<f4').tobytes()
+
+    sock = tmp_path / 'adv.sock'
+    with _MockCodaHub(sock, adversarial):
+        retired = rank_pages_for_retirement(
+            keys=keys,
+            queries=queries,
+            keep_ratio=0.25,
+            sink_pages=4,
+            recent_pages=8,
+            sock_path=sock,
+            fallback_to_cpu=False,
+        )
+
+    expected_middle = exact_topk(keys[4:56], queries, 4) + 4
+    expected_hot = set(range(4)) | set(expected_middle.tolist()) | set(range(56, 64))
+    expected_retired = sorted(set(range(n_pages)) - expected_hot)
+    assert retired == expected_retired
+    with pytest.raises(ValueError, match='together'):
+        rank_pages_for_retirement(keys=keys)
+    with pytest.raises(ValueError, match='provide either'):
+        rank_pages_for_retirement()
+
+
+def test_kv_retire_injected_evictor_enforces_protection_fallback_and_timeout(tmp_path: Path):
+    """Regression for PR #640 review P1 #2: caller safety settings always override injected evictor."""
+    rng = np.random.default_rng(88)
+    n_pages = 16
+    feats = rng.standard_normal((n_pages, CODA_KV_FEAT_DIM), dtype=np.float32)
+
+    # Injected evictor has zero protection and fallback enabled; caller passes defaults + fallback_to_cpu=False.
+    missing = tmp_path / 'absent.sock'
+    permissive_ev = NpuSparseKvEvictor(
+        sock_path=missing, sink_pages=0, recent_pages=0, allow_cpu_fallback=True,
+    )
+    assert rank_pages_for_retirement(feats, keep_k=0, fallback_to_cpu=False, evictor=permissive_ev) == []
+
+    # Even with fallback_to_cpu=True, caller's sink_pages=4 and recent_pages=8 must be enforced.
+    retired = rank_pages_for_retirement(feats, keep_k=0, fallback_to_cpu=True, evictor=permissive_ev)
+    assert retired == [4, 5, 6, 7]
+    # Injected evictor instance attributes are not mutated.
+    assert permissive_ev.sink_pages == 0 and permissive_ev.recent_pages == 0
+
+    # Caller's timeout_ms overrides injected evictor's longer timeout.
+    slow_sock = tmp_path / 'slow-injected.sock'
+    with _MockCodaHub(slow_sock, _linear_hub_handler, delay_s=0.15):
+        long_to_ev = NpuSparseKvEvictor(
+            HailoHubClient(slow_sock, timeout_ms=2000),
+            timeout_ms=2000,
+            sink_pages=0,
+            recent_pages=0,
+            allow_cpu_fallback=True,
+        )
+        assert rank_pages_for_retirement(
+            feats, timeout_ms=25, fallback_to_cpu=False, evictor=long_to_ev,
+        ) == []
+
+
+def test_kv_retire_strict_nonfinite_hub_fails_closed_to_empty(tmp_path: Path):
+    """Regression for PR #640 review P2 #3: strict non-finite hub output returns [] (retires nothing)."""
+    rng = np.random.default_rng(99)
+    feats = rng.standard_normal((64, CODA_KV_FEAT_DIM), dtype=np.float32)
+
+    def nan_handler(_payload: bytes) -> bytes:
+        return np.full(CODA_KV_PAGES, np.nan, dtype='<f4').tobytes()
+
+    sock = tmp_path / 'nan-retire.sock'
+    with _MockCodaHub(sock, nan_handler):
+        assert rank_pages_for_retirement(feats, sock_path=sock, fallback_to_cpu=False) == []
+        ev = NpuSparseKvEvictor(HailoHubClient(sock), allow_cpu_fallback=True)
+        assert rank_pages_for_retirement(feats, evictor=ev, fallback_to_cpu=False) == []

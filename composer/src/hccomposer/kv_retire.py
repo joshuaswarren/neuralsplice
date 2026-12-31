@@ -148,35 +148,74 @@ def _load_coda_evict() -> Any | None:
 
 
 def rank_pages_for_retirement(
-    page_features: Any,
+    page_features: Any | None = None,
     *,
+    keys: Any | None = None,
+    queries: Any | None = None,
     keep_ratio: float = 0.25,
     keep_k: int | None = None,
     sink_pages: int = 4,
     recent_pages: int = 8,
+    context_tokens: int = 32768,
+    hit_streaks: Any | None = None,
     sock_path: str | Path | None = None,
     slot: str = "coda_kv_scorer",
     timeout_ms: int = 1000,
     fallback_to_cpu: bool = True,
     evictor: Any | None = None,
 ) -> list[int]:
-    """Return non-protected cold page indices ranked for retirement via NpuSparseKvEvictor."""
+    """Return non-protected cold page indices for retirement via NpuSparseKvEvictor.
+
+    When `keys` and `queries` are supplied, uses certified Coda eviction (`evictor.evict`);
+    otherwise scores precomputed `page_features` (`evictor.evict_features`). Always enforces
+    caller `sink_pages`, `recent_pages`, `timeout_ms`, and `fallback_to_cpu` even on an
+    injected evictor, and fails closed (`[]`) on hub errors, timeouts, or corrupt scores.
+    """
+    if (keys is None) != (queries is None):
+        raise ValueError("keys and queries must be provided together")
+    if keys is None and page_features is None:
+        raise ValueError("provide either (keys, queries) or page_features")
+
     if evictor is not None:
-        mask = evictor.evict_features(page_features, keep_ratio=keep_ratio, keep_k=keep_k)
-        return [int(i) for i in mask.evicted_indices]
-    mod = _load_coda_evict()
-    if mod is None:
-        return []
-    ev = mod.NpuSparseKvEvictor(
-        sock_path=sock_path,
-        slot=slot,
-        timeout_ms=timeout_ms,
-        sink_pages=sink_pages,
-        recent_pages=recent_pages,
-        allow_cpu_fallback=fallback_to_cpu,
-    )
+        ev = evictor
+    else:
+        mod = _load_coda_evict()
+        if mod is None:
+            return []
+        ev = mod.NpuSparseKvEvictor(
+            sock_path=sock_path,
+            slot=slot,
+            timeout_ms=timeout_ms,
+            sink_pages=sink_pages,
+            recent_pages=recent_pages,
+            allow_cpu_fallback=fallback_to_cpu,
+        )
+
     try:
-        mask = ev.evict_features(page_features, keep_ratio=keep_ratio, keep_k=keep_k)
-    except (OSError, RuntimeError, TimeoutError):
+        if keys is not None:
+            mask = ev.evict(
+                keys,
+                queries,
+                keep_ratio=keep_ratio,
+                keep_k=keep_k,
+                context_tokens=context_tokens,
+                hit_streaks=hit_streaks,
+                certify=True,
+                sink_pages=sink_pages,
+                recent_pages=recent_pages,
+                timeout_ms=timeout_ms,
+                allow_cpu_fallback=fallback_to_cpu,
+            )
+        else:
+            mask = ev.evict_features(
+                page_features,
+                keep_ratio=keep_ratio,
+                keep_k=keep_k,
+                sink_pages=sink_pages,
+                recent_pages=recent_pages,
+                timeout_ms=timeout_ms,
+                allow_cpu_fallback=fallback_to_cpu,
+            )
+    except (OSError, RuntimeError, TimeoutError, ValueError):
         return []
     return [int(i) for i in mask.evicted_indices]

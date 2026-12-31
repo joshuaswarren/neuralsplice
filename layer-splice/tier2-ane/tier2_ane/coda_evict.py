@@ -223,28 +223,54 @@ class NpuSparseKvEvictor:
         self.fallback_calls = 0
         self.last_error: str | None = None
 
-    def _resolve_client(self) -> HailoHubClient | None:
+    def _resolve_client(self, timeout_ms: int) -> HailoHubClient | None:
         if self._client is not None:
             return self._client
         if hailo_hub_available(self._sock_path):
-            return HailoHubClient(self._sock_path, timeout_ms=self.timeout_ms)
+            return HailoHubClient(self._sock_path, timeout_ms=timeout_ms)
         return None
 
-    def _score_features(self, feats: np.ndarray) -> tuple[np.ndarray, int, EvictionSource]:
-        client = self._resolve_client()
+    def _resolve_overrides(
+        self,
+        *,
+        sink_pages: int | None,
+        recent_pages: int | None,
+        timeout_ms: int | None,
+        allow_cpu_fallback: bool | None,
+    ) -> tuple[int, int, int, bool]:
+        eff_sink = self.sink_pages if sink_pages is None else sink_pages
+        eff_recent = self.recent_pages if recent_pages is None else recent_pages
+        eff_timeout = self.timeout_ms if timeout_ms is None else timeout_ms
+        eff_fallback = self.allow_cpu_fallback if allow_cpu_fallback is None else bool(allow_cpu_fallback)
+        if isinstance(eff_sink, bool) or eff_sink < 0:
+            raise ValueError('sink_pages must be non-negative')
+        if isinstance(eff_recent, bool) or eff_recent < 0:
+            raise ValueError('recent_pages must be non-negative')
+        if isinstance(eff_timeout, bool) or eff_timeout <= 0:
+            raise ValueError('timeout_ms must be positive')
+        return int(eff_sink), int(eff_recent), int(eff_timeout), eff_fallback
+
+    def _score_features(
+        self,
+        feats: np.ndarray,
+        *,
+        timeout_ms: int,
+        allow_cpu_fallback: bool,
+    ) -> tuple[np.ndarray, int, EvictionSource]:
+        client = self._resolve_client(timeout_ms)
         if client is not None:
             try:
                 scores, npu_us = score_pages_via_hub(
-                    client, feats, slot=self.slot, timeout_ms=self.timeout_ms,
+                    client, feats, slot=self.slot, timeout_ms=timeout_ms,
                 )
                 self.hub_calls += 1
                 self.last_error = None
                 return scores, int(npu_us), 'hailo-hub'
             except (HailoUnavailable, TimeoutError, OSError, RuntimeError, ValueError) as exc:
                 self.last_error = str(exc)
-                if not self.allow_cpu_fallback:
+                if not allow_cpu_fallback:
                     raise
-        elif not self.allow_cpu_fallback:
+        elif not allow_cpu_fallback:
             sock_label = self._sock_path or DEFAULT_HAILO_HUB_SOCK
             raise HailoUnavailable(f'hailo-hub socket unavailable at {sock_label}')
 
@@ -257,17 +283,29 @@ class NpuSparseKvEvictor:
         *,
         keep_ratio: float = 0.25,
         keep_k: int | None = None,
+        sink_pages: int | None = None,
+        recent_pages: int | None = None,
+        timeout_ms: int | None = None,
+        allow_cpu_fallback: bool | None = None,
     ) -> CertifiedKvEvictionMask:
         """Score precomputed (N_pages, 32) KV features and build a protected eviction mask."""
         feats = _validate_features(page_features)
+        eff_sink, eff_recent, eff_timeout, eff_fallback = self._resolve_overrides(
+            sink_pages=sink_pages,
+            recent_pages=recent_pages,
+            timeout_ms=timeout_ms,
+            allow_cpu_fallback=allow_cpu_fallback,
+        )
         _resolve_target_keep(len(feats), keep_ratio, keep_k)
-        scores, npu_us, source = self._score_features(feats)
+        scores, npu_us, source = self._score_features(
+            feats, timeout_ms=eff_timeout, allow_cpu_fallback=eff_fallback,
+        )
         return select_eviction_mask(
             scores,
             keep_ratio=keep_ratio,
             keep_k=keep_k,
-            sink_pages=self.sink_pages,
-            recent_pages=self.recent_pages,
+            sink_pages=eff_sink,
+            recent_pages=eff_recent,
             npu_us=npu_us,
             source=source,
         )
@@ -282,28 +320,40 @@ class NpuSparseKvEvictor:
         context_tokens: int = 32768,
         hit_streaks: np.ndarray | None = None,
         certify: bool = True,
+        sink_pages: int | None = None,
+        recent_pages: int | None = None,
+        timeout_ms: int | None = None,
+        allow_cpu_fallback: bool | None = None,
     ) -> CertifiedKvEvictionMask:
         """Score (N_pages, 256) KV summaries with certified top-K middle selection and sink/recent protection."""
         keys = _matrix(summaries, 'summaries')
         q = _matrix(query, 'query')
+        eff_sink, eff_recent, eff_timeout, eff_fallback = self._resolve_overrides(
+            sink_pages=sink_pages,
+            recent_pages=recent_pages,
+            timeout_ms=timeout_ms,
+            allow_cpu_fallback=allow_cpu_fallback,
+        )
         n_pages = len(keys)
         target_keep = _resolve_target_keep(n_pages, keep_ratio, keep_k)
         feats = featurize_kv_pages(keys, q, context_tokens=context_tokens, hit_streaks=hit_streaks)
-        scores, npu_us, source = self._score_features(feats)
+        scores, npu_us, source = self._score_features(
+            feats, timeout_ms=eff_timeout, allow_cpu_fallback=eff_fallback,
+        )
 
         if not certify:
             return select_eviction_mask(
                 scores,
                 keep_ratio=keep_ratio,
                 keep_k=keep_k,
-                sink_pages=self.sink_pages,
-                recent_pages=self.recent_pages,
+                sink_pages=eff_sink,
+                recent_pages=eff_recent,
                 npu_us=npu_us,
                 source=source,
             )
 
         keep_mask = protected_page_mask(
-            n_pages, sink_pages=self.sink_pages, recent_pages=self.recent_pages,
+            n_pages, sink_pages=eff_sink, recent_pages=eff_recent,
         )
         middle_indices = np.flatnonzero(~keep_mask)
         middle_k = max(0, target_keep - int(keep_mask.sum()))
