@@ -48,6 +48,7 @@ from typing import Any, Protocol
 
 from . import augur
 from .handoff import HANDOFF_MODEL, stream_frames
+from .npu_multimodal import NpuMultimodalPreSplice, PreSpliceStats
 from .planner import Request, Single, XKVBridge, estimate
 from .router import AUTO, RouteError, Router, load_router
 
@@ -766,6 +767,7 @@ class Splice:
         apply_template: Callable[[str, Sequence[Mapping[str, Any]]], str] | None = None,
         *,
         health_ttl_s: float = 2.0,
+        npu_multimodal: NpuMultimodalPreSplice | None = None,
     ) -> None:
         self._router = router
         self._spec = spec
@@ -773,6 +775,10 @@ class Splice:
             # an executor exists for specfabric modes: ungate them
             router._specfabric_executor = True
         self._apply_template = apply_template or self._llama_apply_template
+        self._npu_multimodal = (
+            npu_multimodal if npu_multimodal is not None else NpuMultimodalPreSplice.from_env()
+        )
+        self._presplice_local = threading.local()
         self._pool = _UpstreamPool()
         self._health_ttl_s = health_ttl_s
         self._health_lock = threading.Lock()
@@ -1165,6 +1171,14 @@ class Splice:
 
         raise RouteError(503, f"{engine}: overloaded after retries")
 
+    def _presplice_body(self, body: Mapping[str, Any]) -> tuple[Mapping[str, Any], PreSpliceStats]:
+        if "messages" not in body:
+            return body, PreSpliceStats()
+        try:
+            return self._npu_multimodal.presplice(body)
+        except ValueError as error:
+            raise RouteError(400, f"npu multimodal pre-splice: {error}") from None
+
     def complete(
         self,
         body: Mapping[str, Any],
@@ -1172,6 +1186,10 @@ class Splice:
         headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         self.validate(body)
+        if getattr(self._presplice_local, "active", False):
+            presplice_stats = PreSpliceStats()
+        else:
+            body, presplice_stats = self._presplice_body(body)
         max_tokens = int(body.get("max_tokens", 16))
         model = str(body.get("model", SPLICE_MODEL))
         if model == HANDOFF_MODEL and self._router.uses_handoff(model):
@@ -1180,7 +1198,10 @@ class Splice:
                 on_text(answer["choices"][0]["message"]["content"])
             return answer
         if self._native_chat(body):
-            return self._chat_passthrough(body, headers=headers)
+            resp = self._chat_passthrough(body, headers=headers)
+            if not presplice_stats.bypassed and isinstance(resp.get("splice"), dict):
+                resp["splice"]["npu_presplice"] = presplice_stats.to_dict()
+            return resp
         # A token-id array is the root-lease path: ids are exact already and
         # forward verbatim (never detok/retok a cache boundary), along with
         # the session contract - session, root_prefix, cache_prompt,
@@ -1217,10 +1238,17 @@ class Splice:
                 from hccomposer.planner import Request
                 single = self._router._best_single(Request(decision["prompt_tokens"], max_tokens),
                                                    AUTO if model in AUTO_MODELS else model, label)
-                result = self.complete({**body, "model": single}, on_text,
-                                       headers=headers)
+                prev_active = getattr(self._presplice_local, "active", False)
+                self._presplice_local.active = True
+                try:
+                    result = self.complete({**body, "model": single}, on_text,
+                                           headers=headers)
+                finally:
+                    self._presplice_local.active = prev_active
                 result["model"] = model
                 result["splice"]["fallback"] = {"from": label, "error": str(error)}
+                if not presplice_stats.bypassed and isinstance(result.get("splice"), dict):
+                    result["splice"].setdefault("npu_presplice", presplice_stats.to_dict())
                 return result
             usage: dict[str, int] = {"prompt_tokens": int(decision["prompt_tokens"])}
             if outcome.token_ids:
@@ -1233,6 +1261,8 @@ class Splice:
             if want_logprobs and outcome.logprobs:
                 resp["choices"][0]["logprobs"] = outcome.logprobs
             resp["splice"] = {"mode": label, "decision": decision}
+            if not presplice_stats.bypassed:
+                resp["splice"]["npu_presplice"] = presplice_stats.to_dict()
             if body.get("parity"):
                 resp["splice"]["parity"] = self._parity(
                     spec["target"]["engine"], {"prompt": prompt, "max_tokens": max_tokens}, outcome.token_ids)
@@ -1273,6 +1303,8 @@ class Splice:
         splice = {"mode": mode_label, "composer": reply.get("composer", {})}
         if used != mode_label:
             splice["engine"] = used
+        if not presplice_stats.bypassed:
+            splice["npu_presplice"] = presplice_stats.to_dict()
         resp["splice"] = splice
         if isinstance(reply.get("timings"), Mapping):
             resp["timings"] = dict(reply["timings"])
@@ -1365,6 +1397,7 @@ class Splice:
                 send(chunk)
             return
         if self._native_chat(body):
+            body, _ = self._presplice_body(body)
             self._chat_passthrough_stream(body, send, headers=headers)
             return
         obj = "chat.completion.chunk" if chat else "text_completion"
