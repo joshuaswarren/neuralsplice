@@ -27,7 +27,7 @@ permissions:
 env:
   # A full commit of joshuaswarren/coreglass. To move it: pick a commit, run the gate locally
   # (python3 tools/ci_coreglass_specs.py --coreglass <checkout> --pin <commit>), then change it here.
-  COREGLASS_PIN_SHA: 945c2ea542bfe1e6d2eb7935bab711382cc64553
+  COREGLASS_PIN_SHA: 32b217a5af09903d1d2c96a233e69f5bff9b25d9
   # sha256sum of specs/ane-hardware.json at that commit. A pin whose pack differs is stale and fails;
   # refresh this only after reviewing the pack's diff.
   COREGLASS_ANE_HARDWARE_SHA256: db6a439235f50b27dda11eddf256b205bc441c9b7f4c8295938eae2f99e420f1
