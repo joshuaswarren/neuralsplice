@@ -912,7 +912,8 @@ class HailoHubSocketClient:
                     hdr = _recv_exact(sock, RESP_HDR.size)
                     status, out_len, infer_us = RESP_HDR.unpack(hdr)
                     if out_len > _MAX_HUB_RESP_BYTES:
-                        raise ConnectionError(f"hailo-hub response exceeds limit: {out_len}")
+                        self._close_locked()
+                        raise ValueError(f"hailo-hub response too large: {out_len} bytes")
                     data = _recv_exact(sock, out_len)
                     if status != 0:
                         raise HailoHubSocketError(status, data.decode("utf-8", errors="replace"))

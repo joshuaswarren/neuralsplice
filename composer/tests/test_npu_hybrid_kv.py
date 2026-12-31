@@ -747,3 +747,123 @@ def test_dimension_switch_clears_cache_without_contamination_and_zero_middle_bud
         assert s3["semantic_used"] is True
         assert "KRYO-9921" in out3["messages"][0]["content"]
         assert comp.telemetry()["embed_cache_entries"] > 0
+
+
+def test_multibatch_dimension_switch_clears_cache_and_oversized_response_does_not_replay(tmp_path: Path):
+    # 1. Multi-batch dimension switch (batch 1 returns 8-D, batch 2 returns 16-D) clears existing cache!
+    seed_doc, _, _ = _make_long_doc_with_needles(n_pages=20)
+    # Build a distinct 50-page doc (>32 uncached middle pages -> strictly 2 HTTP batches).
+    big_pages = [
+        f"Distinct batch log {i:03d}: independent telemetry reading " + ("distinct payload text " * 14)
+        for i in range(50)
+    ]
+    big_doc = "\n\n".join(big_pages)
+    reqs_ref: list[dict[str, Any]] = []
+
+    def _switch_on_third_http_batch(text: str) -> np.ndarray:
+        base = _topic_embed(text)
+        # HTTP req 1 = seed_doc (8-D); HTTP req 2 = big_doc batch 1 (8-D); HTTP req 3 = big_doc batch 2 (16-D).
+        if len(reqs_ref) <= 2:
+            return base
+        return np.concatenate([base, base]).astype(np.float32)
+
+    with _serve_embeddings(_switch_on_third_http_batch) as (hub_url, reqs):
+        reqs_ref = reqs
+        comp = NpuSparseKvCompactor(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url=hub_url,
+            min_chars=4000,
+            keep_ratio=0.45,
+            sink_pages=2,
+            recent_pages=4,
+        )
+        # Populate cache with 8-D entries.
+        _, s_seed = comp.compact_request(
+            {
+                "model": "compact-4b",
+                "messages": [{"role": "system", "content": seed_doc}, {"role": "user", "content": "seed query"}],
+            }
+        )
+        assert s_seed["semantic_used"] is True
+        assert comp.telemetry()["embed_cache_entries"] > 0
+        assert len(reqs) == 1
+
+        # Compact big_doc (>32 uncached pages): batch 1 is 8-D, batch 2 is 16-D -> fails open AND clears cache!
+        _, s_big = comp.compact_request(
+            {
+                "model": "compact-4b",
+                "messages": [{"role": "system", "content": big_doc}, {"role": "user", "content": "big query"}],
+            }
+        )
+        assert len(reqs) == 3
+        assert s_big["semantic_used"] is False
+        assert comp.telemetry()["embed_cache_entries"] == 0
+
+    # 2. Oversized (>64 MiB) response on a REUSED socket closes socket and raises ValueError with 0 replays!
+    item_bytes = CODA_KV_PAGES * CODA_KV_FEAT_DIM * 4
+    sock_path = tmp_path / "oversized.sock"
+    stop = threading.Event()
+    received: list[int] = []
+    lock = threading.Lock()
+    state = {"oversize_next": False}
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(os.fspath(sock_path))
+    srv.listen(4)
+    srv.settimeout(0.1)
+
+    def _serve() -> None:
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+
+            def _handle(c: socket.socket) -> None:
+                with c:
+                    c.settimeout(1.0)
+                    while not stop.is_set():
+                        try:
+                            hdr = _recv_exact(c, REQ_HDR.size)
+                        except (ConnectionError, TimeoutError, OSError):
+                            break
+                        cmd, name_len, payload_len = REQ_HDR.unpack(hdr)
+                        _ = _recv_exact(c, name_len)
+                        _ = _recv_exact(c, payload_len)
+                        with lock:
+                            received.append(cmd)
+                            oversize = state["oversize_next"]
+                            if oversize:
+                                state["oversize_next"] = False
+                        if oversize:
+                            c.sendall(RESP_HDR.pack(0, (64 * 1024 * 1024) + 1, 10))
+                            break
+                        out = np.zeros(CODA_KV_PAGES, dtype="<f4").tobytes()
+                        c.sendall(RESP_HDR.pack(0, len(out), 100) + out)
+
+            threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        client = HailoHubSocketClient(os.fspath(sock_path), timeout_s=0.5)
+        payload = b"\x00" * item_bytes
+        client.infer(CODA_KV_SLOT, payload)  # establish persistent reused socket
+        with lock:
+            state["oversize_next"] = True
+            before = len(received)
+        with pytest.raises(ValueError, match="too large"):
+            client.infer(CODA_KV_SLOT, payload)
+        with lock:
+            assert len(received) == before + 1  # strictly 1 send, never replayed!
+        # Next call reconnects cleanly and succeeds.
+        raw, _ = client.infer(CODA_KV_SLOT, payload)
+        assert len(raw) == CODA_KV_PAGES * 4
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
+        srv.close()
+        if sock_path.exists():
+            sock_path.unlink()

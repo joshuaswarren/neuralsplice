@@ -699,6 +699,7 @@ class NpuSparseKvCompactor:
                 if dim is None:
                     dim = int(v.size)
                 elif int(v.size) != dim:
+                    self._embed_cache.clear()
                     return None
             all_vecs.extend(vecs)
         return all_vecs
@@ -740,6 +741,7 @@ class NpuSparseKvCompactor:
                 return None, 0.0
             fetched_dims = {vec.shape for vec in fetched}
             if len(fetched_dims) != 1:
+                self._embed_cache.clear()
                 return None, 0.0
             if cached_dims and fetched_dims != cached_dims:
                 # Hub model/dimension changed: evict stale cached dims and fail open without mixing dims.
