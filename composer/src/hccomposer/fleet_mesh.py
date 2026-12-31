@@ -2555,6 +2555,81 @@ class FleetMeshRouter:
         }
 
 
+# --------------------------------------------------------------- NPU hook --
+
+
+def _extract_prompt_text(body: Mapping[str, Any]) -> str:
+    """Extract a bounded text view from an OpenAI chat or completion payload."""
+    prompt = body.get("prompt")
+    if isinstance(prompt, str) and prompt.strip():
+        return prompt
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        parts: list[str] = []
+        for msg in messages:
+            if not isinstance(msg, Mapping):
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                role = str(msg.get("role") or "").strip()
+                parts.append(f"{role}: {content}" if role else content)
+        return "\n".join(parts)
+    return ""
+
+
+def choose_backend_with_npu(
+    router: FleetMeshRouter,
+    body: Mapping[str, Any],
+    *,
+    npu_router: Any = None,
+    headers: Mapping[str, str] | None = None,
+    tier_endpoints: Mapping[str, str] | None = None,
+) -> tuple[MeshRoutePlan, Any | None]:
+    """Plan a FleetMesh route with optional NPU Augur + semantic prefix affinity.
+
+    Preserves standard ``router.plan_route`` behavior when ``npu_router`` is
+    ``None`` or fails. When an NPU decision selects a healthy candidate in the
+    plan, promotes that candidate to the front while keeping all fallbacks.
+    """
+    plan = router.plan_route(body, headers=headers)
+    if npu_router is None or len(plan.candidates) <= 1:
+        return plan, None
+    prompt = _extract_prompt_text(body)
+    if not prompt:
+        return plan, None
+    avail_ids = [c.endpoint.id for c in plan.candidates]
+    queue_depths = {c.endpoint.id: router.health.runtime(c.endpoint.id).inflight for c in plan.candidates}
+    try:
+        decision = npu_router.route(
+            prompt,
+            queue_depths=queue_depths,
+            context_tokens=plan.prompt_tokens,
+            available_backends=avail_ids,
+        )
+    except Exception:
+        return plan, None
+    preferred_id = (
+        tier_endpoints.get(decision.tier)
+        if tier_endpoints and decision.prefix_backend is None
+        else None
+    ) or decision.target_backend
+    chosen_idx = next((i for i, c in enumerate(plan.candidates) if c.endpoint.id == preferred_id), None)
+    if chosen_idx is None or chosen_idx == 0:
+        return plan, decision
+    reordered = (plan.candidates[chosen_idx], *plan.candidates[:chosen_idx], *plan.candidates[chosen_idx + 1 :])
+    return (
+        MeshRoutePlan(
+            requested_model=plan.requested_model,
+            prefix_hash=plan.prefix_hash,
+            priority=plan.priority,
+            prompt_tokens=plan.prompt_tokens,
+            candidates=reordered,
+            unavailable=plan.unavailable,
+        ),
+        decision,
+    )
+
+
 # --------------------------------------------------------------- HTTP server --
 
 
