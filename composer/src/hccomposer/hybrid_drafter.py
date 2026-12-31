@@ -358,30 +358,25 @@ def prune_draft_tree(
 ) -> list:
     """Prune speculative draft-tree candidates to top-`keep_k` preserving parent connectivity.
 
-    Delegates to `pruner` (e.g. `NpuDraftTreePruner`) when supplied; otherwise
-    uses `tier2_ane.tree_pruner.NpuDraftTreePruner` if available, falling back
-    to deterministic pure-Python parent-closure scoring.
+    Delegates to an injected `pruner` (an object exposing `.prune(...)` or a
+    callable `(candidates, keep_k) -> iterable`) with fail-open fallback on
+    runtime/timeout/OS errors. When `pruner is None`, runs the deterministic,
+    permutation-invariant parent-closure fallback directly.
     """
     items = list(candidates)
     if keep_k < 0:
         raise ValueError(f"keep_k must be >= 0, got {keep_k}")
     if not items or keep_k == 0:
         return []
+    if pruner is None:
+        return _prune_candidates_fallback(items, keep_k)
 
-    active_pruner = pruner
-    if active_pruner is None:
-        try:
-            from tier2_ane.tree_pruner import CandidateBranch, NpuDraftTreePruner
-        except ImportError:
-            return _prune_candidates_fallback(items, keep_k)
-        if all(isinstance(c, CandidateBranch) for c in items):
-            active_pruner = NpuDraftTreePruner(keep_k=keep_k)
-        else:
-            return _prune_candidates_fallback(items, keep_k)
-
-    if hasattr(active_pruner, "prune"):
-        res = active_pruner.prune(
-            items, keep_k=keep_k, context_entropy=context_entropy, accept_ema=accept_ema,
-        )
-        return list(res.kept) if hasattr(res, "kept") else list(res)
-    return list(active_pruner(items, keep_k))
+    try:
+        if hasattr(pruner, "prune"):
+            res = pruner.prune(
+                items, keep_k=keep_k, context_entropy=context_entropy, accept_ema=accept_ema,
+            )
+            return list(res.kept) if hasattr(res, "kept") else list(res)
+        return list(pruner(items, keep_k))
+    except (TimeoutError, RuntimeError, OSError):
+        return _prune_candidates_fallback(items, keep_k)

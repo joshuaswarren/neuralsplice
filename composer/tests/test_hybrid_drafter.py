@@ -309,6 +309,30 @@ class TestPruneDraftTree(unittest.TestCase):
         with self.assertRaises(ValueError):
             prune_draft_tree(ducks, keep_k=-1)
 
+    def test_pruner_exception_fails_open_to_deterministic_fallback(self):
+        ducks = [
+            _DuckCandidate(0, None, -5.0, 0),
+            _DuckCandidate(1, 0, -0.1, 1),
+            _DuckCandidate(2, None, -1.0, 0),
+        ]
+
+        class _BrokenPruner:
+            def __init__(self, exc: Exception) -> None:
+                self._exc = exc
+
+            def prune(self, candidates, *, keep_k, context_entropy, accept_ema):
+                raise self._exc
+
+        for exc in (TimeoutError("hub timeout"), RuntimeError("hub error"), OSError("sock gone")):
+            kept = prune_draft_tree(ducks, keep_k=2, pruner=_BrokenPruner(exc))
+            self.assertEqual([d.branch_id for d in kept], [0, 1])
+
+        def _broken_callable(_candidates, _keep_k):
+            raise TimeoutError("callable timeout")
+
+        kept_fn = prune_draft_tree(ducks, keep_k=2, pruner=_broken_callable)
+        self.assertEqual([d.branch_id for d in kept_fn], [0, 1])
+
     def test_fallback_permutation_invariant_under_non_finite_scores(self):
         nan_ducks = [
             _DuckCandidate(10, None, -5.0, 0),
@@ -319,3 +343,12 @@ class TestPruneDraftTree(unittest.TestCase):
             self.assertEqual([d.branch_id for d in prune_draft_tree(perm, keep_k=1)], [30])
             self.assertEqual([d.branch_id for d in prune_draft_tree(perm, keep_k=2)], [30, 10])
             self.assertEqual([d.branch_id for d in prune_draft_tree(perm, keep_k=3)], [30, 10, 20])
+
+        inf_ducks = [
+            _DuckCandidate(1, None, float("inf"), 0),
+            _DuckCandidate(2, None, float("-inf"), 0),
+            _DuckCandidate(3, None, -2.0, 0),
+        ]
+        for perm in permutations(inf_ducks):
+            self.assertEqual([d.branch_id for d in prune_draft_tree(perm, keep_k=1)], [3])
+            self.assertEqual([d.branch_id for d in prune_draft_tree(perm, keep_k=3)], [3, 1, 2])
