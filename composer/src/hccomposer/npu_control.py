@@ -714,7 +714,7 @@ class NpuSparseKvCompactor:
             return None, 0.0
         t0 = time.perf_counter()
         all_texts = [query, *(pages[i] for i in middle_indices)]
-        keys = [sha256(txt.encode("utf-8", errors="replace")).digest() for txt in all_texts]
+        keys = [sha256(txt.encode("utf-8", errors="surrogatepass")).digest() for txt in all_texts]
         cached = self._embed_cache.get_many(keys)
 
         hits = 0
