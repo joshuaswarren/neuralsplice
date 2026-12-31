@@ -171,8 +171,6 @@ def select(
         flagship = next((engine for engine in admitted if engine.name == flagship_name), None)
         if flagship is not None:
             rejected.pop(flagship.name, None)
-            if flagship not in frontier:
-                frontier.append(flagship)
             return Verdict(flagship.name, tuple(engine.name for engine in frontier), rejected)
     chosen = min(frontier, key=lambda engine: _reward_key(engine, reward))
     return Verdict(chosen.name, tuple(engine.name for engine in frontier), rejected)

@@ -9,13 +9,13 @@ SHM seqlock advisory fields.
 
 from __future__ import annotations
 
+import math
+import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
-import math
 from pathlib import Path
-import time
 from typing import Any
 
 import numpy as np
@@ -107,7 +107,7 @@ class StreamHealthSnapshot:
             raise ValueError("kv_occupancy must be finite")
         object.__setattr__(self, "kv_occupancy", kv)
 
-        dk = max(0, int(round(feats[1]))) if self.draft_k is None else int(self.draft_k)
+        dk = max(0, round(feats[1])) if self.draft_k is None else int(self.draft_k)
         if dk < 0:
             raise ValueError("draft_k must be non-negative")
         object.__setattr__(self, "draft_k", dk)
@@ -119,7 +119,7 @@ class StreamHealthSnapshot:
 
         if temp == 0.0 and self.greedy is False:
             raise ValueError("temperature == 0.0 requires greedy=True for 0-ULP safety")
-        resolved_greedy = True if (temp == 0.0 or self.greedy is True) else False
+        resolved_greedy = bool(temp == 0.0 or self.greedy is True)
         object.__setattr__(self, "greedy", resolved_greedy)
 
         # Strictly causal: step 0 cannot carry a prior step loss.
@@ -137,8 +137,13 @@ class StreamHealthSnapshot:
     ) -> StreamHealthSnapshot:
         """Build a strictly causal snapshot from a recorded Trajectory at `step`."""
         offset = int(trace.offsets[step])
-        start = max(0, offset - ARBITER_FRAMES)
-        recent = tuple(int(tok) for tok in trace.tokens[start:offset])
+        if offset > 0:
+            start = max(0, offset - ARBITER_FRAMES)
+            recent = tuple(int(tok) for tok in trace.tokens[start:offset])
+        elif len(trace.tokens) > 0:
+            recent = (int(trace.tokens[0]),)
+        else:
+            recent = ()
         misses, recurrence = trace.prefix[step]
         prev_lost = bool(trace.step_loses[step - 1] > 0.5) if (step > 0 and trace.step_loses is not None) else False
         return cls(
@@ -469,7 +474,10 @@ def _assess_hazards(
         arbiter.hazard_h8 >= cfg.h8_logit_threshold
         or arbiter.hazard_h16 >= cfg.h16_logit_threshold
         or arbiter.hazard_loop >= cfg.loop_logit_threshold
-        or (arbiter.hazard_loop >= cfg.corroborated_loop_logit and snapshot.recurrence >= cfg.min_recurrence_corroborate)
+        or (
+            arbiter.hazard_loop >= cfg.corroborated_loop_logit
+            and snapshot.recurrence >= cfg.min_recurrence_corroborate
+        )
     )
     acute_spiral = arbiter.hazard_h8 >= cfg.acute_h8_logit or (
         arbiter.hazard_h8 >= cfg.h8_logit_threshold
@@ -576,7 +584,7 @@ class NpuDegenerationWatchdog:
         self._events.clear()
 
     def reset(self, request_id: str | None = None) -> None:
-        """Clear causal window and hysteresis streaks on request boundary."""
+        """Clear causal window, hysteresis streaks, and cached decision on request boundary."""
         self._tracker.reset()
         self._active_request_id = request_id
         self._last_step = None
@@ -584,6 +592,7 @@ class NpuDegenerationWatchdog:
         self._spec_streak = 0
         self._loop_streak = 0
         self._last_action = RecoveryAction.NONE
+        self._last_decision = None
 
     def _infer_arbiter(
         self,
@@ -604,11 +613,9 @@ class NpuDegenerationWatchdog:
 
     def observe(self, snapshot: StreamHealthSnapshot) -> RecoveryDecision:
         """Evaluate one causal decode step and return the bounded RecoveryDecision."""
-        if (
-            snapshot.request_id is not None
-            and self._active_request_id is not None
-            and snapshot.request_id != self._active_request_id
-        ) or (self._last_step is not None and snapshot.step <= self._last_step):
+        if self._last_step is not None and (
+            snapshot.request_id != self._active_request_id or snapshot.step <= self._last_step
+        ):
             self.reset(snapshot.request_id)
         self._active_request_id = snapshot.request_id
         self._last_step = snapshot.step
@@ -733,8 +740,8 @@ __all__ = [
     "ARBITER_FRAMES",
     "ARBITER_INPUT_BYTES",
     "ARBITER_KV_MODES",
-    "ARBITER_OUT_DIM",
     "ARBITER_OUTPUT_BYTES",
+    "ARBITER_OUT_DIM",
     "ARBITER_SLOT",
     "ARBITER_WIDTHS",
     "ArbiterOutputs",

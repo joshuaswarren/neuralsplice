@@ -63,7 +63,11 @@ class _StubHubClient:
         self.calls: list[tuple[str, bytes]] = []
 
     def hub_infer(self, slot: str, payload: bytes | np.ndarray, *, timeout_ms: int | None = None) -> tuple[bytes, int]:
-        raw = np.ascontiguousarray(payload, dtype="<f4").tobytes() if isinstance(payload, np.ndarray) else bytes(payload)
+        raw = (
+            np.ascontiguousarray(payload, dtype="<f4").tobytes()
+            if isinstance(payload, np.ndarray)
+            else bytes(payload)
+        )
         self.calls.append((slot, raw))
         return self._fn(slot, raw, timeout_ms)
 
@@ -149,7 +153,11 @@ def test_causal_window_matches_hailo_policy_and_has_zero_future_leakage() -> Non
     mut_prefix = list(trace.prefix)
     for k in range(pivot + 1, len(mut_prefix)):
         mut_prefix[k] = (8, 8)
-    mut_loses = trace.step_loses.copy() if trace.step_loses is not None else np.zeros(len(trace.features), dtype=np.float32)
+    mut_loses = (
+        trace.step_loses.copy()
+        if trace.step_loses is not None
+        else np.zeros(len(trace.features), dtype=np.float32)
+    )
     mut_loses[pivot:] = 1.0 - mut_loses[pivot:]
 
     mutated = Trajectory(
@@ -208,7 +216,10 @@ def test_hysteresis_ignores_single_step_glitch_and_escalates_non_greedy() -> Non
         _pack_logits(h8=1.2),  # t=8: streak=7 -> FAILOVER_FLAGSHIP
     ])
     client = _StubHubClient(lambda slot, raw, tms: (next(seq), 1350))
-    wd = NpuDegenerationWatchdog(client, config=WatchdogConfig(min_streak=2, nudge_streak=3, early_exit_streak=5, failover_streak=7))
+    wd = NpuDegenerationWatchdog(
+        client,
+        config=WatchdogConfig(min_streak=2, nudge_streak=3, early_exit_streak=5, failover_streak=7),
+    )
 
     decisions = [wd.observe(_make_snapshot(t, draft_k=4, temperature=0.7)) for t in range(9)]
     assert [d.action for d in decisions] == [
@@ -285,7 +296,14 @@ def test_greedy_safety_guard_never_mutates_sampling_or_aborts_unless_armed() -> 
     # Armed allow_greedy_abort=True: NEVER NUDGE_PENALTY, but allows STAIRCUT_EARLY_EXIT / FAILOVER_FLAGSHIP
     wd_armed = NpuDegenerationWatchdog(
         client,
-        config=WatchdogConfig(min_streak=2, nudge_streak=3, early_exit_streak=4, failover_streak=6, allow_greedy_abort=True, acute_h8_logit=9.0),
+        config=WatchdogConfig(
+            min_streak=2,
+            nudge_streak=3,
+            early_exit_streak=4,
+            failover_streak=6,
+            allow_greedy_abort=True,
+            acute_h8_logit=9.0,
+        ),
     )
     actions = []
     for t in range(8):
@@ -454,7 +472,12 @@ def test_real_receipt_trajectories_detect_degeneration_before_reactive_capture()
                 early_leads[tr.name] = tr.reactive_step - fired[0]
         else:
             healthy_total += 1
-            if any(d.action in (RecoveryAction.NUDGE_PENALTY, RecoveryAction.STAIRCUT_EARLY_EXIT, RecoveryAction.FAILOVER_FLAGSHIP) for d in decisions):
+            aggressive = (
+                RecoveryAction.NUDGE_PENALTY,
+                RecoveryAction.STAIRCUT_EARLY_EXIT,
+                RecoveryAction.FAILOVER_FLAGSHIP,
+            )
+            if any(d.action in aggressive for d in decisions):
                 healthy_loop_fps += 1
 
     # Must catch multiple real degenerate trajectories strictly BEFORE reactive Watchdog fires
@@ -468,7 +491,9 @@ def test_real_receipt_trajectories_detect_degeneration_before_reactive_capture()
     spiral = simulate_trajectory(42, "cot_spiral", 0)
     assert spiral.reactive_step is not None
     spiral_decisions = wd.observe_trajectory(spiral, temperature=0.7)
-    early_spiral = [d.step for d in spiral_decisions if d.step < spiral.reactive_step and d.action != RecoveryAction.NONE]
+    early_spiral = [
+        d.step for d in spiral_decisions if d.step < spiral.reactive_step and d.action != RecoveryAction.NONE
+    ]
     assert early_spiral and (spiral.reactive_step - early_spiral[0]) > 0
 
 
@@ -500,10 +525,12 @@ def test_reward_swap_optional_recovery_hook_preserves_zero_ulp_gate() -> None:
     failover = wd.observe(_make_snapshot(1, temperature=0.7))
     assert failover.action == RecoveryAction.FAILOVER_FLAGSHIP
 
-    # With FAILOVER_FLAGSHIP, swaps to 0-ULP verified flagship even though draft-fast was faster.
+    # With FAILOVER_FLAGSHIP, swaps to 0-ULP verified flagship even though draft-fast was faster,
+    # while keeping Verdict.frontier as the true non-dominated Pareto frontier.
     swapped = select(engines, reference_output=ref, reward="latency", recovery=failover, flagship_name="flagship")
     assert swapped.chosen == "flagship"
-    assert "flagship" in swapped.frontier
+    assert swapped.frontier == ("draft-fast",)
+    assert "flagship" not in swapped.rejected
     assert swapped.rejected["lossy-flagship"] == "0-ULP parity"
 
     # Hard VRAM/latency limits STILL reject flagship even under FAILOVER_FLAGSHIP.
@@ -576,3 +603,84 @@ def test_staircut_optional_recovery_hook_cuts_on_veto_and_early_exit() -> None:
     # Validation still rejects bad q even when recovery triggers early exit.
     with pytest.raises(ValueError, match="node q"):
         best_cut((0.5, float("nan")), table, 5.0, 3.0, recovery=d3)
+
+
+# ---------------------------------------------------------------------------
+# 8. Regression tests for cross-model review findings
+# ---------------------------------------------------------------------------
+
+
+def test_reset_clears_stale_decision_for_advisory_reward_swap_and_staircut() -> None:
+    ref = _fp32(1.0, -0.0, 4.0)
+    engines = [
+        Measurement("draft-fast", latency_s=1.0, vram_bytes=4, output=ref),
+        Measurement("flagship", latency_s=2.0, vram_bytes=12, output=ref),
+    ]
+    table = StairTable(((8, 75.5), (16, 74.4), (24, 83.1), (32, 87.8)))
+    q = tuple([0.9] * 15 + [0.05] * 5)
+
+    wd = NpuDegenerationWatchdog(
+        _StubHubClient(lambda s, r, t: (_pack_logits(h8=2.5), 1200)),
+        config=WatchdogConfig(min_streak=2),
+    )
+    wd.observe(_make_snapshot(0, temperature=0.7, request_id="req-old"))
+    dec = wd.observe(_make_snapshot(1, temperature=0.7, request_id="req-old"))
+    assert dec.action == RecoveryAction.FAILOVER_FLAGSHIP
+    assert wd.to_advisory_flags()["failover_flagship"] is True
+    assert select(
+        engines, reference_output=ref, reward="latency", recovery=wd, flagship_name="flagship"
+    ).chosen == "flagship"
+    assert best_cut(q, table, 5.0, 3.0, recovery=wd).kept == 0
+
+    # After reset(), no stale FAILOVER_FLAGSHIP or penalty deltas remain.
+    wd.reset("req-new")
+    flags = wd.to_advisory_flags()
+    assert flags["action"] == "NONE"
+    assert flags["failover_flagship"] is False
+    assert flags["disable_spec"] is False
+    assert flags["staircut_early_exit"] is False
+    assert flags["repeat_penalty_delta"] == 0.0
+    assert flags["frequency_penalty_delta"] == 0.0
+    assert select(
+        engines, reference_output=ref, reward="latency", recovery=wd, flagship_name="flagship"
+    ).chosen == "draft-fast"
+    assert best_cut(q, table, 5.0, 3.0, recovery=wd).kept == 15
+
+
+def test_cross_request_streak_never_leaks_through_none_request_id() -> None:
+    client = _StubHubClient(lambda s, r, t: (_pack_logits(h8=2.5), 1200))
+    wd = NpuDegenerationWatchdog(client, config=WatchdogConfig(min_streak=2))
+
+    # A (step=0) -> None (step=1) -> B (step=2) must reset on every identity change!
+    d_a = wd.observe(_make_snapshot(0, temperature=0.7, request_id="req-A"))
+    d_none = wd.observe(_make_snapshot(1, temperature=0.7, request_id=None))
+    d_b = wd.observe(_make_snapshot(2, temperature=0.7, request_id="req-B"))
+
+    assert d_a.streak == 1 and d_a.action == RecoveryAction.NONE
+    assert d_none.streak == 1 and d_none.action == RecoveryAction.NONE
+    assert d_b.streak == 1 and d_b.action == RecoveryAction.NONE
+
+    # Consecutive steps within the same anonymous (None) stream still accumulate properly.
+    wd.reset(None)
+    d0 = wd.observe(_make_snapshot(0, temperature=0.7, request_id=None))
+    d1 = wd.observe(_make_snapshot(1, temperature=0.7, request_id=None))
+    assert d0.streak == 1 and d0.action == RecoveryAction.NONE
+    assert d1.streak == 2 and d1.action == RecoveryAction.FAILOVER_FLAGSHIP
+
+
+def test_simulated_trajectory_step0_matches_hailo_policy_frame_parity() -> None:
+    # simulate_trajectory uses offsets=[0, 1, 2, ...] where offsets[0] == 0.
+    trace = simulate_trajectory(42, "cot_spiral", 0)
+    assert trace.offsets[0] == 0
+    expected_frames, _ = hailo_policy._featurize_arbiter_frames(trace)
+
+    tracker = CausalWindowTracker()
+    built = np.stack(
+        [tracker.push(StreamHealthSnapshot.from_trajectory(trace, t))[0] for t in range(len(trace.features))]
+    )
+    np.testing.assert_array_equal(built[:, :, :, 32:], expected_frames[:, :, :, 32:])
+    np.testing.assert_allclose(built, expected_frames, atol=1e-4, rtol=1e-4)
+    # Specifically verify step 0 token bucket matches tokens[0] % 24 (not bucket 0).
+    expected_bucket = 32 + (int(trace.tokens[0]) % 24)
+    assert np.all(built[0, 0, :, expected_bucket] == 1.0)
+
