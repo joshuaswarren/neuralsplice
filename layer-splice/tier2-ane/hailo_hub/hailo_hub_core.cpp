@@ -50,6 +50,7 @@ constexpr size_t MAX_POOL_CTXS   = 16;
 
 std::atomic<bool> g_stop{false};
 std::atomic<int>  g_listen_fd{-1};
+std::atomic<uint64_t> g_stage_seq{0};
 
 void on_signal(int) {
     g_stop.store(true);
@@ -763,13 +764,15 @@ public:
             for (char c : slot_name) {
                 safe.push_back((std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-') ? c : '_');
             }
-            hef = "/tmp/hailo-hub-slot-" + safe + ".hef";
+            uint64_t seq = g_stage_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+            hef = "/tmp/hailo-hub-slot-" + safe + "-" + std::to_string(::getpid()) + "-" + std::to_string(seq) + ".hef";
             std::ofstream ofs(hef, std::ios::binary | std::ios::trunc);
             if (!ofs) {
                 err = "failed to stage raw HEF bytes to " + hef;
                 return ST_HAILO_ERROR;
             }
             ofs.write(spec.data(), static_cast<std::streamsize>(spec.size()));
+            ofs.close();
             if (!ofs) {
                 err = "failed writing raw HEF bytes to " + hef;
                 return ST_HAILO_ERROR;

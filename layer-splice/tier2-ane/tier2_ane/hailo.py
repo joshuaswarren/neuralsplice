@@ -842,8 +842,10 @@ class _HubVDevice:
     def create_infer_model(self, hef: bytes) -> _HubInferModel:
         if not hef:
             raise ValueError('empty HEF')
-        slot = self._rt.slot
         hef_sha = sha256(hef).hexdigest()
+        # Content-addressed immutable slot name binds every CMD_INFER atomically to this HEF digest
+        # so concurrent clients opening different packs can never overwrite each other's weights.
+        slot = f'{self._rt.slot}@{hef_sha[:16]}'
         status = self._rt.hub_status()
         slot_present = slot in _parse_hub_slots(status)
         hub_sha = _hub_slot_sha(status, slot)

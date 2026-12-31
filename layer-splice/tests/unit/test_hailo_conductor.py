@@ -319,6 +319,8 @@ class _MockHailoHubServer:
                         status, body, infer_us = 0, f'loaded:{slot}'.encode('utf-8'), 450
                 elif cmd == CMD_INFER:
                     fn = self.handlers.get(slot)
+                    if fn is None and '@' in slot:
+                        fn = self.handlers.get(slot.split('@', 1)[0])
                     if fn is None:
                         status, body, infer_us = 1, f'unknown slot: {slot}'.encode('utf-8'), 0
                     else:
@@ -422,9 +424,13 @@ def test_hailo_hub_runtime_transparent_conductor_and_tier2_worker_fallback(tmp_p
         with backend.resident(policy.weights, 0, 0) as project:
             scores = project(x)
             np.testing.assert_array_equal(scores, policy.cpu(x).astype(np.float16))
-        # First open loads the exact HEF bytes (never trusts an unverified pre-existing slot).
+        tile_slot = f'tier2_tile@{hashlib.sha256(b"HEF-tile").hexdigest()[:16]}'
+        other_slot = f'tier2_tile@{hashlib.sha256(b"HEF-other-client").hexdigest()[:16]}'
+        tier2_slot = f'tier2_tile@{hashlib.sha256(b"HEF-tier2").hexdigest()[:16]}'
+
+        # First open loads into content-addressed immutable slot bound to exact HEF SHA-256.
         assert sum(1 for cmd, _, _ in srv.calls if cmd == CMD_LOAD) == 1
-        assert srv.loaded['tier2_tile'] == b'HEF-tile'
+        assert srv.loaded[tile_slot] == b'HEF-tile'
 
         # Re-opening with identical HEF bytes when hub reports matching hef_sha256 skips CMD_LOAD.
         with backend.resident(policy.weights, 0, 0) as project:
@@ -432,18 +438,25 @@ def test_hailo_hub_runtime_transparent_conductor_and_tier2_worker_fallback(tmp_p
             np.testing.assert_array_equal(scores, policy.cpu(x).astype(np.float16))
         assert sum(1 for cmd, _, _ in srv.calls if cmd == CMD_LOAD) == 1
 
-        # Two-client regression: Client B overwrites slot with different weights -> Client A must reload A.
-        rt_b = HailoHubRuntime(sock_path)
-        with rt_b.VDevice(device_ids=[USB]) as vdev_b:
-            vdev_b.create_infer_model(b'HEF-other-client')
-        assert srv.loaded['tier2_tile'] == b'HEF-other-client'
-        with backend.resident(policy.weights, 0, 0) as project:
-            scores = project(x)
-            np.testing.assert_array_equal(scores, policy.cpu(x).astype(np.float16))
-        assert srv.loaded['tier2_tile'] == b'HEF-tile'
-        assert sum(1 for cmd, _, _ in srv.calls if cmd == CMD_LOAD) == 3
+        # Concurrent two-client regression: while Client A stays open, Client B loads different weights B;
+        # Client A continues hitting A's immutable slot and NEVER receives B's outputs.
+        srv.handlers[tile_slot] = infer_tile
+        srv.handlers[other_slot] = lambda p: np.full(WIDTH, -7.0, dtype='<f4').tobytes()
+        with backend.resident(policy.weights, 0, 0) as project_a:
+            rt_b = HailoHubRuntime(sock_path)
+            with rt_b.VDevice(device_ids=[USB]) as vdev_b:
+                m_b = vdev_b.create_infer_model(b'HEF-other-client')
+                with m_b.configure() as cfg_b:
+                    out_b = np.empty((1, 1, WIDTH), dtype=np.float32)
+                    cfg_b.run([cfg_b.create_bindings({'query': x.astype(np.float32)}, {'scores': out_b})])
+                    np.testing.assert_allclose(out_b.reshape(-1), -7.0)
+            # Client A is still open and must still get A's exact weights!
+            scores_a = project_a(x)
+            np.testing.assert_array_equal(scores_a, policy.cpu(x).astype(np.float16))
+        assert srv.loaded[tile_slot] == b'HEF-tile'
+        assert srv.loaded[other_slot] == b'HEF-other-client'
 
-        # Tier2NeuralEngine(--backend hailo-usb) with a different HEF reloads the slot automatically.
+        # Tier2NeuralEngine(--backend hailo-usb) with a different HEF gets its own immutable slot.
         pkg = tmp_path / 'tier2_pkg'
         pkg.mkdir()
         ctrl = TemporalNeuralController(
@@ -459,11 +472,11 @@ def test_hailo_hub_runtime_transparent_conductor_and_tier2_worker_fallback(tmp_p
         ctrl_w1_f16 = np.ascontiguousarray(ctrl.W1.T, dtype=np.float16)
         (pkg / 'tile.hef').write_bytes(b'HEF-tier2')
         (pkg / 'tile.json').write_text(json.dumps(tile_manifest(ctrl_w1_f16, b'HEF-tier2')))
-        srv.handlers['tier2_tile'] = lambda p: (np.frombuffer(p, dtype='<f4') @ ctrl.W1.T).astype('<f4').tobytes()
+        srv.handlers[tier2_slot] = lambda p: (np.frombuffer(p, dtype='<f4') @ ctrl.W1.T).astype('<f4').tobytes()
 
         with Tier2NeuralEngine(pkg, backend='hailo-usb') as eng:
             assert eng.backend_kind == TIER2_BACKEND_HAILO_10H_USB
-            assert srv.loaded['tier2_tile'] == b'HEF-tier2'
+            assert srv.loaded[tier2_slot] == b'HEF-tier2'
             logits, exec_us, jobs = eng.forward_vector(x.astype(np.float32))
             assert jobs == 1 and exec_us >= 0.0 and logits.shape == (8,)
             ref_logits, _ = ctrl.forward_raw(x.astype(np.float32)[None, :], quantize_fp16=False)
