@@ -137,3 +137,70 @@ def test_zero_ulp_requires_nonempty_aligned_raw_fp32_and_exact_sign_bits():
     assert verdict.rejected == {"sign": "0-ULP parity", "empty": "0-ULP parity"}
     with pytest.raises(ValueError, match="non-empty FP32"):
         select([], reference_output=b"bad", reward="latency")
+
+
+class _StubAction:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _StubRecovery:
+    def __init__(self, action_name: str | None = None, *, failover: bool = False) -> None:
+        self.action = _StubAction(action_name) if action_name is not None else None
+        self._failover = failover
+
+    def to_advisory_flags(self) -> dict[str, bool]:
+        return {"failover_flagship": self._failover}
+
+
+def test_recovery_failover_swaps_to_verified_flagship_without_polluting_frontier():
+    ref = fp32(1.0, -0.0, 4.0)
+    lossy = fp32(1.0000001192092896, -0.0, 4.0)
+    engines = [
+        Measurement("draft-fast", latency_s=1.0, vram_bytes=4, output=ref),
+        Measurement("flagship", latency_s=2.0, vram_bytes=12, output=ref),
+        Measurement("lossy-flagship", latency_s=0.5, vram_bytes=2, output=lossy),
+    ]
+
+    # Without recovery, draft-fast dominates flagship on both latency and VRAM.
+    base = select(engines, reference_output=ref, reward="latency")
+    assert base.chosen == "draft-fast"
+    assert base.frontier == ("draft-fast",)
+    assert base.rejected["flagship"] == "dominated"
+
+    # Both enum-like `.action.name == "FAILOVER_FLAGSHIP"` and `.to_advisory_flags()` trigger failover
+    # while preserving Verdict.frontier as the true non-dominated Pareto frontier.
+    for failover in (_StubRecovery("FAILOVER_FLAGSHIP"), _StubRecovery(failover=True)):
+        swapped = select(engines, reference_output=ref, reward="latency", recovery=failover, flagship_name="flagship")
+        assert swapped.chosen == "flagship"
+        assert swapped.frontier == ("draft-fast",)
+        assert "flagship" not in swapped.rejected
+        assert swapped.rejected["lossy-flagship"] == "0-ULP parity"
+
+    # Hard VRAM/latency limits STILL reject flagship even under FAILOVER_FLAGSHIP.
+    vram_gated = select(
+        engines,
+        reference_output=ref,
+        reward="latency",
+        vram_limit_bytes=8,
+        recovery=_StubRecovery("FAILOVER_FLAGSHIP"),
+        flagship_name="flagship",
+    )
+    assert vram_gated.chosen == "draft-fast"
+    assert vram_gated.rejected["flagship"] == "VRAM limit"
+
+    # NEVER bypasses 0-ULP parity if requested flagship failed parity.
+    blocked = select(
+        engines,
+        reference_output=ref,
+        reward="latency",
+        recovery=_StubRecovery("FAILOVER_FLAGSHIP"),
+        flagship_name="lossy-flagship",
+    )
+    assert blocked.chosen == "draft-fast"
+    assert blocked.rejected["lossy-flagship"] == "0-ULP parity"
+
+    # Non-failover / post-reset recovery objects leave Pareto selection unchanged.
+    for benign in (_StubRecovery("NONE"), _StubRecovery("DISABLE_SPEC"), _StubRecovery(failover=False)):
+        verdict = select(engines, reference_output=ref, reward="latency", recovery=benign, flagship_name="flagship")
+        assert verdict == base

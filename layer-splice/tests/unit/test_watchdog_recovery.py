@@ -11,19 +11,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-LAYER_SPLICE_ROOT = REPO_ROOT / "layer-splice"
+LAYER_SPLICE_ROOT = Path(__file__).resolve().parents[2]
 TIER2_DIR = LAYER_SPLICE_ROOT / "tier2-ane"
-COMPOSER_SRC = REPO_ROOT / "composer" / "src"
 RECEIPTS_DIR = LAYER_SPLICE_ROOT / "receipts"
 
-for _p in (TIER2_DIR, COMPOSER_SRC):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+if str(TIER2_DIR) not in sys.path:
+    sys.path.insert(0, str(TIER2_DIR))
 
 import hailo_policy  # noqa: E402
-from hccomposer.reward_swap import Measurement, select  # noqa: E402
-from hccomposer.staircut import StairTable, best_cut  # noqa: E402
 from tier2_ane.hailo import HailoHubClient, HailoUnavailable  # noqa: E402
 from tier2_ane.shm_bridge import (  # noqa: E402
     TIER2_ACTION_ADJUST_SAMPLING,
@@ -114,10 +109,6 @@ def _make_snapshot(
         greedy=greedy,
         request_id=request_id,
     )
-
-
-def _fp32(*values: float) -> bytes:
-    return struct.pack(f">{len(values)}f", *values)
 
 
 # ---------------------------------------------------------------------------
@@ -498,59 +489,8 @@ def test_real_receipt_trajectories_detect_degeneration_before_reactive_capture()
 
 
 # ---------------------------------------------------------------------------
-# 7. Minimal optional hooks in reward_swap.py and staircut.py
+# 7. Config validation, default advisory flags, and review regressions
 # ---------------------------------------------------------------------------
-
-
-def test_reward_swap_optional_recovery_hook_preserves_zero_ulp_gate() -> None:
-    ref = _fp32(1.0, -0.0, 4.0)
-    lossy = _fp32(1.0000001192092896, -0.0, 4.0)
-    engines = [
-        Measurement("draft-fast", latency_s=1.0, vram_bytes=4, output=ref),
-        Measurement("flagship", latency_s=2.0, vram_bytes=12, output=ref),
-        Measurement("lossy-flagship", latency_s=0.5, vram_bytes=2, output=lossy),
-    ]
-
-    # Without recovery, draft-fast dominates flagship on both latency and VRAM.
-    base = select(engines, reference_output=ref, reward="latency")
-    assert base.chosen == "draft-fast"
-    assert base.rejected["flagship"] == "dominated"
-
-    # Build a real FAILOVER_FLAGSHIP decision from NpuDegenerationWatchdog (acute h8=2.5).
-    wd = NpuDegenerationWatchdog(
-        _StubHubClient(lambda s, r, t: (_pack_logits(h8=2.5), 1200)),
-        config=WatchdogConfig(min_streak=2),
-    )
-    wd.observe(_make_snapshot(0, temperature=0.7))
-    failover = wd.observe(_make_snapshot(1, temperature=0.7))
-    assert failover.action == RecoveryAction.FAILOVER_FLAGSHIP
-
-    # With FAILOVER_FLAGSHIP, swaps to 0-ULP verified flagship even though draft-fast was faster,
-    # while keeping Verdict.frontier as the true non-dominated Pareto frontier.
-    swapped = select(engines, reference_output=ref, reward="latency", recovery=failover, flagship_name="flagship")
-    assert swapped.chosen == "flagship"
-    assert swapped.frontier == ("draft-fast",)
-    assert "flagship" not in swapped.rejected
-    assert swapped.rejected["lossy-flagship"] == "0-ULP parity"
-
-    # Hard VRAM/latency limits STILL reject flagship even under FAILOVER_FLAGSHIP.
-    vram_gated = select(
-        engines, reference_output=ref, reward="latency",
-        vram_limit_bytes=8, recovery=failover, flagship_name="flagship",
-    )
-    assert vram_gated.chosen == "draft-fast"
-    assert vram_gated.rejected["flagship"] == "VRAM limit"
-
-    # NEVER bypasses 0-ULP parity if requested flagship failed parity!
-    blocked = select(engines, reference_output=ref, reward="latency", recovery=failover, flagship_name="lossy-flagship")
-    assert blocked.chosen == "draft-fast"
-    assert blocked.rejected["lossy-flagship"] == "0-ULP parity"
-
-    # Non-failover decision leaves normal Pareto selection untouched.
-    wd_ok = NpuDegenerationWatchdog(_StubHubClient(lambda s, r, t: (_pack_logits(), 1200)))
-    ok_dec = wd_ok.observe(_make_snapshot(0, temperature=0.7))
-    unchanged = select(engines, reference_output=ref, reward="latency", recovery=ok_dec, flagship_name="flagship")
-    assert unchanged == base
 
 
 def test_watchdog_config_and_default_advisory_flags() -> None:
@@ -573,52 +513,7 @@ def test_watchdog_config_and_default_advisory_flags() -> None:
     assert wd.events == ()
 
 
-def test_staircut_optional_recovery_hook_cuts_on_veto_and_early_exit() -> None:
-    table = StairTable(((8, 75.5), (16, 74.4), (24, 83.1), (32, 87.8)))
-    q = tuple([0.9] * 15 + [0.05] * 5)
-
-    normal = best_cut(q, table, 5.0, 3.0)
-    assert normal.kept == 15 and normal.rows == 16
-
-    wd = NpuDegenerationWatchdog(
-        _StubHubClient(lambda s, r, t: (_pack_logits(h8=1.2), 1200)),
-        config=WatchdogConfig(min_streak=2, nudge_streak=3, early_exit_streak=4, failover_streak=5),
-    )
-    d0 = wd.observe(_make_snapshot(0, draft_k=4, temperature=0.7))  # NONE
-    d1 = wd.observe(_make_snapshot(1, draft_k=4, temperature=0.7))  # DISABLE_SPEC
-    d2 = wd.observe(_make_snapshot(2, draft_k=4, temperature=0.7))  # NUDGE_PENALTY
-    d3 = wd.observe(_make_snapshot(3, draft_k=4, temperature=0.7))  # STAIRCUT_EARLY_EXIT
-    d4 = wd.observe(_make_snapshot(4, draft_k=4, temperature=0.7))  # FAILOVER_FLAGSHIP
-
-    assert best_cut(q, table, 5.0, 3.0, recovery=d0) == normal
-    assert best_cut(q, table, 5.0, 3.0, recovery=d2) == normal
-
-    for stop_dec in (d1, d3, d4):
-        cut = best_cut(q, table, 5.0, 3.0, recovery=stop_dec)
-        assert cut.kept == 0
-        assert cut.rows == 1
-        assert cut.sum_q == 0.0
-        assert cut.tokens_per_ms > 0.0
-
-    # Validation still rejects bad q even when recovery triggers early exit.
-    with pytest.raises(ValueError, match="node q"):
-        best_cut((0.5, float("nan")), table, 5.0, 3.0, recovery=d3)
-
-
-# ---------------------------------------------------------------------------
-# 8. Regression tests for cross-model review findings
-# ---------------------------------------------------------------------------
-
-
-def test_reset_clears_stale_decision_for_advisory_reward_swap_and_staircut() -> None:
-    ref = _fp32(1.0, -0.0, 4.0)
-    engines = [
-        Measurement("draft-fast", latency_s=1.0, vram_bytes=4, output=ref),
-        Measurement("flagship", latency_s=2.0, vram_bytes=12, output=ref),
-    ]
-    table = StairTable(((8, 75.5), (16, 74.4), (24, 83.1), (32, 87.8)))
-    q = tuple([0.9] * 15 + [0.05] * 5)
-
+def test_reset_clears_stale_decision_advisory_flags() -> None:
     wd = NpuDegenerationWatchdog(
         _StubHubClient(lambda s, r, t: (_pack_logits(h8=2.5), 1200)),
         config=WatchdogConfig(min_streak=2),
@@ -627,24 +522,18 @@ def test_reset_clears_stale_decision_for_advisory_reward_swap_and_staircut() -> 
     dec = wd.observe(_make_snapshot(1, temperature=0.7, request_id="req-old"))
     assert dec.action == RecoveryAction.FAILOVER_FLAGSHIP
     assert wd.to_advisory_flags()["failover_flagship"] is True
-    assert select(
-        engines, reference_output=ref, reward="latency", recovery=wd, flagship_name="flagship"
-    ).chosen == "flagship"
-    assert best_cut(q, table, 5.0, 3.0, recovery=wd).kept == 0
+    assert wd.to_advisory_flags()["preemptive_action"] == TIER2_ACTION_ESCALATE_PRECISION
 
     # After reset(), no stale FAILOVER_FLAGSHIP or penalty deltas remain.
     wd.reset("req-new")
     flags = wd.to_advisory_flags()
     assert flags["action"] == "NONE"
+    assert flags["preemptive_action"] == TIER2_ACTION_NONE
     assert flags["failover_flagship"] is False
     assert flags["disable_spec"] is False
     assert flags["staircut_early_exit"] is False
     assert flags["repeat_penalty_delta"] == 0.0
     assert flags["frequency_penalty_delta"] == 0.0
-    assert select(
-        engines, reference_output=ref, reward="latency", recovery=wd, flagship_name="flagship"
-    ).chosen == "draft-fast"
-    assert best_cut(q, table, 5.0, 3.0, recovery=wd).kept == 15
 
 
 def test_cross_request_streak_never_leaks_through_none_request_id() -> None:

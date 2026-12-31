@@ -110,6 +110,43 @@ class TestBestCut(unittest.TestCase):
         with self.assertRaises(ValueError):
             best_cut((0.5, float("nan"), 0.4), TABLE, 5.0, 3.0)
 
+    def test_best_cut_optional_recovery_hook(self):
+        class _Action:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+        class _Recovery:
+            def __init__(self, name: str | None = None, **flags: bool) -> None:
+                self.action = _Action(name) if name is not None else None
+                self._flags = flags
+
+            def to_advisory_flags(self) -> dict[str, bool]:
+                return dict(self._flags)
+
+        q = tuple([0.9] * 15 + [0.05] * 5)
+        normal = best_cut(q, TABLE, 5.0, 3.0)
+        self.assertEqual(normal.kept, 15)
+
+        for benign in (_Recovery("NONE"), _Recovery("NUDGE_PENALTY"), _Recovery(disable_spec=False)):
+            self.assertEqual(best_cut(q, TABLE, 5.0, 3.0, recovery=benign), normal)
+
+        for stop in (
+            _Recovery("DISABLE_SPEC"),
+            _Recovery("STAIRCUT_EARLY_EXIT"),
+            _Recovery("FAILOVER_FLAGSHIP"),
+            _Recovery(disable_spec=True),
+            _Recovery(staircut_early_exit=True),
+            _Recovery(failover_flagship=True),
+        ):
+            cut = best_cut(q, TABLE, 5.0, 3.0, recovery=stop)
+            self.assertEqual(cut.kept, 0)
+            self.assertEqual(cut.rows, 1)
+            self.assertEqual(cut.sum_q, 0.0)
+            self.assertGreater(cut.tokens_per_ms, 0.0)
+
+        with self.assertRaises(ValueError):
+            best_cut((0.5, float("nan")), TABLE, 5.0, 3.0, recovery=_Recovery("STAIRCUT_EARLY_EXIT"))
+
 
 class TestQCalibration(unittest.TestCase):
     def test_scale_caps_at_one(self):
