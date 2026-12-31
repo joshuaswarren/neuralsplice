@@ -1009,8 +1009,7 @@ class NpuTreePrunerClient:
 
 def is_greedy_request(body: Mapping[str, Any]) -> bool:
     """Strict 0-ULP greedy safety guard: True whenever sampling is deterministic."""
-    if body.get("greedy") is True or body.get("do_sample") is False:
-        return True
+    greedy = body.get("greedy") is True or body.get("do_sample") is False
     for key, op in (("temperature", "le0"), ("top_p", "le0"), ("top_k", "eq1")):
         raw = body.get(key)
         if raw is None or isinstance(raw, bool):
@@ -1023,11 +1022,9 @@ def is_greedy_request(body: Mapping[str, Any]) -> bool:
             continue
         if not math.isfinite(val):
             raise ValueError(f"{key} must be a finite number")
-        if op == "le0" and val <= 0.0:
-            return True
-        if op == "eq1" and val == 1.0:
-            return True
-    return False
+        if (op == "le0" and val <= 0.0) or (op == "eq1" and val == 1.0):
+            greedy = True
+    return greedy
 
 
 def _detect_ngram_recurrence(tokens: Sequence[str]) -> tuple[int, float]:
