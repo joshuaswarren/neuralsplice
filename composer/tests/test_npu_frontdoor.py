@@ -626,11 +626,34 @@ def test_review_regressions_all_seven_guards(tmp_path: Path, monkeypatch: pytest
     assert kv_stats["evicted"] is True
     assert "FINAL_QUERY_SENTINEL" in rewritten["prompt"]
 
-    # --- Fix #7: Invalid tree candidate entries raise ValueError (HTTP 400 on /v1/npu/prune_tree) ---
+    # Direct evict_pages() also unconditionally preserves the final query page (n_pages - 1).
+    direct_feats = np.zeros((4, CODA_KV_FEAT_DIM), dtype=np.float32)
+    direct_feats[0, 16] = 5.0
+    direct_res = kv.evict_pages(direct_feats, keep_ratio=0.01, sink_pages=1, recent_pages=0)
+    assert direct_res["keep_mask"] == [True, False, False, True]
+
+    # --- Fix #7: Invalid tree candidate entries & overflowing ints (10**400) raise ValueError (HTTP 400) ---
     pruner = NpuTreePrunerClient(hub_sock=os.fspath(tmp_path / "absent.sock"))
-    for bad in ([None], [123], ["bad"], [[1, 2]], [object()], [{"branch_id": True}]):
+    for bad in (
+        [None],
+        [123],
+        ["bad"],
+        [[1, 2]],
+        [object()],
+        [{"branch_id": True}],
+        [{"branch_id": 0, "log_prob": 10**400}],
+    ):
         with pytest.raises(ValueError):
             pruner.prune(bad, keep_k=2)
+
+    # Also check emitted-output detection for tool_calls / function_call SSE frames.
+    assert fleet_mesh._frame_has_output_payload(
+        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1"}]}}]}
+    ) is True
+    assert fleet_mesh._frame_has_output_payload(
+        {"choices": [{"delta": {"function_call": {"name": "fn"}}}]}
+    ) is True
+    assert fleet_mesh._frame_has_output_payload({"choices": [{"delta": {"role": "assistant"}}]}) is False
 
     # --- Fix #4 (SSE assembler): _assemble_from_sse preserves tool_calls, reasoning_content, usage ---
     assembled = fleet_mesh._assemble_from_sse(
@@ -697,25 +720,27 @@ def test_review_regressions_all_seven_guards(tmp_path: Path, monkeypatch: pytest
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                # First chunk has normal prose (< check_every tokens) so it streams to client first;
+                # First chunk has normal prose (or tool_calls when requested) so it streams first;
                 # subsequent chunks spiral.
-                chunks = [
-                    "Normal opening words ",
-                    "repeat one two three four repeat one two three four repeat one two three four ",
-                    "repeat one two three four repeat one two three four repeat one two three four ",
+                first_delta: dict[str, Any] = (
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{"index": 0, "id": "call_s1", "type": "function", "function": {"name": "go"}}],
+                    }
+                    if req.get("tools")
+                    else {"role": "assistant", "content": "Normal opening words "}
+                )
+                chunks: list[dict[str, Any]] = [
+                    first_delta,
+                    {"content": "repeat one two three four repeat one two three four repeat one two three four "},
+                    {"content": "repeat one two three four repeat one two three four repeat one two three four "},
                 ]
-                for idx, txt in enumerate(chunks):
+                for delta in chunks:
                     frame = {
                         "id": "chatcmpl-stream-spiral",
                         "object": "chat.completion.chunk",
                         "model": req.get("model", "compact-4b"),
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"role": "assistant", "content": txt} if idx == 0 else {"content": txt},
-                                "finish_reason": None,
-                            }
-                        ],
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                     }
                     try:
                         self.wfile.write(b"data: " + json.dumps(frame).encode() + b"\n\n")
@@ -852,6 +877,26 @@ def test_review_regressions_all_seven_guards(tmp_path: Path, monkeypatch: pytest
         assert len(calls_peer) == 0
         assert wd.telemetry()["aborted_streams"] == 1
 
+        # Fix #1b: Streaming spiral AFTER a tool_calls chunk (zero text emitted) ALSO aborts cleanly (never splices!).
+        calls_primary.clear()
+        calls_peer.clear()
+        _sh_tc, gen_tc = mesh.stream_chat(
+            {
+                "model": "shared-model",
+                "temperature": 0.7,
+                "stream": True,
+                "tools": [{"type": "function", "function": {"name": "go"}}],
+                "messages": [{"role": "user", "content": "x"}],
+            }
+        )
+        raw_sse_tc = b"".join(gen_tc)
+        assert b"call_s1" in raw_sse_tc
+        assert b": splice-watchdog-aborted" in raw_sse_tc
+        assert b": splice-watchdog-recovered" not in raw_sse_tc
+        assert len(calls_primary) == 1
+        assert len(calls_peer) == 0
+        assert wd.telemetry()["aborted_streams"] == 2
+
         # Fix #4: Buffered tools / logprobs / n>1 bypass internal SSE and preserve native JSON fields untouched.
         for extra in (
             {"tools": [{"type": "function", "function": {"name": "ping"}}]},
@@ -981,13 +1026,19 @@ def test_mesh_server_npu_endpoints_and_ready_healthcheck(tmp_path: Path):
                 assert evict_doc["evicted_pages"] == 12
                 assert all(idx in evict_doc["hot_indices"] for idx in (0, 1, 20, 21, 22, 23))
 
-                # 4. Invalid candidates on POST /v1/npu/prune_tree return HTTP 400 cleanly.
+                # 4. Invalid candidates & overflowing ints on POST /v1/npu/prune_tree return HTTP 400 cleanly.
                 code, _, _ = _http_json(
                     f"{base}/v1/npu/prune_tree",
                     method="POST",
                     body={"candidates": [None]},
                 )
                 assert code == 400
+                code_ovf, _, _ = _http_json(
+                    f"{base}/v1/npu/prune_tree",
+                    method="POST",
+                    body={"candidates": [{"branch_id": 0, "log_prob": 10**400}]},
+                )
+                assert code_ovf == 400
 
                 # 5. GET /v1/npu/status returns live counters for all 5 inventions.
                 code, _, status_doc = _http_json(f"{base}/v1/npu/status")

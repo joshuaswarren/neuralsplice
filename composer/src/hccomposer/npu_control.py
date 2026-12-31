@@ -100,7 +100,10 @@ def _env_float(
 def _check_finite(val: Any, name: str) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float, np.number)):
         raise ValueError(f"{name} must be a finite number, got {val!r}")
-    f = float(val)
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be a finite float, got {val!r}") from None
     if not math.isfinite(f):
         raise ValueError(f"{name} must be finite, got {val!r}")
     return f
@@ -476,7 +479,10 @@ class NpuSparseKvCompactor:
     ) -> dict[str, Any]:
         """Score ``(N, 32)`` page features and return protected top-K eviction mask."""
         t0 = time.perf_counter()
-        feats = np.asarray(page_features, dtype=np.float32)
+        try:
+            feats = np.asarray(page_features, dtype=np.float32)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"invalid page_features: {exc}") from None
         if feats.ndim != 2 or feats.shape[1] != CODA_KV_FEAT_DIM or len(feats) == 0:
             raise ValueError(f"page_features must have shape (N, {CODA_KV_FEAT_DIM}) with N > 0")
         if not np.isfinite(feats).all():
@@ -504,6 +510,9 @@ class NpuSparseKvCompactor:
             keep_mask[: min(eff_sink, n_pages)] = True
         if eff_recent > 0:
             keep_mask[max(0, n_pages - eff_recent) :] = True
+        if n_pages > 0:
+            # Unconditionally protect the final query page even when recent_pages == 0.
+            keep_mask[n_pages - 1] = True
 
         middle_idx = np.flatnonzero(~keep_mask)
         middle_k = max(0, target_keep - int(keep_mask.sum()))
@@ -1007,21 +1016,21 @@ def is_greedy_request(body: Mapping[str, Any]) -> bool:
         try:
             if float(temp) <= 0.0:
                 return True
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
     top_p = body.get("top_p")
     if top_p is not None and not isinstance(top_p, bool):
         try:
             if float(top_p) <= 0.0:
                 return True
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
     top_k = body.get("top_k")
     if top_k is not None and not isinstance(top_k, bool):
         try:
             if float(top_k) == 1.0:
                 return True
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
     return False
 

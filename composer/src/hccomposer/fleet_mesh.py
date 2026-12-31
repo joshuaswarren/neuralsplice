@@ -112,6 +112,20 @@ def _frame_delta_text(frame: Mapping[str, Any]) -> str:
     return text if isinstance(text, str) else ""
 
 
+def _frame_has_output_payload(frame: Mapping[str, Any]) -> bool:
+    """True when an SSE frame emits any assistant output (text, reasoning, or tool/function calls)."""
+    choices = frame.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
+        return False
+    c0 = choices[0]
+    delta = c0.get("delta")
+    if isinstance(delta, Mapping):
+        for key in ("content", "reasoning_content", "tool_calls", "function_call"):
+            if delta.get(key):
+                return True
+    return bool(c0.get("text"))
+
+
 def _reply_text(parsed: Mapping[str, Any]) -> str:
     choices = parsed.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], Mapping):
@@ -2868,13 +2882,13 @@ class FleetMeshRouter:
                     try:
                         for event in chain((first,), it):
                             chunk = bytes(event)
-                            chunk_has_content = False
+                            chunk_has_output = False
                             if monitor is not None and not (b"[DONE]" in chunk and chat_stream._is_done(chunk)):
                                 frame = _sse_json_frame(chunk)
                                 if frame is not None:
+                                    chunk_has_output = _frame_has_output_payload(frame)
                                     delta_txt = _frame_delta_text(frame)
                                     if delta_txt:
-                                        chunk_has_content = True
                                         chk = monitor.feed(delta_txt)
                                         if chk.triggered:
                                             # Close spiraling upstream immediately.
@@ -2882,7 +2896,7 @@ class FleetMeshRouter:
                                             active_resp = None
                                             self.health.release_slot(active_cand.endpoint.id, plan.prompt_tokens)
                                             if emitted_content:
-                                                # Never splice a second answer after tokens already streamed;
+                                                # Never splice a second answer after any output already streamed;
                                                 # cleanly terminate the spiraling stream.
                                                 self.npu_watchdog.note_stream_abort()
                                                 stop_choice = (
@@ -2904,7 +2918,7 @@ class FleetMeshRouter:
                                                 yield b"data: " + json.dumps(stop_obj).encode() + b"\n\n"
                                                 yield b"data: [DONE]\n\n"
                                                 return
-                                            # Zero content chunks yielded so far -> safe to run 1 recovery retry.
+                                            # Zero output chunks yielded so far -> safe to run 1 recovery retry.
                                             rec = self._open_watchdog_recovery_stream(
                                                 plan, active_cand, effective_body, headers, endpoint_path, timeout_s
                                             )
@@ -2931,7 +2945,7 @@ class FleetMeshRouter:
                                 failed |= frame.get("error") is not None
                                 if (count := _cached_tokens(frame)) is not None:
                                     cached = count
-                            if chunk_has_content:
+                            if chunk_has_output:
                                 emitted_content = True
                             yield chunk
                     finally:
