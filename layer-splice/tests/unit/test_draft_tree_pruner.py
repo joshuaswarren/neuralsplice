@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from itertools import permutations
+import contextlib
 import json
-from pathlib import Path
 import socket
 import struct
 import sys
 import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -17,10 +17,8 @@ import pytest
 
 _ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_ROOT / 'layer-splice' / 'tier2-ane'))
-sys.path.insert(0, str(_ROOT / 'composer' / 'src'))
 
-from hccomposer.hybrid_drafter import prune_draft_tree  # noqa: E402
-from tier2_ane.hailo import CMD_INFER, CMD_LIST, CMD_LOAD, HailoHubClient  # noqa: E402
+from tier2_ane.hailo import CMD_INFER, CMD_LIST, CMD_LOAD  # noqa: E402
 from tier2_ane.tree_pruner import (  # noqa: E402
     DFC_TREE_PRUNER_SCRIPT,
     TREE_FEAT_DIM,
@@ -83,7 +81,7 @@ class _MockHubServer:
         while not self._stop.is_set():
             try:
                 conn, _ = self._sock.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 break
@@ -116,10 +114,8 @@ class _MockHubServer:
             else:
                 body = b'unsupported cmd'
                 resp = struct.pack('<BII', 4, len(body), 0) + body
-            try:
+            with contextlib.suppress(OSError):
                 conn.sendall(resp)
-            except OSError:
-                pass
 
 
 def _make_tree(n: int = 64, seed: int = 42) -> list[CandidateBranch]:
@@ -161,7 +157,10 @@ def _make_tree(n: int = 64, seed: int = 42) -> list[CandidateBranch]:
     return branches
 
 
-def _assert_parent_closure(all_branches: list[CandidateBranch], kept: tuple[CandidateBranch, ...] | list[CandidateBranch]) -> None:
+def _assert_parent_closure(
+    all_branches: list[CandidateBranch],
+    kept: tuple[CandidateBranch, ...] | list[CandidateBranch],
+) -> None:
     all_ids = {b.branch_id for b in all_branches}
     kept_ids = {b.branch_id for b in kept}
     seen_so_far: set[int] = set()
@@ -202,7 +201,8 @@ def test_featurize_candidate_branches_shape_sources_and_bounds():
             local_entropy=2.1, sibling_rank=1, parent_score=0.0, length_ratio=0.5,
         ),
     ]
-    with_children = parents_only + [
+    with_children = [
+        *parents_only,
         CandidateBranch(
             branch_id=2, parent_id=0, token_id=303, source='ngram',
             log_prob=-0.1, depth=1, prefix_match_len=6, token_recurrence=4.0,
@@ -443,52 +443,3 @@ def test_npu_draft_tree_pruner_padding_chunking_and_fail_closed(tmp_path: Path):
         strict = NpuDraftTreePruner(sock_path=sock_path, weights=weights, fail_open=False)
         with pytest.raises(RuntimeError, match='injected hub error'):
             strict.prune(small, keep_k=4)
-
-
-def test_hybrid_drafter_prune_draft_tree_integration(tmp_path: Path):
-    sock_path = tmp_path / 'hailo-hub.sock'
-    weights = default_tree_pruner_weights()
-    branches = _make_tree(40, seed=314)
-
-    def infer_handler(_slot: str, payload: bytes) -> bytes:
-        x_nhwc = np.frombuffer(payload, dtype='<f4').reshape(1, TREE_MAX_BRANCHES, 1, TREE_FEAT_DIM)
-        return tree_pruner_mlp_forward(x_nhwc, weights).astype('<f4').tobytes()
-
-    with _MockHubServer(sock_path, infer_handler):
-        pruner = NpuDraftTreePruner(sock_path=sock_path, weights=weights)
-        kept = prune_draft_tree(branches, keep_k=8, pruner=pruner)
-        assert len(kept) == 8
-        assert pruner.last_backend == 'hailo-hub'
-        _assert_parent_closure(branches, kept)
-
-    # Without explicit pruner, defaults cleanly (fails open to CPU when hub socket is absent).
-    kept_default = prune_draft_tree(branches, keep_k=8)
-    assert len(kept_default) == 8
-    _assert_parent_closure(branches, kept_default)
-
-    # Pure-Python fallback handles duck-typed candidates and preserves parent closure.
-    class _Duck:
-        def __init__(self, branch_id: int, parent_id: int | None, log_prob: float, depth: int):
-            self.branch_id = branch_id
-            self.parent_id = parent_id
-            self.log_prob = log_prob
-            self.parent_score = 0.0
-            self.depth = depth
-
-    ducks = [_Duck(0, None, -5.0, 0), _Duck(1, 0, -0.1, 1), _Duck(2, None, -1.0, 0)]
-    kept_ducks = prune_draft_tree(ducks, keep_k=2)
-    assert [d.branch_id for d in kept_ducks] == [0, 1]
-    assert prune_draft_tree([], keep_k=8) == []
-    assert prune_draft_tree(ducks, keep_k=0) == []
-
-    # Permutation invariance with non-finite scores: every permutation of [-5, NaN, -1]
-    # selects the exact same winner (-1) and exact same top-2 ([-1, -5]) ahead of NaN.
-    nan_ducks = [
-        _Duck(10, None, -5.0, 0),
-        _Duck(20, None, float('nan'), 0),
-        _Duck(30, None, -1.0, 0),
-    ]
-    for perm in permutations(nan_ducks):
-        assert [d.branch_id for d in prune_draft_tree(perm, keep_k=1)] == [30]
-        assert [d.branch_id for d in prune_draft_tree(perm, keep_k=2)] == [30, 10]
-        assert [d.branch_id for d in prune_draft_tree(perm, keep_k=3)] == [30, 10, 20]

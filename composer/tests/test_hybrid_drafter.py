@@ -1,6 +1,8 @@
 """Deterministic tests for the reactive dual-drafter router (virtual time)."""
 
 import unittest
+from itertools import permutations
+from types import SimpleNamespace
 
 from hccomposer.hybrid_drafter import (
     RNG_NAMESPACE_BASE,
@@ -11,6 +13,7 @@ from hccomposer.hybrid_drafter import (
     HybridDrafterRouter,
     KVLayerAccess,
     StepObservation,
+    prune_draft_tree,
 )
 
 FAST = 40.0   # cheap drafter tok/s
@@ -256,3 +259,63 @@ class TestExpandedKVSlots(unittest.TestCase):
     def test_negative_kv_address_is_never_writable(self):
         with self.assertRaises(ValueError):
             HybridDrafterRouter().assert_draft_write(-1)
+
+
+class _DuckCandidate:
+    def __init__(
+        self,
+        branch_id: int,
+        parent_id: int | None,
+        log_prob: float,
+        depth: int,
+        parent_score: float = 0.0,
+    ) -> None:
+        self.branch_id = branch_id
+        self.parent_id = parent_id
+        self.log_prob = log_prob
+        self.depth = depth
+        self.parent_score = parent_score
+
+
+class TestPruneDraftTree(unittest.TestCase):
+    def test_delegates_to_pruner_object_and_callable(self):
+        items = [_DuckCandidate(i, None, -float(i), 0) for i in range(6)]
+        calls: list[tuple[int, int, float, float]] = []
+
+        class _MockPruner:
+            def prune(self, candidates, *, keep_k, context_entropy, accept_ema):
+                calls.append((len(candidates), keep_k, context_entropy, accept_ema))
+                return SimpleNamespace(kept=tuple(candidates[:keep_k]))
+
+        kept = prune_draft_tree(
+            items, keep_k=3, pruner=_MockPruner(), context_entropy=1.4, accept_ema=0.75,
+        )
+        self.assertEqual([c.branch_id for c in kept], [0, 1, 2])
+        self.assertEqual(calls, [(6, 3, 1.4, 0.75)])
+
+        kept_fn = prune_draft_tree(items, keep_k=2, pruner=lambda cs, k: cs[-k:])
+        self.assertEqual([c.branch_id for c in kept_fn], [4, 5])
+
+    def test_fallback_preserves_parent_closure_and_bounds(self):
+        ducks = [
+            _DuckCandidate(0, None, -5.0, 0),
+            _DuckCandidate(1, 0, -0.1, 1),
+            _DuckCandidate(2, None, -1.0, 0),
+        ]
+        kept = prune_draft_tree(ducks, keep_k=2)
+        self.assertEqual([d.branch_id for d in kept], [0, 1])
+        self.assertEqual(prune_draft_tree([], keep_k=8), [])
+        self.assertEqual(prune_draft_tree(ducks, keep_k=0), [])
+        with self.assertRaises(ValueError):
+            prune_draft_tree(ducks, keep_k=-1)
+
+    def test_fallback_permutation_invariant_under_non_finite_scores(self):
+        nan_ducks = [
+            _DuckCandidate(10, None, -5.0, 0),
+            _DuckCandidate(20, None, float("nan"), 0),
+            _DuckCandidate(30, None, -1.0, 0),
+        ]
+        for perm in permutations(nan_ducks):
+            self.assertEqual([d.branch_id for d in prune_draft_tree(perm, keep_k=1)], [30])
+            self.assertEqual([d.branch_id for d in prune_draft_tree(perm, keep_k=2)], [30, 10])
+            self.assertEqual([d.branch_id for d in prune_draft_tree(perm, keep_k=3)], [30, 10, 20])

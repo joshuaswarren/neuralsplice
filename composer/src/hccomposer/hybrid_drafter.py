@@ -18,9 +18,9 @@ own KV slot. The feature changes ownership only, not arbitration.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
-import math
 
 
 class DrafterKind(Enum):

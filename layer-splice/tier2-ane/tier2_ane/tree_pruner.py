@@ -8,12 +8,12 @@ tree connectivity and failing open to the CPU FP32 reference on any hub fault.
 
 from __future__ import annotations
 
+import math
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
-import math
-import os
 from pathlib import Path
 from typing import Any
 
@@ -476,7 +476,7 @@ def compile_tree_pruner_hef(
     if not np.isfinite(calib_arr).all():
         raise ValueError('calib must be finite')
 
-    calib_size = int(len(calib_arr))
+    calib_size = len(calib_arr)
     batch_size = min(64, calib_size)
     script = (
         f'model_optimization_config(calibration, batch_size={batch_size}, calibset_size={calib_size})\n'
@@ -497,7 +497,7 @@ def compile_tree_pruner_hef(
         'hef_sha256': sha256(hef).hexdigest(),
         'hw_arch': 'hailo10h',
         'precision_mode': 'a16_w16',
-        'calib_samples': int(len(calib_arr)),
+        'calib_samples': len(calib_arr),
     }
 
 
