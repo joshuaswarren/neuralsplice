@@ -3,10 +3,11 @@ name: Coreglass spec v1
 # The Coreglass spec v1 bundle, checked by Coreglass's own runner. specs/ of one pinned commit of
 # joshuaswarren/coreglass holds the kernel numerics contracts (numerics.json), the GPU register
 # ceilings (gpu-registers.json), the Neural Engine anti-hang bounds (ane-safety.json) and the ANE
-# hardware addresses (ane-hardware.json), and the same commit holds the runner,
-# `coreglass check-specs`. A violation, or a gate that cannot show it ran the pinned bundle and the pinned runner, fails this check. tools/ci_coreglass_specs.py also
-# plants a violation of each kind on every run and requires the runner to reject it, so the log
-# shows the pipeline failing on a spec violation, not only passing on a clean bundle.
+# hardware addresses (ane-hardware.json), and the same commit holds the runner, `coreglass
+# check-specs`. A violation, or a gate that cannot show it ran the pinned bundle and the pinned
+# runner, fails this check. tools/ci_coreglass_specs.py also plants a violation of each kind on
+# every run and requires the runner to reject it, so the log shows the pipeline failing on a spec
+# violation, not only passing on a clean bundle.
 #
 # Compile the registered kernels from the PR checkout and judge their outputs, not just the
 # pinned bundle. No GPU or path filter: even a docs-only PR gets this check.

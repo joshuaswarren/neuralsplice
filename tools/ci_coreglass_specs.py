@@ -2,10 +2,11 @@
 """Check NeuralSplice kernels and the pinned spec v1 bundle with the Coreglass spec runner.
 
 `coreglass check-specs` reads the spec pack in `specs/` of a coreglass checkout and checks it by
-machine, with no GPU: kernel numerics (`numerics.json`), GPU register ceilings (`gpu-registers.json`),
-Neural Engine anti-hang bounds (`ane-safety.json`) and ANE hardware addresses (`ane-hardware.json`).
-It exits 1 on a violation. This wrapper runs that runner on a pinned checkout, so a spec the runner rejects fails NeuralSplice CI as well, and it
-refuses the ways such a gate could pass without having checked anything:
+machine, with no GPU: kernel numerics (`numerics.json`), GPU register ceilings
+(`gpu-registers.json`), Neural Engine anti-hang bounds (`ane-safety.json`) and ANE hardware
+addresses (`ane-hardware.json`). It exits 1 on a violation. This wrapper runs that runner on a
+pinned checkout, so a spec the runner rejects fails NeuralSplice CI as well, and it refuses the ways
+such a gate could pass without having checked anything:
 
 * the checkout is not the pinned commit, so another bundle was judged;
 * the `coreglass` that ran is not the one in the checkout;
