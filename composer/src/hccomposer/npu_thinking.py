@@ -669,6 +669,42 @@ def caller_set_thinking_budget(body: Mapping[str, Any]) -> bool:
     return isinstance(ctk, Mapping) and ctk.get("enable_thinking") is not None
 
 
+def inject_thinking_decision(
+    body: Mapping[str, Any],
+    decision: ThinkingBudgetDecision,
+    *,
+    endpoint_family: str | None = None,
+) -> dict[str, Any]:
+    """Return a shallow copy of ``body`` with engine-family-compatible thinking controls.
+
+    - ``llamacpp``: injects only ``chat_template_kwargs.enable_thinking`` (llama.cpp Qwen/DeepSeek
+      Jinja templates reject unsupported ``reasoning_effort`` strings like ``minimal``/``medium``
+      with HTTP 400 and reject ``enable_thinking=False`` paired with ``reasoning_effort`` with
+      HTTP 500).
+    - ``tensorfold``: injects ``chat_template_kwargs.enable_thinking`` and maps ``minimal`` to
+      ``reasoning_effort="none"`` (keeping ``low``/``medium``/``high`` verbatim).
+    - Other / unspecified families: injects both ``reasoning_effort=decision.effort`` and
+      ``chat_template_kwargs.enable_thinking``.
+    """
+    out = dict(body)
+    family = str(endpoint_family or "").strip().lower()
+    if family == "llamacpp":
+        out.pop("reasoning_effort", None)
+    elif family == "tensorfold":
+        out["reasoning_effort"] = "none" if decision.effort == "minimal" else decision.effort
+    else:
+        out["reasoning_effort"] = decision.effort
+
+    existing_ctk = body.get("chat_template_kwargs")
+    if existing_ctk is None:
+        out["chat_template_kwargs"] = {"enable_thinking": decision.enable_thinking}
+    elif isinstance(existing_ctk, Mapping):
+        ctk = dict(existing_ctk)
+        ctk["enable_thinking"] = decision.enable_thinking
+        out["chat_template_kwargs"] = ctk
+    return out
+
+
 class NpuThinkingBudgetPredictor:
     """Hailo-10H `<1 ms` reasoning-budget predictor with fail-open CPU FP32 fallback."""
 
@@ -781,36 +817,47 @@ class NpuThinkingBudgetPredictor:
             infer_us=infer_us,
         )
 
-    def apply_to_request(
+    def predict_for_request(
         self,
         body: Mapping[str, Any],
-    ) -> tuple[Mapping[str, Any], ThinkingBudgetDecision | None]:
-        """Inject predicted ``reasoning_effort`` and ``enable_thinking`` on a copy unless caller set either."""
+    ) -> ThinkingBudgetDecision | None:
+        """Predict a thinking-budget decision without mutating ``body``; ``None`` if disabled or caller-set."""
         if not self.enabled:
-            return body, None
+            return None
         if caller_set_thinking_budget(body):
             with self._stats_lock:
                 self._caller_preserved += 1
-            return body, None
+            return None
 
         prompt, system_prompt, msg_count, max_tokens = extract_thinking_prompt_fields(body)
-        decision = self.predict(
+        return self.predict(
             prompt,
             system_prompt=system_prompt,
             message_count=msg_count,
             max_tokens=max_tokens,
         )
 
-        out = dict(body)
-        out["reasoning_effort"] = decision.effort
-        existing_ctk = body.get("chat_template_kwargs")
-        if existing_ctk is None:
-            out["chat_template_kwargs"] = {"enable_thinking": decision.enable_thinking}
-        elif isinstance(existing_ctk, Mapping):
-            ctk = dict(existing_ctk)
-            ctk["enable_thinking"] = decision.enable_thinking
-            out["chat_template_kwargs"] = ctk
-        return out, decision
+    @staticmethod
+    def inject_for_family(
+        body: Mapping[str, Any],
+        decision: ThinkingBudgetDecision,
+        *,
+        endpoint_family: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a precomputed decision to ``body`` using ``endpoint_family`` wire conventions."""
+        return inject_thinking_decision(body, decision, endpoint_family=endpoint_family)
+
+    def apply_to_request(
+        self,
+        body: Mapping[str, Any],
+        *,
+        endpoint_family: str | None = None,
+    ) -> tuple[Mapping[str, Any], ThinkingBudgetDecision | None]:
+        """Inject predicted thinking controls on a copy unless caller set them."""
+        decision = self.predict_for_request(body)
+        if decision is None:
+            return body, None
+        return inject_thinking_decision(body, decision, endpoint_family=endpoint_family), decision
 
     def telemetry(self) -> dict[str, Any]:
         with self._stats_lock:

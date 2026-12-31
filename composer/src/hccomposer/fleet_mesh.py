@@ -2490,11 +2490,12 @@ class FleetMeshRouter:
         self,
         body: Mapping[str, Any],
         headers: Mapping[str, str] | None,
-    ) -> tuple[Mapping[str, Any], dict[str, str], dict[str, Any]]:
+    ) -> tuple[Mapping[str, Any], dict[str, str], dict[str, Any], Any | None]:
         """Run Invention #3 (multimodal pre-splice), #6 (thinking budget), and #1 (sparse-KV)."""
         eff_body: Mapping[str, Any] = body
         extra_headers: dict[str, str] = {}
         meta: dict[str, Any] = {}
+        tb_decision: Any = None
 
         if self.npu_multimodal is not None and _header_flag(headers, "X-Splice-NPU-Multimodal") is not False:
             try:
@@ -2510,10 +2511,16 @@ class FleetMeshRouter:
             and getattr(self.npu_thinking_budget, "enabled", True)
             and _header_flag(headers, "X-Splice-NPU-Thinking-Budget") is not False
         ):
-            eff_body, tb_decision = self.npu_thinking_budget.apply_to_request(eff_body)
-            if tb_decision is not None:
-                extra_headers["X-Splice-NPU-Thinking-Budget"] = str(tb_decision.effort)
-                meta["npu_thinking_budget"] = tb_decision.to_dict()
+            if hasattr(self.npu_thinking_budget, "predict_for_request") and hasattr(
+                self.npu_thinking_budget, "inject_for_family"
+            ):
+                tb_decision = self.npu_thinking_budget.predict_for_request(eff_body)
+                recorded_decision = tb_decision
+            else:
+                eff_body, recorded_decision = self.npu_thinking_budget.apply_to_request(eff_body)
+            if recorded_decision is not None:
+                extra_headers["X-Splice-NPU-Thinking-Budget"] = str(recorded_decision.effort)
+                meta["npu_thinking_budget"] = recorded_decision.to_dict()
 
         kv_flag = _header_flag(headers, "X-Splice-Sparse-KV")
         if kv_flag is not False and (self.npu_kv_compactor is not None or kv_flag is True):
@@ -2523,7 +2530,21 @@ class FleetMeshRouter:
                 extra_headers["X-Splice-NPU-KV-Evicted"] = f"{kv_stats['pages_evicted']}/{kv_stats['pages_total']}"
                 meta["npu_kv_evict"] = kv_stats
 
-        return eff_body, extra_headers, meta
+        return eff_body, extra_headers, meta, tb_decision
+
+    def _apply_thinking_for_candidate(
+        self,
+        body: Mapping[str, Any],
+        tb_decision: Any | None,
+        cand: MeshCandidate,
+    ) -> Mapping[str, Any]:
+        if tb_decision is None or self.npu_thinking_budget is None:
+            return body
+        return self.npu_thinking_budget.inject_for_family(
+            body,
+            tb_decision,
+            endpoint_family=cand.endpoint.family,
+        )
 
     def _watchdog_enabled_for(self, body: Mapping[str, Any], headers: Mapping[str, str] | None) -> bool:
         if self.npu_watchdog is None or not getattr(self.npu_watchdog, "enabled", True):
@@ -2565,6 +2586,7 @@ class FleetMeshRouter:
         headers: Mapping[str, str] | None,
         endpoint_path: str,
         timeout_s: float,
+        tb_decision: Any | None = None,
     ) -> tuple[dict[str, Any], MeshCandidate, MeshLink]:
         rec_body = self.npu_watchdog.build_recovery_body(effective_body)
         # Strictly capped at 1 single recovery attempt (preferring alternate candidate if available).
@@ -2574,7 +2596,8 @@ class FleetMeshRouter:
             raise MeshError(502, "watchdog recovery failed: no candidate available")
         cand, link = targets[0]
         url = f"{cand.endpoint.base_url(link)}{endpoint_path}"
-        forward = {**rec_body, "model": cand.wire_model, "stream": False}
+        cand_body = self._apply_thinking_for_candidate(rec_body, tb_decision, cand)
+        forward = {**cand_body, "model": cand.wire_model, "stream": False}
         fwd_headers = self._forward_headers(cand.endpoint, headers)
         self.health.acquire_slot(cand.endpoint.id, plan.prompt_tokens)
         try:
@@ -2604,6 +2627,7 @@ class FleetMeshRouter:
         headers: Mapping[str, str] | None,
         endpoint_path: str,
         timeout_s: float,
+        tb_decision: Any | None = None,
     ) -> (
         tuple[MeshCandidate, http.client.HTTPResponse, chat_stream.StreamPart, Iterator[chat_stream.StreamPart]] | None
     ):
@@ -2615,7 +2639,8 @@ class FleetMeshRouter:
             return None
         cand, link = targets[0]
         url = f"{cand.endpoint.base_url(link)}{endpoint_path}"
-        forward = {**rec_body, "model": cand.wire_model, "stream": True}
+        cand_body = self._apply_thinking_for_candidate(rec_body, tb_decision, cand)
+        forward = {**cand_body, "model": cand.wire_model, "stream": True}
         fwd_headers = self._forward_headers(cand.endpoint, headers)
         self.health.acquire_slot(cand.endpoint.id, plan.prompt_tokens)
         resp: http.client.HTTPResponse | None = None
@@ -2671,7 +2696,7 @@ class FleetMeshRouter:
         endpoint_path: str = "/v1/chat/completions",
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Execute a buffered chat or completion request with pre-first-byte failover."""
-        effective_body, npu_headers, npu_meta = self._prepare_npu_body(body, headers)
+        effective_body, npu_headers, npu_meta, tb_decision = self._prepare_npu_body(body, headers)
         plan, npu_emb, npu_decision = self._plan_route_for_execution(effective_body, headers=headers)
         if npu_decision is not None:
             npu_headers["X-Splice-NPU-Tier"] = str(npu_decision.tier)
@@ -2703,7 +2728,8 @@ class FleetMeshRouter:
             prev_ep = cand.endpoint.id
             url = f"{cand.endpoint.base_url(link)}{endpoint_path}"
             wd_monitor = self.npu_watchdog.start_stream(effective_body) if wd_active else None
-            forward = {**effective_body, "model": cand.wire_model, "stream": bool(wd_monitor is not None)}
+            cand_body = self._apply_thinking_for_candidate(effective_body, tb_decision, cand)
+            forward = {**cand_body, "model": cand.wire_model, "stream": bool(wd_monitor is not None)}
             fwd_headers = self._forward_headers(cand.endpoint, headers)
             self.health.acquire_slot(cand.endpoint.id, plan.prompt_tokens)
             slot_released = False
@@ -2752,7 +2778,7 @@ class FleetMeshRouter:
                     slot_released = True
                     # Bounded recovery runs once outside the candidate-failover loop.
                     parsed, served_cand, served_link = self._complete_watchdog_recovery(
-                        plan, cand, effective_body, headers, endpoint_path, timeout_s
+                        plan, cand, effective_body, headers, endpoint_path, timeout_s, tb_decision=tb_decision
                     )
                     npu_headers["X-Splice-NPU-Watchdog-Recovered"] = "1"
                     npu_meta["watchdog"] = {
@@ -2851,7 +2877,7 @@ class FleetMeshRouter:
         strictly before the first SSE event is yielded so a client never sees
         spliced half-streams from two engines.
         """
-        effective_body, npu_headers, _npu_meta = self._prepare_npu_body(body, headers)
+        effective_body, npu_headers, _npu_meta, tb_decision = self._prepare_npu_body(body, headers)
         plan, npu_emb, npu_decision = self._plan_route_for_execution(effective_body, headers=headers)
         if npu_decision is not None:
             npu_headers["X-Splice-NPU-Tier"] = str(npu_decision.tier)
@@ -2882,7 +2908,8 @@ class FleetMeshRouter:
             executed += 1
             prev_ep = cand.endpoint.id
             url = f"{cand.endpoint.base_url(link)}{endpoint_path}"
-            forward = {**effective_body, "model": cand.wire_model, "stream": True}
+            cand_body = self._apply_thinking_for_candidate(effective_body, tb_decision, cand)
+            forward = {**cand_body, "model": cand.wire_model, "stream": True}
             fwd_headers = self._forward_headers(cand.endpoint, headers)
             self.health.acquire_slot(cand.endpoint.id, plan.prompt_tokens)
             resp: http.client.HTTPResponse | None = None
@@ -2956,7 +2983,13 @@ class FleetMeshRouter:
                                                 return
                                             # Zero output chunks yielded so far -> safe to run 1 recovery retry.
                                             rec = self._open_watchdog_recovery_stream(
-                                                plan, active_cand, effective_body, headers, endpoint_path, timeout_s
+                                                plan,
+                                                active_cand,
+                                                effective_body,
+                                                headers,
+                                                endpoint_path,
+                                                timeout_s,
+                                                tb_decision=tb_decision,
                                             )
                                             if rec is None:
                                                 err_msg = f"watchdog abort ({chk.reason}); recovery failed"

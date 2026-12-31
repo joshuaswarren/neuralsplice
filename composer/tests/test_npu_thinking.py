@@ -28,6 +28,7 @@ from hccomposer.npu_thinking import (
     NpuThinkingBudgetPredictor,
     caller_set_thinking_budget,
     default_thinking_budget_weights,
+    inject_thinking_decision,
     thinking_budget_mlp_forward,
 )
 
@@ -505,6 +506,232 @@ def test_fleet_mesh_frontdoor_buffered_streaming_bypass_and_status(tmp_path: Pat
             assert tb_stat["effort_counts"] == {"minimal": 1, "low": 0, "medium": 1, "high": 1}
             assert set(tb_stat["effort_counts"]) == set(EFFORT_LEVELS)
             assert len(hub.calls) == 3
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_family_aware_thinking_injection_llamacpp_and_tensorfold(tmp_path: Path):
+    seen_llama: list[dict[str, Any]] = []
+    seen_tf: list[dict[str, Any]] = []
+    sock_path = tmp_path / "hailo-hub.sock"
+    with (
+        _MockThinkingHub(sock_path) as hub,
+        _serve_http(_make_capture_backend(seen_llama)) as (_, llama_port),
+        _serve_http(_make_capture_backend(seen_tf)) as (_, tf_port),
+    ):
+        cfg = fleet_mesh.FleetMeshConfig(
+            nodes=(
+                fleet_mesh.MeshNode(
+                    id="node-1",
+                    role="primary",
+                    local=True,
+                    chip="Primary",
+                    ram_bytes=128 << 30,
+                    links=(
+                        fleet_mesh.MeshLink(
+                            name="lo", kind="loopback", host="127.0.0.1", rtt_ms=0.1, up_Bps=1e9, down_Bps=1e9
+                        ),
+                    ),
+                ),
+            ),
+            endpoints=(
+                fleet_mesh.MeshEndpoint(
+                    id="ep-llama",
+                    node_id="node-1",
+                    port=llama_port,
+                    family="llamacpp",
+                    models=("flagship-model",),
+                    roles=frozenset({"chat"}),
+                ),
+                fleet_mesh.MeshEndpoint(
+                    id="ep-tf",
+                    node_id="node-1",
+                    port=tf_port,
+                    family="tensorfold",
+                    models=("compact-model",),
+                    roles=frozenset({"chat"}),
+                ),
+            ),
+        )
+        predictor = NpuThinkingBudgetPredictor(hub_sock=os.fspath(sock_path))
+        mesh = fleet_mesh.FleetMeshRouter(cfg, npu_thinking_budget=predictor)
+        srv = fleet_mesh.make_mesh_server(mesh, bind="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+
+            # llamacpp + minimal -> enable_thinking=False, NO reasoning_effort (avoids Jinja 400/500).
+            code, hdrs, _ = _http_json(
+                f"{base}/v1/chat/completions",
+                payload={
+                    "model": "flagship-model",
+                    "messages": [{"role": "user", "content": "What is the capital of France?"}],
+                },
+            )
+            assert code == 200
+            assert hdrs.get("X-Splice-NPU-Thinking-Budget") == "minimal"
+            assert "reasoning_effort" not in seen_llama[-1]["body"]
+            assert seen_llama[-1]["body"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+            # llamacpp + high -> enable_thinking=True, NO reasoning_effort.
+            code, hdrs, _ = _http_json(
+                f"{base}/v1/chat/completions",
+                payload={
+                    "model": "flagship-model",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Diagnose a linearizability violation in a Raft quorum under split-brain.",
+                        }
+                    ],
+                },
+            )
+            assert code == 200
+            assert hdrs.get("X-Splice-NPU-Thinking-Budget") == "high"
+            assert "reasoning_effort" not in seen_llama[-1]["body"]
+            assert seen_llama[-1]["body"]["chat_template_kwargs"] == {"enable_thinking": True}
+
+            # tensorfold + minimal -> reasoning_effort="none" + enable_thinking=False.
+            code, hdrs, _ = _http_json(
+                f"{base}/v1/chat/completions",
+                payload={
+                    "model": "compact-model",
+                    "messages": [{"role": "user", "content": "What is the capital of France?"}],
+                },
+            )
+            assert code == 200
+            assert hdrs.get("X-Splice-NPU-Thinking-Budget") == "minimal"
+            assert seen_tf[-1]["body"]["reasoning_effort"] == "none"
+            assert seen_tf[-1]["body"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+            # tensorfold + high -> reasoning_effort="high" + enable_thinking=True.
+            code, hdrs, _ = _http_json(
+                f"{base}/v1/chat/completions",
+                payload={
+                    "model": "compact-model",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Diagnose a linearizability violation in a Raft quorum under split-brain.",
+                        }
+                    ],
+                },
+            )
+            assert code == 200
+            assert hdrs.get("X-Splice-NPU-Thinking-Budget") == "high"
+            assert seen_tf[-1]["body"]["reasoning_effort"] == "high"
+            assert seen_tf[-1]["body"]["chat_template_kwargs"] == {"enable_thinking": True}
+
+            # Direct unit check of inject_thinking_decision preserves caller body immutability
+            # and strips unset reasoning_effort (None, "", whitespace) for llamacpp.
+            for unset_val in (None, "", "   "):
+                orig = {"model": "m", "reasoning_effort": unset_val, "messages": [{"role": "user", "content": "hi"}]}
+                snap = copy.deepcopy(orig)
+                dec = predictor.predict("What is the capital of France?")
+                out_llama = inject_thinking_decision(orig, dec, endpoint_family="llamacpp")
+                assert orig == snap
+                assert "reasoning_effort" not in out_llama
+                assert out_llama["chat_template_kwargs"] == {"enable_thinking": False}
+            assert len(hub.calls) == 7
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_family_aware_failover_tensorfold_to_llamacpp_no_leak(tmp_path: Path):
+    """Failover from failing tensorfold to llamacpp strips reasoning_effort on llamacpp."""
+    seen_tf: list[dict[str, Any]] = []
+    seen_llama: list[dict[str, Any]] = []
+    sock_path = tmp_path / "hailo-hub.sock"
+
+    class _Always503(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            data = json.dumps({"status": "ok"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            seen_tf.append(json.loads(raw.decode("utf-8")))
+            self.send_response(503)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with (
+        _MockThinkingHub(sock_path) as hub,
+        _serve_http(_Always503) as (_, tf_port),
+        _serve_http(_make_capture_backend(seen_llama)) as (_, llama_port),
+    ):
+        cfg = fleet_mesh.FleetMeshConfig(
+            nodes=(
+                fleet_mesh.MeshNode(
+                    id="node-1",
+                    role="primary",
+                    local=True,
+                    chip="Primary",
+                    ram_bytes=128 << 30,
+                    links=(
+                        fleet_mesh.MeshLink(
+                            name="lo", kind="loopback", host="127.0.0.1", rtt_ms=0.1, up_Bps=1e9, down_Bps=1e9
+                        ),
+                    ),
+                ),
+            ),
+            endpoints=(
+                fleet_mesh.MeshEndpoint(
+                    id="ep-tf-primary",
+                    node_id="node-1",
+                    port=tf_port,
+                    family="tensorfold",
+                    models=("shared-model",),
+                    roles=frozenset({"chat"}),
+                    weight_preference=1,
+                ),
+                fleet_mesh.MeshEndpoint(
+                    id="ep-llama-fallback",
+                    node_id="node-1",
+                    port=llama_port,
+                    family="llamacpp",
+                    models=("shared-model",),
+                    roles=frozenset({"chat"}),
+                ),
+            ),
+        )
+        predictor = NpuThinkingBudgetPredictor(hub_sock=os.fspath(sock_path))
+        mesh = fleet_mesh.FleetMeshRouter(cfg, npu_thinking_budget=predictor)
+        srv = fleet_mesh.make_mesh_server(mesh, bind="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            code, hdrs, _ = _http_json(
+                f"{base}/v1/chat/completions",
+                payload={
+                    "model": "shared-model",
+                    "reasoning_effort": "  ",
+                    "messages": [{"role": "user", "content": "What is the capital of France?"}],
+                },
+            )
+            assert code == 200
+            assert len(seen_tf) == 1
+            assert seen_tf[0]["reasoning_effort"] == "none"
+            assert seen_tf[0]["chat_template_kwargs"] == {"enable_thinking": False}
+            assert hdrs.get("X-Splice-Mesh-Endpoint") == "ep-llama-fallback"
+            assert hdrs.get("X-Splice-Mesh-Failover") == "ep-tf-primary@lo:503"
+            assert hdrs.get("X-Splice-NPU-Thinking-Budget") == "minimal"
+            assert "reasoning_effort" not in seen_llama[-1]["body"]
+            assert seen_llama[-1]["body"]["chat_template_kwargs"] == {"enable_thinking": False}
+            assert len(hub.calls) == 1
         finally:
             srv.shutdown()
             srv.server_close()
