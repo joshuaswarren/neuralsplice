@@ -179,12 +179,14 @@ void *ns_hailo_open(
         return s.height == 1 && s.width == 1 && s.features == expected_width;
     };
     if (!valid_shape(in_shape) || !valid_shape(out_shape)) {
-        std::snprintf(
-            err_buf, err_len,
-            "invalid tile stream shape: in=(%u,%u,%u) out=(%u,%u,%u)",
-            in_shape.height, in_shape.width, in_shape.features,
-            out_shape.height, out_shape.width, out_shape.features
-        );
+        if (err_buf && err_len > 0) {
+            std::snprintf(
+                err_buf, err_len,
+                "invalid tile stream shape: in=(%u,%u,%u) out=(%u,%u,%u)",
+                in_shape.height, in_shape.width, in_shape.features,
+                out_shape.height, out_shape.width, out_shape.features
+            );
+        }
         return nullptr;
     }
 
@@ -195,11 +197,13 @@ void *ns_hailo_open(
     handle->out_bytes = out->get_frame_size();
     size_t expected_bytes = static_cast<size_t>(expected_width) * sizeof(float);
     if (handle->in_bytes != expected_bytes || handle->out_bytes != expected_bytes) {
-        std::snprintf(
-            err_buf, err_len,
-            "unexpected float32 frame bytes: in=%zu out=%zu expected=%zu",
-            handle->in_bytes, handle->out_bytes, expected_bytes
-        );
+        if (err_buf && err_len > 0) {
+            std::snprintf(
+                err_buf, err_len,
+                "unexpected float32 frame bytes: in=%zu out=%zu expected=%zu",
+                handle->in_bytes, handle->out_bytes, expected_bytes
+            );
+        }
         return nullptr;
     }
 

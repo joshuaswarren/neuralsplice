@@ -320,6 +320,12 @@ class Tier2NeuralEngine:
             return
 
         has_hailo_pack = (self.package_dir / "tile.hef").is_file() and (self.package_dir / "tile.json").is_file()
+        if self.model.temporal is not None:
+            if backend == "hailo-usb":
+                raise HailoUnavailable(
+                    "hailo-usb backend does not support temporal Tier-2 packages"
+                )
+            return
         want_hailo = backend == "hailo-usb" or (
             backend == "auto" and has_hailo_pack and hailo_usb_available(rt=hailo_rt)
         )
@@ -332,7 +338,7 @@ class Tier2NeuralEngine:
                 timeout_ms=hailo_timeout_ms,
                 rt=hailo_rt,
             )
-            weights_f16 = np.asarray(self.model.W1, dtype=np.float16)
+            weights_f16 = np.ascontiguousarray(self.model.W1.T, dtype=np.float16)
             ctx = hailo_backend.resident(weights_f16, 0, 0)
             try:
                 self._hailo_project = ctx.__enter__()
@@ -376,9 +382,11 @@ class Tier2NeuralEngine:
         if self._hailo_project is not None and not self.model.temporal:
             t0 = time.perf_counter_ns()
             try:
-                scores = self._hailo_project(x_f16)
+                z1 = self._hailo_project(x_f16)
+                h1 = np.maximum(np.asarray(z1, dtype=np.float32), 0.0)
+                h2 = np.maximum(h1 @ self.model.W2.T, 0.0)
+                logits = (h2 @ self.model.W3.T)[:OUT_LOGITS].astype(np.float32, copy=False)
                 t1 = time.perf_counter_ns()
-                logits = np.array(scores[:OUT_LOGITS], dtype=np.float32)
                 return logits, (t1 - t0) / 1000.0, 1
             except (TimeoutError, OSError, RuntimeError, HailoUnavailable, ValueError):
                 # Fail open cleanly to CPU without stalling Tier-1 or breaking parity.

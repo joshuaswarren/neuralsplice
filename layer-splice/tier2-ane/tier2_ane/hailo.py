@@ -10,7 +10,7 @@ No vendor imports or device allocation at package load. Supports:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 import ctypes.util
 from dataclasses import dataclass
@@ -36,7 +36,7 @@ SUPPORTED_HAILORT_MINORS = (['5', '3'], ['5', '5'])
 HAILO_USB_IDS = frozenset({'0b05:1d6f'})
 DEFAULT_HAILO_TIMEOUT_MS = 1000
 DEFAULT_VERIFY_BUDGET_MS = 15.0
-DEFAULT_MIN_ANE_CMA_BYTES = 16 * 1024 * 1024
+DEFAULT_MIN_ANE_CMA_BYTES = 0
 _HAILO_MAX_DEVICE_ID_LENGTH = 32
 _HAILO_SCAN_MAX_DEVICES = 32
 _SHIM_SOURCE = Path(__file__).with_name('hailo_shim.cpp')
@@ -48,9 +48,11 @@ _LIBHAILORT_NAMES = (
 )
 _LIBHAILORT_SEARCH_DIRS = (
     Path('/usr/lib'),
+    Path('/usr/lib64'),
     Path('/usr/lib/aarch64-linux-gnu'),
     Path('/usr/lib/x86_64-linux-gnu'),
     Path('/usr/local/lib'),
+    Path('/usr/local/lib64'),
     Path('/lib64'),
     Path('/lib'),
 )
@@ -182,7 +184,7 @@ def find_libhailort() -> Path | None:
     found = ctypes.util.find_library('hailort')
     if found:
         p = Path(found)
-        if p.is_file():
+        if p.is_absolute() and p.is_file():
             return p
         for directory in _LIBHAILORT_SEARCH_DIRS:
             cand = directory / found
@@ -302,9 +304,8 @@ class _NativeStream:
 
 
 class _NativeConfiguredInferModel:
-    def __init__(self, shim: ctypes.CDLL, handle: ctypes.c_void_p, in_name: str, out_name: str) -> None:
-        self._shim = shim
-        self._handle = handle
+    def __init__(self, model: _NativeInferModel, in_name: str, out_name: str) -> None:
+        self._model = model
         self._in_name = in_name
         self._out_name = out_name
 
@@ -318,12 +319,15 @@ class _NativeConfiguredInferModel:
         return inputs[self._in_name], outputs[self._out_name]
 
     def run(self, bindings: list[tuple[np.ndarray, np.ndarray]], timeout: int = DEFAULT_HAILO_TIMEOUT_MS) -> None:
+        handle = self._model._handle
+        if not handle:
+            raise RuntimeError('infer model closed')
         x, y = bindings[0]
         x_c = np.ascontiguousarray(x, dtype=np.float32)
         y_c = y if (y.dtype == np.float32 and y.flags.c_contiguous) else np.ascontiguousarray(y, dtype=np.float32)
         err = ctypes.create_string_buffer(256)
-        rc = int(self._shim.ns_hailo_run(
-            self._handle,
+        rc = int(self._model._shim.ns_hailo_run(
+            handle,
             x_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             ctypes.c_size_t(x_c.size),
             y_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
@@ -358,7 +362,11 @@ class _NativeInferModel:
         )
         if not raw:
             msg = err.value.decode('utf-8', errors='replace') or 'ns_hailo_open failed'
-            if 'shape' in msg or 'input' in msg:
+            if msg.startswith((
+                'invalid tile stream shape',
+                'expected exactly one input',
+                'unexpected float32 frame bytes',
+            )):
                 raise ValueError(msg)
             raise HailoUnavailable(msg)
         self._handle = ctypes.c_void_p(raw)
@@ -383,7 +391,7 @@ class _NativeInferModel:
     def configure(self) -> _NativeConfiguredInferModel:
         if not self._handle:
             raise RuntimeError('infer model closed')
-        return _NativeConfiguredInferModel(self._shim, self._handle, self._in.name, self._out.name)
+        return _NativeConfiguredInferModel(self, self._in.name, self._out.name)
 
     def close(self) -> None:
         if self._handle:
@@ -758,12 +766,16 @@ def select_conductor_backend(
     if ane_available is None:
         from .ane_runtime import ane_device_available
         ane_available = ane_device_available()
-    if ane_cma_free_bytes is None and ane_available:
+    if ane_cma_free_bytes is None and ane_available and min_ane_cma_bytes > 0:
         _, ane_cma_free_bytes = read_linux_cma_bytes(root)
 
-    ane_cma_ok = ane_cma_free_bytes is None or ane_cma_free_bytes >= min_ane_cma_bytes
+    ane_cma_ok = (
+        min_ane_cma_bytes <= 0
+        or ane_cma_free_bytes is None
+        or ane_cma_free_bytes >= min_ane_cma_bytes
+    )
     if ane_available and ane_cma_ok:
-        return BackendSelection('auto', 'ane', 'on-die Apple ANE available with CMA headroom')
+        return BackendSelection('auto', 'ane', 'on-die Apple ANE available')
 
     if hailo_available is None:
         hailo_available = hailo_usb_available(root)
@@ -861,12 +873,13 @@ def open_conductor_project(
     overrun degrades cleanly to CPU without stalling the verifier or altering the
     committed token stream (0-ULP parity preserved).
     """
+    hailo_ready = hailo_available if hailo_available is not None else (rt is not None or None)
     selection = select_conductor_backend(
         backend,
         pack=pack,
         device_id=device_id,
         ane_available=ane_available,
-        hailo_available=hailo_available if hailo_available is not None else (rt is not None or None),
+        hailo_available=hailo_ready,
         root=root,
     )
     if selection.selected == 'cpu':
@@ -874,16 +887,21 @@ def open_conductor_project(
         return
 
     if selection.selected == 'ane':
-        if apple_backend_factory is None:
-            if fail_open and backend == 'auto':
-                fallback = BackendSelection(backend, 'cpu', 'no Apple ANE backend factory; cpu fallback')
-                yield (lambda q: policy.cpu(q).astype(np.float16)), fallback
-                return
+        if apple_backend_factory is not None:
+            apple_backend = apple_backend_factory()
+            with apple_backend.resident(policy.weights, 0, 0) as project:
+                yield project, selection
+            return
+        if not (fail_open and backend == 'auto'):
             raise RuntimeError('Apple ANE backend requested without apple_backend_factory')
-        apple_backend = apple_backend_factory()
-        with apple_backend.resident(policy.weights, 0, 0) as project:
-            yield project, selection
-        return
+        has_hailo = hailo_ready if hailo_ready is not None else hailo_usb_available(root)
+        if not (has_hailo and pack is not None):
+            fallback = BackendSelection(backend, 'cpu', 'no Apple ANE backend factory; cpu fallback')
+            yield (lambda q: policy.cpu(q).astype(np.float16)), fallback
+            return
+        selection = BackendSelection(
+            backend, 'hailo-usb', 'no Apple ANE backend factory; using hailo-usb', device_id=device_id,
+        )
 
     # hailo-usb path
     if pack is None:
@@ -893,19 +911,22 @@ def open_conductor_project(
             return
         raise HailoUnavailable('hailo-usb requires a compiled policy pack directory')
 
-    hailo = HailoConductorBackend(pack, device_id=device_id, timeout_ms=timeout_ms, rt=rt)
-    try:
-        with hailo.resident(policy.weights, 0, 0) as raw_project:
-            if fail_open:
-                wrapped = ResilientProjector(
+    with ExitStack() as stack:
+        hailo = HailoConductorBackend(pack, device_id=device_id, timeout_ms=timeout_ms, rt=rt)
+        try:
+            raw_project = stack.enter_context(hailo.resident(policy.weights, 0, 0))
+        except (HailoUnavailable, OSError, FileNotFoundError) as exc:
+            if not fail_open:
+                raise
+            resolved = BackendSelection(backend, 'cpu', f'hailo-usb unavailable ({exc}); cpu fallback')
+            project: ProjectFn = lambda q: policy.cpu(q).astype(np.float16)
+        else:
+            resolved = selection
+            project = (
+                ResilientProjector(
                     policy, raw_project, budget_ms=budget_ms, max_overruns=max_overruns,
                     backend_name='hailo-usb',
                 )
-                yield wrapped, selection
-            else:
-                yield raw_project, selection
-    except (HailoUnavailable, OSError, FileNotFoundError) as exc:
-        if not fail_open:
-            raise
-        fallback = BackendSelection(backend, 'cpu', f'hailo-usb unavailable ({exc}); cpu fallback')
-        yield (lambda q: policy.cpu(q).astype(np.float16)), fallback
+                if fail_open else raw_project
+            )
+        yield project, resolved

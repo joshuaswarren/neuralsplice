@@ -13,10 +13,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tier2-ane'))
 from tier2_ane.conductor import Conductor, LiveStats, Policy  # noqa: E402
 from tier2_ane.hailo import (  # noqa: E402
+    DEFAULT_MIN_ANE_CMA_BYTES,
     FakeHailoRuntime,
     HailoConductorBackend,
     HailoUnavailable,
     ResilientProjector,
+    _NativeInferModel,
+    _NativeVDevice,
     compile_hailo_shim,
     discover_hailo_usb,
     find_libhailort,
@@ -144,14 +147,24 @@ def test_missing_libhailort_does_not_break_import_or_discovery(monkeypatch, tmp_
     assert find_libhailort() is None
 
 
+def test_find_libhailort_ignores_relative_cwd_file(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv('HAILORT_LIBRARY', raising=False)
+    monkeypatch.setattr('tier2_ane.hailo._LIBHAILORT_SEARCH_DIRS', ())
+    (tmp_path / 'libhailort.so').write_bytes(b'not-a-real-lib')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('tier2_ane.hailo.ctypes.util.find_library', lambda _name: 'libhailort.so')
+    assert find_libhailort() is None
+
+
 def test_backend_selection_auto_ane_hailo_cpu_and_cma_headroom(tmp_path: Path):
     policy = Policy(PROMPT)
     pack = _make_pack(tmp_path / 'pack', policy)
 
-    # Auto prefers ANE when healthy and within CMA headroom.
+    # Default min_ane_cma_bytes == 0: DART-backed ANE (H17/H18) is NOT rejected on low CmaFree.
+    assert DEFAULT_MIN_ANE_CMA_BYTES == 0
     sel = select_conductor_backend(
         'auto', pack=pack, ane_available=True, hailo_available=True,
-        ane_cma_free_bytes=64 * 1024 * 1024, min_ane_cma_bytes=16 * 1024 * 1024,
+        ane_cma_free_bytes=4 * 1024 * 1024,
     )
     assert sel.selected == 'ane'
 
@@ -159,7 +172,7 @@ def test_backend_selection_auto_ane_hailo_cpu_and_cma_headroom(tmp_path: Path):
     sel = select_conductor_backend('auto', pack=pack, ane_available=False, hailo_available=True)
     assert sel.selected == 'hailo-usb'
 
-    # Auto selects hailo-usb when ANE CMA headroom is exhausted.
+    # Explicit opt-in min_ane_cma_bytes > 0 still guards older CMA-backed ANE kernels.
     sel = select_conductor_backend(
         'auto', pack=pack, ane_available=True, hailo_available=True,
         ane_cma_free_bytes=4 * 1024 * 1024, min_ane_cma_bytes=16 * 1024 * 1024,
@@ -283,3 +296,89 @@ def test_hailo_shim_compiles_cleanly_when_sdk_headers_present(monkeypatch):
     rc = lib.ns_hailo_version(ctypes.byref(major), ctypes.byref(minor), ctypes.byref(rev))
     assert rc == 0
     assert (major.value, minor.value) in ((5, 3), (5, 5))
+
+
+@pytest.mark.parametrize('exc_cls', [OSError, FileNotFoundError])
+def test_open_conductor_project_propagates_caller_exceptions_without_double_yield(tmp_path: Path, exc_cls):
+    policy = Policy(PROMPT)
+    pack = _make_pack(tmp_path / 'pack', policy)
+    fake_rt = FakeHailoRuntime(policy.weights, device_ids=['usb/002:005'])
+
+    with pytest.raises(exc_cls, match='caller boom'):
+        with open_conductor_project(
+            policy, backend='hailo-usb', pack=pack, device_id='usb/002:005',
+            fail_open=True, rt=fake_rt,
+        ) as (project, info):
+            assert info.selected == 'hailo-usb'
+            raise exc_cls('caller boom')
+
+
+def test_open_conductor_project_auto_ane_without_factory_falls_through_to_hailo(tmp_path: Path):
+    policy = Policy(PROMPT)
+    pack = _make_pack(tmp_path / 'pack', policy)
+    fake_rt = FakeHailoRuntime(policy.weights, device_ids=['usb/002:005'])
+
+    with open_conductor_project(
+        policy, backend='auto', pack=pack, device_id='usb/002:005',
+        ane_available=True, hailo_available=True, apple_backend_factory=None,
+        fail_open=True, rt=fake_rt,
+    ) as (project, info):
+        assert info.selected == 'hailo-usb'
+        x = policy.features(PROMPT, LiveStats())
+        np.testing.assert_array_equal(project(x), policy.cpu(x).astype(np.float16))
+        assert fake_rt.calls == 1
+
+
+def test_native_configured_infer_model_rejects_run_after_close_no_uaf():
+    class _FakeShim:
+        def __init__(self):
+            self.run_calls = 0
+            self.closed = 0
+
+        def ns_hailo_open(self, *_args):
+            return 0x1234
+
+        def ns_hailo_get_shapes(self, _handle, in_hwc, out_hwc):
+            in_hwc[0], in_hwc[1], in_hwc[2] = 1, 1, WIDTH
+            out_hwc[0], out_hwc[1], out_hwc[2] = 1, 1, WIDTH
+            return 0
+
+        def ns_hailo_run(self, *_args):
+            self.run_calls += 1
+            return 0
+
+        def ns_hailo_close(self, _handle):
+            self.closed += 1
+
+    shim = _FakeShim()
+    fake_owner = type('_Owner', (), {'_load_shim': lambda self: shim})()
+    with _NativeVDevice(fake_owner, ['usb/002:005']) as vdev:
+        model = vdev.create_infer_model(b'fake-hef')
+        configured = model.configure()
+        x = np.zeros((1, 1, WIDTH), dtype=np.float32)
+        y = np.zeros((1, 1, WIDTH), dtype=np.float32)
+        binding = configured.create_bindings({'query': x}, {'scores': y})
+        configured.run([binding], timeout=50)
+        assert shim.run_calls == 1
+
+    assert shim.closed == 1
+    with pytest.raises(RuntimeError, match='infer model closed'):
+        configured.run([binding], timeout=50)
+    assert shim.run_calls == 1
+
+
+@pytest.mark.parametrize(('err_msg', 'expected_exc'), [
+    (b'invalid tile stream shape: in=(2,2,256) out=(1,1,256)', ValueError),
+    (b'expected exactly one input and one output', ValueError),
+    (b'unexpected float32 frame bytes: in=512 out=1024 expected=1024', ValueError),
+    (b'input set_buffer: HAILO_INTERNAL_FAILURE (1)', HailoUnavailable),
+    (b'VDevice::create: HAILO_DEVICE_IN_USE (8)', HailoUnavailable),
+])
+def test_native_infer_model_error_classification(err_msg: bytes, expected_exc):
+    class _FailShim:
+        def ns_hailo_open(self, _dev, _hef, _sz, _w, err_buf, err_len):
+            err_buf.value = err_msg[:err_len.value - 1]
+            return 0
+
+    with pytest.raises(expected_exc):
+        _NativeInferModel(_FailShim(), 'usb/002:005', b'fake-hef')
