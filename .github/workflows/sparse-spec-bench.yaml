@@ -256,7 +256,8 @@ jobs:
           # blocks - the same graph the target has, so its perplexity is the target model's own.
           set -o pipefail
           src=$(mktemp -d hf-gemma-4-E2B-it.XXXX)
-          fetch() { curl -fsSL --retry 3 -o "$src/$(basename "$1")" "$1" && echo "$2  $src/$(basename "$1")" | sha256sum -c -; }
+          # timeout wraps curl (a binary), not this shell function
+          fetch() { timeout 900 curl -fsSL --retry 3 -o "$src/$(basename "$1")" "$1" && echo "$2  $src/$(basename "$1")" | sha256sum -c -; }
           # REFERENCE_SOURCE is <org>/<repo>/resolve/<commit>/model.safetensors: the base below
           # already ends at the commit, so the small files hang off it directly.
           base="https://huggingface.co/${REFERENCE_SOURCE%/*}"
@@ -269,7 +270,7 @@ jobs:
             esac
             fetch "$base/$f" "$sha"
           done
-          timeout 900 fetch "https://huggingface.co/$REFERENCE_SOURCE" "${{ matrix.reference_source_sha256 }}"
+          fetch "https://huggingface.co/$REFERENCE_SOURCE" "${{ matrix.reference_source_sha256 }}"
           python3 -m pip install -q -r llama-stock/requirements/requirements-convert_hf_to_gguf.txt
           timeout 1200 python3 llama-stock/convert_hf_to_gguf.py "$src" --outtype bf16 --outfile "$REFERENCE" \
             2>&1 | tail -5
