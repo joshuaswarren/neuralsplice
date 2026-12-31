@@ -552,8 +552,9 @@ class NpuSparseKvCompactor:
                 self._bypassed_requests += 1
             return body, {"evicted": False, "bypassed": True, "chars_before": len(text)}
 
+        eff_recent = max(1, self.recent_pages)
         pages = split_text_pages(text, target_chars=384, max_pages=self.max_pages)
-        if len(pages) <= self.sink_pages + self.recent_pages:
+        if len(pages) <= self.sink_pages + eff_recent:
             with self._lock:
                 self._requests += 1
                 self._bypassed_requests += 1
@@ -564,17 +565,23 @@ class NpuSparseKvCompactor:
             pages,
             query,
             sink_pages=self.sink_pages,
-            recent_pages=self.recent_pages,
+            recent_pages=eff_recent,
             context_tokens=max(1024, len(text) // 4),
         )
-        res = self.evict_pages(feats)
+        res = self.evict_pages(feats, recent_pages=eff_recent)
+        keep_mask = list(res["keep_mask"])
+        if keep_mask and not keep_mask[-1]:
+            keep_mask[-1] = True
+            res["keep_mask"] = keep_mask
+            res["kept_pages"] = sum(keep_mask)
+            res["evicted_pages"] = len(keep_mask) - res["kept_pages"]
         if res["evicted_pages"] <= 0:
             with self._lock:
                 self._requests += 1
                 self._bypassed_requests += 1
             return body, {"evicted": False, "bypassed": True, "pages_total": len(pages), "chars_before": len(text)}
 
-        compacted = _rebuild_compacted_text(pages, res["keep_mask"])
+        compacted = _rebuild_compacted_text(pages, keep_mask)
         rewritten = _replace_text_block(body, kind, locator, compacted)
         chars_saved = max(0, len(text) - len(compacted))
         with self._lock:
@@ -643,20 +650,36 @@ class BranchCandidate:
         if isinstance(item, BranchCandidate):
             return item
         if isinstance(item, Mapping):
+            def _req_int(key: str, default: int) -> int:
+                val = item.get(key, default)
+                if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+                    raise ValueError(f"candidate.{key} must be an integer, got {val!r}")
+                return int(val)
+
             pid = item.get("parent_id")
+            if pid is not None and (isinstance(pid, bool) or not isinstance(pid, (int, np.integer))):
+                raise ValueError(f"candidate.parent_id must be an integer or None, got {pid!r}")
             return cls(
-                branch_id=int(item.get("branch_id", default_id)),
+                branch_id=_req_int("branch_id", default_id),
                 parent_id=None if pid is None else int(pid),
-                token_id=int(item.get("token_id", 0)),
+                token_id=_req_int("token_id", 0),
                 source=str(item.get("source", "mtp")),
-                log_prob=float(item.get("log_prob", -1.0)),
-                depth=int(item.get("depth", 0)),
-                prefix_match_len=int(item.get("prefix_match_len", 0)),
-                token_recurrence=float(item.get("token_recurrence", 0.0)),
-                local_entropy=float(item.get("local_entropy", 1.0)),
-                sibling_rank=int(item.get("sibling_rank", 0)),
-                parent_score=float(item.get("parent_score", 0.0)),
-                length_ratio=float(item.get("length_ratio", 1.0)),
+                log_prob=_check_finite(item.get("log_prob", -1.0), "log_prob"),
+                depth=_req_int("depth", 0),
+                prefix_match_len=_req_int("prefix_match_len", 0),
+                token_recurrence=_check_finite(item.get("token_recurrence", 0.0), "token_recurrence"),
+                local_entropy=_check_finite(item.get("local_entropy", 1.0), "local_entropy"),
+                sibling_rank=_req_int("sibling_rank", 0),
+                parent_score=_check_finite(item.get("parent_score", 0.0), "parent_score"),
+                length_ratio=_check_finite(item.get("length_ratio", 1.0), "length_ratio"),
+            )
+        if item is None or isinstance(item, (bool, int, float, str, bytes, bytearray, list, tuple, set, frozenset)):
+            raise ValueError(
+                f"invalid candidate entry at index {default_id}: expected object/mapping, got {type(item).__name__}"
+            )
+        if not any(hasattr(item, attr) for attr in ("branch_id", "token_id", "log_prob")):
+            raise ValueError(
+                f"invalid candidate entry at index {default_id}: {type(item).__name__} lacks candidate fields"
             )
         pid = getattr(item, "parent_id", None)
         return cls(
@@ -976,24 +999,30 @@ class NpuTreePrunerClient:
 
 
 def is_greedy_request(body: Mapping[str, Any]) -> bool:
-    """Strict 0-ULP greedy safety guard: True whenever sampling is deterministic greedy."""
-    if body.get("greedy") is True:
+    """Strict 0-ULP greedy safety guard: True whenever sampling is deterministic."""
+    if body.get("greedy") is True or body.get("do_sample") is False:
         return True
     temp = body.get("temperature")
     if temp is not None and not isinstance(temp, bool):
         try:
-            if float(temp) == 0.0:
+            if float(temp) <= 0.0:
                 return True
         except (TypeError, ValueError):
             pass
-    elif temp is None:
-        top_p = body.get("top_p")
-        if top_p is not None and not isinstance(top_p, bool):
-            try:
-                if float(top_p) == 0.0:
-                    return True
-            except (TypeError, ValueError):
-                pass
+    top_p = body.get("top_p")
+    if top_p is not None and not isinstance(top_p, bool):
+        try:
+            if float(top_p) <= 0.0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    top_k = body.get("top_k")
+    if top_k is not None and not isinstance(top_k, bool):
+        try:
+            if float(top_k) == 1.0:
+                return True
+        except (TypeError, ValueError):
+            pass
     return False
 
 
@@ -1226,6 +1255,7 @@ class NpuStreamWatchdog:
         self._npu_calls = 0
         self._cpu_fallbacks = 0
         self._spirals_detected = 0
+        self._aborted_streams = 0
         self._recoveries_attempted = 0
         self._recoveries_succeeded = 0
         self._npu_ms_total = 0.0
@@ -1254,6 +1284,10 @@ class NpuStreamWatchdog:
             self._recoveries_attempted += 1
             if succeeded:
                 self._recoveries_succeeded += 1
+
+    def note_stream_abort(self) -> None:
+        with self._lock:
+            self._aborted_streams += 1
 
     def _record_spiral(self) -> None:
         with self._lock:
@@ -1331,6 +1365,7 @@ class NpuStreamWatchdog:
                 "npu_calls": self._npu_calls,
                 "cpu_fallbacks": self._cpu_fallbacks,
                 "spirals_detected": self._spirals_detected,
+                "aborted_streams": self._aborted_streams,
                 "recoveries_attempted": self._recoveries_attempted,
                 "recoveries_succeeded": self._recoveries_succeeded,
                 "npu_ms_total": round(self._npu_ms_total, 3),

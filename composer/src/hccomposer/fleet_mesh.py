@@ -124,6 +124,19 @@ def _reply_text(parsed: Mapping[str, Any]) -> str:
     return txt if isinstance(txt, str) else ""
 
 
+def _body_needs_native_buffered_json(body: Mapping[str, Any]) -> bool:
+    """True when buffered JSON must pass through natively to preserve structured fields."""
+    if body.get("tools") or body.get("functions") or body.get("tool_choice") is not None:
+        return True
+    logprobs = body.get("logprobs")
+    if logprobs is not None and logprobs is not False:
+        return True
+    if body.get("top_logprobs") is not None:
+        return True
+    n = body.get("n")
+    return isinstance(n, (int, float)) and not isinstance(n, bool) and n > 1
+
+
 def _assemble_from_sse(frames: Sequence[Mapping[str, Any]], endpoint_path: str, fallback_model: str) -> dict[str, Any]:
     msg_id = "chatcmpl-mesh"
     created = int(time.time())
@@ -131,6 +144,7 @@ def _assemble_from_sse(frames: Sequence[Mapping[str, Any]], endpoint_path: str, 
     role = "assistant"
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
     finish_reason: str | None = "stop"
     usage: Any = None
     for frame in frames:
@@ -156,6 +170,26 @@ def _assemble_from_sse(frames: Sequence[Mapping[str, Any]], endpoint_path: str, 
                 content_parts.append(delta["content"])
             if isinstance(delta.get("reasoning_content"), str):
                 reasoning_parts.append(delta["reasoning_content"])
+            raw_tcs = delta.get("tool_calls")
+            if isinstance(raw_tcs, list):
+                for pos, tc in enumerate(raw_tcs):
+                    if not isinstance(tc, Mapping):
+                        continue
+                    tc_idx = tc.get("index", pos)
+                    idx = int(tc_idx) if isinstance(tc_idx, int) and not isinstance(tc_idx, bool) else pos
+                    acc = tool_calls_by_idx.setdefault(
+                        idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                    )
+                    if isinstance(tc.get("id"), str) and tc["id"]:
+                        acc["id"] = tc["id"]
+                    if isinstance(tc.get("type"), str) and tc["type"]:
+                        acc["type"] = tc["type"]
+                    fn = tc.get("function")
+                    if isinstance(fn, Mapping):
+                        if isinstance(fn.get("name"), str) and fn["name"]:
+                            acc["function"]["name"] += fn["name"]
+                        if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                            acc["function"]["arguments"] += fn["arguments"]
         elif isinstance(c0.get("text"), str):
             content_parts.append(c0["text"])
     if endpoint_path == "/v1/completions":
@@ -170,6 +204,8 @@ def _assemble_from_sse(frames: Sequence[Mapping[str, Any]], endpoint_path: str, 
         msg: dict[str, Any] = {"role": role, "content": "".join(content_parts)}
         if reasoning_parts:
             msg["reasoning_content"] = "".join(reasoning_parts)
+        if tool_calls_by_idx:
+            msg["tool_calls"] = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
         out = {
             "id": msg_id,
             "object": "chat.completion",
@@ -1829,13 +1865,20 @@ class FleetMeshRouter:
         """
         source = os.environ if env is None else env
         init_kwargs = dict(kwargs)
-        if "npu_router" not in init_kwargs:
+        # Check env flags with pure stdlib BEFORE lazily importing numpy-backed NPU modules.
+        if (
+            "npu_router" not in init_kwargs
+            and str(source.get("SPLICE_NPU_ROUTER", "") or "").strip().lower() in _HEADER_TRUE
+        ):
             from hccomposer.npu_router import NpuFleetRouter
 
             npu_router = NpuFleetRouter.from_env(source)
             if npu_router is not None:
                 init_kwargs["npu_router"] = npu_router
-        if "npu_tier_endpoints" not in init_kwargs:
+        if (
+            "npu_tier_endpoints" not in init_kwargs
+            and str(source.get("SPLICE_NPU_TIER_ENDPOINTS", "") or "").strip()
+        ):
             from hccomposer.npu_router import parse_npu_tier_endpoints
 
             tier_eps = parse_npu_tier_endpoints(source)
@@ -1853,19 +1896,28 @@ class FleetMeshRouter:
 
                 hub_url = str(source.get("SPLICE_NPU_HUB_URL", "") or "").strip() or DEFAULT_HUB_URL
                 init_kwargs["npu_multimodal"] = NpuMultimodalPreSplice(hub_url=hub_url, enabled=True)
-        if "npu_kv_compactor" not in init_kwargs:
+        if (
+            "npu_kv_compactor" not in init_kwargs
+            and str(source.get("SPLICE_NPU_KV_EVICT", "") or "").strip().lower() in _HEADER_TRUE
+        ):
             from hccomposer.npu_control import NpuSparseKvCompactor
 
             kv_comp = NpuSparseKvCompactor.from_env(source)
             if kv_comp is not None:
                 init_kwargs["npu_kv_compactor"] = kv_comp
-        if "npu_tree_pruner" not in init_kwargs:
+        if (
+            "npu_tree_pruner" not in init_kwargs
+            and str(source.get("SPLICE_NPU_TREE_PRUNER", "") or "").strip().lower() in _HEADER_TRUE
+        ):
             from hccomposer.npu_control import NpuTreePrunerClient
 
             pruner = NpuTreePrunerClient.from_env(source)
             if pruner is not None:
                 init_kwargs["npu_tree_pruner"] = pruner
-        if "npu_watchdog" not in init_kwargs:
+        if (
+            "npu_watchdog" not in init_kwargs
+            and str(source.get("SPLICE_NPU_WATCHDOG", "") or "").strip().lower() in _HEADER_TRUE
+        ):
             from hccomposer.npu_control import NpuStreamWatchdog
 
             wd = NpuStreamWatchdog.from_env(source)
@@ -2465,31 +2517,34 @@ class FleetMeshRouter:
         timeout_s: float,
     ) -> tuple[dict[str, Any], MeshCandidate, MeshLink]:
         rec_body = self.npu_watchdog.build_recovery_body(effective_body)
-        last_exc: Exception | None = None
-        for cand, link in self._recovery_candidates(plan, failed_cand):
-            url = f"{cand.endpoint.base_url(link)}{endpoint_path}"
-            forward = {**rec_body, "model": cand.wire_model, "stream": False}
-            fwd_headers = self._forward_headers(cand.endpoint, headers)
-            self.health.acquire_slot(cand.endpoint.id, plan.prompt_tokens)
+        # Strictly capped at 1 single recovery attempt (preferring alternate candidate if available).
+        targets = self._recovery_candidates(plan, failed_cand)[:1]
+        if not targets:
+            self.npu_watchdog.note_recovery(succeeded=False)
+            raise MeshError(502, "watchdog recovery failed: no candidate available")
+        cand, link = targets[0]
+        url = f"{cand.endpoint.base_url(link)}{endpoint_path}"
+        forward = {**rec_body, "model": cand.wire_model, "stream": False}
+        fwd_headers = self._forward_headers(cand.endpoint, headers)
+        self.health.acquire_slot(cand.endpoint.id, plan.prompt_tokens)
+        try:
+            resp = self._open_upstream(url, forward, fwd_headers, timeout_s)
             try:
-                resp = self._open_upstream(url, forward, fwd_headers, timeout_s)
-                try:
-                    raw = resp.read()
-                finally:
-                    self._close_upstream(resp)
-                parsed = json.loads(raw)
-                if not isinstance(parsed, dict) or parsed.get("error") is not None:
-                    raise MeshError(502, f"{url}: recovery upstream returned an error")
-                if endpoint_path == "/v1/chat/completions":
-                    parsed = chat_stream.checked_answer(parsed)
-                self.npu_watchdog.note_recovery(succeeded=True)
-                return parsed, cand, link
-            except Exception as exc:
-                last_exc = exc
+                raw = resp.read()
             finally:
-                self.health.release_slot(cand.endpoint.id, plan.prompt_tokens)
-        self.npu_watchdog.note_recovery(succeeded=False)
-        raise MeshError(502, f"watchdog recovery failed: {last_exc}")
+                self._close_upstream(resp)
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or parsed.get("error") is not None:
+                raise MeshError(502, f"{url}: recovery upstream returned an error")
+            if endpoint_path == "/v1/chat/completions":
+                parsed = chat_stream.checked_answer(parsed)
+            self.npu_watchdog.note_recovery(succeeded=True)
+            return parsed, cand, link
+        except Exception as exc:
+            self.npu_watchdog.note_recovery(succeeded=False)
+            raise MeshError(502, f"watchdog recovery failed: {exc}") from None
+        finally:
+            self.health.release_slot(cand.endpoint.id, plan.prompt_tokens)
 
     def _open_watchdog_recovery_stream(
         self,
@@ -2503,24 +2558,29 @@ class FleetMeshRouter:
         tuple[MeshCandidate, http.client.HTTPResponse, chat_stream.StreamPart, Iterator[chat_stream.StreamPart]] | None
     ):
         rec_body = self.npu_watchdog.build_recovery_body(effective_body)
-        for cand, link in self._recovery_candidates(plan, failed_cand):
-            url = f"{cand.endpoint.base_url(link)}{endpoint_path}"
-            forward = {**rec_body, "model": cand.wire_model, "stream": True}
-            fwd_headers = self._forward_headers(cand.endpoint, headers)
-            self.health.acquire_slot(cand.endpoint.id, plan.prompt_tokens)
-            resp: http.client.HTTPResponse | None = None
-            try:
-                resp = self._open_upstream(url, forward, fwd_headers, timeout_s)
-                it = chat_stream.relay(resp, cand.endpoint.id)
-                first = next(it)
-                self.npu_watchdog.note_recovery(succeeded=True)
-                return cand, resp, first, it
-            except Exception:
-                if resp is not None:
-                    self._close_upstream(resp)
-                self.health.release_slot(cand.endpoint.id, plan.prompt_tokens)
-        self.npu_watchdog.note_recovery(succeeded=False)
-        return None
+        # Strictly capped at 1 single recovery attempt.
+        targets = self._recovery_candidates(plan, failed_cand)[:1]
+        if not targets:
+            self.npu_watchdog.note_recovery(succeeded=False)
+            return None
+        cand, link = targets[0]
+        url = f"{cand.endpoint.base_url(link)}{endpoint_path}"
+        forward = {**rec_body, "model": cand.wire_model, "stream": True}
+        fwd_headers = self._forward_headers(cand.endpoint, headers)
+        self.health.acquire_slot(cand.endpoint.id, plan.prompt_tokens)
+        resp: http.client.HTTPResponse | None = None
+        try:
+            resp = self._open_upstream(url, forward, fwd_headers, timeout_s)
+            it = chat_stream.relay(resp, cand.endpoint.id)
+            first = next(it)
+            self.npu_watchdog.note_recovery(succeeded=True)
+            return cand, resp, first, it
+        except Exception:
+            if resp is not None:
+                self._close_upstream(resp)
+            self.health.release_slot(cand.endpoint.id, plan.prompt_tokens)
+            self.npu_watchdog.note_recovery(succeeded=False)
+            return None
 
     def _plan_route_for_execution(
         self,
@@ -2565,7 +2625,9 @@ class FleetMeshRouter:
         plan, npu_emb, npu_decision = self._plan_route_for_execution(effective_body, headers=headers)
         if npu_decision is not None:
             npu_headers["X-Splice-NPU-Tier"] = str(npu_decision.tier)
-        wd_active = self._watchdog_enabled_for(effective_body, headers)
+        wd_active = self._watchdog_enabled_for(effective_body, headers) and not _body_needs_native_buffered_json(
+            effective_body
+        )
         attempts = self._attempt_order(plan)
         timeout_s = _answer_timeout(effective_body)
         failover_trace: list[str] = []
@@ -2800,22 +2862,49 @@ class FleetMeshRouter:
                 ) -> Generator[bytes, None, None]:
                     cached = 0
                     failed = False
+                    emitted_content = False
                     active_resp: http.client.HTTPResponse | None = r
                     active_cand = routed
                     try:
                         for event in chain((first,), it):
                             chunk = bytes(event)
+                            chunk_has_content = False
                             if monitor is not None and not (b"[DONE]" in chunk and chat_stream._is_done(chunk)):
                                 frame = _sse_json_frame(chunk)
                                 if frame is not None:
                                     delta_txt = _frame_delta_text(frame)
                                     if delta_txt:
+                                        chunk_has_content = True
                                         chk = monitor.feed(delta_txt)
                                         if chk.triggered:
-                                            # Abort spiraling stream immediately and run <= 1 bounded recovery retry.
+                                            # Close spiraling upstream immediately.
                                             self._close_upstream(active_resp)
                                             active_resp = None
                                             self.health.release_slot(active_cand.endpoint.id, plan.prompt_tokens)
+                                            if emitted_content:
+                                                # Never splice a second answer after tokens already streamed;
+                                                # cleanly terminate the spiraling stream.
+                                                self.npu_watchdog.note_stream_abort()
+                                                stop_choice = (
+                                                    {"index": 0, "text": "", "finish_reason": "stop"}
+                                                    if endpoint_path == "/v1/completions"
+                                                    else {"index": 0, "delta": {}, "finish_reason": "stop"}
+                                                )
+                                                stop_obj = {
+                                                    "id": str(frame.get("id") or "chatcmpl-watchdog"),
+                                                    "object": (
+                                                        "text_completion"
+                                                        if endpoint_path == "/v1/completions"
+                                                        else "chat.completion.chunk"
+                                                    ),
+                                                    "model": str(frame.get("model") or active_cand.wire_model),
+                                                    "choices": [stop_choice],
+                                                }
+                                                yield f": splice-watchdog-aborted reason={chk.reason}\n\n".encode()
+                                                yield b"data: " + json.dumps(stop_obj).encode() + b"\n\n"
+                                                yield b"data: [DONE]\n\n"
+                                                return
+                                            # Zero content chunks yielded so far -> safe to run 1 recovery retry.
                                             rec = self._open_watchdog_recovery_stream(
                                                 plan, active_cand, effective_body, headers, endpoint_path, timeout_s
                                             )
@@ -2842,6 +2931,8 @@ class FleetMeshRouter:
                                 failed |= frame.get("error") is not None
                                 if (count := _cached_tokens(frame)) is not None:
                                     cached = count
+                            if chunk_has_content:
+                                emitted_content = True
                             yield chunk
                     finally:
                         if active_resp is not None:

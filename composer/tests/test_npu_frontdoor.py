@@ -573,9 +573,11 @@ def test_watchdog_greedy_guard_and_non_greedy_bounded_recovery(tmp_path: Path):
         assert seen[-1]["body"]["repetition_penalty"] >= 1.15
         assert any(slot == ARBITER_SLOT for slot, _ in hub.calls)
 
-        # 4. Non-greedy stream_chat: catches spiral mid-stream, aborts, and emits recovery stream to [DONE].
+        # 4. Non-greedy stream_chat:
+        #    (a) When the very first chunk triggers before any content was yielded, 1 bounded recovery runs cleanly.
         seen_before = len(seen)
         s_hdrs, gen = mesh.stream_chat({**sample_body, "stream": True})
+        assert s_hdrs["X-Splice-Mesh-Endpoint"] == "ep-compact"
         assert s_hdrs["X-Splice-NPU-Watchdog"] == "active"
         streamed = b"".join(gen)
         assert b": splice-watchdog-recovered" in streamed
@@ -587,6 +589,301 @@ def test_watchdog_greedy_guard_and_non_greedy_bounded_recovery(tmp_path: Path):
         assert wd_tele["npu_calls"] >= 2
         assert wd_tele["spirals_detected"] >= 2
         assert wd_tele["recoveries_succeeded"] >= 2
+
+
+def test_review_regressions_all_seven_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # --- Fix #3: from_env_defaults with empty env succeeds even when numpy is unavailable ---
+    cfg_stub = _two_model_config(18001, 18002)
+    monkeypatch.setitem(__import__("sys").modules, "numpy", None)
+    monkeypatch.delitem(__import__("sys").modules, "hccomposer.npu_router", raising=False)
+    monkeypatch.delitem(__import__("sys").modules, "hccomposer.npu_control", raising=False)
+    mesh_no_np = fleet_mesh.FleetMeshRouter.from_env_defaults(cfg_stub, env={})
+    assert mesh_no_np.npu_router is None and mesh_no_np.npu_watchdog is None
+    monkeypatch.undo()
+
+    # --- Fix #6: Greedy guard catches top_k==1, do_sample=False, temperature<=0, top_p<=0 ---
+    assert is_greedy_request({"top_k": 1, "temperature": 0.7}) is True
+    assert is_greedy_request({"do_sample": False, "temperature": 0.7}) is True
+    assert is_greedy_request({"temperature": -0.1}) is True
+    assert is_greedy_request({"temperature": 0.7, "top_p": 0.0}) is True
+    assert is_greedy_request({"top_p": -0.2}) is True
+    assert is_greedy_request({"temperature": 0.7, "top_k": 40}) is False
+    assert is_greedy_request({"temperature": 0.7, "top_k": 0}) is False
+
+    # --- Fix #5: KV eviction NEVER deletes the final query page even when recent_pages=0 & keep_ratio=0.01 ---
+    kv = NpuSparseKvCompactor(
+        hub_sock=os.fspath(tmp_path / "absent.sock"),
+        enabled=True,
+        min_chars=100,
+        keep_ratio=0.01,
+        sink_pages=0,
+        recent_pages=0,
+    )
+    pages = [f"Cold filler block {i} " + ("alpha beta gamma " * 20) for i in range(12)]
+    pages[-1] = "FINAL_QUERY_SENTINEL: What is the exact calibration checksum?"
+    prompt_body = {"model": "compact-4b", "prompt": "\n\n".join(pages)}
+    rewritten, kv_stats = kv.compact_request(prompt_body)
+    assert kv_stats["evicted"] is True
+    assert "FINAL_QUERY_SENTINEL" in rewritten["prompt"]
+
+    # --- Fix #7: Invalid tree candidate entries raise ValueError (HTTP 400 on /v1/npu/prune_tree) ---
+    pruner = NpuTreePrunerClient(hub_sock=os.fspath(tmp_path / "absent.sock"))
+    for bad in ([None], [123], ["bad"], [[1, 2]], [object()], [{"branch_id": True}]):
+        with pytest.raises(ValueError):
+            pruner.prune(bad, keep_k=2)
+
+    # --- Fix #4 (SSE assembler): _assemble_from_sse preserves tool_calls, reasoning_content, usage ---
+    assembled = fleet_mesh._assemble_from_sse(
+        [
+            {
+                "id": "chatcmpl-tc",
+                "model": "compact-4b",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "reasoning_content": "thinking ",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "lookup", "arguments": '{"k":'},
+                                }
+                            ],
+                        },
+                        "finish_reason": None,
+                    }
+                ],
+            },
+            {
+                "id": "chatcmpl-tc",
+                "model": "compact-4b",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{"index": 0, "function": {"arguments": '"v"}'}}],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12},
+            },
+        ],
+        "/v1/chat/completions",
+        "compact-4b",
+    )
+    assert assembled["choices"][0]["message"]["reasoning_content"] == "thinking "
+    assert assembled["choices"][0]["message"]["tool_calls"] == [
+        {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": '{"k":"v"}'}}
+    ]
+    assert assembled["usage"]["total_tokens"] == 12
+
+    # --- Fixes #1, #2, #4 (live HTTP router behavior) ---
+    calls_primary: list[dict[str, Any]] = []
+    calls_peer: list[dict[str, Any]] = []
+
+    class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+            calls_primary.append(req)
+            if req.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                # First chunk has normal prose (< check_every tokens) so it streams to client first;
+                # subsequent chunks spiral.
+                chunks = [
+                    "Normal opening words ",
+                    "repeat one two three four repeat one two three four repeat one two three four ",
+                    "repeat one two three four repeat one two three four repeat one two three four ",
+                ]
+                for idx, txt in enumerate(chunks):
+                    frame = {
+                        "id": "chatcmpl-stream-spiral",
+                        "object": "chat.completion.chunk",
+                        "model": req.get("model", "compact-4b"),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": txt} if idx == 0 else {"content": txt},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    try:
+                        self.wfile.write(b"data: " + json.dumps(frame).encode() + b"\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                try:
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    return
+                return
+
+            # Buffered structured JSON response carrying tool_calls, logprobs, and n=2 choices.
+            choices = [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "call_x", "type": "function", "function": {"name": "ping", "arguments": "{}"}}
+                        ],
+                    },
+                    "logprobs": {"content": [{"token": "ok", "logprob": -0.01}]},
+                    "finish_reason": "tool_calls",
+                }
+            ]
+            if int(req.get("n", 1) or 1) > 1:
+                choices.append(
+                    {
+                        "index": 1,
+                        "message": {"role": "assistant", "content": "second choice"},
+                        "finish_reason": "stop",
+                    }
+                )
+            raw = json.dumps(
+                {"id": "chatcmpl-native", "object": "chat.completion", "model": req["model"], "choices": choices}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    class _FailingPeerHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0"))
+            calls_peer.append(json.loads(self.rfile.read(n).decode("utf-8")))
+            raw = b'{"error":"peer busy"}'
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    sock_path = tmp_path / "hailo-hub.sock"
+    with (
+        _UnifiedMockHailoHub(sock_path) as _hub,
+        _serve_http(_PrimaryHandler) as (_, p_primary),
+        _serve_http(_FailingPeerHandler) as (_, p_peer),
+    ):
+        cfg = fleet_mesh.FleetMeshConfig(
+            nodes=(
+                fleet_mesh.MeshNode(
+                    id="local-node",
+                    role="primary",
+                    local=True,
+                    chip="Primary",
+                    ram_bytes=64 << 30,
+                    links=(
+                        fleet_mesh.MeshLink(
+                            name="lo", kind="loopback", host="127.0.0.1", rtt_ms=0.1, up_Bps=1e9, down_Bps=1e9
+                        ),
+                    ),
+                ),
+                fleet_mesh.MeshNode(
+                    id="peer-node",
+                    role="peer",
+                    local=False,
+                    chip="Peer",
+                    ram_bytes=128 << 30,
+                    links=(
+                        fleet_mesh.MeshLink(
+                            name="tb4", kind="thunderbolt", host="127.0.0.1", rtt_ms=0.3, up_Bps=2e9, down_Bps=2e9
+                        ),
+                        fleet_mesh.MeshLink(
+                            name="lan", kind="10gbe", host="127.0.0.1", rtt_ms=0.8, up_Bps=1e9, down_Bps=1e9
+                        ),
+                    ),
+                ),
+            ),
+            endpoints=(
+                fleet_mesh.MeshEndpoint(
+                    id="ep-primary",
+                    node_id="local-node",
+                    port=p_primary,
+                    models=("shared-model",),
+                    roles=frozenset({"chat"}),
+                ),
+                fleet_mesh.MeshEndpoint(
+                    id="ep-peer",
+                    node_id="peer-node",
+                    port=p_peer,
+                    models=("shared-model",),
+                    roles=frozenset({"chat", "spillover"}),
+                ),
+            ),
+        )
+        wd = NpuStreamWatchdog(hub_sock=os.fspath(sock_path), enabled=True, check_every=8, min_streak=2)
+        mesh = fleet_mesh.FleetMeshRouter(cfg, npu_watchdog=wd)
+
+        # Fix #1: Streaming spiral AFTER first content chunk emitted cleanly terminates (no second answer spliced!).
+        calls_primary.clear()
+        calls_peer.clear()
+        _sh, gen = mesh.stream_chat(
+            {
+                "model": "shared-model",
+                "temperature": 0.7,
+                "stream": True,
+                "messages": [{"role": "user", "content": "x"}],
+            }
+        )
+        raw_sse = b"".join(gen)
+        assert b"Normal opening words" in raw_sse
+        assert b": splice-watchdog-aborted" in raw_sse
+        assert b": splice-watchdog-recovered" not in raw_sse
+        assert b'"finish_reason": "stop"' in raw_sse or b'"finish_reason":"stop"' in raw_sse
+        assert raw_sse.rstrip().endswith(b"data: [DONE]")
+        assert len(calls_primary) == 1
+        assert len(calls_peer) == 0
+        assert wd.telemetry()["aborted_streams"] == 1
+
+        # Fix #4: Buffered tools / logprobs / n>1 bypass internal SSE and preserve native JSON fields untouched.
+        for extra in (
+            {"tools": [{"type": "function", "function": {"name": "ping"}}]},
+            {"logprobs": True},
+            {"n": 2},
+        ):
+            calls_primary.clear()
+            reply, _ = mesh.complete_chat(
+                {
+                    "model": "shared-model",
+                    "temperature": 0.7,
+                    "messages": [{"role": "user", "content": "call ping"}],
+                    **extra,
+                }
+            )
+            assert len(calls_primary) == 1
+            assert calls_primary[0]["stream"] is False
+            assert reply["choices"][0]["message"]["tool_calls"][0]["id"] == "call_x"
+            assert reply["choices"][0]["logprobs"]["content"][0]["token"] == "ok"
+            if extra.get("n") == 2:
+                assert len(reply["choices"]) == 2
+
+        # Fix #2: Buffered watchdog recovery is strictly capped at 1 single attempt (even with 2 links + primary).
+        calls_primary.clear()
+        calls_peer.clear()
+        with pytest.raises(fleet_mesh.MeshError) as exc_info:
+            mesh.complete_chat(
+                {"model": "shared-model", "temperature": 0.7, "messages": [{"role": "user", "content": "go"}]}
+            )
+        assert exc_info.value.status == 502
+        assert len(calls_primary) == 1  # initial spiraling stream only
+        assert len(calls_peer) == 1  # strictly 1 recovery attempt (not 2 links + primary retry)
 
 
 def test_mesh_server_npu_endpoints_and_ready_healthcheck(tmp_path: Path):
@@ -684,7 +981,15 @@ def test_mesh_server_npu_endpoints_and_ready_healthcheck(tmp_path: Path):
                 assert evict_doc["evicted_pages"] == 12
                 assert all(idx in evict_doc["hot_indices"] for idx in (0, 1, 20, 21, 22, 23))
 
-                # 4. GET /v1/npu/status returns live counters for all 5 inventions.
+                # 4. Invalid candidates on POST /v1/npu/prune_tree return HTTP 400 cleanly.
+                code, _, _ = _http_json(
+                    f"{base}/v1/npu/prune_tree",
+                    method="POST",
+                    body={"candidates": [None]},
+                )
+                assert code == 400
+
+                # 5. GET /v1/npu/status returns live counters for all 5 inventions.
                 code, _, status_doc = _http_json(f"{base}/v1/npu/status")
                 assert code == 200
                 assert set(status_doc) == {"router", "multimodal", "kv_evict", "tree_pruner", "watchdog"}
