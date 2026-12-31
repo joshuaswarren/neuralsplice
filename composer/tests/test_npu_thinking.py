@@ -643,6 +643,7 @@ def test_family_aware_thinking_injection_llamacpp_and_tensorfold(tmp_path: Path)
 
 def test_family_aware_failover_tensorfold_to_llamacpp_no_leak(tmp_path: Path):
     """Failover from failing tensorfold to llamacpp strips reasoning_effort on llamacpp."""
+    seen_tf: list[dict[str, Any]] = []
     seen_llama: list[dict[str, Any]] = []
     sock_path = tmp_path / "hailo-hub.sock"
 
@@ -657,7 +658,8 @@ def test_family_aware_failover_tensorfold_to_llamacpp_no_leak(tmp_path: Path):
 
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
-            self.rfile.read(length)
+            raw = self.rfile.read(length)
+            seen_tf.append(json.loads(raw.decode("utf-8")))
             self.send_response(503)
             self.end_headers()
 
@@ -692,6 +694,7 @@ def test_family_aware_failover_tensorfold_to_llamacpp_no_leak(tmp_path: Path):
                     family="tensorfold",
                     models=("shared-model",),
                     roles=frozenset({"chat"}),
+                    weight_preference=1,
                 ),
                 fleet_mesh.MeshEndpoint(
                     id="ep-llama-fallback",
@@ -720,7 +723,11 @@ def test_family_aware_failover_tensorfold_to_llamacpp_no_leak(tmp_path: Path):
                 },
             )
             assert code == 200
+            assert len(seen_tf) == 1
+            assert seen_tf[0]["reasoning_effort"] == "none"
+            assert seen_tf[0]["chat_template_kwargs"] == {"enable_thinking": False}
             assert hdrs.get("X-Splice-Mesh-Endpoint") == "ep-llama-fallback"
+            assert hdrs.get("X-Splice-Mesh-Failover") == "ep-tf-primary@lo:503"
             assert hdrs.get("X-Splice-NPU-Thinking-Budget") == "minimal"
             assert "reasoning_effort" not in seen_llama[-1]["body"]
             assert seen_llama[-1]["body"]["chat_template_kwargs"] == {"enable_thinking": False}
