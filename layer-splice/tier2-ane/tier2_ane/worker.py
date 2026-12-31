@@ -241,7 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--model-module",
                      help="Python file defining create_engine(backend=...) "
                           "(Seam-4 custom advisory model)")
-    ap.add_argument("--backend", default="auto", choices=["auto", "ane", "cpu"])
+    ap.add_argument("--backend", default="auto", choices=["auto", "ane", "hailo-usb", "cpu"])
     ap.add_argument("--cadence-ms", type=float, default=1.0)
     ap.add_argument("--max-inferences", type=int, default=None)
     ap.add_argument("--state", default=None,

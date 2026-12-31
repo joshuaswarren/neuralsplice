@@ -722,3 +722,71 @@ def test_free_memory_on_an_unknown_system_and_unreadable_darwin_pages_is_none(tm
 
     assert free_model_memory(system="sunos", root=mac, run=broken_pagesize) is None
     assert free_model_memory(system="darwin", root=mac, run=broken_pagesize) is None
+
+
+def make_usb_device(
+    root: Path,
+    port: str,
+    *,
+    vendor: str,
+    product_id: str,
+    busnum: str = "2",
+    devnum: str = "5",
+    speed: str = "10000",
+    product: str | None = None,
+) -> Path:
+    dev = root / "sys/bus/usb/devices" / port
+    dev.mkdir(parents=True, exist_ok=True)
+    (dev / "idVendor").write_text(f"{vendor}\n")
+    (dev / "idProduct").write_text(f"{product_id}\n")
+    (dev / "busnum").write_text(f"{busnum}\n")
+    (dev / "devnum").write_text(f"{devnum}\n")
+    (dev / "speed").write_text(f"{speed}\n")
+    if product is not None:
+        (dev / "product").write_text(f"{product}\n")
+    return dev
+
+
+@pytest.mark.parametrize("arch", ["aarch64", "x86_64"])
+def test_hailo_usb_npu_discovered_on_arm_and_x86_linux(tmp_path: Path, monkeypatch, arch: str):
+    make_linux_base(tmp_path)
+    monkeypatch.setattr("hccomposer.hardware.platform.machine", lambda: arch)
+    # Root hub and unrelated USB device must be ignored.
+    make_usb_device(tmp_path, "usb2", vendor="1d6b", product_id="0003", product="xHCI Host Controller")
+    make_usb_device(tmp_path, "2-1", vendor="046d", product_id="c52b", product="USB Receiver")
+    # Operational ASUS UGen300 (Hailo-10H USB) + interface child directory (ignored).
+    make_usb_device(tmp_path, "2-3", vendor="0b05", product_id="1d6f", busnum="2", devnum="5",
+                    speed="10000", product="UGen300")
+    (tmp_path / "sys/bus/usb/devices/2-3:1.0").mkdir()
+
+    inv = probe(tmp_path, {})
+    assert inv.machine == arch
+    (npu,) = [a for a in inv.accelerators if a.kind == "npu"]
+    assert npu.vendor == "hailo"
+    assert npu.driver == "hailo-usb"
+    assert npu.bus == "usb/002:005"
+    assert npu.pci_id == "0b05:1d6f"
+    assert npu.unified_memory is False
+    assert "HAILO10H" in npu.name or "Hailo-10H" in npu.name
+
+
+def test_hailo_usb_distinguishes_loader_vs_operational_and_hot_unplug(tmp_path: Path):
+    make_linux_base(tmp_path)
+    dev = make_usb_device(tmp_path, "2-3", vendor="0b05", product_id="1d6f", busnum="2", devnum="5",
+                          speed="5000", product="UGen300 USB Loader")
+    inv_loader = probe(tmp_path, {})
+    (loader,) = [a for a in inv_loader.accelerators if a.kind == "npu"]
+    assert loader.vendor == "hailo"
+    assert loader.driver == "hailo-usb-loader"
+
+    (dev / "product").write_text("UGen300\n")
+    inv_op = probe(tmp_path, {})
+    (op,) = [a for a in inv_op.accelerators if a.kind == "npu"]
+    assert op.driver == "hailo-usb"
+    assert hardware_signature(inv_loader) != hardware_signature(inv_op)
+
+    for child in dev.iterdir():
+        child.unlink()
+    dev.rmdir()
+    inv_gone = probe(tmp_path, {})
+    assert not [a for a in inv_gone.accelerators if a.kind == "npu"]

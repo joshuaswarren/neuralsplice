@@ -781,3 +781,54 @@ def test_trained_veto_head_drives_disable_spec_through_infer_snapshot(tmp_path):
     adv2 = engine.infer_snapshot(snap2, ttl_steps=4, epoch=1)
     assert adv2.preemptive_action != TIER2_ACTION_DISABLE_SPEC
     engine.close()
+
+
+def test_tier2_engine_hailo_usb_backend_and_fail_open_to_cpu(tmp_path: Path, monkeypatch):
+    from tier2_ane.hailo import FakeHailoRuntime, tile_manifest
+    from tier2_ane.shm_bridge import TIER2_BACKEND_HAILO_10H_USB
+
+    pkg = tmp_path / "hailo_pkg"
+    pkg.mkdir()
+    rng = np.random.default_rng(7)
+    w = (rng.standard_normal((256, 256)) * 0.05).astype(np.float16)
+    model = TemporalNeuralController(
+        W1=w.astype(np.float32),
+        W2=np.eye(256, dtype=np.float32),
+        W3=np.eye(256, dtype=np.float32),
+        feat_mean=np.zeros(8, np.float32),
+        feat_std=np.ones(8, np.float32),
+        temporal=None,
+    )
+    model.enforce_invariants()
+    model.save(pkg / "weights.npz")
+    w = np.asarray(model.W1, dtype=np.float16)
+    hef = b"fake-tier2-hef"
+    (pkg / "tile.hef").write_bytes(hef)
+    (pkg / "tile.json").write_text(json.dumps(tile_manifest(w, hef)))
+
+    # Explicit hailo-usb with fake runtime executes via Hailo-10H USB and fails open on unplug.
+    fake_rt = FakeHailoRuntime(w, device_ids=["usb/002:005"], unplug_after=2)
+    monkeypatch.setattr("tier2_ane.ane_runtime.ane_device_available", lambda: False)
+    engine = Tier2NeuralEngine(pkg, backend="hailo-usb", hailo_rt=fake_rt)
+    try:
+        assert engine.backend_kind == TIER2_BACKEND_HAILO_10H_USB
+        assert engine.jobs_per_inference == 1
+        x = np.ones(256, dtype=np.float16) * 0.25
+        logits1, _, jobs1 = engine.forward_vector(x)
+        assert jobs1 == 1 and logits1.shape == (8,) and np.isfinite(logits1).all()
+        # Second call triggers simulated USB unplug -> fails open cleanly to CPU!
+        logits2, _, jobs2 = engine.forward_vector(x)
+        assert jobs2 == 0 and engine.backend_kind == TIER2_BACKEND_CPU_REF
+        assert logits2.shape == (8,) and np.isfinite(logits2).all()
+    finally:
+        engine.close()
+
+    # Auto mode selects hailo-usb when ANE is absent and Hailo USB + pack are present.
+    fake_rt2 = FakeHailoRuntime(w, device_ids=["usb/002:005"])
+    monkeypatch.setattr("tier2_ane.ane_runtime.hailo_usb_available", lambda **_kw: True)
+    with Tier2NeuralEngine(pkg, backend="auto", hailo_rt=fake_rt2) as auto_eng:
+        assert auto_eng.backend_kind == TIER2_BACKEND_HAILO_10H_USB
+
+    # Invalid backend name is rejected cleanly.
+    with pytest.raises(ValueError, match="backend"):
+        Tier2NeuralEngine(pkg, backend="bogus")

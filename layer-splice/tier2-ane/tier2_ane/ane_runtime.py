@@ -14,12 +14,14 @@ from pathlib import Path
 
 import numpy as np
 
+from .hailo import HailoConductorBackend, HailoUnavailable, hailo_usb_available
 from .model import INPUT_DIM, OUT_LOGITS, TemporalContext, TemporalNeuralController, featurize_batch, sigmoid, softmax
 from .shm_bridge import (
     TIER2_ACTION_NONE,
     TIER2_BACKEND_APPLE_ANE_H13,
     TIER2_BACKEND_APPLE_ANE_H14,
     TIER2_BACKEND_CPU_REF,
+    TIER2_BACKEND_HAILO_10H_USB,
     TIER2_ROUTE_DUAL_QUANT_SPLIT,
     TIER2_ROUTE_KEEP_CURRENT,
     TIER2_ROUTE_XKV_PREFILL_OFFLOAD,
@@ -246,7 +248,7 @@ def _release_inproc_flock(key: tuple[int, int] | None) -> None:
 
 
 class Tier2NeuralEngine:
-    """Run Neural Conductor on Apple ANE or its matched CPU reference."""
+    """Run Neural Conductor on Apple ANE, Hailo-10H USB, or its matched CPU reference."""
 
     def __init__(
         self,
@@ -255,7 +257,12 @@ class Tier2NeuralEngine:
         backend: str = "auto",
         device_idx: int = 0,
         lock_path: str = DEFAULT_LOCK_PATH,
+        hailo_device_id: str | None = None,
+        hailo_timeout_ms: int = 50,
+        hailo_rt: object | None = None,
     ) -> None:
+        if backend not in ("auto", "ane", "hailo-usb", "cpu"):
+            raise ValueError(f"unsupported Tier-2 backend {backend!r}; expected auto, ane, hailo-usb, or cpu")
         self.package_dir = Path(package_dir)
         meta_path = self.package_dir / "tier2_package.json"
         if meta_path.is_file():
@@ -268,6 +275,8 @@ class Tier2NeuralEngine:
         self.history = TemporalContext()
         self._stages: list[_PreparedStage] = []
         self._lock_key: tuple[int, int] | None = None
+        self._hailo_ctx: object | None = None
+        self._hailo_project = None
         self.backend_kind = TIER2_BACKEND_CPU_REF
 
         want_ane = backend == "ane" or (backend == "auto" and ane_device_available() and self.pkg_meta is not None)
@@ -308,8 +317,41 @@ class Tier2NeuralEngine:
             self.backend_kind = (
                 TIER2_BACKEND_APPLE_ANE_H14 if target == "H14" else TIER2_BACKEND_APPLE_ANE_H13
             )
+            return
+
+        has_hailo_pack = (self.package_dir / "tile.hef").is_file() and (self.package_dir / "tile.json").is_file()
+        want_hailo = backend == "hailo-usb" or (
+            backend == "auto" and has_hailo_pack and hailo_usb_available(rt=hailo_rt)
+        )
+        if want_hailo:
+            if not has_hailo_pack:
+                raise RuntimeError(f"Missing Hailo policy pack (tile.hef + tile.json) in {self.package_dir}")
+            hailo_backend = HailoConductorBackend(
+                self.package_dir,
+                device_id=hailo_device_id,
+                timeout_ms=hailo_timeout_ms,
+                rt=hailo_rt,
+            )
+            weights_f16 = np.asarray(self.model.W1, dtype=np.float16)
+            ctx = hailo_backend.resident(weights_f16, 0, 0)
+            try:
+                self._hailo_project = ctx.__enter__()
+                self._hailo_ctx = ctx
+                self.backend_kind = TIER2_BACKEND_HAILO_10H_USB
+            except (HailoUnavailable, OSError, ValueError, RuntimeError):
+                if backend == "hailo-usb":
+                    raise
+                self._hailo_project = None
+                self._hailo_ctx = None
+
+    def _release_hailo(self) -> None:
+        ctx, self._hailo_ctx = self._hailo_ctx, None
+        self._hailo_project = None
+        if ctx is not None:
+            ctx.__exit__(None, None, None)
 
     def close(self) -> None:
+        self._release_hailo()
         for st in self._stages:
             st.close()
         self._stages.clear()
@@ -318,6 +360,8 @@ class Tier2NeuralEngine:
 
     @property
     def jobs_per_inference(self) -> int:
+        if self._hailo_project is not None:
+            return 1
         return len(self._stages)
 
     def __enter__(self) -> Tier2NeuralEngine:
@@ -327,8 +371,19 @@ class Tier2NeuralEngine:
         self.close()
 
     def forward_vector(self, x_vec: np.ndarray) -> tuple[np.ndarray, float, int]:
-        """Run single (256,) vector through ANE or CPU reference; returns (logits8, exec_us, ane_jobs)."""
+        """Run single (256,) vector through ANE, Hailo-10H USB, or CPU reference."""
         x_f16 = np.asarray(x_vec, dtype=np.float16)
+        if self._hailo_project is not None and not self.model.temporal:
+            t0 = time.perf_counter_ns()
+            try:
+                scores = self._hailo_project(x_f16)
+                t1 = time.perf_counter_ns()
+                logits = np.array(scores[:OUT_LOGITS], dtype=np.float32)
+                return logits, (t1 - t0) / 1000.0, 1
+            except (TimeoutError, OSError, RuntimeError, HailoUnavailable, ValueError):
+                # Fail open cleanly to CPU without stalling Tier-1 or breaking parity.
+                self._release_hailo()
+                self.backend_kind = TIER2_BACKEND_CPU_REF
         if self._stages and not self.model.temporal:
             s1, s2, s3 = self._stages
             s1.in_view[:] = x_f16
