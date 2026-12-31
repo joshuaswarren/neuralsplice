@@ -1844,6 +1844,7 @@ class FleetMeshRouter:
         npu_kv_compactor: Any = None,
         npu_tree_pruner: Any = None,
         npu_watchdog: Any = None,
+        npu_thinking_budget: Any = None,
     ) -> None:
         self.config = config
         self._clock = clock
@@ -1854,6 +1855,7 @@ class FleetMeshRouter:
         self.npu_kv_compactor = npu_kv_compactor
         self.npu_tree_pruner = npu_tree_pruner
         self.npu_watchdog = npu_watchdog
+        self.npu_thinking_budget = npu_thinking_budget
         self._ondemand_kv: Any = None
         self._ondemand_pruner: Any = None
         self._lock = threading.RLock()
@@ -1948,6 +1950,15 @@ class FleetMeshRouter:
             wd = NpuStreamWatchdog.from_env(source)
             if wd is not None:
                 init_kwargs["npu_watchdog"] = wd
+        if (
+            "npu_thinking_budget" not in init_kwargs
+            and str(source.get("SPLICE_NPU_THINKING_BUDGET", "") or "").strip().lower() in _HEADER_TRUE
+        ):
+            from hccomposer.npu_thinking import NpuThinkingBudgetPredictor
+
+            tb = NpuThinkingBudgetPredictor.from_env(source)
+            if tb is not None:
+                init_kwargs["npu_thinking_budget"] = tb
         return cls(config, **init_kwargs)
 
     @classmethod
@@ -2480,7 +2491,7 @@ class FleetMeshRouter:
         body: Mapping[str, Any],
         headers: Mapping[str, str] | None,
     ) -> tuple[Mapping[str, Any], dict[str, str], dict[str, Any]]:
-        """Run Invention #3 (multimodal pre-splice) and Invention #1 (sparse-KV compaction)."""
+        """Run Invention #3 (multimodal pre-splice), #6 (thinking budget), and #1 (sparse-KV)."""
         eff_body: Mapping[str, Any] = body
         extra_headers: dict[str, str] = {}
         meta: dict[str, Any] = {}
@@ -2493,6 +2504,16 @@ class FleetMeshRouter:
             if not ps_stats.bypassed:
                 extra_headers["X-Splice-NPU-Presplice"] = "1"
                 meta["npu_presplice"] = ps_stats.to_dict()
+
+        if (
+            self.npu_thinking_budget is not None
+            and getattr(self.npu_thinking_budget, "enabled", True)
+            and _header_flag(headers, "X-Splice-NPU-Thinking-Budget") is not False
+        ):
+            eff_body, tb_decision = self.npu_thinking_budget.apply_to_request(eff_body)
+            if tb_decision is not None:
+                extra_headers["X-Splice-NPU-Thinking-Budget"] = str(tb_decision.effort)
+                meta["npu_thinking_budget"] = tb_decision.to_dict()
 
         kv_flag = _header_flag(headers, "X-Splice-Sparse-KV")
         if kv_flag is not False and (self.npu_kv_compactor is not None or kv_flag is True):
@@ -3051,7 +3072,7 @@ class FleetMeshRouter:
         }
 
     def npu_status(self) -> dict[str, Any]:
-        """Return live status and telemetry counters for all 5 Hailo-10H NPU inventions."""
+        """Return live status and telemetry counters for all 6 Hailo-10H NPU inventions."""
         def _tele(obj: Any) -> dict[str, Any]:
             if obj is None:
                 return {"enabled": False}
@@ -3066,6 +3087,7 @@ class FleetMeshRouter:
             "kv_evict": _tele(self.npu_kv_compactor),
             "tree_pruner": _tele(self.npu_tree_pruner),
             "watchdog": _tele(self.npu_watchdog),
+            "thinking_budget": _tele(self.npu_thinking_budget),
         }
 
     def prune_tree(self, body: Mapping[str, Any]) -> dict[str, Any]:

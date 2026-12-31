@@ -312,12 +312,14 @@ def test_zero_env_backward_compat_and_from_env_parsing(tmp_path: Path):
     assert mesh_default.npu_kv_compactor is None
     assert mesh_default.npu_tree_pruner is None
     assert mesh_default.npu_watchdog is None
+    assert mesh_default.npu_thinking_budget is None
     assert mesh_default.npu_status() == {
         "router": {"enabled": False},
         "multimodal": {"enabled": False},
         "kv_evict": {"enabled": False},
         "tree_pruner": {"enabled": False},
         "watchdog": {"enabled": False},
+        "thinking_budget": {"enabled": False},
     }
 
     assert NpuFleetRouter.from_env({}) is None
@@ -346,6 +348,7 @@ def test_zero_env_backward_compat_and_from_env_parsing(tmp_path: Path):
         "SPLICE_NPU_KV_EVICT_RECENT_PAGES": "3",
         "SPLICE_NPU_TREE_PRUNER": "true",
         "SPLICE_NPU_WATCHDOG": "yes",
+        "SPLICE_NPU_THINKING_BUDGET": "1",
     }
     mesh_all = fleet_mesh.FleetMeshRouter.from_env_defaults(cfg, env=full_env)
     assert mesh_all.npu_router is not None
@@ -360,6 +363,7 @@ def test_zero_env_backward_compat_and_from_env_parsing(tmp_path: Path):
     assert mesh_all.npu_kv_compactor is not None and mesh_all.npu_kv_compactor.min_chars == 4096
     assert mesh_all.npu_tree_pruner is not None and mesh_all.npu_tree_pruner.hub_sock == sock
     assert mesh_all.npu_watchdog is not None and mesh_all.npu_watchdog.hub_sock == sock
+    assert mesh_all.npu_thinking_budget is not None and mesh_all.npu_thinking_budget.hub_sock == sock
 
 
 @pytest.mark.parametrize("auto_model", ["auto", "splice/auto"])
@@ -1040,10 +1044,17 @@ def test_mesh_server_npu_endpoints_and_ready_healthcheck(tmp_path: Path):
                 )
                 assert code_ovf == 400
 
-                # 5. GET /v1/npu/status returns live counters for all 5 inventions.
+                # 5. GET /v1/npu/status returns live counters for all 6 inventions.
                 code, _, status_doc = _http_json(f"{base}/v1/npu/status")
                 assert code == 200
-                assert set(status_doc) == {"router", "multimodal", "kv_evict", "tree_pruner", "watchdog"}
+                assert set(status_doc) == {
+                    "router",
+                    "multimodal",
+                    "kv_evict",
+                    "tree_pruner",
+                    "watchdog",
+                    "thinking_budget",
+                }
                 assert status_doc["tree_pruner"]["npu_calls"] == 1
                 assert status_doc["kv_evict"]["npu_calls"] == 1
                 assert status_doc["multimodal"] == {"enabled": False}
