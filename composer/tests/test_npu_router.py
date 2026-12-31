@@ -876,5 +876,174 @@ def test_choose_backend_with_npu_respects_cache_prompt_false(tmp_path: Path):
     assert cache.records == records_before
 
 
+def test_failover_records_actual_serving_endpoint_and_all_fail_records_nothing(tmp_path: Path):
+    def _make_backend(tag: str, *, fail: bool = False) -> http.server.ThreadingHTTPServer:
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                req_body = json.loads(self.rfile.read(n).decode("utf-8"))
+                if fail:
+                    body = b'{"error":"backend down"}'
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if req_body.get("stream"):
+                    chunk = json.dumps({
+                        "id": f"chatcmpl-{tag}",
+                        "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": {"content": tag}, "finish_reason": "stop"}],
+                    }).encode()
+                    body = b"data: " + chunk + b"\n\ndata: [DONE]\n\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    body = json.dumps({
+                        "id": f"chatcmpl-{tag}",
+                        "object": "chat.completion",
+                        "choices": [
+                            {"index": 0, "message": {"role": "assistant", "content": tag}, "finish_reason": "stop"}
+                        ],
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    def _build_cfg(p1: int, p2: int) -> fleet_mesh.FleetMeshConfig:
+        return fleet_mesh.FleetMeshConfig(
+            nodes=(
+                fleet_mesh.MeshNode(
+                    id="primary",
+                    role="primary",
+                    local=True,
+                    chip="Primary",
+                    ram_bytes=64 << 30,
+                    links=(
+                        fleet_mesh.MeshLink(
+                            name="lo", kind="loopback", host="127.0.0.1", rtt_ms=0.1, up_Bps=1e9, down_Bps=1e9
+                        ),
+                    ),
+                ),
+                fleet_mesh.MeshNode(
+                    id="peer",
+                    role="peer",
+                    local=False,
+                    chip="Peer",
+                    ram_bytes=32 << 30,
+                    links=(
+                        fleet_mesh.MeshLink(
+                            name="lan", kind="10gbe", host="127.0.0.1", rtt_ms=0.5, up_Bps=1e9, down_Bps=1e9
+                        ),
+                    ),
+                ),
+            ),
+            endpoints=(
+                fleet_mesh.MeshEndpoint(
+                    id="m5-primary",
+                    node_id="primary",
+                    port=p1,
+                    models=("test-model",),
+                    roles=frozenset({"chat"}),
+                ),
+                fleet_mesh.MeshEndpoint(
+                    id="m2-rx9070-chat",
+                    node_id="peer",
+                    port=p2,
+                    models=("test-model",),
+                    roles=frozenset({"chat", "spillover"}),
+                ),
+            ),
+        )
+
+    dead_primary = _make_backend("m5-primary", fail=True)
+    healthy_backup = _make_backend("m2-rx9070-chat", fail=False)
+    dead_backup = _make_backend("m2-rx9070-chat", fail=True)
+    try:
+        prompt_body = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        }
+
+        # 1) Buffered complete_chat failover: m5-primary fails -> m2-rx9070-chat serves & is recorded.
+        emb1 = _unit_vec(301)
+        cache1 = SemanticPrefixCache(max_entries=16, similarity_threshold=0.72)
+        npu1 = NpuFleetRouter(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url="http://127.0.0.1:1",
+            tier_backends={"compact": "m5-primary", "flagship": "m5-primary", "coding": "m5-primary"},
+            prefix_cache=cache1,
+            embed_fn=lambda _p: (emb1, 1.5),
+        )
+        mesh1 = fleet_mesh.FleetMeshRouter(
+            _build_cfg(dead_primary.server_address[1], healthy_backup.server_address[1]),
+            npu_router=npu1,
+        )
+        reply, hdrs = mesh1.complete_chat(prompt_body)
+        assert hdrs["X-Splice-Mesh-Endpoint"] == "m2-rx9070-chat"
+        assert reply["choices"][0]["message"]["content"] == "m2-rx9070-chat"
+        match1 = cache1.best_match(emb1)
+        assert match1 is not None
+        assert match1.backend == "m2-rx9070-chat"
+
+        # 2) Streaming stream_chat failover: m5-primary fails -> m2-rx9070-chat serves & is recorded on [DONE].
+        emb2 = _unit_vec(302)
+        cache2 = SemanticPrefixCache(max_entries=16, similarity_threshold=0.72)
+        npu2 = NpuFleetRouter(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url="http://127.0.0.1:1",
+            tier_backends={"compact": "m5-primary", "flagship": "m5-primary", "coding": "m5-primary"},
+            prefix_cache=cache2,
+            embed_fn=lambda _p: (emb2, 1.5),
+        )
+        mesh2 = fleet_mesh.FleetMeshRouter(
+            _build_cfg(dead_primary.server_address[1], healthy_backup.server_address[1]),
+            npu_router=npu2,
+        )
+        s_hdrs, gen = mesh2.stream_chat({**prompt_body, "stream": True})
+        assert s_hdrs["X-Splice-Mesh-Endpoint"] == "m2-rx9070-chat"
+        assert b"[DONE]" in b"".join(gen)
+        match2 = cache2.best_match(emb2)
+        assert match2 is not None
+        assert match2.backend == "m2-rx9070-chat"
+
+        # 3) All candidates fail -> nothing is recorded into prefix_cache.
+        emb3 = _unit_vec(303)
+        cache3 = SemanticPrefixCache(max_entries=16, similarity_threshold=0.72)
+        npu3 = NpuFleetRouter(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url="http://127.0.0.1:1",
+            tier_backends={"compact": "m5-primary", "flagship": "m5-primary", "coding": "m5-primary"},
+            prefix_cache=cache3,
+            embed_fn=lambda _p: (emb3, 1.5),
+        )
+        mesh3 = fleet_mesh.FleetMeshRouter(
+            _build_cfg(dead_primary.server_address[1], dead_backup.server_address[1]),
+            npu_router=npu3,
+        )
+        with pytest.raises(fleet_mesh.MeshError):
+            mesh3.complete_chat(prompt_body)
+        assert len(cache3) == 0
+        assert cache3.records == 0
+    finally:
+        for srv in (dead_primary, healthy_backup, dead_backup):
+            srv.shutdown()
+            srv.server_close()
+
+
+
 
 

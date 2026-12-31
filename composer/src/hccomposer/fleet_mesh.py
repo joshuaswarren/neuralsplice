@@ -2195,17 +2195,31 @@ class FleetMeshRouter:
         body: Mapping[str, Any],
         *,
         headers: Mapping[str, str] | None = None,
-    ) -> MeshRoutePlan:
+    ) -> tuple[MeshRoutePlan, Any | None]:
         if self.npu_router is None:
-            return self.plan_route(body, headers=headers)
-        plan, _decision = choose_backend_with_npu(
+            return self.plan_route(body, headers=headers), None
+        thread_state = getattr(self.npu_router, "_thread_state", None)
+        if thread_state is not None:
+            thread_state.last_embedding = None
+        plan, decision = choose_backend_with_npu(
             self,
             body,
             npu_router=self.npu_router,
             headers=headers,
             tier_endpoints=self.npu_tier_endpoints,
+            record_prefix=False,
         )
-        return plan
+        if decision is None or body.get("cache_prompt") is False:
+            return plan, None
+        return plan, getattr(thread_state, "last_embedding", None)
+
+    def _record_npu_prefix(self, plan: MeshRoutePlan, cand: MeshCandidate, npu_emb: Any) -> None:
+        if self.npu_router is None or npu_emb is None:
+            return
+        prefix_cache = getattr(self.npu_router, "prefix_cache", None)
+        if prefix_cache is not None:
+            with suppress(Exception):
+                prefix_cache.record(cand.endpoint.id, npu_emb, prompt_tokens=plan.prompt_tokens)
 
     def complete_chat(
         self,
@@ -2215,7 +2229,7 @@ class FleetMeshRouter:
         endpoint_path: str = "/v1/chat/completions",
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Execute a buffered chat or completion request with pre-first-byte failover."""
-        plan = self._plan_route_for_execution(body, headers=headers)
+        plan, npu_emb = self._plan_route_for_execution(body, headers=headers)
         attempts = self._attempt_order(plan)
         timeout_s = _answer_timeout(body)
         failover_trace: list[str] = []
@@ -2260,6 +2274,7 @@ class FleetMeshRouter:
                     self.health.record_link_failure(cand.node.id, bad_link.name, bad_err)
                 self._record_routed(cand, link, link_failovers=link_failovers, node_failovers=node_failovers)
                 self._record_prefix(plan, cand, _cached_tokens(parsed))
+                self._record_npu_prefix(plan, cand, npu_emb)
                 parsed = dict(parsed)
                 parsed["splice_mesh"] = {
                     "mode": "fleet-mesh",
@@ -2329,7 +2344,7 @@ class FleetMeshRouter:
         strictly before the first SSE event is yielded so a client never sees
         spliced half-streams from two engines.
         """
-        plan = self._plan_route_for_execution(body, headers=headers)
+        plan, npu_emb = self._plan_route_for_execution(body, headers=headers)
         attempts = self._attempt_order(plan)
         timeout_s = _answer_timeout(body)
         failover_trace: list[str] = []
@@ -2378,6 +2393,7 @@ class FleetMeshRouter:
                     it: Iterator[chat_stream.StreamPart] = relay_iter,
                     r: http.client.HTTPResponse = resp,
                     routed: MeshCandidate = cand,
+                    emb: Any = npu_emb,
                 ) -> Generator[bytes, None, None]:
                     cached = 0
                     failed = False
@@ -2386,6 +2402,7 @@ class FleetMeshRouter:
                             chunk = bytes(event)
                             if b"[DONE]" in chunk and chat_stream._is_done(chunk) and not failed:
                                 self._record_prefix(plan, routed, cached)
+                                self._record_npu_prefix(plan, routed, emb)
                             elif frame := _cache_frame(chunk):
                                 failed |= frame.get("error") is not None
                                 if (count := _cached_tokens(frame)) is not None:
@@ -2605,6 +2622,7 @@ def choose_backend_with_npu(
     npu_router: Any = None,
     headers: Mapping[str, str] | None = None,
     tier_endpoints: Mapping[str, str] | None = None,
+    record_prefix: bool = True,
 ) -> tuple[MeshRoutePlan, Any | None]:
     """Plan a FleetMesh route with optional NPU Augur + semantic prefix affinity.
 
@@ -2655,7 +2673,7 @@ def choose_backend_with_npu(
             candidates=reordered,
             unavailable=plan.unavailable,
         )
-    if cache_enabled:
+    if record_prefix and cache_enabled:
         thread_state = getattr(npu_router, "_thread_state", None)
         last_emb = getattr(thread_state, "last_embedding", None)
         prefix_cache = getattr(npu_router, "prefix_cache", None)
