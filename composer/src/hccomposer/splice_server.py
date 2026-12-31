@@ -1379,7 +1379,6 @@ class Splice:
         """Streaming request: each SSE frame goes through `send` the moment
         its delta is produced (spec emits per-session deltas; buffered
         upstreams emit a single content frame)."""
-        body, _ = self._presplice_body(body)
         parts: list[str] = []
         chat = "messages" in body
         if body.get("model") == HANDOFF_MODEL and self._router.uses_handoff(HANDOFF_MODEL):
@@ -1387,6 +1386,7 @@ class Splice:
                 send(chunk)
             return
         if self._native_chat(body):
+            body, _ = self._presplice_body(body)
             self._chat_passthrough_stream(body, send, headers=headers)
             return
         obj = "chat.completion.chunk" if chat else "text_completion"

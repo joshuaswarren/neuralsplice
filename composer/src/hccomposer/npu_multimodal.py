@@ -58,6 +58,9 @@ class PreSpliceStats:
         }
 
 
+_BYPASS_STATS = PreSpliceStats(audio_parts=0, image_parts=0, npu_ms=0.0, bypassed=True)
+
+
 def has_multimodal_parts(body: Mapping[str, Any]) -> bool:
     """O(N) zero-allocation fast-path check for OpenAI multimodal message parts."""
     messages = body.get("messages")
@@ -215,8 +218,6 @@ class NpuMultimodalPreSplice:
         self._health_ttl_s = float(health_ttl_s)
         self._lock = threading.Lock()
         self._health_cache: tuple[float, bool] | None = None
-        self._requests_total = 0
-        self._fast_path_bypassed = 0
         self._prespliced_requests = 0
         self._audio_parts_total = 0
         self._image_parts_total = 0
@@ -245,8 +246,6 @@ class NpuMultimodalPreSplice:
             return {
                 "enabled": self.enabled,
                 "hub_url": self.hub_url,
-                "requests_total": self._requests_total,
-                "fast_path_bypassed": self._fast_path_bypassed,
                 "prespliced_requests": self._prespliced_requests,
                 "audio_parts_total": self._audio_parts_total,
                 "image_parts_total": self._image_parts_total,
@@ -361,25 +360,20 @@ class NpuMultimodalPreSplice:
     def presplice(self, body: Mapping[str, Any]) -> tuple[Mapping[str, Any], PreSpliceStats]:
         """Rewrite multimodal chat parts on the NPU hub, or bypass cleanly."""
         if not self.enabled or not has_multimodal_parts(body):
-            with self._lock:
-                self._requests_total += 1
-                self._fast_path_bypassed += 1
-            return body, PreSpliceStats(audio_parts=0, image_parts=0, npu_ms=0.0, bypassed=True)
-
-        if self._probe_health and not self._is_hub_healthy():
-            with self._lock:
-                self._requests_total += 1
-                self._fail_open_count += 1
-            return body, PreSpliceStats(audio_parts=0, image_parts=0, npu_ms=0.0, bypassed=True)
+            return body, _BYPASS_STATS
 
         messages = body["messages"]
         try:
             items = self._validate_parts(messages)
         except ValueError:
             with self._lock:
-                self._requests_total += 1
                 self._rejected_count += 1
             raise
+
+        if self._probe_health and not self._is_hub_healthy():
+            with self._lock:
+                self._fail_open_count += 1
+            return body, _BYPASS_STATS
 
         t0 = time.monotonic()
         replacements: dict[tuple[int, int], str] = {}
@@ -405,7 +399,6 @@ class NpuMultimodalPreSplice:
             with self._lock:
                 if self._probe_health:
                     self._health_cache = (time.monotonic(), False)
-                self._requests_total += 1
                 self._fail_open_count += 1
             return body, PreSpliceStats(audio_parts=0, image_parts=0, npu_ms=elapsed_ms, bypassed=True)
 
@@ -413,7 +406,6 @@ class NpuMultimodalPreSplice:
         rewritten = dict(body)
         rewritten["messages"] = self._rewrite_messages(messages, replacements)
         with self._lock:
-            self._requests_total += 1
             self._prespliced_requests += 1
             self._audio_parts_total += audio_count
             self._image_parts_total += image_count

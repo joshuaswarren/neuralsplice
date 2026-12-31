@@ -142,7 +142,8 @@ def test_pure_text_fast_path_zero_network_calls():
         assert rewritten3 is cmpl
         assert stats3.bypassed is True
         assert calls == []
-        assert door.telemetry()["fast_path_bypassed"] == 3
+        assert door.telemetry()["prespliced_requests"] == 0
+        assert door.telemetry()["fail_open_count"] == 0
 
 
 @pytest.mark.parametrize("audio_fmt", ["wav", "f32"])
@@ -646,3 +647,121 @@ def test_splice_server_fails_open_when_hub_is_down(tmp_path: Path):
         assert "npu_presplice" not in resp["splice"]
         assert dead_door.telemetry()["fail_open_count"] == 1
         assert isinstance(seen_payloads[-1]["messages"][0]["content"], list)
+
+
+def test_ssrf_and_oversized_rejected_even_when_hub_health_is_down(tmp_path: Path):
+    """Regression: validation must run BEFORE /health fail-open so SSRF URLs
+    and oversized/invalid base64 still return HTTP 400 when hub health is down."""
+    unhealthy_srv, calls = _fake_hub(health_code=503)
+    with serving(unhealthy_srv) as unhealthy_url:
+        probed = NpuMultimodalPreSplice(hub_url=unhealthy_url, probe_health=True, max_base64_bytes=64)
+
+        # SSRF rejected BEFORE /health is even probed.
+        with pytest.raises(ValueError, match="data:image"):
+            probed.presplice({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": "http://169.254.169.254/latest/meta-data"}}],
+                }]
+            })
+        # Oversized base64 rejected BEFORE /health is probed.
+        with pytest.raises(ValueError, match="exceeds"):
+            probed.presplice({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {"data": "A" * 68, "format": "wav"}}],
+                }]
+            })
+        assert calls == []
+        assert probed.telemetry()["rejected_count"] == 2
+        assert probed.telemetry()["fail_open_count"] == 0
+
+        # Valid multimodal payload STILL fails open cleanly when /health returns 503.
+        valid_req = {
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "input_audio", "input_audio": {"data": _sample_b64(), "format": "wav"}}],
+            }]
+        }
+        rewritten, stats = probed.presplice(valid_req)
+        assert rewritten is valid_req
+        assert stats.bypassed is True
+        assert calls == [("GET", "/health", None)]
+        assert probed.telemetry()["fail_open_count"] == 1
+
+        # Through Splice.complete(), SSRF against a dead /health hub raises HTTP 400 RouteError.
+        splice = _make_text_only_splice(tmp_path, _unused_port_url(), probed)
+        with pytest.raises(RouteError) as err:
+            splice.complete({
+                "model": "text-only-llm",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": "http://127.0.0.1/internal"}}],
+                }],
+                "max_tokens": 16,
+            })
+        assert err.value.status == 400
+
+
+def test_non_native_stream_invokes_hub_exactly_once(tmp_path: Path):
+    """Regression: non-native stream() delegates to complete() and must run
+    NPU pre-splice exactly ONCE (both on healthy hub and on fail-open hub)."""
+
+    class StubRouter:
+        def __init__(self) -> None:
+            self.modes = {"single:apple": (object(), "fp")}
+            self.endpoints: dict[str, Any] = {}
+            self._quarantined: set[str] = set()
+            self._specfabric_executor = False
+
+        def uses_handoff(self, model: str) -> bool:
+            return False
+
+        def _healthy_engines(self) -> set[str]:
+            return set()
+
+        def complete(self, body: dict[str, Any]) -> dict[str, Any]:
+            if body.get("decide_only"):
+                return {"mode": "single:apple", "prompt_tokens": 8, "forced": False}
+            return {
+                "model": "single:apple",
+                "choices": [{"index": 0, "text": "streamed answer", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 2},
+            }
+
+    # Case 1: healthy hub on non-native stream (parity=True forces non-native path).
+    hub_ok, ok_calls = _fake_hub(transcript="single call only")
+    with serving(hub_ok) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url)
+        splice = Splice(StubRouter(), npu_multimodal=door)  # type: ignore[arg-type]
+        req = {
+            "model": "single:apple",
+            "parity": True,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "listen"},
+                    {"type": "input_audio", "input_audio": {"data": _sample_b64(), "format": "wav"}},
+                ],
+            }],
+            "max_tokens": 16,
+        }
+        assert splice._native_chat(req) is False
+        chunks: list[str] = []
+        splice.stream(req, chunks.append)
+        assert len(ok_calls) == 1
+        assert ok_calls[0][:2] == ("POST", "/v1/audio/transcriptions")
+        assert door.telemetry()["prespliced_requests"] == 1
+        assert chunks[-1] == "data: [DONE]\n\n"
+
+    # Case 2: failing hub (500 fail-open) on non-native stream must ALSO call hub only ONCE.
+    hub_err, err_calls = _fake_hub(status_code=500)
+    with serving(hub_err) as hub_url:
+        door_err = NpuMultimodalPreSplice(hub_url=hub_url)
+        splice_err = Splice(StubRouter(), npu_multimodal=door_err)  # type: ignore[arg-type]
+        chunks2: list[str] = []
+        splice_err.stream(req, chunks2.append)
+        assert len(err_calls) == 1
+        assert err_calls[0][:2] == ("POST", "/v1/audio/transcriptions")
+        assert door_err.telemetry()["fail_open_count"] == 1
+        assert chunks2[-1] == "data: [DONE]\n\n"
