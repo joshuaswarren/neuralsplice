@@ -1660,10 +1660,14 @@ class FleetMeshRouter:
         health: PeerHealthTracker | None = None,
         get_json: GetJson = _default_get_json,
         clock: Clock = time.monotonic,
+        npu_router: Any = None,
+        npu_tier_endpoints: Mapping[str, str] | None = None,
     ) -> None:
         self.config = config
         self._clock = clock
         self.health = health or PeerHealthTracker(config, get_json=get_json, clock=clock)
+        self.npu_router = npu_router
+        self.npu_tier_endpoints = dict(npu_tier_endpoints) if npu_tier_endpoints is not None else None
         self._lock = threading.RLock()
         # Bounded LRU: (prefix_hash, model_key) -> (endpoint_id, expires_at)
         self._prefix_affinity: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
@@ -2186,6 +2190,37 @@ class FleetMeshRouter:
         # on the same node works, the endpoint itself stays healthy.
         return True, True, 502, f"{type(exc).__name__}: {exc}"
 
+    def _plan_route_for_execution(
+        self,
+        body: Mapping[str, Any],
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> tuple[MeshRoutePlan, Any | None]:
+        if self.npu_router is None:
+            return self.plan_route(body, headers=headers), None
+        thread_state = getattr(self.npu_router, "_thread_state", None)
+        if thread_state is not None:
+            thread_state.last_embedding = None
+        plan, decision = choose_backend_with_npu(
+            self,
+            body,
+            npu_router=self.npu_router,
+            headers=headers,
+            tier_endpoints=self.npu_tier_endpoints,
+            record_prefix=False,
+        )
+        if decision is None or body.get("cache_prompt") is False:
+            return plan, None
+        return plan, getattr(thread_state, "last_embedding", None)
+
+    def _record_npu_prefix(self, plan: MeshRoutePlan, cand: MeshCandidate, npu_emb: Any) -> None:
+        if self.npu_router is None or npu_emb is None:
+            return
+        prefix_cache = getattr(self.npu_router, "prefix_cache", None)
+        if prefix_cache is not None:
+            with suppress(Exception):
+                prefix_cache.record(cand.endpoint.id, npu_emb, prompt_tokens=plan.prompt_tokens)
+
     def complete_chat(
         self,
         body: Mapping[str, Any],
@@ -2194,7 +2229,7 @@ class FleetMeshRouter:
         endpoint_path: str = "/v1/chat/completions",
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Execute a buffered chat or completion request with pre-first-byte failover."""
-        plan = self.plan_route(body, headers=headers)
+        plan, npu_emb = self._plan_route_for_execution(body, headers=headers)
         attempts = self._attempt_order(plan)
         timeout_s = _answer_timeout(body)
         failover_trace: list[str] = []
@@ -2239,6 +2274,7 @@ class FleetMeshRouter:
                     self.health.record_link_failure(cand.node.id, bad_link.name, bad_err)
                 self._record_routed(cand, link, link_failovers=link_failovers, node_failovers=node_failovers)
                 self._record_prefix(plan, cand, _cached_tokens(parsed))
+                self._record_npu_prefix(plan, cand, npu_emb)
                 parsed = dict(parsed)
                 parsed["splice_mesh"] = {
                     "mode": "fleet-mesh",
@@ -2308,7 +2344,7 @@ class FleetMeshRouter:
         strictly before the first SSE event is yielded so a client never sees
         spliced half-streams from two engines.
         """
-        plan = self.plan_route(body, headers=headers)
+        plan, npu_emb = self._plan_route_for_execution(body, headers=headers)
         attempts = self._attempt_order(plan)
         timeout_s = _answer_timeout(body)
         failover_trace: list[str] = []
@@ -2357,6 +2393,7 @@ class FleetMeshRouter:
                     it: Iterator[chat_stream.StreamPart] = relay_iter,
                     r: http.client.HTTPResponse = resp,
                     routed: MeshCandidate = cand,
+                    emb: Any = npu_emb,
                 ) -> Generator[bytes, None, None]:
                     cached = 0
                     failed = False
@@ -2365,6 +2402,7 @@ class FleetMeshRouter:
                             chunk = bytes(event)
                             if b"[DONE]" in chunk and chat_stream._is_done(chunk) and not failed:
                                 self._record_prefix(plan, routed, cached)
+                                self._record_npu_prefix(plan, routed, emb)
                             elif frame := _cache_frame(chunk):
                                 failed |= frame.get("error") is not None
                                 if (count := _cached_tokens(frame)) is not None:
@@ -2553,6 +2591,100 @@ class FleetMeshRouter:
             },
             "models": models_out,
         }
+
+
+# --------------------------------------------------------------- NPU hook --
+
+
+def _extract_prompt_text(body: Mapping[str, Any]) -> str:
+    """Extract a bounded text view from an OpenAI chat or completion payload."""
+    prompt = body.get("prompt")
+    if isinstance(prompt, str) and prompt.strip():
+        return prompt
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        parts: list[str] = []
+        for msg in messages:
+            if not isinstance(msg, Mapping):
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                role = str(msg.get("role") or "").strip()
+                parts.append(f"{role}: {content}" if role else content)
+        return "\n".join(parts)
+    return ""
+
+
+def choose_backend_with_npu(
+    router: FleetMeshRouter,
+    body: Mapping[str, Any],
+    *,
+    npu_router: Any = None,
+    headers: Mapping[str, str] | None = None,
+    tier_endpoints: Mapping[str, str] | None = None,
+    record_prefix: bool = True,
+) -> tuple[MeshRoutePlan, Any | None]:
+    """Plan a FleetMesh route with optional NPU Augur + semantic prefix affinity.
+
+    Preserves standard ``router.plan_route`` behavior when ``npu_router`` is
+    ``None`` or fails. When an NPU decision selects a healthy candidate in the
+    plan, promotes that candidate to the front while keeping all fallbacks.
+    """
+    plan = router.plan_route(body, headers=headers)
+    if npu_router is None or len(plan.candidates) <= 1:
+        return plan, None
+    prompt = _extract_prompt_text(body)
+    if not prompt:
+        return plan, None
+    avail_ids = [c.endpoint.id for c in plan.candidates]
+    queue_depths = {c.endpoint.id: router.health.runtime(c.endpoint.id).inflight for c in plan.candidates}
+    cache_enabled = body.get("cache_prompt") is not False
+    try:
+        decision = npu_router.route(
+            prompt,
+            queue_depths=queue_depths,
+            context_tokens=plan.prompt_tokens,
+            available_backends=avail_ids,
+            record_prefix=False,
+            use_prefix_cache=cache_enabled,
+        )
+    except Exception:
+        return plan, None
+    sticky_active = (
+        cache_enabled
+        and bool(getattr(decision, "sticky_hit", False))
+        and decision.prefix_backend is not None
+    )
+    preferred_id = (
+        decision.prefix_backend
+        if sticky_active
+        else (tier_endpoints.get(decision.tier) if tier_endpoints else None) or decision.target_backend
+    )
+    chosen_idx = next((i for i, c in enumerate(plan.candidates) if c.endpoint.id == preferred_id), None)
+    if chosen_idx is None or chosen_idx == 0:
+        final_plan = plan
+    else:
+        reordered = (plan.candidates[chosen_idx], *plan.candidates[:chosen_idx], *plan.candidates[chosen_idx + 1 :])
+        final_plan = MeshRoutePlan(
+            requested_model=plan.requested_model,
+            prefix_hash=plan.prefix_hash,
+            priority=plan.priority,
+            prompt_tokens=plan.prompt_tokens,
+            candidates=reordered,
+            unavailable=plan.unavailable,
+        )
+    if record_prefix and cache_enabled:
+        thread_state = getattr(npu_router, "_thread_state", None)
+        last_emb = getattr(thread_state, "last_embedding", None)
+        prefix_cache = getattr(npu_router, "prefix_cache", None)
+        if last_emb is not None and prefix_cache is not None:
+            with suppress(Exception):
+                prefix_cache.record(
+                    final_plan.chosen.endpoint.id,
+                    last_emb,
+                    prompt_tokens=plan.prompt_tokens,
+                )
+    return final_plan, decision
 
 
 # --------------------------------------------------------------- HTTP server --
