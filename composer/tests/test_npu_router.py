@@ -526,3 +526,224 @@ def test_partial_hub_failure_and_queue_pressure(tmp_path: Path):
     s_busy = augur_cost_reference(f_busy, weights)
     assert s_idle[7] > s_busy[7]
 
+
+def test_injected_empty_prefix_cache_is_preserved(tmp_path: Path):
+    empty_cache = SemanticPrefixCache(max_entries=16, similarity_threshold=0.75)
+    assert len(empty_cache) == 0
+    router = NpuFleetRouter(
+        hub_sock=os.fspath(tmp_path / "absent.sock"),
+        hub_http_url="http://127.0.0.1:1",
+        prefix_cache=empty_cache,
+        embed_fn=lambda _p: (_unit_vec(19), 1.0),
+    )
+    assert router.prefix_cache is empty_cache
+    router.route("What is the capital of France?", context_tokens=32)
+    assert len(empty_cache) == 1
+
+
+def test_malformed_embedding_http_json_fails_open(tmp_path: Path):
+    payloads = [b"[]", b'"not-an-object"', b'{"data":[{"embedding":["bad"]}]}', b"null"]
+    idx = {"i": 0}
+
+    class _BadHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(n)
+            raw = payloads[idx["i"] % len(payloads)]
+            idx["i"] += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BadHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        router = NpuFleetRouter(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url=f"http://127.0.0.1:{srv.server_address[1]}",
+            timeout_s=1.0,
+        )
+        for _ in payloads:
+            d = router.route("Debug this Python traceback and write pytest unit tests.", context_tokens=512)
+            assert d.source == "cpu-fallback"
+            assert d.embed_ms == 0.0
+            assert d.tier == "coding"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)
+
+
+def test_prefix_cache_matches_exact_antipodal_minus_one():
+    cache = SemanticPrefixCache(max_entries=4, similarity_threshold=-1.0)
+    v = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    cache.record("backend-a", v, key="k1", prompt_tokens=64)
+    hit = cache.lookup(-v)
+    assert hit is not None
+    assert hit.backend == "backend-a"
+    assert hit.similarity == pytest.approx(-1.0, abs=1e-6)
+
+
+def test_choose_backend_with_npu_records_post_override_backend(tmp_path: Path):
+    cfg = fleet_mesh.m5_m2_rx9070_topology(
+        primary_model="Qwen4-35B-A3B-4bit",
+        rx9070_models=("Qwen4-35B-A3B-4bit",),
+    )
+    mesh = fleet_mesh.FleetMeshRouter(cfg)
+    cache = SemanticPrefixCache(max_entries=16, similarity_threshold=0.72)
+    emb = _unit_vec(91)
+    # Default tier_backends points coding -> m5-primary, while tier_endpoints overrides coding -> m2-rx9070-chat.
+    npu = NpuFleetRouter(
+        hub_sock=os.fspath(tmp_path / "absent.sock"),
+        hub_http_url="http://127.0.0.1:1",
+        tier_backends={"compact": "m5-primary", "flagship": "m5-primary", "coding": "m5-primary"},
+        prefix_cache=cache,
+        embed_fn=lambda _p: (emb, 2.5),
+    )
+    body = {
+        "model": "Qwen4-35B-A3B-4bit",
+        "messages": [
+            {"role": "user", "content": "Debug this Python traceback and write pytest tests for the SQL patch."}
+        ],
+    }
+    overrides = {"coding": "m2-rx9070-chat"}
+
+    plan1, _d1 = fleet_mesh.choose_backend_with_npu(mesh, body, npu_router=npu, tier_endpoints=overrides)
+    assert plan1.chosen.endpoint.id == "m2-rx9070-chat"
+    assert cache.best_match(emb).backend == "m2-rx9070-chat"
+
+    # Second identical call must stay on m2-rx9070-chat (never flip to pre-override m5-primary).
+    plan2, d2 = fleet_mesh.choose_backend_with_npu(mesh, body, npu_router=npu, tier_endpoints=overrides)
+    assert plan2.chosen.endpoint.id == "m2-rx9070-chat"
+    assert d2 is not None
+    assert d2.prefix_backend == "m2-rx9070-chat"
+    assert d2.target_backend == "m2-rx9070-chat"
+
+
+def test_fleet_mesh_router_init_wires_npu_router_for_complete_and_stream(tmp_path: Path):
+    hits: dict[str, int] = {"local": 0, "coding": 0}
+
+    def _make_backend(tag: str) -> http.server.ThreadingHTTPServer:
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                req_body = json.loads(self.rfile.read(n).decode("utf-8"))
+                hits[tag] += 1
+                if req_body.get("stream"):
+                    chunk = json.dumps({
+                        "id": f"chatcmpl-{tag}",
+                        "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": {"content": tag}, "finish_reason": "stop"}],
+                    }).encode()
+                    body = b"data: " + chunk + b"\n\ndata: [DONE]\n\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    body = json.dumps({
+                        "id": f"chatcmpl-{tag}",
+                        "object": "chat.completion",
+                        "choices": [
+                            {"index": 0, "message": {"role": "assistant", "content": tag}, "finish_reason": "stop"}
+                        ],
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    local_srv = _make_backend("local")
+    coding_srv = _make_backend("coding")
+    try:
+        cfg = fleet_mesh.FleetMeshConfig(
+            nodes=(
+                fleet_mesh.MeshNode(
+                    id="primary",
+                    role="primary",
+                    local=True,
+                    chip="Test Primary",
+                    ram_bytes=64 << 30,
+                    links=(
+                        fleet_mesh.MeshLink(
+                            name="lo", kind="loopback", host="127.0.0.1", rtt_ms=0.1, up_Bps=1e9, down_Bps=1e9
+                        ),
+                    ),
+                ),
+                fleet_mesh.MeshNode(
+                    id="peer",
+                    role="peer",
+                    local=False,
+                    chip="Test Peer",
+                    ram_bytes=32 << 30,
+                    links=(
+                        fleet_mesh.MeshLink(
+                            name="lan", kind="10gbe", host="127.0.0.1", rtt_ms=0.5, up_Bps=1e9, down_Bps=1e9
+                        ),
+                    ),
+                ),
+            ),
+            endpoints=(
+                fleet_mesh.MeshEndpoint(
+                    id="ep-local",
+                    node_id="primary",
+                    port=local_srv.server_address[1],
+                    models=("test-model",),
+                    roles=frozenset({"chat"}),
+                ),
+                fleet_mesh.MeshEndpoint(
+                    id="ep-coding",
+                    node_id="peer",
+                    port=coding_srv.server_address[1],
+                    models=("test-model",),
+                    roles=frozenset({"chat", "spillover"}),
+                ),
+            ),
+        )
+        npu = NpuFleetRouter(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url="http://127.0.0.1:1",
+            embed_fn=lambda _p: (_unit_vec(42), 1.5),
+        )
+        mesh = fleet_mesh.FleetMeshRouter(
+            cfg,
+            npu_router=npu,
+            npu_tier_endpoints={"coding": "ep-coding", "compact": "ep-local", "flagship": "ep-local"},
+        )
+        coding_body = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Debug this Python traceback and patch the failing pytest test."}],
+        }
+
+        reply, hdrs = mesh.complete_chat(coding_body)
+        assert hdrs["X-Splice-Mesh-Endpoint"] == "ep-coding"
+        assert reply["choices"][0]["message"]["content"] == "coding"
+
+        s_hdrs, gen = mesh.stream_chat({**coding_body, "stream": True})
+        assert s_hdrs["X-Splice-Mesh-Endpoint"] == "ep-coding"
+        streamed = b"".join(gen)
+        assert b'"content": "coding"' in streamed or b'"content":"coding"' in streamed
+        assert hits["coding"] == 2
+        assert hits["local"] == 0
+    finally:
+        local_srv.shutdown()
+        local_srv.server_close()
+        coding_srv.shutdown()
+        coding_srv.server_close()
+
+

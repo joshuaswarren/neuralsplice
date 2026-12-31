@@ -17,6 +17,7 @@ backend, length bucket, DFlash2 prefill flag, and warm KV-prefix stickiness:
 from __future__ import annotations
 
 import functools
+import http.client
 import json
 import math
 import os
@@ -756,7 +757,7 @@ class SemanticPrefixCache:
         allowed = set(allowed_backends) if allowed_backends is not None else None
         best_key: str | None = None
         best_entry: _PrefixEntry | None = None
-        best_sim = -1.0
+        best_sim = -math.inf
         with self._lock:
             for k, entry in self._entries.items():
                 if allowed is not None and entry.backend not in allowed:
@@ -932,16 +933,23 @@ class NpuFleetRouter:
         self.hub_sock = hub_sock
         self.hub_http_url = hub_http_url.rstrip("/")
         self.augur_slot = augur_slot
-        self.weights = weights or default_augur_weights()
-        self.tier_backends = dict(
-            tier_backends or {"compact": "compact", "flagship": "flagship", "coding": "coding"}
+        self.weights = weights if weights is not None else default_augur_weights()
+        self.tier_backends = (
+            dict(tier_backends)
+            if tier_backends is not None
+            else {"compact": "compact", "flagship": "flagship", "coding": "coding"}
         )
-        self.prefix_cache = prefix_cache or SemanticPrefixCache(similarity_threshold=prefix_sim_threshold)
+        self.prefix_cache = (
+            prefix_cache
+            if prefix_cache is not None
+            else SemanticPrefixCache(similarity_threshold=prefix_sim_threshold)
+        )
         self.prefix_sim_threshold = prefix_sim_threshold
         self.timeout_s = timeout_s
         self._embed_fn = embed_fn
         self._infer_fn = infer_fn
         self._socket_client = HailoHubSocketClient(hub_sock, timeout_s=timeout_s)
+        self._thread_state = threading.local()
 
     def _fetch_embedding(self, prompt: str) -> tuple[np.ndarray | None, float]:
         if self._embed_fn is not None:
@@ -963,17 +971,25 @@ class NpuFleetRouter:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
                 doc = json.loads(resp.read().decode("utf-8"))
-        except (OSError, ValueError, urllib.error.URLError):
+        except (OSError, ValueError, TypeError, urllib.error.URLError, http.client.HTTPException):
             return None, 0.0
         wall_ms = (time.perf_counter() - t0) * 1000.0
+        if not isinstance(doc, Mapping):
+            return None, 0.0
         data = doc.get("data")
         if not isinstance(data, list) or not data or not isinstance(data[0], Mapping):
             return None, 0.0
         raw_emb = data[0].get("embedding")
         if not isinstance(raw_emb, list) or not raw_emb:
             return None, 0.0
-        vec = _l2_normalize(np.asarray(raw_emb, dtype=np.float32))
-        embed_ms = float(doc.get("infer_ms", wall_ms)) if isinstance(doc.get("infer_ms"), (int, float)) else wall_ms
+        try:
+            vec = _l2_normalize(np.asarray(raw_emb, dtype=np.float32))
+        except (ValueError, TypeError):
+            return None, 0.0
+        if vec.size == 0 or float(np.linalg.norm(vec)) <= 1e-12:
+            return None, 0.0
+        raw_ms = doc.get("infer_ms", wall_ms)
+        embed_ms = float(raw_ms) if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool) else wall_ms
         return vec, embed_ms
 
     def _score_augur(self, feat: np.ndarray) -> tuple[np.ndarray, float, str]:
@@ -1012,6 +1028,7 @@ class NpuFleetRouter:
     ) -> RouteDecision:
         """Compute an end-to-end semantic prefix + Augur cost route decision."""
         emb, embed_ms = self._fetch_embedding(prompt)
+        self._thread_state.last_embedding = emb
         match = self.prefix_cache.lookup(
             emb,
             allowed_backends=available_backends,

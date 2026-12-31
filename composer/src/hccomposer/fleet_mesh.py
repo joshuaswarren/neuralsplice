@@ -1660,10 +1660,14 @@ class FleetMeshRouter:
         health: PeerHealthTracker | None = None,
         get_json: GetJson = _default_get_json,
         clock: Clock = time.monotonic,
+        npu_router: Any = None,
+        npu_tier_endpoints: Mapping[str, str] | None = None,
     ) -> None:
         self.config = config
         self._clock = clock
         self.health = health or PeerHealthTracker(config, get_json=get_json, clock=clock)
+        self.npu_router = npu_router
+        self.npu_tier_endpoints = dict(npu_tier_endpoints) if npu_tier_endpoints is not None else None
         self._lock = threading.RLock()
         # Bounded LRU: (prefix_hash, model_key) -> (endpoint_id, expires_at)
         self._prefix_affinity: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
@@ -2186,6 +2190,23 @@ class FleetMeshRouter:
         # on the same node works, the endpoint itself stays healthy.
         return True, True, 502, f"{type(exc).__name__}: {exc}"
 
+    def _plan_route_for_execution(
+        self,
+        body: Mapping[str, Any],
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> MeshRoutePlan:
+        if self.npu_router is None:
+            return self.plan_route(body, headers=headers)
+        plan, _decision = choose_backend_with_npu(
+            self,
+            body,
+            npu_router=self.npu_router,
+            headers=headers,
+            tier_endpoints=self.npu_tier_endpoints,
+        )
+        return plan
+
     def complete_chat(
         self,
         body: Mapping[str, Any],
@@ -2194,7 +2215,7 @@ class FleetMeshRouter:
         endpoint_path: str = "/v1/chat/completions",
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Execute a buffered chat or completion request with pre-first-byte failover."""
-        plan = self.plan_route(body, headers=headers)
+        plan = self._plan_route_for_execution(body, headers=headers)
         attempts = self._attempt_order(plan)
         timeout_s = _answer_timeout(body)
         failover_trace: list[str] = []
@@ -2308,7 +2329,7 @@ class FleetMeshRouter:
         strictly before the first SSE event is yielded so a client never sees
         spliced half-streams from two engines.
         """
-        plan = self.plan_route(body, headers=headers)
+        plan = self._plan_route_for_execution(body, headers=headers)
         attempts = self._attempt_order(plan)
         timeout_s = _answer_timeout(body)
         failover_trace: list[str] = []
@@ -2605,6 +2626,7 @@ def choose_backend_with_npu(
             queue_depths=queue_depths,
             context_tokens=plan.prompt_tokens,
             available_backends=avail_ids,
+            record_prefix=False,
         )
     except Exception:
         return plan, None
@@ -2615,19 +2637,29 @@ def choose_backend_with_npu(
     ) or decision.target_backend
     chosen_idx = next((i for i, c in enumerate(plan.candidates) if c.endpoint.id == preferred_id), None)
     if chosen_idx is None or chosen_idx == 0:
-        return plan, decision
-    reordered = (plan.candidates[chosen_idx], *plan.candidates[:chosen_idx], *plan.candidates[chosen_idx + 1 :])
-    return (
-        MeshRoutePlan(
+        final_plan = plan
+    else:
+        reordered = (plan.candidates[chosen_idx], *plan.candidates[:chosen_idx], *plan.candidates[chosen_idx + 1 :])
+        final_plan = MeshRoutePlan(
             requested_model=plan.requested_model,
             prefix_hash=plan.prefix_hash,
             priority=plan.priority,
             prompt_tokens=plan.prompt_tokens,
             candidates=reordered,
             unavailable=plan.unavailable,
-        ),
-        decision,
-    )
+        )
+    if body.get("cache_prompt") is not False:
+        thread_state = getattr(npu_router, "_thread_state", None)
+        last_emb = getattr(thread_state, "last_embedding", None)
+        prefix_cache = getattr(npu_router, "prefix_cache", None)
+        if last_emb is not None and prefix_cache is not None:
+            with suppress(Exception):
+                prefix_cache.record(
+                    final_plan.chosen.endpoint.id,
+                    last_emb,
+                    prompt_tokens=plan.prompt_tokens,
+                )
+    return final_plan, decision
 
 
 # --------------------------------------------------------------- HTTP server --
