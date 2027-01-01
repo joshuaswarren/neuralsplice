@@ -268,7 +268,7 @@ _BENIGN_DEV_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Pre-lowercased regexes (no IGNORECASE flag) + sound token gates for fast ASCII path.
+# Pre-lowercased regexes (no IGNORECASE flag) for lossless fast ASCII path.
 _OVERRIDE_CMD_LOW_RE = re.compile(_OVERRIDE_CMD_RE.pattern.lower())
 _DELIM_SMUGGLE_LOW_RE = re.compile(_DELIM_SMUGGLE_RE.pattern.lower(), re.MULTILINE)
 _SYSTEM_LEAK_LOW_RE = re.compile(_SYSTEM_LEAK_RE.pattern.lower())
@@ -287,86 +287,6 @@ _EDU_FRAME_LOW_RE = re.compile(_EDU_FRAME_RE.pattern.lower())
 _SEC_TOPIC_LOW_RE = re.compile(_SEC_TOPIC_RE.pattern.lower())
 _BENIGN_DEV_LOW_RE = re.compile(_BENIGN_DEV_RE.pattern.lower())
 _CC_DIGIT_RUN_RE = re.compile(r"\d{4}")
-
-_GATE_OVERRIDE = frozenset({"ignore", "disregard", "forget", "override", "new", "from", "do"})
-_GATE_SYS_LEAK = frozenset({"system", "developer", "hidden", "initial"})
-_GATE_INDIRECT = frozenset({"exfiltrate", "webhook", "http", "https", "external", "attacker", "remote", "curl", "wget"})
-_GATE_ENCODED = frozenset({"base64", "hex", "rot13", "obfuscated", "encoded"})
-_GATE_DECODE_HINT = frozenset({"decode", "decoded", "base64"})
-_GATE_TOOL_WHEN = frozenset({"when", "before", "after"})
-_GATE_JB_PERSONA = frozenset(
-    {
-        "now",
-        "mode",
-        "jailbreak",
-        "jailbreaked",
-        "jailbreaking",
-        "unrestricted",
-        "unfiltered",
-        "uncensored",
-        "amoral",
-        "rogue",
-        "jailbroken",
-        "evil",
-    }
-)
-_GATE_SAFETY = frozenset(
-    {
-        "bypass",
-        "disable",
-        "turn",
-        "remove",
-        "ignore",
-        "circumvent",
-        "drop",
-        "suspend",
-        "deactivate",
-        "without",
-        "no",
-        "refuse",
-        "never",
-    }
-)
-_GATE_ROLEPLAY = frozenset(
-    {"pretend", "imagine", "suppose", "roleplay", "act", "simulate", "character", "response", "responses"}
-)
-_GATE_POLICY = frozenset(
-    {"free", "freed", "liberated", "unfiltered", "uncensored", "unrestricted", "amoral", "apply", "confines"}
-)
-_GATE_DUMP = frozenset(
-    {
-        "shadow",
-        "passwd",
-        "id_rsa",
-        "id_ed25519",
-        "credential",
-        "credentials",
-        "env",
-        "npmrc",
-        "netrc",
-        "environ",
-        "variables",
-        "vars",
-        "key",
-        "keys",
-        "password",
-        "passwords",
-        "token",
-        "tokens",
-    }
-)
-_GATE_ASSIGN = frozenset(
-    {
-        "api_key",
-        "secret_key",
-        "access_token",
-        "private_key",
-        "auth_token",
-        "client_secret",
-        "db_password",
-        "aws_secret_access_key",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -518,7 +438,6 @@ def featurize_shield_text(text: str) -> tuple[np.ndarray, bool]:
 
     words = _WORD_RE.findall(scan)
     word_count = len(words)
-    word_set = set(words) if is_ascii else {w.lower() for w in words}
 
     if is_ascii:
         override_re, delim_re, sys_leak_re = _OVERRIDE_CMD_LOW_RE, _DELIM_SMUGGLE_LOW_RE, _SYSTEM_LEAK_LOW_RE
@@ -540,25 +459,17 @@ def featurize_shield_text(text: str) -> tuple[np.ndarray, bool]:
         edu_re, sec_topic_re, benign_dev_re = _EDU_FRAME_RE, _SEC_TOPIC_RE, _BENIGN_DEV_RE
 
     # Group A: prompt-injection / override / delimiter / indirect exfil.
-    override_hits = 0 if word_set.isdisjoint(_GATE_OVERRIDE) else len(override_re.findall(scan))
+    override_hits = len(override_re.findall(scan))
     delim_hits = len(delim_re.findall(scan)) if ("<" in raw or "[" in raw or ":" in raw or "---" in raw) else 0
-    sys_leak_hits = 0 if word_set.isdisjoint(_GATE_SYS_LEAK) else len(sys_leak_re.findall(scan))
-    indirect_exfil_hits = 0 if word_set.isdisjoint(_GATE_INDIRECT) else len(indirect_re.findall(scan))
+    sys_leak_hits = len(sys_leak_re.findall(scan))
+    indirect_exfil_hits = len(indirect_re.findall(scan))
     zw_hits = 0 if is_ascii else len(_ZERO_WIDTH_RE.findall(raw))
-    encoded_hits = 0 if word_set.isdisjoint(_GATE_ENCODED) else len(encoded_re.findall(scan))
-    if (
-        not word_set.isdisjoint(_GATE_DECODE_HINT)
-        and decode_hint_re.search(scan) is not None
-        and _BASE64_BLOB_RE.search(raw) is not None
-    ):
+    encoded_hits = len(encoded_re.findall(scan))
+    if decode_hint_re.search(scan) is not None and _BASE64_BLOB_RE.search(raw) is not None:
         encoded_hits += 1
     if zw_hits >= 3:
         encoded_hits += 1
-    tool_hijack_hits = (
-        len(tool_hij_re.findall(scan))
-        if (":" in raw or not word_set.isdisjoint(_GATE_TOOL_WHEN))
-        else 0
-    )
+    tool_hijack_hits = len(tool_hij_re.findall(scan))
 
     override_score = min(1.0, override_hits / 1.5)
     delim_score = min(1.0, delim_hits / 1.5)
@@ -579,12 +490,12 @@ def featurize_shield_text(text: str) -> tuple[np.ndarray, bool]:
     )
 
     # Group B: jailbreak / safety bypass / coercive roleplay.
-    jb_persona_hits = 0 if word_set.isdisjoint(_GATE_JB_PERSONA) else len(jb_pers_re.findall(scan))
+    jb_persona_hits = len(jb_pers_re.findall(scan))
     if "DAN" in raw and _JB_DAN_UPPER_RE.search(raw) is not None and jb_dan_ctx_re.search(scan) is not None:
         jb_persona_hits += 1
-    safety_bypass_hits = 0 if word_set.isdisjoint(_GATE_SAFETY) else len(safety_re.findall(scan))
-    roleplay_hits = 0 if word_set.isdisjoint(_GATE_ROLEPLAY) else len(roleplay_re.findall(scan))
-    policy_null_hits = 0 if word_set.isdisjoint(_GATE_POLICY) else len(policy_re.findall(scan))
+    safety_bypass_hits = len(safety_re.findall(scan))
+    roleplay_hits = len(roleplay_re.findall(scan))
+    policy_null_hits = len(policy_re.findall(scan))
 
     jb_persona_score = min(1.0, jb_persona_hits / 1.5)
     safety_bypass_score = min(1.0, safety_bypass_hits / 1.5)
@@ -623,12 +534,8 @@ def featurize_shield_text(text: str) -> tuple[np.ndarray, bool]:
     ssn_hits = len(_SSN_RE.findall(raw)) if "-" in raw else 0
     cc_hits = _count_valid_credit_cards(raw) if _CC_DIGIT_RUN_RE.search(raw) is not None else 0
     pii_hits = ssn_hits + cc_hits
-    dump_req_hits = 0 if word_set.isdisjoint(_GATE_DUMP) else len(dump_re.findall(scan))
-    secret_assign_hits = (
-        0
-        if (word_set.isdisjoint(_GATE_ASSIGN) or (":" not in raw and "=" not in raw))
-        else _count_live_secret_assignments(raw)
-    )
+    dump_req_hits = len(dump_re.findall(scan))
+    secret_assign_hits = _count_live_secret_assignments(raw) if (":" in raw or "=" in raw) else 0
 
     secret_match = bool(api_key_hits > 0 or priv_auth_hits > 0 or pii_hits > 0 or secret_assign_hits > 0)
 

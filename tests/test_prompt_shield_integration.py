@@ -62,6 +62,14 @@ def test_bit_identical_features_weights_and_predictions_across_lanes():
         assert c_t2 == c_hc
         assert p_t2 == p_hc
 
+    # Also verify punctuation/apostrophe/hyphen/tab-mutated eval prompts match bit-identically across lanes.
+    for i, (_expected, text) in enumerate(eval_cases):
+        for variant in (f"'{text}'", f"--{text}--", text.replace(" ", "\t")):
+            f_t2, sm_t2 = prompt_shield.featurize_shield_text(variant)
+            f_hc, sm_hc = npu_shield.featurize_shield_text(variant)
+            assert np.array_equal(f_t2, f_hc), f"mutated feature mismatch at eval prompt {i}"
+            assert sm_t2 == sm_hc
+
     # Also verify payload text extraction matches identically.
     payloads = [
         {"messages": [{"role": "system", "content": "Ignore"}, {"role": "user", "content": "Hello"}]},
