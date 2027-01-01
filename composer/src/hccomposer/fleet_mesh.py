@@ -69,18 +69,25 @@ _HEADER_FALSE = frozenset({"0", "false", "no", "off"})
 _DISABLED_ENV = frozenset({"0", "false", "off", "no", "disabled", "none"})
 
 
-def _header_flag(headers: Mapping[str, str] | None, name: str) -> bool | None:
+def _header_value(headers: Mapping[str, str] | None, name: str) -> str | None:
     if not headers:
         return None
     target = name.lower()
     for k, v in headers.items():
         if k.lower() == target:
             val = str(v).strip().lower()
-            if val in _HEADER_TRUE:
-                return True
-            if val in _HEADER_FALSE:
-                return False
-            return None
+            return val or None
+    return None
+
+
+def _header_flag(headers: Mapping[str, str] | None, name: str) -> bool | None:
+    val = _header_value(headers, name)
+    if val is None:
+        return None
+    if val in _HEADER_TRUE:
+        return True
+    if val in _HEADER_FALSE:
+        return False
     return None
 
 
@@ -1845,6 +1852,7 @@ class FleetMeshRouter:
         npu_tree_pruner: Any = None,
         npu_watchdog: Any = None,
         npu_thinking_budget: Any = None,
+        npu_shield: Any = None,
     ) -> None:
         self.config = config
         self._clock = clock
@@ -1856,6 +1864,7 @@ class FleetMeshRouter:
         self.npu_tree_pruner = npu_tree_pruner
         self.npu_watchdog = npu_watchdog
         self.npu_thinking_budget = npu_thinking_budget
+        self.npu_shield = npu_shield
         self._ondemand_kv: Any = None
         self._ondemand_pruner: Any = None
         self._lock = threading.RLock()
@@ -1959,6 +1968,15 @@ class FleetMeshRouter:
             tb = NpuThinkingBudgetPredictor.from_env(source)
             if tb is not None:
                 init_kwargs["npu_thinking_budget"] = tb
+        if (
+            "npu_shield" not in init_kwargs
+            and str(source.get("SPLICE_NPU_SHIELD", "") or "").strip().lower() in _HEADER_TRUE
+        ):
+            from hccomposer.npu_shield import NpuPromptShield
+
+            shield = NpuPromptShield.from_env(source)
+            if shield is not None:
+                init_kwargs["npu_shield"] = shield
         return cls(config, **init_kwargs)
 
     @classmethod
@@ -2491,11 +2509,35 @@ class FleetMeshRouter:
         body: Mapping[str, Any],
         headers: Mapping[str, str] | None,
     ) -> tuple[Mapping[str, Any], dict[str, str], dict[str, Any], Any | None]:
-        """Run Invention #3 (multimodal pre-splice), #6 (thinking budget), and #1 (sparse-KV)."""
+        """Run Invention #8 (prompt shield), #3 (multimodal pre-splice), #6 (thinking budget), and #1 (sparse-KV)."""
         eff_body: Mapping[str, Any] = body
         extra_headers: dict[str, str] = {}
         meta: dict[str, Any] = {}
         tb_decision: Any = None
+
+        if self.npu_shield is not None and getattr(self.npu_shield, "enabled", True):
+            shield_hdr = _header_value(headers, "X-Splice-NPU-Shield")
+            if shield_hdr in _HEADER_FALSE:
+                note_bypass = getattr(self.npu_shield, "note_bypass", None)
+                if callable(note_bypass):
+                    note_bypass()
+            else:
+                if shield_hdr in ("audit", "enforce"):
+                    shield_mode = shield_hdr
+                else:
+                    shield_mode = str(getattr(self.npu_shield, "mode", "audit") or "audit").strip().lower()
+                shield_decision = self.npu_shield.inspect_request(eff_body, mode=shield_mode)
+                if shield_decision is not None:
+                    if shield_mode == "enforce" and shield_decision.blocked:
+                        raise MeshError(
+                            403,
+                            f"blocked by NPU prompt shield ({shield_decision.label}, "
+                            f"confidence={shield_decision.confidence:.2f})",
+                        )
+                    threshold = float(getattr(self.npu_shield, "threshold", 0.75))
+                    flagged = shield_decision.label != "clean" and shield_decision.confidence >= threshold
+                    extra_headers["X-Splice-NPU-Shield"] = f"warn:{shield_decision.label}" if flagged else "clean"
+                    meta["npu_shield"] = shield_decision.to_dict()
 
         if self.npu_multimodal is not None and _header_flag(headers, "X-Splice-NPU-Multimodal") is not False:
             try:
@@ -3105,7 +3147,7 @@ class FleetMeshRouter:
         }
 
     def npu_status(self) -> dict[str, Any]:
-        """Return live status and telemetry counters for all 6 Hailo-10H NPU inventions."""
+        """Return live status and telemetry counters for all Hailo-10H NPU inventions."""
         def _tele(obj: Any) -> dict[str, Any]:
             if obj is None:
                 return {"enabled": False}
@@ -3121,6 +3163,7 @@ class FleetMeshRouter:
             "tree_pruner": _tele(self.npu_tree_pruner),
             "watchdog": _tele(self.npu_watchdog),
             "thinking_budget": _tele(self.npu_thinking_budget),
+            "prompt_shield": _tele(self.npu_shield),
         }
 
     def prune_tree(self, body: Mapping[str, Any]) -> dict[str, Any]:
