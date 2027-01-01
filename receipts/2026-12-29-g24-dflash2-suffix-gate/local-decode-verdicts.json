@@ -1,0 +1,174 @@
+[
+  {
+    "ci95": [
+      1.2707291701891084,
+      1.5686844489606042
+    ],
+    "failed": [
+      "point_ratio",
+      "ci_low",
+      "perplexity"
+    ],
+    "mean_ratio": 1.412685768723735,
+    "passed": false,
+    "prompt_ratio_max": 1.9384623935385097,
+    "prompt_ratio_min": 1.1172739280778612,
+    "prompts_at_or_above_2x": 0,
+    "prompts_paired": 12,
+    "receipt_speedup": 1.369,
+    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-17-gb10-llamacpp-dflash2-managed/panel-3190633/rows.json",
+    "rows_sha256": "ce78ad8494bd8061b9454774cda071a9b3a82dc6518d476ac1373a9e779f58d6",
+    "run": "GB10 (dgx-spark), llama.cpp, Qwen4-35B-A3B UD-Q4_K_M, DFlash2 Q8_0, k=3",
+    "token_parity": {
+      "identical": 132,
+      "legs": 132
+    }
+  },
+  {
+    "ci95": [
+      1.1173026772326151,
+      1.371648507732209
+    ],
+    "failed": [
+      "point_ratio",
+      "ci_low",
+      "perplexity"
+    ],
+    "mean_ratio": 1.2352975851187966,
+    "passed": false,
+    "prompt_ratio_max": 1.7106197753039356,
+    "prompt_ratio_min": 0.971607454174881,
+    "prompts_at_or_above_2x": 0,
+    "prompts_paired": 12,
+    "receipt_speedup": 1.1882,
+    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-15-gb10-dflash2-managed-decode/rows.json",
+    "rows_sha256": "1c56f1aec71392d95bb39efac0d46891f4845ac33838addde085594c1e93c296",
+    "run": "GB10 (dgx-spark), managed, Swift-Qwen4-35B-A3B Q4_K_M, DFlash2 Q8_0, k=3",
+    "token_parity": {
+      "identical": 132,
+      "legs": 132
+    }
+  },
+  {
+    "ci95": [
+      0.9282853024641576,
+      1.0895529073841204
+    ],
+    "failed": [
+      "point_ratio",
+      "ci_low",
+      "perplexity"
+    ],
+    "mean_ratio": 1.0044310870041278,
+    "passed": false,
+    "prompt_ratio_max": 1.3687223063621434,
+    "prompt_ratio_min": 0.7110691297278534,
+    "prompts_at_or_above_2x": 0,
+    "prompts_paired": 12,
+    "receipt_speedup": 1.0017,
+    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-16-gb10-dflash2-base-quiet/run-fixed/rows.json",
+    "rows_sha256": "c3167224061a55d982cb41510b40af0312be19ca8f93b46d7c8e56e6594a7834",
+    "run": "GB10 (gb10-host), Qwen4-35B-A3B UD-Q4_K_M, DFlash2 Q8_0, k=4",
+    "token_parity": {
+      "identical": 84,
+      "legs": 84
+    }
+  },
+  {
+    "ci95": [
+      1.0045963646989988,
+      1.1570895252366116
+    ],
+    "failed": [
+      "point_ratio",
+      "ci_low",
+      "perplexity"
+    ],
+    "mean_ratio": 1.07593982151231,
+    "passed": false,
+    "prompt_ratio_max": 1.2701346483769975,
+    "prompt_ratio_min": 0.929328820223897,
+    "prompts_at_or_above_2x": 0,
+    "prompts_paired": 8,
+    "receipt_speedup": 1.0597,
+    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-16-rtx3090-qwen4-dflash2-managed/heldout-k2/rows.json",
+    "rows_sha256": "51d877f91374414a5d305b273679ee5590abd267cdd11b12615a1f1919984902",
+    "run": "RTX 3090, Qwen4-35B-A3B IQ3_XXS, DFlash2 Q8_0, k=2 (held-out panel)",
+    "token_parity": {
+      "identical": 88,
+      "legs": 88
+    }
+  },
+  {
+    "ci95": [
+      0.6903323559554879,
+      0.7826204624148936
+    ],
+    "failed": [
+      "point_ratio",
+      "ci_low",
+      "perplexity"
+    ],
+    "mean_ratio": 0.7322394828353507,
+    "passed": false,
+    "prompt_ratio_max": 0.9147172548337079,
+    "prompt_ratio_min": 0.641980363730437,
+    "prompts_at_or_above_2x": 0,
+    "prompts_paired": 11,
+    "receipt_speedup": 0.7135,
+    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-16-5060ti-dflash2-managed-decode/rows.json",
+    "rows_sha256": "12ca89955d314997bbb092d09d1688abb83797b0b7340069ab5f4d6f0159618c",
+    "run": "RTX 5060 Ti, Qwen4-35B-A3B IQ2X-mix, DFlash2 Q4_K_M, k=3",
+    "token_parity": {
+      "identical": 132,
+      "legs": 132
+    }
+  },
+  {
+    "ci95": [
+      0.8663919092862251,
+      0.9507495003846458
+    ],
+    "failed": [
+      "point_ratio",
+      "ci_low",
+      "perplexity"
+    ],
+    "mean_ratio": 0.9133332086392393,
+    "passed": false,
+    "prompt_ratio_max": 1.0426071337446923,
+    "prompt_ratio_min": 0.6958247198553321,
+    "prompts_at_or_above_2x": 0,
+    "prompts_paired": 12,
+    "receipt_speedup": 0.8917,
+    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-17-gb10-prismml-dflash2-managed/panel-3286775/rows.json",
+    "rows_sha256": "77fd99a02a7f32d6549d90dc04e74832f175dea314eef4671eb202d4cffbd22a",
+    "run": "GB10 (dgx-spark), PrismML, Qwen4-35B-A3B UD-Q4_K_M, DFlash2 Q8_0, k=3",
+    "token_parity": {
+      "identical": 84,
+      "legs": 84
+    }
+  },
+  {
+    "ci95": [
+      0.7862399364417942,
+      0.8552198614184289
+    ],
+    "failed": [
+      "point_ratio",
+      "ci_low",
+      "perplexity"
+    ],
+    "mean_ratio": 0.819525923707235,
+    "passed": false,
+    "prompt_ratio_max": 0.9306867975310191,
+    "prompt_ratio_min": 0.7418421753228538,
+    "prompts_at_or_above_2x": 0,
+    "prompts_paired": 11,
+    "receipt_speedup": null,
+    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-18-b60-vulkan-iq2x-dflash2/abba/rows.jsonl",
+    "rows_sha256": "c7c1ccc444f8b6c9b0211f0a7a6098a3ba99cfe353e9fb8131b78381e6faa657",
+    "run": "Intel Arc Pro B60 (Vulkan), Qwen4-35B-A3B IQ2X",
+    "token_parity": null
+  }
+]
