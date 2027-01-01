@@ -129,6 +129,15 @@ inline float proj_norm_floor(int32_t r) {
     return ceil_f32(std::sqrt((double) r) * FLT_MIN);
 }
 
+// Roundoff budget for the squared-norm reductions and r projection dots.
+inline double residual_roundoff(int32_t d, int32_t r) {
+    return (4.0 * d * r + 2.0 * (d + (double) r) + 8.0) * DBL_EPSILON;
+}
+
+inline double residual_upper(double full_sq, double proj_sq, double roundoff) {
+    return std::sqrt(std::max(0.0, full_sq - proj_sq) + full_sq * roundoff);
+}
+
 inline double exact_row_ub(const float * p, int32_t r, const double * hq,
                            double res_norm_v, double hperp, double slack,
                            double projection_error) {
@@ -920,6 +929,7 @@ inline MerlinHead merlin_index_build(uint32_t V, int32_t d, int32_t r,
     double * acc = ix.hq_buf.data();
     const float * q_ptr = ix.q.data();
     const float min_norm = merlin_detail::proj_norm_floor(r);
+    const double roundoff = merlin_detail::residual_roundoff(d, r);
     for (uint32_t v = 0; v < V; v++) {
         const float * w = row_at(v);
         const double w2 = merlin_detail::project_vec(w, q_ptr, d, r, acc);
@@ -932,8 +942,7 @@ inline MerlinHead merlin_index_build(uint32_t V, int32_t d, int32_t r,
             p2 += aj * aj;
             stored_p2 += stored * stored;
         }
-        // For orthonormal Q: ||resid||^2 = ||w||^2 - ||proj||^2 exactly.
-        ix.res_norm[v] = std::sqrt(std::max(0.0, w2 - p2));
+        ix.res_norm[v] = merlin_detail::residual_upper(w2, p2, roundoff);
         ix.proj_norm_f[v] = std::max(merlin_detail::ceil_f32(std::sqrt(stored_p2)), min_norm);
     }
     ix.ub.resize(V);
@@ -993,7 +1002,7 @@ inline int32_t merlin_argmax(MerlinHead & ix, const float * h,
         // A nonzero subnormal can lose significant bits or round to zero.
         if (!(a <= 1e15) || (a != 0.0 && a < FLT_MIN)) hq_fits_fp32_screen = false;
     }
-    const double hperp = std::sqrt(std::max(0.0, h2 - hq2));
+    const double hperp = merlin_detail::residual_upper(h2, hq2, merlin_detail::residual_roundoff(d, r));
 
     // Slack covering fp32-class error in both the sketch dot and the
     // residual bound, applied to |approx| + bound scale.

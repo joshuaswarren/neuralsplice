@@ -470,6 +470,21 @@ int main() {
         assert(merlin_argmax(ix, h, fp32_dot) == 0);
     }
 
+    // 19. Subtracting near-equal squared norms must not erase a residual.
+    // Exercise cancellation in the indexed weight and in the query.
+    for (bool query_cancellation : {false, true}) {
+        const float Q[] = {1.0f, 0.0f};
+        const std::vector<float> h = query_cancellation
+            ? std::vector<float>{1.0f, 0x1p-30f} : std::vector<float>{0.0f, 1.0f};
+        const std::vector<float> W = query_cancellation
+            ? std::vector<float>{0.0f, 0.5f, 0.0f, 1.0f}
+            : std::vector<float>{0.0f, 0x1p-31f, 1.0f, 0x1p-30f};
+        auto ix = merlin_index_build(W.data(), 2, 2, 1, Q);
+        assert(brute(W, 2, 2, h) == 1);
+        assert(merlin_argmax(ix, h.data(),
+            [&](uint32_t v, const float * hh) { return dot_f64(v, hh, W, 2); }) == 1);
+    }
+
     fprintf(stderr, "merlin_head: all tests passed\n");
     return 0;
 }
