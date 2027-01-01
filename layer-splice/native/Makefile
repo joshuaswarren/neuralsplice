@@ -14,6 +14,7 @@ LLAMA_BUILD ?= $(LLAMA_SRC)/build-ls
 llama_flags = $(shell grep -q llama_ls_set_layer_range $(1)/include/llama.h && echo -DHAVE_LLAMA_LS; \
                       grep -q llama_ls_arch_split_support $(1)/include/llama.h && echo -DHAVE_LLAMA_LS_ARCH; \
                       grep -q llama_state_seq_get_data $(1)/include/llama.h && echo -DHAVE_LLAMA_STATE_SEQ; \
+                      grep -q LLAMA_LOAD_MODE_MMAP $(1)/include/llama.h && echo -DHAVE_LLAMA_LOAD_MODE; \
                       grep -q n_rs_seq $(1)/include/llama.h && echo -DHAVE_LLAMA_RS_SEQ; \
                       grep -q n_outputs_max_per_seq $(1)/include/llama.h && \
                       grep -q llama_get_sampled_candidates_count_ith $(1)/include/llama.h && echo -DHAVE_LLAMA_TOP2; \

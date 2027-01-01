@@ -10,6 +10,33 @@ Runnable adapters use the frozen C99 `lsp1.h` SHM ABI
 - **PLANNED** — assigned, not started
 - **OPEN** — not yet runnable
 
+### Linux llama.cpp mmap opt-in
+
+On a Linux Vulkan driver whose AUTO detection declines mmap on an integrated GPU,
+set `LS_LLAMA_MMAP=1` for `ls-worker-llamacpp` before starting the normal managed
+worker. This only requests `LLAMA_LOAD_MODE_MMAP`; every other default, including
+on non-Linux platforms, is unchanged. A build whose header lacks load modes warns
+and keeps its default. Rebuild with the usual paths, for example:
+
+```sh
+make -C layer-splice/native LLAMA_SRC=/path/to/llama.cpp \
+    LLAMA_BUILD=/path/to/llama-build ls-worker-llamacpp
+```
+
+The tradeoff is real file-backed model mappings and their page-cache/residency
+pressure instead of AUTO's loading choice; this is not a speedup claim, GPU-memory
+claim, Halo Context dependency, or change to admission. Reproduce the Strix Halo
+check by starting the normal managed setup with the flag, then substituting the
+registered native holder and GGUF path below:
+
+```sh
+grep -F 'MODEL.gguf' /proc/PID/maps   # real GGUF mappings, owned by the holder
+```
+
+The worker must still report its stats, serve a response, match the managed greedy
+reference, and shut down cleanly. A missing GGUF mapping must still fail xkv
+admission; never substitute another process's maps.
+
 The current llama.cpp patch declares 17 architectures with range and
 sub-layer cuts plus two range-only (QWEN4EXP, INKLING2). This is not 19
 live parity results: [the multiarch receipt](receipts/f4-qwen35-multiarch-parity.json)
