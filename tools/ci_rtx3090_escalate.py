@@ -14,10 +14,13 @@ unexpected owner, an unrecognized verdict or an unread issue list fails
 closed and files nothing.
 
 On FAIL, if no open issue already tracks that revision permalink, it opens
-one titled ``[P0] RTX 3090 external retest regression``, labelled
-``rtx-3090-retest``, ``priority:P0`` and ``bug``. The body is generated
-here: the ``Regression-Id`` permalink, the priority, and the closure steps.
-External Markdown is never copied into the issue or the log.
+one titled ``[P0] RTX 3090 external retest regression (<revision>) at
+<commit>: <failing case>``, labelled ``rtx-3090-retest``, ``priority:P0``
+and ``bug``. The body is generated here: the ``Regression-Id`` permalink,
+the priority, the closure steps, the failing case names and the retested
+commit. The case names are the only external text that is copied, and they
+are sanitized (markdown-active characters stripped, length-capped) summary
+labels - never raw report Markdown, evidence text or logs.
 
 An open ``rtx-3090-retest`` issue that lacks ``priority:P0`` gets that label
 added, whether or not this revision is a new failure. A fix pull request is
@@ -34,8 +37,16 @@ Exit codes:
      was not assigned
   2  the report or the open-issue list could not be proved; nothing written
 
-``GITHUB_TOKEN`` is sent only to ``/repos/`` calls. The public gist is read
-anonymously. ``--dry-run`` prints the writes and performs none.
+``GITHUB_TOKEN`` is sent on every call when present, the gist read included:
+the self-hosted runners share one egress IP, and anonymous api.github.com
+reads from that IP are rate-limited - the 2027-01-01 escalation run failed
+with HTTP 403 reading the gist while the token-authenticated gate on the
+same runner succeeded seconds earlier. ``--dry-run`` prints the writes and
+performs none.
+
+A FAIL report that names no 40-hex commit it tested (``git rev-parse HEAD``
+or the exact-upstream ``tree/<sha>`` link) fails closed: the tracker must
+carry the commit hash.
 
 Standard library only.
 """
@@ -82,7 +93,7 @@ LABELS = {
 
 _SECTIONS = {"", "headline", "summary", "requested gates", "requested checks", "results"}
 _PREFIX = re.compile(
-    r"^(overall|completed suite|status|verdict|result|retest)\s*:\s*"
+    r"^(overall|completed suite|status|verdict|result|retest)\s*:\s*", re.IGNORECASE
 )
 _PASS = re.compile(
     r"(no regressions?|regressions?:\s*(none|fixed|resolved)|all checks passed)\b"
@@ -98,6 +109,14 @@ _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _GIST = re.compile(r"[0-9a-f]{32}")
 _AUTHOR = re.compile(r"[A-Za-z0-9-]+\Z")
 _FILENAME = re.compile(r"[A-Za-z0-9._-]+\Z")
+_REV_PARSE = re.compile(r"rev-parse\s+HEAD", re.IGNORECASE)
+_UPSTREAM_TREE = re.compile(r"joshuaswarren/neuralsplice/tree/([0-9a-f]{40})\b")
+_MARKDOWN_ACTIVE = re.compile(r"[\x00-\x1f\x7f`*_\[\]<>\\]")
+_URL_SCHEME = re.compile(r"https?://", re.IGNORECASE)
+_SPACES = re.compile(r"\s+")
+MAX_CASES = 10
+MAX_CASE_CHARS = 200
+MAX_TITLE_CASE_CHARS = 120
 
 
 class ReadError(Exception):
@@ -118,14 +137,17 @@ def _token() -> str | None:
 
 
 def _call(method: str, url: str, timeout: float, payload: dict | None) -> tuple[int, Any, str]:
-    """One GitHub API call. The gist is anonymous; repo calls send the token."""
+    """One GitHub API call. Every call sends the token when one is set, the
+    gist read included: the self-hosted runners share one egress IP and
+    anonymous reads from it are rate-limited (HTTP 403, run of 2027-01-01).
+    """
     path = urllib.parse.urlparse(url).path
     request = urllib.request.Request(url, method=method)
     request.add_header("Accept", "application/vnd.github+json")
     request.add_header("X-GitHub-Api-Version", "2022-11-28")
     request.add_header("User-Agent", "neuralsplice-rtx-3090-escalate")
     token = _token()
-    if token and path.startswith("/repos/"):
+    if token:
         request.add_header("Authorization", f"Bearer {token}")
     data = None
     if payload is not None:
@@ -219,6 +241,82 @@ def verdict(markdown: str) -> str:
     if not results or "UNKNOWN" in results:
         return "UNKNOWN"
     return "PENDING" if "PENDING" in results else "PASS"
+
+
+def sanitize(text: str, limit: int = MAX_CASE_CHARS) -> str:
+    """Flatten one external summary label into one issue-safe line: no
+    markdown-active or control characters, no link scheme (a bare host does
+    not autolink), collapsed spaces, length-capped."""
+    cleaned = _SPACES.sub(" ", _MARKDOWN_ACTIVE.sub(" ", _URL_SCHEME.sub("", text))).strip()
+    if len(cleaned) > limit:
+        cleaned = cleaned[:limit].rstrip() + "..."
+    return cleaned
+
+
+def failing_cases(markdown: str) -> list[str]:
+    """Check names whose Result in the summary sections is a failure, in
+    report order. The names are external: sanitize() them before they leave
+    this module."""
+    cases: list[str] = []
+    section = ""
+    for line in prose(markdown):
+        stripped = line.replace("*", "").replace("`", "")
+        lowered = stripped.lower()
+        if stripped.startswith("## "):
+            section = stripped[3:].strip().lower()
+            continue
+        if section not in _SECTIONS:
+            continue
+        name = None
+        if stripped.startswith("|"):
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if (len(cells) >= 2 and not _TABLE_SKIP.fullmatch(cells[1])
+                    and _FAIL.match(cells[1].lower())):
+                name = cells[0]
+        elif _FAIL.match(_PREFIX.sub("", lowered)):
+            name = _PREFIX.sub("", stripped) or stripped
+        if name is None:
+            continue
+        cleaned = sanitize(name)
+        if cleaned and cleaned not in cases:
+            cases.append(cleaned)
+        if len(cases) >= MAX_CASES:
+            break
+    return cases
+
+
+def tracker_cases(markdown: str, status: str) -> list[str]:
+    """The failing case names a tracker for this report opens with: the
+    summary FAIL rows, else the report title, else a literal."""
+    if status != "FAIL":
+        return []
+    cases = failing_cases(markdown)
+    if cases:
+        return cases
+    for line in prose(markdown):
+        if line.startswith("# "):
+            named = sanitize(line[2:])
+            if named:
+                return [named]
+            break
+    return ["unnamed retest case"]
+
+
+def retested_commit(markdown: str) -> str:
+    """The 40-hex commit the report tested: the hash after `git rev-parse
+    HEAD` in the prose, else the exact-upstream `tree/<sha>` link. A report
+    that names no commit cannot open a tracker that carries one."""
+    for line in prose(markdown):
+        marker = _REV_PARSE.search(line)
+        if marker:
+            found = _REVISION.search(line[marker.end():])
+            if found:
+                return found[0]
+    for line in prose(markdown):
+        found = _UPSTREAM_TREE.search(line)
+        if found:
+            return found[1]
+    raise ReadError("retest report names no 40-hex commit it tested")
 
 
 def label_names(raw: Any) -> set[str]:
@@ -353,18 +451,43 @@ def add_label(api: str, repo: str, number: int, name: str, timeout: float) -> No
         raise WriteError(f"#{number} came back without {name}")
 
 
-def issue_body(permalink: str) -> str:
+def issue_title(permalink: str, cases: list[str], commit: str) -> str:
+    revision = permalink.rsplit("/", 1)[-1]
+    primary = sanitize(cases[0] if cases else "unnamed retest case", MAX_TITLE_CASE_CHARS)
+    more = f" +{len(cases) - 1} more" if len(cases) > 1 else ""
+    return (
+        f"[P0] RTX 3090 external retest regression ({revision[:12]}) "
+        f"at {commit[:12]}: {primary}{more}"
+    )
+
+
+def issue_body(permalink: str, cases: list[str], commit: str,
+               detected_at: str | None = None) -> str:
+    named = "\n".join(f"Failing case: {case}" for case in cases) or (
+        "Failing case: unnamed retest case"
+    )
+    detected = (
+        f"Detected at: {detected_at} (main HEAD of the run that opened this issue)\n"
+        if detected_at else ""
+    )
     return (
         f"Regression-Id: {permalink}\n"
         "\n"
         "Priority: P0\n"
+        "\n"
+        f"{named}\n"
+        f"Retested commit: {commit}\n"
+        f"{detected}"
+        f"Report revision: {permalink}\n"
         "\n"
         "An external RTX 3090 retest reported a failure. "
         "`.github/workflows/rtx-3090-retest-escalate.yaml` opened this issue "
         "and assigned priority P0 so the 24 h filing SLA in "
         "docs/rtx3090-retest.md does not depend on someone noticing the report.\n"
         "\n"
-        f"The report is {permalink}. This issue does not copy the external Markdown.\n"
+        f"The report is {permalink}. This issue does not copy the external Markdown: "
+        "only the sanitized failing case labels and the tested commit above are "
+        "taken from the report.\n"
         "\n"
         "Reproducing on a clean main build still has to add the evidence that "
         "page lists (command, build SHAs, first divergent token, stats payload, "
@@ -381,15 +504,15 @@ def issue_body(permalink: str) -> str:
     )
 
 
-def create_issue(api: str, repo: str, permalink: str, timeout: float) -> dict:
-    revision = permalink.rsplit("/", 1)[-1]
+def create_issue(api: str, repo: str, permalink: str, cases: list[str], commit: str,
+                 detected_at: str | None, timeout: float) -> dict:
     status, payload, _link = _call(
         "POST",
         f"{api}/repos/{repo}/issues",
         timeout,
         {
-            "title": f"[P0] RTX 3090 external retest regression ({revision[:12]})",
-            "body": issue_body(permalink),
+            "title": issue_title(permalink, cases, commit),
+            "body": issue_body(permalink, cases, commit, detected_at),
             "labels": [RETEST_LABEL, PRIORITY_LABEL, BUG_LABEL],
         },
     )
@@ -461,7 +584,8 @@ def repair_trackers(api: str, repo: str, items: list[dict], permalink: str,
 
 
 def escalate(api: str, repo: str, permalink: str, status: str, items: list[dict],
-             timeout: float, dry_run: bool) -> dict:
+             timeout: float, dry_run: bool, cases: list[str], commit: str | None,
+             detected_at: str | None) -> dict:
     assigned = assign_missing(api, repo, items, timeout, dry_run)
     report = {
         "schema": SCHEMA,
@@ -470,6 +594,9 @@ def escalate(api: str, repo: str, permalink: str, status: str, items: list[dict]
         "opened": None,
         "assigned": assigned,
         "priority": "P0",
+        "cases": cases,
+        "commit": commit,
+        "detected_at": detected_at,
         "dry_run": dry_run,
         "error": None,
     }
@@ -483,12 +610,13 @@ def escalate(api: str, repo: str, permalink: str, status: str, items: list[dict]
         print(f"tracked: {numbers} already covers {permalink}")
         return report
     if dry_run:
-        print(f"dry-run: would open a {PRIORITY_LABEL} tracker for {permalink}")
+        print(f"dry-run: would open a {PRIORITY_LABEL} tracker for {permalink} "
+              f"at commit {commit[:12]}")
         return report
     _require_token()
     for name in (PRIORITY_LABEL, RETEST_LABEL, BUG_LABEL):
         ensure_label(api, repo, name, timeout)
-    created = create_issue(api, repo, permalink, timeout)
+    created = create_issue(api, repo, permalink, cases, commit, detected_at, timeout)
     number = created["number"]
     missing = [
         name for name in (RETEST_LABEL, PRIORITY_LABEL, BUG_LABEL)
@@ -499,6 +627,7 @@ def escalate(api: str, repo: str, permalink: str, status: str, items: list[dict]
     report["opened"] = number
     print(f"escalated: opened #{number} at priority P0 for {permalink}")
     print(f"https://github.com/{repo}/issues/{number}")
+    print(f"retested commit {commit}; {len(cases)} failing case(s) recorded")
     return report
 
 
@@ -512,6 +641,8 @@ def _check_args(args: argparse.Namespace) -> None:
         raise ReadError(f"refusing gist id {args.gist!r}")
     if not _AUTHOR.fullmatch(args.author) or not _FILENAME.fullmatch(args.report_file):
         raise ReadError("refusing gist author or report filename")
+    if args.detected_at and not _REVISION.fullmatch(args.detected_at):
+        raise ReadError(f"refusing --detected-at {args.detected_at!r}: not a 40-hex commit")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -522,6 +653,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--author", default=AUTHOR)
     parser.add_argument("--report-file", default=REPORT_FILE)
     parser.add_argument("--report", help="write a JSON receipt of this run")
+    parser.add_argument("--detected-at",
+                        help="40-hex main HEAD of the run that opened the tracker")
     parser.add_argument("--timeout", type=float, default=TIMEOUT)
     parser.add_argument("--dry-run", action="store_true")
     return parser
@@ -543,6 +676,9 @@ def main(argv: list[str] | None = None) -> int:
         "opened": None,
         "assigned": [],
         "priority": "P0",
+        "cases": [],
+        "commit": None,
+        "detected_at": None,
         "dry_run": args.dry_run,
         "error": None,
     }
@@ -560,9 +696,15 @@ def main(argv: list[str] | None = None) -> int:
         receipt["permalink"] = permalink
         if status == "UNKNOWN":
             raise ReadError("no recognizable retest verdict")
+        cases = tracker_cases(markdown, status)
+        commit = retested_commit(markdown) if status == "FAIL" else None
+        receipt["cases"] = cases
+        receipt["commit"] = commit
+        receipt["detected_at"] = args.detected_at or None
         items = list_open(args.api, args.repo, args.timeout)
         receipt.update(escalate(
-            args.api, args.repo, permalink, status, items, args.timeout, args.dry_run
+            args.api, args.repo, permalink, status, items, args.timeout, args.dry_run,
+            cases, commit, args.detected_at or None,
         ))
         return 0
     except WriteError as exc:

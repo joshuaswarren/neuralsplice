@@ -43,11 +43,13 @@ def api(monkeypatch):
     def fetch(request, timeout):
         assert 0 < timeout <= 30
         assert request.host == "api.github.com"
+        # The token goes on every call, the gist read included: anonymous
+        # reads from the shared runner IP are rate-limited (HTTP 403, the
+        # 2027-01-01 escalation run) while authenticated ones are not.
+        assert request.get_header("Authorization") == "Bearer example-token"
         if request.selector == f"/gists/{monitor.GIST}":
-            assert request.get_header("Authorization") is None
             data = gist
         else:
-            assert request.get_header("Authorization") == "Bearer example-token"
             prefix = f"/repos/{monitor.REPO}/issues?state=open&per_page=100&page="
             assert request.selector.startswith(prefix)
             data = pages[int(request.selector.removeprefix(prefix)) - 1]

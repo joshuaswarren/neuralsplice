@@ -29,8 +29,10 @@ GIST_URL = f"https://gist.github.com/{AUTHOR}/{GIST}"
 
 def get(path):
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "neuralsplice-retest"}
-    # The public gist needs no credentials; GITHUB_TOKEN is repo-scoped.
-    if path.startswith("/repos/") and (token := os.getenv("GITHUB_TOKEN")):
+    # The gist is public, but the self-hosted runners share one egress IP and
+    # anonymous api.github.com reads from it are rate-limited (HTTP 403 on
+    # the escalation run of 2027-01-01). Send the token whenever there is one.
+    if token := os.getenv("GITHUB_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
     request = Request("https://api.github.com" + path, headers=headers)
     with urlopen(request, timeout=20) as response:
