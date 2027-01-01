@@ -300,6 +300,17 @@ def test_the_checkout_must_be_at_the_pin(checkout):
     assert code is None and f"is at {head}, not at the pinned {'0' * 40}" in log
 
 
+def test_a_shortened_pin_is_rejected_even_when_it_resolves_to_head(checkout, capsys):
+    head = git(checkout, "rev-parse", "HEAD")
+    short = git(checkout, "rev-parse", "--short=12", "HEAD")
+    assert len(short) < 40 and git(checkout, "rev-parse", short) == head
+
+    assert gate.main(["--coreglass", str(checkout), "--pin", short]) == 1
+    assert capsys.readouterr().out.strip() == (
+        f"coreglass spec gate: FAIL: {checkout.name} is at {head}, not at the pinned {short}"
+    )
+
+
 def test_a_violated_bundle_fails_the_gate_and_the_log_says_which_invariant(checkout):
     numerics = json.loads(json.dumps(NUMERICS))
     numerics["invariants"][2]["vectors"][0]["bits"] = "0x3c01"
