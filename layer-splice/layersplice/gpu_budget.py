@@ -315,6 +315,27 @@ def context_for(p, *, free_bytes: int, floor: int, cap: int,
     return _largest_context(p, fits, floor=floor, cap=cap, kv_k=kv_k, kv_v=kv_v)
 
 
+def split_context_for(p, *, vram_bytes: int, floor: int, cap: int,
+                      kv_k: str = "f16", kv_v: str = "f16", draft_bytes: int = 0) -> int:
+    """The largest context a partial offload can serve: weights and KV share
+    `vram_bytes` at whatever offload depth layers_for() still funds.
+
+    A model larger than the card has no full offload at any context, so
+    context_for() floors it at the 8192 default even though the funded
+    split -- the same budget the arm's --n-gpu-layers is sized with -- can
+    hold far more context beside a shallower offload (issue #663: the
+    zero-flag default start of the retested 32 GiB IQ4_XS artifact on a
+    24 GiB RTX 3090 inherited 8192 and refused the 240K-token coding
+    follow-up with exceed_context_size_error, while the explicit
+    --n-ctx 262144 arms served it on the same card).
+    """
+    def fits(n_ctx: int) -> bool:
+        return bool(layers_for(p, n_ctx=n_ctx, kv_k=kv_k, kv_v=kv_v,
+                               draft_bytes=draft_bytes, vram_bytes=vram_bytes))
+
+    return _largest_context(p, fits, floor=floor, cap=cap, kv_k=kv_k, kv_v=kv_v)
+
+
 def unified_context_for(p, *, meminfo: str, floor: int, cap: int,
                         kv_k: str = "f16", kv_v: str = "f16") -> int:
     """context_for() when GPU and host share one memory, from /proc/meminfo.

@@ -1043,12 +1043,20 @@ def _parked_root_int8_kv(p: auto_router.ModelProfile, n_ctx: int) -> tuple[int, 
 
 
 def _gguf_context(p: auto_router.ModelProfile, r: auto_router.Route, args, kv_meta: dict,
-                  unified: str | None = None) -> int:
+                  unified: str | None = None,
+                  *, split_vram: int | None = None) -> int:
     """The context for an IQ4_XS or Nano GGUF without --n-ctx: as much of its
     trained length, up to Strata's default, as free VRAM holds beside the
     fully offloaded weights, or as unified memory (`unified`: its meminfo)
     holds with a parked root of that context. Any draft model or second
-    worker keeps the plain default, because the budget does not know its KV."""
+    worker keeps the plain default, because the budget does not know its KV.
+
+    `split_vram` (the card figure the arm's --n-gpu-layers is budgeted
+    with) rescues one shape: weights larger than the free VRAM have no
+    full offload at any context, so the answer above is the plain default
+    because nothing fit, not an answer. There a recurrent plain arm -- it
+    loads no drafter -- takes the largest context a partial offload can
+    serve instead (issue #663)."""
     nano = getattr(p, "fmt", "") == "gguf" and p.arch in release_models.NANO
     if (not (nano or auto_router.is_iq4_xs(p)) or r.engine not in ("llamacpp", "sandrune")
             or r.mode != "monolith" or args.alt_target):
@@ -1063,6 +1071,17 @@ def _gguf_context(p: auto_router.ModelProfile, r: auto_router.Route, args, kv_me
             return args.n_ctx
         n_ctx = gpu_budget.context_for(p, free_bytes=free, **budget)
         room = f"{free / (1 << 30):.1f} GiB of free VRAM"
+        # Weights larger than the card have no full offload at any context,
+        # so the answer above is the plain default because nothing fit --
+        # not because the card is small. A recurrent plain arm loads no
+        # drafter, so the context its own layer budget funds across a
+        # partial offload is servable; staying at the floor refuses the
+        # 240K-class coding follow-up outright (issue #663: the retested
+        # 32 GiB IQ4_XS artifact on an idle 24 GiB RTX 3090 planned 8192
+        # on every zero-flag start).
+        if split_vram and n_ctx <= args.n_ctx and p.size_bytes > free:
+            n_ctx = gpu_budget.split_context_for(p, vram_bytes=split_vram, **budget)
+            room = f"{split_vram / (1 << 30):.1f} GiB of VRAM split across a partial offload"
     if n_ctx > args.n_ctx:
         kv = gpu_budget.snapshot_bytes(p, n_ctx, kv_meta["k"], kv_meta["v"])
         label = p.arch if nano else "IQ4_XS"
@@ -2096,10 +2115,14 @@ def serve(args) -> int:
     unified = gpu_budget.probe_unified_memory() if vram_bytes is None else None
     nano = getattr(p, "fmt", "") == "gguf" and p.arch in release_models.NANO
     # NextN in a Nano file is not itself a live drafter. Recurrent native
-    # arms run plain, and explicit in-worker drafting is covered by managed.
-    has_draft = managed or candidates or draft or (embedded_mtp and not nano)
+    # arms run plain (native_commands emits the plain reference alone and
+    # skips the embedded-MTP speculation arm), so a recurrent file's
+    # embedded NextN is no live drafter either; explicit in-worker drafting
+    # is covered by managed.
+    has_draft = managed or candidates or draft or (embedded_mtp and not nano and not recurrent)
     if zero_flag_ctx and (vram_bytes or unified) and not has_draft:
-        args.n_ctx = _gguf_context(p, r, args, kv_meta, unified)
+        args.n_ctx = _gguf_context(p, r, args, kv_meta, unified,
+                                   split_vram=vram_bytes if recurrent else None)
     if nano:
         snapshot = gpu_budget.snapshot_bytes(p, args.n_ctx, kv_meta["k"], kv_meta["v"])
         live = p.size_bytes + draft_bytes + snapshot + gpu_budget.HEADROOM_BYTES
