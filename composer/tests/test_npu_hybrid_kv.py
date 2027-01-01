@@ -867,3 +867,459 @@ def test_multibatch_dimension_switch_clears_cache_and_oversized_response_does_no
         srv.close()
         if sock_path.exists():
             sock_path.unlink()
+
+
+class _FixedScoreMockHub(_ConfigurableMockHub):
+    """Mock Hailo Unix-socket hub returning caller-specified coda_kv_scorer logits."""
+
+    def __init__(self, sock_path: Path, fixed_scores: np.ndarray) -> None:
+        super().__init__(sock_path, one_shot=False, support_batch=True)
+        self._fixed_scores = np.asarray(fixed_scores, dtype="<f4")
+        self._cursor = 0
+
+    def _score_coda_chunk(self, chunk: bytes) -> bytes:
+        out = np.zeros(CODA_KV_PAGES, dtype="<f4")
+        with self._lock:
+            remaining = len(self._fixed_scores) - self._cursor
+            take = min(CODA_KV_PAGES, max(0, remaining))
+            if take > 0:
+                out[:take] = self._fixed_scores[self._cursor : self._cursor + take]
+            self._cursor = (self._cursor + take) % max(1, len(self._fixed_scores))
+        return out.tobytes()
+
+
+@contextmanager
+def _serve_hub_http(
+    embed_fn,
+    *,
+    rerank_fn=None,
+    rerank_raw_override: tuple[int, bytes] | None = None,
+    embed_raw_override: tuple[int, bytes] | None = None,
+    rerank_delay_s: float = 0.0,
+):
+    rerank_reqs: list[dict[str, Any]] = []
+    embed_reqs: list[dict[str, Any]] = []
+    lock = threading.Lock()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def _send(self, code: int, payload: bytes) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0"))
+            raw_req = self.rfile.read(n)
+            req_doc = json.loads(raw_req.decode("utf-8"))
+
+            if self.path == "/v1/rerank":
+                with lock:
+                    rerank_reqs.append(req_doc)
+                if rerank_delay_s > 0.0:
+                    time.sleep(rerank_delay_s)
+                if rerank_raw_override is not None:
+                    self._send(*rerank_raw_override)
+                    return
+                docs = req_doc.get("documents", [])
+                query = req_doc.get("query", "")
+                scored = [
+                    (idx, float(rerank_fn(query, doc)))
+                    for idx, doc in enumerate(docs)
+                ]
+                scored.sort(key=lambda pair: (-pair[1], pair[0]))
+                body = json.dumps(
+                    {
+                        "id": "rerank-mock",
+                        "model": req_doc.get("model", "tinyclip-rerank"),
+                        "results": [
+                            {"index": idx, "relevance_score": score}
+                            for idx, score in scored
+                        ],
+                    }
+                ).encode("utf-8")
+                self._send(200, body)
+                return
+
+            if self.path == "/v1/embeddings":
+                with lock:
+                    embed_reqs.append(req_doc)
+                if embed_raw_override is not None:
+                    self._send(*embed_raw_override)
+                    return
+                inp = req_doc.get("input")
+                texts = [inp] if isinstance(inp, str) else list(inp)
+                data = [
+                    {
+                        "object": "embedding",
+                        "index": idx,
+                        "embedding": [float(x) for x in np.asarray(embed_fn(txt), dtype=np.float32)],
+                    }
+                    for idx, txt in enumerate(texts)
+                ]
+                body = json.dumps({"object": "list", "model": req_doc.get("model", "tinyclip"), "data": data}).encode(
+                    "utf-8"
+                )
+                self._send(200, body)
+                return
+
+            self._send(404, b'{"error":"not found"}')
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}", rerank_reqs, embed_reqs
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2.0)
+
+
+def test_zscore_normalization_keeps_needle_despite_large_negative_coda_logit(tmp_path: Path):
+    """Regression: coda_kv_scorer=-3.0 on needle vs 0.0 on fillers must not drown out a +0.04 semantic margin."""
+    n_pages = 28
+    needle_idx = 5
+    feats = np.zeros((n_pages, CODA_KV_FEAT_DIM), dtype=np.float32)
+    feats[:, 31] = 1.0
+
+    # coda_kv_scorer assigns a harsh -3.0 logit to the zero-overlap needle and 0.0 to every filler.
+    coda_logits = np.zeros(n_pages, dtype=np.float32)
+    coda_logits[needle_idx] = -3.0
+
+    # Semantic cosine gives only a realistic +0.04 margin (0.59 vs 0.55) to the needle.
+    sem_scores = np.full(n_pages, 0.55, dtype=np.float32)
+    sem_scores[needle_idx] = 0.59
+
+    sock_path = tmp_path / "fixed_coda.sock"
+    with _FixedScoreMockHub(sock_path, coda_logits):
+        comp = NpuSparseKvCompactor(
+            hub_sock=os.fspath(sock_path),
+            keep_ratio=0.30,  # target_keep = 9 -> 2 sink + 4 recent + 3 middle
+            sink_pages=2,
+            recent_pages=4,
+            semantic_weight=0.55,
+        )
+        res = comp.evict_pages(feats, semantic_scores=sem_scores)
+        assert res["backend"] == "hailo-hub"
+        assert res["keep_mask"][needle_idx] is True
+
+        # Verify large-N clamping ([-4, +4]) prevents extreme outliers from dominating and zero-std falls back cleanly.
+        const_sem = np.full(n_pages, 0.55, dtype=np.float32)
+        res_const_sem = comp.evict_pages(feats, semantic_scores=const_sem)
+        assert res_const_sem["keep_mask"][needle_idx] is False
+
+
+def test_rerank_mode_end_to_end_keeps_needle_and_tracks_telemetry(tmp_path: Path):
+    doc, _, _ = _make_long_doc_with_needles(n_pages=28)
+    query = "What cooling paste identifier did the manifold assembly require?"
+    body = {
+        "model": "compact-4b",
+        "messages": [
+            {"role": "system", "content": doc},
+            {"role": "user", "content": query},
+        ],
+    }
+
+    def _rerank_score(q: str, page: str) -> float:
+        if "KRYO-9921" in page:
+            return 0.94
+        if "valve clearance" in page:
+            return 0.78
+        return 0.08
+
+    sock_path = tmp_path / "hub.sock"
+    with (
+        _ConfigurableMockHub(sock_path),
+        _serve_hub_http(_topic_embed, rerank_fn=_rerank_score) as (hub_url, rerank_reqs, embed_reqs),
+    ):
+        comp = NpuSparseKvCompactor.from_env(
+            {
+                "SPLICE_NPU_KV_EVICT": "1",
+                "SPLICE_HAILO_HUB_SOCK": os.fspath(sock_path),
+                "SPLICE_NPU_HUB_URL": hub_url,
+                "SPLICE_NPU_KV_RERANK": "1",
+                "SPLICE_NPU_KV_EVICT_MIN_CHARS": "4000",
+                "SPLICE_NPU_KV_EVICT_KEEP_RATIO": "0.30",
+                "SPLICE_NPU_KV_EVICT_SINK_PAGES": "2",
+                "SPLICE_NPU_KV_EVICT_RECENT_PAGES": "4",
+            }
+        )
+        assert comp is not None
+        assert comp.use_rerank is True
+        assert comp.rerank_model == "tinyclip-rerank"
+
+        orig_snapshot = copy.deepcopy(body)
+        out, stats = comp.compact_request(body)
+        assert body == orig_snapshot
+        assert stats["evicted"] is True
+        assert stats["semantic_used"] is True
+        assert stats["rerank_used"] is True
+        assert stats["rerank_ms"] >= 0.0
+        compacted = out["messages"][0]["content"]
+        assert "KRYO-9921" in compacted
+        assert "valve clearance tolerance" in compacted
+        assert "SINK_HEADER_0" in compacted
+        assert "RECENT_TAIL_FINAL" in compacted
+
+        # Exactly one POST /v1/rerank call and zero /v1/embeddings calls.
+        expected_middle = len(split_text_pages(doc, target_chars=384, max_pages=256)) - 2 - 4
+        assert len(rerank_reqs) == 1
+        assert len(embed_reqs) == 0
+        req = rerank_reqs[0]
+        assert req["model"] == "tinyclip-rerank"
+        assert req["query"] == query
+        assert req["return_documents"] is False
+        assert isinstance(req["documents"], list) and len(req["documents"]) == expected_middle
+
+        tele = comp.telemetry()
+        assert tele["use_rerank"] is True
+        assert tele["rerank_model"] == "tinyclip-rerank"
+        assert tele["rerank_calls"] == 1
+        assert tele["rerank_ms_total"] >= 0.0
+        assert tele["rerank_fallbacks"] == 0
+        assert tele["semantic_calls"] == 0
+
+
+def test_rerank_chunks_over_256_evictable_pages(tmp_path: Path):
+    pages = [
+        f"Log entry {i:04d}: standard baseline sensor readout " + ("nominal reading " * 10)
+        for i in range(275)
+    ]
+    pages[0] = "SINK_0: opening header."
+    pages[1] = "SINK_1: calibration rules."
+    pages[268] = "DEEP_NEEDLE: Apply thermal grease compound ORION-4470 to seal manifold."
+    pages[-1] = "TAIL_END: final summary."
+    doc = "\n\n".join(pages)
+    body = {
+        "model": "compact-4b",
+        "messages": [
+            {"role": "system", "content": doc},
+            {"role": "user", "content": "Which thermal grease compound seals the manifold?"},
+        ],
+    }
+
+    def _rerank_score(_q: str, page: str) -> float:
+        return 0.97 if "ORION-4470" in page else 0.05
+
+    with _serve_hub_http(_topic_embed, rerank_fn=_rerank_score) as (hub_url, rerank_reqs, embed_reqs):
+        comp = NpuSparseKvCompactor(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            hub_http_url=hub_url,
+            use_rerank=True,
+            rerank_model="siglip2-rerank",
+            min_chars=4000,
+            keep_ratio=0.10,
+            sink_pages=2,
+            recent_pages=4,
+            max_pages=300,
+        )
+        out, stats = comp.compact_request(body)
+        assert stats["evicted"] is True
+        assert stats["rerank_used"] is True
+        assert "ORION-4470" in out["messages"][0]["content"]
+        expected_middle = len(split_text_pages(doc, target_chars=384, max_pages=300)) - 2 - 4
+        assert expected_middle > 256
+        assert len(rerank_reqs) == 2
+        assert len(rerank_reqs[0]["documents"]) == 256
+        assert len(rerank_reqs[1]["documents"]) == expected_middle - 256
+        assert all(r["model"] == "siglip2-rerank" for r in rerank_reqs)
+        assert len(embed_reqs) == 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "http_404",
+        "http_503",
+        "timeout",
+        "malformed_json",
+        "missing_index",
+        "duplicate_index",
+        "out_of_range_index",
+        "missing_score",
+        "bool_score",
+        "nan_score",
+        "overflow_score",
+        "wrong_count",
+        "oversized_response",
+    ],
+)
+def test_rerank_failures_fail_open_to_embeddings_and_coda(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str):
+    import hccomposer.npu_control as npu_control
+
+    doc, _, _ = _make_long_doc_with_needles(n_pages=28)
+    query = "What cooling paste identifier did the manifold assembly require?"
+    body = {
+        "model": "compact-4b",
+        "messages": [
+            {"role": "system", "content": doc},
+            {"role": "user", "content": query},
+        ],
+    }
+
+    n_mid = len(split_text_pages(doc, target_chars=384, max_pages=256)) - 2 - 4
+    raw_cases: dict[str, tuple[int, bytes]] = {
+        "http_404": (404, b'{"error":"not found"}'),
+        "http_503": (503, b'{"error":"rerank unavailable"}'),
+        "malformed_json": (200, b"{not valid json"),
+        "missing_index": (
+            200,
+            json.dumps({"results": [{"relevance_score": 0.5} for _ in range(n_mid)]}).encode(),
+        ),
+        "duplicate_index": (
+            200,
+            json.dumps({"results": [{"index": 0, "relevance_score": 0.5} for _ in range(n_mid)]}).encode(),
+        ),
+        "out_of_range_index": (
+            200,
+            json.dumps(
+                {"results": [{"index": i if i < n_mid - 1 else 99, "relevance_score": 0.5} for i in range(n_mid)]}
+            ).encode(),
+        ),
+        "missing_score": (
+            200,
+            json.dumps({"results": [{"index": i} for i in range(n_mid)]}).encode(),
+        ),
+        "bool_score": (
+            200,
+            json.dumps({"results": [{"index": i, "relevance_score": True} for i in range(n_mid)]}).encode(),
+        ),
+        "nan_score": (
+            200,
+            b'{"results":['
+            + b",".join(f'{{"index":{i},"relevance_score":NaN}}'.encode() for i in range(n_mid))
+            + b"]}",
+        ),
+        "overflow_score": (
+            200,
+            json.dumps({"results": [{"index": i, "relevance_score": 1e308} for i in range(n_mid)]}).encode(),
+        ),
+        "wrong_count": (
+            200,
+            json.dumps({"results": [{"index": 0, "relevance_score": 0.9}]}).encode(),
+        ),
+        "oversized_response": (
+            200,
+            json.dumps({"results": [{"index": i, "relevance_score": 0.5} for i in range(n_mid)]}).encode(),
+        ),
+    }
+
+    if case == "oversized_response":
+        monkeypatch.setattr(npu_control, "_MAX_EMBED_HTTP_BYTES", 64)
+
+    sock_path = tmp_path / "hub.sock"
+    delay_s = 0.35 if case == "timeout" else 0.0
+    override = None if case == "timeout" else raw_cases[case]
+
+    with (
+        _ConfigurableMockHub(sock_path),
+        _serve_hub_http(
+            _topic_embed,
+            rerank_fn=lambda _q, _p: 0.5,
+            rerank_raw_override=override,
+            rerank_delay_s=delay_s,
+        ) as (hub_url, rerank_reqs, embed_reqs),
+    ):
+        comp = NpuSparseKvCompactor(
+            hub_sock=os.fspath(sock_path),
+            hub_http_url=hub_url,
+            use_rerank=True,
+            min_chars=4000,
+            keep_ratio=0.30,
+            sink_pages=2,
+            recent_pages=4,
+            timeout_s=0.15 if case == "timeout" else 0.5,
+        )
+        out, stats = comp.compact_request(body)
+        assert stats["evicted"] is True
+        assert stats["backend"] == "hailo-hub"
+        assert stats["rerank_used"] is False
+        assert len(rerank_reqs) == 1
+
+        tele = comp.telemetry()
+        assert tele["rerank_calls"] == 0
+        assert tele["rerank_fallbacks"] == 1
+
+        if case == "oversized_response":
+            # Both rerank and embeddings exceed the 64-byte test cap -> falls open all the way to coda_kv_scorer.
+            assert stats["semantic_used"] is False
+        else:
+            # Fails open cleanly to /v1/embeddings + coda_kv_scorer and STILL preserves KRYO-9921!
+            assert stats["semantic_used"] is True
+            assert len(embed_reqs) == 1
+            assert tele["semantic_calls"] == 1
+            assert "KRYO-9921" in out["messages"][0]["content"]
+
+
+def test_rerank_and_embeddings_both_down_falls_open_to_coda(tmp_path: Path):
+    doc, _, _ = _make_long_doc_with_needles(n_pages=28)
+    body = {
+        "model": "compact-4b",
+        "messages": [
+            {"role": "system", "content": doc},
+            {"role": "user", "content": "What is the manifold assembly valve clearance tolerance?"},
+        ],
+    }
+    sock_path = tmp_path / "hub.sock"
+    with (
+        _ConfigurableMockHub(sock_path),
+        _serve_hub_http(
+            _topic_embed,
+            rerank_raw_override=(503, b'{"error":"down"}'),
+            embed_raw_override=(503, b'{"error":"down"}'),
+        ) as (hub_url, rerank_reqs, embed_reqs),
+    ):
+        comp = NpuSparseKvCompactor(
+            hub_sock=os.fspath(sock_path),
+            hub_http_url=hub_url,
+            use_rerank=True,
+            min_chars=4000,
+            keep_ratio=0.35,
+            sink_pages=2,
+            recent_pages=4,
+        )
+        out, stats = comp.compact_request(body)
+        assert stats["evicted"] is True
+        assert stats["backend"] == "hailo-hub"
+        assert stats["rerank_used"] is False
+        assert stats["semantic_used"] is False
+        assert "valve clearance tolerance" in out["messages"][0]["content"]
+        assert len(rerank_reqs) == 1
+        assert len(embed_reqs) == 1
+        tele = comp.telemetry()
+        assert tele["rerank_calls"] == 0
+        assert tele["rerank_fallbacks"] == 1
+        assert tele["semantic_calls"] == 0
+
+
+def test_from_env_rerank_configuration():
+    c_default = NpuSparseKvCompactor.from_env({"SPLICE_NPU_KV_EVICT": "1"})
+    assert c_default is not None
+    assert c_default.use_rerank is False
+    assert c_default.rerank_model == "tinyclip-rerank"
+    assert c_default.telemetry()["use_rerank"] is False
+    assert c_default.telemetry()["rerank_model"] == "tinyclip-rerank"
+
+    c_rerank = NpuSparseKvCompactor.from_env({"SPLICE_NPU_KV_EVICT": "1", "SPLICE_NPU_KV_RERANK": "1"})
+    assert c_rerank is not None
+    assert c_rerank.use_rerank is True
+    assert c_rerank.rerank_model == "tinyclip-rerank"
+    assert c_rerank.hub_http_url == "http://127.0.0.1:8895"
+
+    c_custom = NpuSparseKvCompactor.from_env(
+        {
+            "SPLICE_NPU_KV_EVICT": "1",
+            "SPLICE_NPU_KV_RERANK": "true",
+            "SPLICE_NPU_KV_RERANK_MODEL": "siglip2-rerank",
+            "SPLICE_NPU_HUB_URL": "http://127.0.0.1:9911/",
+        }
+    )
+    assert c_custom is not None
+    assert c_custom.use_rerank is True
+    assert c_custom.rerank_model == "siglip2-rerank"
+    assert c_custom.hub_http_url == "http://127.0.0.1:9911"
