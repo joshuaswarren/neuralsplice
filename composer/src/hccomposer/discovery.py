@@ -110,12 +110,12 @@ ENGINE_PORTS: dict[str, tuple[int, ...]] = {
     # Per-URL identity comes from GET /ready, x-augur-* response headers,
     # or augur_telemetry, never the port alone.
     "augur": (augur.DEFAULT_PORT,),
-    # Lemonade Server (lemonaide-ai/lemonade, Apache-2.0): OpenAI-compatible
+    # Lemonade Server (lemonade-sdk/lemonade, Apache-2.0): OpenAI-compatible
     # local server for AMD Ryzen AI (ONNX Runtime GenAI on the NPU plus
-    # iGPU/dGPU, optional hybrid NPU+iGPU execution). Default 127.0.0.1:8000
-    # — shared with vllm; per-URL identity comes from the /api/v1/info
-    # schema (or the /api/v1/hw inventory), never the port.
-    "lemonade": (lemonade.DEFAULT_PORT,),
+    # iGPU/dGPU, optional hybrid NPU+iGPU execution). Python-server generations
+    # use :8000 with /api/v1; current lemond uses :13305 and also serves bare
+    # /v1. Per-URL identity comes from owned_by/system-info, never the port.
+    "lemonade": lemonade.WATCHED_PORTS,
 }
 
 
@@ -391,20 +391,18 @@ def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _
         for family in ("solospec", "fusespec"):
             if family in m.lower():
                 return family
-    # Lemonade Server: the /api/v1/info schema (version + llm_config /
-    # stable_diffusion_config) is the fingerprint and the /api/v1/hw
-    # typed-devices inventory the secondary check; the port is only where
-    # it usually listens (it shares :8000 with vllm).
-    try:
-        if lemonade.is_lemonade_info_reply(get(f"{root}{lemonade.INFO_PATH}", timeout_s)):
-            return "lemonade"
-    except (OSError, ValueError, urllib.error.URLError):
-        pass
-    try:
-        if lemonade.is_lemonade_hw_reply(get(f"{root}{lemonade.HW_PATH}", timeout_s)):
-            return "lemonade"
-    except (OSError, ValueError, urllib.error.URLError):
-        pass
+    # Lemonade Server: its models entries stamp owned_by "lemonade". When no
+    # downloaded model is present to carry that stamp, the system-info host +
+    # CPU/AMD-device inventory is the secondary fingerprint. The port is only
+    # where it usually listens (:8000 is shared with vllm).
+    if lemonade.is_lemonade_models_reply(models_reply):
+        return "lemonade"
+    for system_info_url in lemonade.api_urls(root, lemonade.SYSTEM_INFO_PATH):
+        try:
+            if lemonade.is_lemonade_system_info_reply(get(system_info_url, timeout_s)):
+                return "lemonade"
+        except (OSError, ValueError, urllib.error.URLError):
+            pass
     if _probe_oecp_l0(root, get=get, timeout_s=timeout_s) is not None:
         return "sandrune"
     return "openai"
@@ -551,13 +549,25 @@ def probe_endpoint(url: str, *, get: GetJson = _get_json,
     servers (mlx-lm lines expose no family marker on the wire); a declared
     hint wins over detection so capability probing runs under the final
     family — the native-draft delegation decision reads the same probe."""
-    base = url.rstrip("/")
+    # Accept either an engine root or a base already ending in /v1. The latter
+    # also normalizes Lemonade's legacy /api/v1 base to /api.
+    base = url.rstrip("/").removesuffix("/v1")
     start = clock()
     headers_getter = get_headers
     if headers_getter is None and get is _get_json:
         headers_getter = _get_headers
     try:
-        reply = get(f"{base}/v1/models", timeout_s)
+        try:
+            reply = get(f"{base}/v1/models", timeout_s)
+        except urllib.error.HTTPError as error:
+            # Lemonade's Python-server generations expose models only below
+            # /api/v1. Canonicalize the stored base to /api so later inference
+            # requests use the same real OpenAI prefix instead of root + /v1.
+            if error.code != 404 or base.endswith("/api"):
+                raise
+            api_base = f"{base}/api"
+            reply = get(f"{api_base}/v1/models", timeout_s)
+            base = api_base
         latency = clock() - start
         # Family detection and capability reporting must see the same L0 document.
         get = cache(get)
