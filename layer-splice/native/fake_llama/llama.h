@@ -91,7 +91,8 @@ struct fake_memory {
         if (fault("after") && !trimmed && !pending.empty()) state = fake_mix(state, 7);
         const int kv_len = ((int) kv.size() + n + 255) / 256 * 256;
         const int head = fault("wide") && exact && n >= 5;   // wrong logits over a right state
-        if ((fault("deep") && kv_len > 4096) || (fault("deeper") && kv_len > 8192)) exact = false;
+        // The kernels switch at a padded KV length of 4096 (8192 on Ada or newer), inclusive, as fattn.cu does.
+        if ((fault("deep") && kv_len >= 4096) || (fault("deeper") && kv_len >= 8192)) exact = false;
         const int shape = exact ? 1 : n;
         pending.clear();
         std::vector<uint64_t> out;
