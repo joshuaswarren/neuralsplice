@@ -20,6 +20,9 @@ from hccomposer.npu_tool_pruner import (
     DEFAULT_HUB_URL,
     DEFAULT_MIN_TOOLS,
     DEFAULT_MODEL,
+    DEFAULT_STICKY,
+    DEFAULT_STICKY_MAX_SESSIONS,
+    DEFAULT_STICKY_TTL_S,
     DEFAULT_TIMEOUT_S,
     DEFAULT_TOP_K,
     NpuToolSetPruner,
@@ -238,14 +241,22 @@ def test_from_env_defaults_validation_and_lazy_import(monkeypatch: pytest.Monkey
     assert NpuToolSetPruner.from_env({}) is None
     assert NpuToolSetPruner.from_env({"SPLICE_NPU_TOOL_PRUNE": "0"}) is None
 
+    assert DEFAULT_TIMEOUT_S == 1.5
+    assert DEFAULT_STICKY is True
+    assert DEFAULT_STICKY_MAX_SESSIONS == 256
+    assert DEFAULT_STICKY_TTL_S == 900.0
+
     p_default = NpuToolSetPruner.from_env({"SPLICE_NPU_TOOL_PRUNE": "true"})
     assert p_default is not None
     assert p_default.hub_url == DEFAULT_HUB_URL
     assert p_default.top_k == DEFAULT_TOP_K
     assert p_default.min_tools == DEFAULT_MIN_TOOLS
     assert p_default.model == DEFAULT_MODEL
-    assert p_default.timeout_s == pytest.approx(DEFAULT_TIMEOUT_S)
+    assert p_default.timeout_s == pytest.approx(1.5)
     assert p_default.always_keep_names == frozenset()
+    assert p_default.sticky is True
+    assert p_default.sticky_max_sessions == 256
+    assert p_default.sticky_ttl_s == pytest.approx(900.0)
 
     p_custom = NpuToolSetPruner.from_env(
         {
@@ -256,6 +267,9 @@ def test_from_env_defaults_validation_and_lazy_import(monkeypatch: pytest.Monkey
             "SPLICE_NPU_TOOL_PRUNE_MODEL": "tinyclip-rerank",
             "SPLICE_NPU_TOOL_PRUNE_TIMEOUT_S": "1.25",
             "SPLICE_NPU_TOOL_KEEP_NAMES": "fs_read_file, github_list_prs , ",
+            "SPLICE_NPU_TOOL_STICKY": "0",
+            "SPLICE_NPU_TOOL_STICKY_MAX_SESSIONS": "64",
+            "SPLICE_NPU_TOOL_STICKY_TTL_S": "120",
         }
     )
     assert p_custom is not None
@@ -265,13 +279,28 @@ def test_from_env_defaults_validation_and_lazy_import(monkeypatch: pytest.Monkey
     assert p_custom.model == "tinyclip-rerank"
     assert p_custom.timeout_s == pytest.approx(1.25)
     assert p_custom.always_keep_names == frozenset({"fs_read_file", "github_list_prs"})
+    assert p_custom.sticky is False
+    assert p_custom.sticky_max_sessions == 64
+    assert p_custom.sticky_ttl_s == pytest.approx(120.0)
 
     with pytest.raises(ValueError, match="TOP_K"):
         NpuToolSetPruner.from_env({"SPLICE_NPU_TOOL_PRUNE": "1", "SPLICE_NPU_TOOL_PRUNE_TOP_K": "0"})
     with pytest.raises(ValueError, match="MIN_TOOLS"):
         NpuToolSetPruner.from_env({"SPLICE_NPU_TOOL_PRUNE": "1", "SPLICE_NPU_TOOL_PRUNE_MIN_TOOLS": "1"})
+    with pytest.raises(ValueError, match="STICKY"):
+        NpuToolSetPruner.from_env({"SPLICE_NPU_TOOL_PRUNE": "1", "SPLICE_NPU_TOOL_STICKY": "maybe"})
+    with pytest.raises(ValueError, match="MAX_SESSIONS"):
+        NpuToolSetPruner.from_env({"SPLICE_NPU_TOOL_PRUNE": "1", "SPLICE_NPU_TOOL_STICKY_MAX_SESSIONS": "0"})
+    with pytest.raises(ValueError, match="TTL_S"):
+        NpuToolSetPruner.from_env({"SPLICE_NPU_TOOL_PRUNE": "1", "SPLICE_NPU_TOOL_STICKY_TTL_S": "0"})
     with pytest.raises(ValueError, match="hub_url"):
         NpuToolSetPruner(hub_url="ftp://127.0.0.1:8895")
+    with pytest.raises(ValueError, match="sticky_max_sessions"):
+        NpuToolSetPruner(sticky_max_sessions=0)
+    with pytest.raises(ValueError, match="sticky_ttl_s"):
+        NpuToolSetPruner(sticky_ttl_s=-1.0)
+    with pytest.raises(ValueError, match="sticky_top_check"):
+        NpuToolSetPruner(sticky_top_check=0)
 
     # Lazy import guard: FleetMeshRouter.from_env_defaults with empty env never imports npu_tool_pruner.
     cfg = fleet_mesh.FleetMeshConfig(
@@ -343,6 +372,8 @@ def test_prunes_40_tools_to_8_preserving_order_and_immutability():
     assert res.pruned_tools == 32
     assert res.pinned_tools == 0
     assert res.elapsed_ms >= 0.0
+    assert res.sticky == "seed"
+    assert res.response_headers()["X-NeuralSplice-NPU-Tools-Sticky"] == "seed"
 
     # Sent all 40 unpinned docs with top_n == 40.
     assert len(reqs) == 1
@@ -376,6 +407,10 @@ def test_prunes_40_tools_to_8_preserving_order_and_immutability():
         "top_k",
         "min_tools",
         "model",
+        "sticky_enabled",
+        "sticky_hits",
+        "sticky_refreshes",
+        "sticky_sessions",
     }
     assert st["calls"] == 1
     assert st["pruned_requests"] == 1
@@ -384,6 +419,10 @@ def test_prunes_40_tools_to_8_preserving_order_and_immutability():
     assert st["total_tools_in"] == 40
     assert st["total_tools_kept"] == 8
     assert st["total_tools_dropped"] == 32
+    assert st["sticky_enabled"] is True
+    assert st["sticky_hits"] == 0
+    assert st["sticky_refreshes"] == 0
+    assert st["sticky_sessions"] == 1
 
 
 def test_history_pinning_tool_calls_legacy_function_call_and_tool_role():
@@ -839,8 +878,10 @@ def test_fleet_mesh_end_to_end_pruning_headers_health_override_and_shield_order(
                 assert hdrs["X-NeuralSplice-NPU-Tools-Kept"] == "8"
                 assert hdrs["X-NeuralSplice-NPU-Tools-Pruned"] == "32"
                 assert hdrs["X-NeuralSplice-NPU-Tools-Pinned"] == "0"
+                assert hdrs["X-NeuralSplice-NPU-Tools-Sticky"] == "seed"
                 assert float(hdrs["X-NeuralSplice-NPU-Tool-Prune-Ms"]) >= 0.0
                 assert doc["splice_mesh"]["npu_tool_pruner"]["pruned_tools"] == 32
+                assert doc["splice_mesh"]["npu_tool_pruner"]["sticky"] == "seed"
                 assert order_trace == ["shield", "cache", "tool_pruner", "kv_compactor"]
 
                 # 2. Per-request header X-NeuralSplice-NPU-Tool-Prune: 0 disables pruning.
@@ -869,6 +910,7 @@ def test_fleet_mesh_end_to_end_pruning_headers_health_override_and_shield_order(
                 assert b"data: [DONE]" in sse_body
                 assert len(seen_upstream[-1]["tools"]) == 8
                 assert sse_hdrs["X-NeuralSplice-NPU-Tools-Pruned"] == "32"
+                assert sse_hdrs["X-NeuralSplice-NPU-Tools-Sticky"] == "hit"
 
                 # 4. npu_shield blocks injection BEFORE tool pruning runs (zero new rerank calls!).
                 before_reranks = len(rerank_reqs)
@@ -1122,3 +1164,445 @@ def test_semantic_cache_isolated_across_sparse_kv_modes():
         assert r4["choices"][0]["message"]["content"] == "full-answer"
         assert h4["X-Splice-NPU-Cache"] == "HIT"
         assert len(seen_upstream) == 2
+
+
+# ------------------------------------------- sticky session working set --
+
+
+def test_sticky_multiturn_same_domain_preserves_byte_identical_tools():
+    tools = _mcp_catalog_40()
+
+    def _turn_scorer(query: str, doc: str) -> float:
+        name = doc.split(":", 1)[0]
+        if "turn1" in query:
+            # Turn 1 ranks all 8 GitHub tools highest.
+            if name.startswith("github_"):
+                return 0.90
+            return 0.10
+        # Turn 2 stays in GitHub domain (top-2 are github_add_comment & github_list_workflows),
+        # while ranks #3..#8 drift to unrelated fs_/sql_ tools — naive pruning would thrash KV prefix!
+        if name == "github_add_comment":
+            return 0.99
+        if name == "github_list_workflows":
+            return 0.95
+        if name.startswith("fs_"):
+            return 0.80
+        return 0.05
+
+    turn1 = {
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": "You are an ops coding assistant."},
+            {"role": "user", "content": "turn1: List open GitHub pull requests."},
+        ],
+        "tools": tools,
+    }
+    turn2 = {
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": "You are an ops coding assistant."},
+            {"role": "user", "content": "turn1: List open GitHub pull requests."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "github_list_prs", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c1", "name": "github_list_prs", "content": "[]"},
+            {"role": "user", "content": "turn2: Check CI workflows and add a review comment."},
+        ],
+        "tools": tools,
+    }
+
+    with _mock_rerank_hub(score_fn=_turn_scorer) as (hub_url, reqs):
+        pruner = NpuToolSetPruner(hub_url=hub_url, top_k=8, min_tools=12)
+        out1, res1 = pruner.prune_request(turn1)
+        out2, res2 = pruner.prune_request(turn2)
+
+    assert len(reqs) == 2
+    assert res1.pruned is True and res1.sticky == "seed"
+    assert res1.response_headers()["X-NeuralSplice-NPU-Tools-Sticky"] == "seed"
+    assert res2.pruned is True and res2.sticky == "hit"
+    assert res2.response_headers()["X-NeuralSplice-NPU-Tools-Sticky"] == "hit"
+    assert res2.pinned_tools == 1
+    assert json.dumps(out1["tools"]) == json.dumps(out2["tools"])
+
+    st = pruner.stats()
+    assert st["sticky_enabled"] is True
+    assert st["sticky_hits"] == 1
+    assert st["sticky_refreshes"] == 0
+    assert st["sticky_sessions"] == 1
+
+
+def test_sticky_multiturn_domain_switch_refreshes_immediately():
+    tools = [
+        *_mcp_catalog_40(),
+        _fn_tool("k8s_rollout_restart", "Restart a Kubernetes deployment rollout", ["namespace", "deployment"]),
+    ]
+
+    def _domain_scorer(query: str, doc: str) -> float:
+        name = doc.split(":", 1)[0]
+        if "github" in query.lower():
+            return 0.95 if name.startswith("github_") else 0.05
+        if name == "k8s_rollout_restart":
+            return 0.99
+        if name.startswith("k8s_"):
+            return 0.92
+        return 0.05
+
+    turn1 = {
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": "You are an SRE assistant."},
+            {"role": "user", "content": "List GitHub PRs for the release."},
+        ],
+        "tools": tools,
+    }
+    turn2 = {
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": "You are an SRE assistant."},
+            {"role": "user", "content": "List GitHub PRs for the release."},
+            {"role": "assistant", "content": "Found PR #101."},
+            {"role": "user", "content": "Now restart the Kubernetes deployment and tail pod logs."},
+        ],
+        "tools": tools,
+    }
+    turn3 = {
+        "model": "test-model",
+        "messages": [
+            *turn2["messages"],
+            {"role": "assistant", "content": "Restarted deployment."},
+            {"role": "user", "content": "Check Kubernetes pod readiness again."},
+        ],
+        "tools": tools,
+    }
+
+    with _mock_rerank_hub(score_fn=_domain_scorer) as (hub_url, _reqs):
+        pruner = NpuToolSetPruner(hub_url=hub_url, top_k=8, min_tools=12)
+        out1, res1 = pruner.prune_request(turn1)
+        out2, res2 = pruner.prune_request(turn2)
+        out3, res3 = pruner.prune_request(turn3)
+
+    names1 = [t["function"]["name"] for t in out1["tools"]]
+    names2 = [t["function"]["name"] for t in out2["tools"]]
+    assert res1.sticky == "seed"
+    assert "k8s_rollout_restart" not in names1
+
+    assert res2.sticky == "refresh"
+    assert res2.response_headers()["X-NeuralSplice-NPU-Tools-Sticky"] == "refresh"
+    assert "k8s_rollout_restart" in names2
+    assert "k8s_list_pods" in names2
+
+    # Turn 3 stays in Kubernetes domain -> hits the refreshed working set byte-for-byte.
+    assert res3.sticky == "hit"
+    assert json.dumps(out3["tools"]) == json.dumps(out2["tools"])
+
+    st = pruner.stats()
+    assert st["sticky_hits"] == 1
+    assert st["sticky_refreshes"] == 1
+    assert st["sticky_sessions"] == 1
+
+
+def test_sticky_newly_pinned_tool_forces_refresh():
+    tools = _mcp_catalog_40()
+
+    def _always_github(_q: str, doc: str) -> float:
+        return 0.95 if doc.startswith("github_") else 0.05
+
+    turn1 = {
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": "Assistant"},
+            {"role": "user", "content": "Check GitHub pull requests."},
+        ],
+        "tools": tools,
+    }
+    # Turn 2 explicitly mentions dns_lookup_record (not in Turn 1's GitHub working set)
+    # even though top-2 unpinned scores are still GitHub tools!
+    turn2_mention = {
+        "model": "test-model",
+        "messages": [
+            *turn1["messages"],
+            {"role": "assistant", "content": "Checked PRs."},
+            {"role": "user", "content": "Also run dns_lookup_record for api.example.com."},
+        ],
+        "tools": tools,
+    }
+    # Turn 3 adds a new history tool (billing_get_invoice) not in Turn 2's working set.
+    turn3_history = {
+        "model": "test-model",
+        "messages": [
+            *turn2_mention["messages"],
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "c9", "type": "function", "function": {"name": "billing_get_invoice", "arguments": "{}"}}
+                ],
+            },
+            {"role": "user", "content": "Check GitHub status now."},
+        ],
+        "tools": tools,
+    }
+
+    with _mock_rerank_hub(score_fn=_always_github) as (hub_url, _reqs):
+        pruner = NpuToolSetPruner(hub_url=hub_url, top_k=8, min_tools=12)
+        out1, res1 = pruner.prune_request(turn1)
+        out2, res2 = pruner.prune_request(turn2_mention)
+        out3, res3 = pruner.prune_request(turn3_history)
+
+    assert res1.sticky == "seed"
+    assert "dns_lookup_record" not in [t["function"]["name"] for t in out1["tools"]]
+
+    assert res2.sticky == "refresh"
+    assert "dns_lookup_record" in [t["function"]["name"] for t in out2["tools"]]
+
+    assert res3.sticky == "refresh"
+    assert "billing_get_invoice" in [t["function"]["name"] for t in out3["tools"]]
+    assert pruner.stats()["sticky_refreshes"] == 2
+    assert pruner.stats()["sticky_hits"] == 0
+
+
+def test_sticky_isolation_across_sessions_and_catalog_changes():
+    tools = _mcp_catalog_40()
+
+    def _scorer(query: str, doc: str) -> float:
+        if "github" in query.lower():
+            return 0.95 if doc.startswith("github_") else 0.05
+        if "sql" in query.lower():
+            return 0.95 if doc.startswith("sql_") else 0.05
+        return 0.50
+
+    sess_a = {
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": "Shared system prompt"},
+            {"role": "user", "content": "Check GitHub PRs"},
+        ],
+        "tools": tools,
+    }
+    sess_b = {
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": "Shared system prompt"},
+            {"role": "user", "content": "Inspect GitHub workflows"},
+        ],
+        "tools": tools,
+    }
+    # Catalog mutation: swap indices 0 and 1 (same names, different order!).
+    reordered_tools = [tools[1], tools[0], *tools[2:]]
+    sess_a_reordered = {
+        "model": "test-model",
+        "messages": sess_a["messages"],
+        "tools": reordered_tools,
+    }
+
+    with _mock_rerank_hub(score_fn=_scorer) as (hub_url, _reqs):
+        pruner = NpuToolSetPruner(hub_url=hub_url, top_k=8, min_tools=12)
+        _, res_a = pruner.prune_request(sess_a)
+        _, res_b = pruner.prune_request(sess_b)
+        _, res_cat = pruner.prune_request(sess_a_reordered)
+
+    assert res_a.sticky == "seed"
+    assert res_b.sticky == "seed"
+    assert res_cat.sticky == "seed"
+    assert pruner.stats()["sticky_hits"] == 0
+    assert pruner.stats()["sticky_refreshes"] == 0
+    assert pruner.stats()["sticky_sessions"] == 3
+
+    # Even if two unrelated sessions share a generic Turn-1 prompt ("Hi"), a Turn-2
+    # domain switch immediately refreshes and never drops the needed tool.
+    hi_turn1 = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "tools": tools,
+    }
+    hi_turn2_sql = {
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello!"},
+            {"role": "user", "content": "Run a SQL query against Postgres"},
+        ],
+        "tools": tools,
+    }
+
+    def _hi_scorer(q: str, d: str) -> float:
+        if "sql" in q.lower():
+            return 0.95 if d.startswith("sql_") else 0.05
+        return 0.95 if d.startswith("calendar_") else 0.05
+
+    with _mock_rerank_hub(score_fn=_hi_scorer) as (hub_url, _reqs):
+        pruner_hi = NpuToolSetPruner(hub_url=hub_url, top_k=8, min_tools=12)
+        out_hi1, r_hi1 = pruner_hi.prune_request(hi_turn1)
+        out_hi2, r_hi2 = pruner_hi.prune_request(hi_turn2_sql)
+    assert r_hi1.sticky == "seed"
+    assert "sql_query_select" not in [t["function"]["name"] for t in out_hi1["tools"]]
+    assert r_hi2.sticky == "refresh"
+    assert "sql_query_select" in [t["function"]["name"] for t in out_hi2["tools"]]
+
+
+def test_sticky_tight_budget_single_unpinned_slot_still_hits():
+    tools = _mcp_catalog_40()
+    # Pin 7 tools with top_k=8 -> unpinned budget is 1 (< sticky_top_check=2).
+    keep_7 = [tools[i]["function"]["name"] for i in range(7)]
+    turn1 = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "Inspect SQL tables"}],
+        "tools": tools,
+    }
+    turn2 = {
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "Inspect SQL tables"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "Run SQL select query again"},
+        ],
+        "tools": tools,
+    }
+
+    def _scorer(q: str, d: str) -> float:
+        if d.startswith("sql_query_select:"):
+            return 0.99
+        # Change #2 between turns so a naive check_count=2 would miss!
+        if "again" in q and d.startswith("redis_get_key:"):
+            return 0.90
+        if d.startswith("sql_list_tables:"):
+            return 0.90
+        return 0.05
+
+    with _mock_rerank_hub(score_fn=_scorer) as (hub_url, _reqs):
+        pruner = NpuToolSetPruner(hub_url=hub_url, top_k=8, min_tools=12, always_keep_names=keep_7)
+        out1, r1 = pruner.prune_request(turn1)
+        out2, r2 = pruner.prune_request(turn2)
+
+    assert r1.sticky == "seed"
+    assert r2.sticky == "hit"
+    assert json.dumps(out1["tools"]) == json.dumps(out2["tools"])
+
+
+def test_sticky_ttl_expiration_and_lru_eviction_deterministic_clock():
+    tools = _mcp_catalog_40()
+    now = [100.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    def _make_req(session_tag: str, turn_note: str = "t1") -> dict[str, Any]:
+        return {
+            "model": "test-model",
+            "messages": [
+                {"role": "system", "content": "Sys"},
+                {"role": "user", "content": f"Session {session_tag}: inspect GitHub PRs"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": f"{turn_note}: list GitHub pull requests"},
+            ],
+            "tools": tools,
+        }
+
+    with _mock_rerank_hub(score_fn=lambda _q, d: 0.95 if d.startswith("github_") else 0.05) as (hub_url, _reqs):
+        pruner = NpuToolSetPruner(
+            hub_url=hub_url,
+            top_k=8,
+            min_tools=12,
+            sticky_max_sessions=2,
+            sticky_ttl_s=60.0,
+            clock=_clock,
+        )
+        # t=100: seed A; t=110: seed B -> cache=[A, B]
+        _, r_a1 = pruner.prune_request(_make_req("A"))
+        assert r_a1.sticky == "seed"
+        now[0] = 110.0
+        _, r_b1 = pruner.prune_request(_make_req("B"))
+        assert r_b1.sticky == "seed"
+        assert pruner.stats()["sticky_sessions"] == 2
+
+        # t=120: hit A -> touches LRU & extends A's TTL (cache=[B, A])
+        now[0] = 120.0
+        _, r_a2 = pruner.prune_request(_make_req("A", "t2"))
+        assert r_a2.sticky == "hit"
+
+        # t=130: seed C -> evicts oldest LRU (B), keeping [A, C]
+        now[0] = 130.0
+        _, r_c1 = pruner.prune_request(_make_req("C"))
+        assert r_c1.sticky == "seed"
+        assert pruner.stats()["sticky_sessions"] == 2
+
+        # t=150: A is still alive (150 - 120 = 30 < 60) -> hit!
+        now[0] = 150.0
+        _, r_a3 = pruner.prune_request(_make_req("A", "t3"))
+        assert r_a3.sticky == "hit"
+
+        # t=155: B was evicted -> re-seeds (evicting C, keeping [A, B])
+        now[0] = 155.0
+        _, r_b2 = pruner.prune_request(_make_req("B", "t2"))
+        assert r_b2.sticky == "seed"
+        assert pruner.stats()["sticky_sessions"] == 2
+
+        # t=220: both A (last 150, age 70 >= 60) and B (last 155, age 65 >= 60) expired!
+        now[0] = 220.0
+        assert pruner.stats()["sticky_sessions"] == 0
+        _, r_a4 = pruner.prune_request(_make_req("A", "t4"))
+        assert r_a4.sticky == "seed"
+        assert pruner.stats()["sticky_sessions"] == 1
+        assert pruner.stats()["sticky_hits"] == 2
+        assert pruner.stats()["sticky_refreshes"] == 0
+
+
+def test_sticky_disabled_via_env_and_flag():
+    tools = _mcp_catalog_40()
+
+    def _turn_scorer(query: str, doc: str) -> float:
+        name = doc.split(":", 1)[0]
+        if "turn1" in query:
+            return 0.90 if name.startswith("github_") else 0.10
+        if name in ("github_add_comment", "github_list_workflows"):
+            return 0.99
+        if name.startswith("fs_"):
+            return 0.80
+        return 0.05
+
+    turn1 = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "turn1: GitHub PRs"}],
+        "tools": tools,
+    }
+    turn2 = {
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "turn1: GitHub PRs"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "turn2: GitHub comment and files"},
+        ],
+        "tools": tools,
+    }
+
+    with _mock_rerank_hub(score_fn=_turn_scorer) as (hub_url, _reqs):
+        pruner = NpuToolSetPruner.from_env(
+            {
+                "SPLICE_NPU_TOOL_PRUNE": "1",
+                "SPLICE_NPU_HUB_URL": hub_url,
+                "SPLICE_NPU_TOOL_STICKY": "0",
+            }
+        )
+        assert pruner is not None
+        out1, res1 = pruner.prune_request(turn1)
+        out2, res2 = pruner.prune_request(turn2)
+
+    assert res1.sticky == ""
+    assert res2.sticky == ""
+    assert "X-NeuralSplice-NPU-Tools-Sticky" not in res1.response_headers()
+    assert "X-NeuralSplice-NPU-Tools-Sticky" not in res2.response_headers()
+    # Without sticky mode, Turn 2 shifts to fs_ tools rather than holding Turn 1's GitHub working set.
+    names1 = [t["function"]["name"] for t in out1["tools"]]
+    names2 = [t["function"]["name"] for t in out2["tools"]]
+    assert names1 != names2
+    assert any(n.startswith("fs_") for n in names2)
+
+    st = pruner.stats()
+    assert st["sticky_enabled"] is False
+    assert st["sticky_hits"] == 0
+    assert st["sticky_refreshes"] == 0
+    assert st["sticky_sessions"] == 0
