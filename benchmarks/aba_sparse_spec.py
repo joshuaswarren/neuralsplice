@@ -235,9 +235,8 @@ def model_identity(path):
     """What a target or reference GGUF is, from its header alone: its architecture and its
     precision, the type most of its tensors have (the loader's own rule for a GGUF without
     general.file_type, LFM3's), with every tensor type counted. Never hashes: the runner
-    that fetched the file has verified its sha256. The attention layout is which blocks
-    carry their own K/V: a conversion that predates a shared-KV loader materializes
-    per-block K/V the real graph does not have, and its perplexity is another model's."""
+    that fetched the file has verified its sha256. The attention layout reports which
+    blocks actually compute K/V, not which unused weights a converter retained."""
     path = Path(path)
     meta, tensors = _gguf_header(path)
     counts = {}
@@ -248,6 +247,19 @@ def model_identity(path):
     names = {name for name, _ in tensors}
     blocks = {int(name.split(".")[1]) for name in names if name.startswith("blk.") and name.split(".")[1].isdigit()}
     own_kv = sorted(block for block in blocks if f"blk.{block}.attn_k.weight" in names)
+    if meta.get("general.architecture") == "gemma4":
+        # llama_model_gemma4::load_arch_hparams redirects the trailing N
+        # blocks to earlier KV caches even if their own projections are present.
+        shared = meta.get("gemma4.attention.shared_kv_layers", 0)
+        if type(shared) is not int or not 0 <= shared <= len(blocks):
+            raise ValueError(f"{path}: invalid Gemma4 shared KV layer count")
+        if shared:
+            first_shared = len(blocks) - shared
+            if first_shared < 2 or blocks != set(range(len(blocks))):
+                raise ValueError(f"{path}: invalid Gemma4 shared KV block layout")
+            own_kv = [block for block in own_kv if block < first_shared]
+            if own_kv != list(range(first_shared)):
+                raise ValueError(f"{path}: missing Gemma4 active KV projections")
     return {"file": path.name, "bytes": path.stat().st_size, "architecture": meta.get("general.architecture"),
             "general.name": meta.get("general.name"), "kind": kind,
             "tensor_types": {_GGML_TYPE.get(t, str(t)): n for t, n in sorted(counts.items())},

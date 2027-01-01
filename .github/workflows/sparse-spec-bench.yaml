@@ -292,7 +292,10 @@ jobs:
           print(f"stripped extra_special_tokens from {p}")
           EOF
           fetch "https://huggingface.co/$REFERENCE_SOURCE" "${{ matrix.reference_source_sha256 }}"
-          # Install the pinned CPU wheel first; the converter never uses CUDA.
+          # The CPU wheel first: the pinned requirements would otherwise resolve
+          # torch from the CUDA index (a ~900 MB nvidia-dependency pull the
+          # converter never uses, on the same 20-minute budget as the fetch
+          # above it).
           python3 -m pip install -q --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.11.0+cpu'
           python3 -m pip install -q --no-cache-dir -r llama-stock/requirements/requirements-convert_hf_to_gguf.txt
           # free the page cache again after pip (wheels land in the cache)

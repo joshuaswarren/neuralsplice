@@ -1,8 +1,12 @@
 import copy
 import hashlib
 import json
+import re
+import shutil
 import struct
+import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -12,6 +16,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from abba_harness import abba
 
 from benchmarks import aba_sparse_spec as ss
+
+
+def test_sparse_workflow_shell_blocks_parse():
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("requires Bash")
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/sparse-spec-bench.yaml"
+    scripts = re.findall(r"^        run: \|\n((?:(?: {10}[^\n]*)?\n)+)", workflow.read_text(), re.MULTILINE)
+    assert any("free -m" in script for script in scripts)
+    for script in scripts:
+        shell = re.sub(r"\$\{\{.*?\}\}", "ci_value", textwrap.dedent(script))
+        result = subprocess.run([bash, "-n"], input=shell, text=True, capture_output=True, check=False)
+        assert result.returncode == 0, f"{result.stderr}\n{shell}"
 
 
 class Engine:
@@ -349,11 +366,14 @@ def ppl_log(path, ppl, *, chunks=4, lines=()):
     return path
 
 
-def model_gguf(path, *, arch="qwen3", types=(30, 30, 30, 0), file_type=32, own_kv_blocks=(), blocks=()):
+def model_gguf(path, *, arch="qwen3", types=(30, 30, 30, 0), file_type=32, own_kv_blocks=(), blocks=(),
+               shared_kv=None):
     """A GGUF header with general.architecture and, when it has one, general.file_type, over a
     tensor directory of the given ggml types (30 bf16, 8 q8_0, 0 f32), plus per-block attention
     K/V for the given blocks (the tensors a shared-KV graph's blocks do not carry)."""
     entries = [("general.architecture", 8, _str(arch)), ("general.name", 8, _str("M"))]
+    if shared_kv is not None:
+        entries.append((f"{arch}.attention.shared_kv_layers", 4, struct.pack("<I", shared_kv)))
     if file_type is not None:
         entries.append(("general.file_type", 4, struct.pack("<I", file_type)))
     body = b"".join(_str(k) + struct.pack("<I", ty) + value for k, ty, value in entries)
@@ -480,6 +500,18 @@ def test_a_reference_of_another_attention_layout_is_not_the_targets_graph(tmp_pa
     assert code == 0 and report["quality"]["verdict"] == "PASS"
     assert not [r for r in report["quality"]["reasons"] if "K/V" in r]
     assert report["quality"]["reference"]["model"]["attention_layout"] == {"blocks": 3, "own_kv_blocks": [0, 1, 2]}
+
+
+def test_gemma4_layout_uses_the_active_projections(tmp_path):
+    reference, target = tmp_path / "bf16.gguf", tmp_path / "q4.gguf"
+    model_gguf(reference, arch="gemma4", blocks=range(4), own_kv_blocks=range(4), shared_kv=2)
+    model_gguf(target, arch="gemma4", blocks=range(4), own_kv_blocks=range(2), shared_kv=2)
+    assert ss.model_identity(reference)["attention_layout"] == ss.model_identity(target)["attention_layout"]
+    model_gguf(reference, arch="gemma4", blocks=range(4), own_kv_blocks=range(4))
+    assert ss.model_identity(reference)["attention_layout"] != ss.model_identity(target)["attention_layout"]
+    model_gguf(reference, arch="gemma4", blocks=range(4), own_kv_blocks=[0, 2, 3], shared_kv=2)
+    with pytest.raises(ValueError, match="missing Gemma4 active KV projections"):
+        ss.model_identity(reference)
 
 
 def test_a_reference_worse_than_its_target_is_not_a_reference(tmp_path, monkeypatch):
