@@ -1,0 +1,200 @@
+name: airgap-stack-smoke
+
+# Goal G16: run the 5-component air-gapped integration test with this checkout
+# of NeuralSplice, pinned SelfForge, Remnic and Coreglass, and Darkhorse's
+# recorded private-CI receipt, then assert zero NeuralSplice and cross-stack
+# outbound cloud calls (tools/ci_g16_stack_egress_assert.py).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 11 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  SELFFORGE_PIN_SHA: 64c6b72723bdec34d61f2f3cb14da69d899263e3
+  REMNIC_PIN_SHA: 9e984f5ed79aca6a5724978b4069610dba435468
+  COREGLASS_PIN_SHA: ef8303526f868a1de2534947e66639b1a6b77a65
+
+jobs:
+  five-component-smoke:
+    name: g16/five-component-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/SelfForge-Toolkit
+          ref: ${{ env.SELFFORGE_PIN_SHA }}
+          path: projects/selfforge
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/remnic
+          ref: ${{ env.REMNIC_PIN_SHA }}
+          path: projects/remnic
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/coreglass
+          ref: ${{ env.COREGLASS_PIN_SHA }}
+          path: projects/coreglass
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      # Everything that needs the network happens before the air-gapped audits and stack smoke.
+      - name: Install cross-stack test dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.6"
+          python -m pip install numpy pyarrow "pytest>=8,<9" pyyaml "transformers>=5.27.1"
+          if ! command -v strace >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends strace
+          fi
+      - name: Build Remnic server
+        working-directory: projects/remnic
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          REMNIC_DOCKER_RUNTIME_BUILD=1 pnpm --filter @remnic/core build
+          pnpm --filter @remnic/server exec tsup src/index.ts --format esm --target es2022 --platform node --outDir dist
+      - name: Build NeuralSplice native door with pinned zig 0.17.1
+        run: |
+          set -euo pipefail
+          curl -fsSL https://ziglang.org/download/index.json -o "$RUNNER_TEMP/zig.json"
+          release=$(jq -ce '."0.17.1"."x86_64-linux"' "$RUNNER_TEMP/zig.json")
+          curl -fsSL "$(jq -r .tarball <<< "$release")" -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "$(jq -r .shasum <<< "$release")  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/zig"
+          tar -C "$RUNNER_TEMP/zig" --strip-components=1 -xf "$RUNNER_TEMP/zig.tar.xz"
+          PATH="$RUNNER_TEMP/zig:$PATH" PYTHONPATH=composer/src \
+            python -c 'from hccomposer.cli import _engine_door; print(_engine_door())'
+      - name: Allow unprivileged network namespaces
+        id: ready
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          mkdir -p "$RUNNER_TEMP/egress-receipts"
+      - name: NeuralSplice egress receipt
+        run: python tools/airgap_smoke.py --require-native-door --json "$RUNNER_TEMP/egress-receipts/neuralsplice.json"
+      - name: SelfForge egress receipt
+        working-directory: projects/selfforge
+        run: |
+          GITHUB_SHA="$(git rev-parse HEAD)" python tools/ci_airgap_smoke.py \
+            --receipt "$RUNNER_TEMP/egress-receipts/selfforge.json" bash -euc '
+            bash tests/test_gen5_train.sh
+            python scripts/fineenvs.py --offline --root tests/fixtures/fineenvs --out "$RUNNER_TEMP/fineenvs"
+            python -m pytest -q \
+              tests/test_sf_self_rewrite.py::test_hf_reads_and_samples_real_tiny_qwen_without_downloading
+          '
+      - name: Remnic egress receipt
+        working-directory: projects/remnic
+        run: node scripts/airgap-smoke.mjs --receipt "$RUNNER_TEMP/egress-receipts/remnic.json"
+      - name: Coreglass egress receipt
+        working-directory: projects/coreglass
+        run: |
+          unshare --user --map-root-user --net python -m tools.ci.airgap_audit \
+            --require-isolated-network --out "$RUNNER_TEMP/egress-receipts/coreglass.json"
+      - name: airgap_stack_smoke
+        run: |
+          python projects/selfforge/tools/airgap_stack_smoke.py \
+            --receipt airgap-stack-receipt.json \
+            --without-darkhorse \
+            --darkhorse-receipt projects/selfforge/data/receipts/darkhorse_airgap.json \
+            --selfforge-receipt "$RUNNER_TEMP/egress-receipts/selfforge.json" \
+            --remnic-receipt "$RUNNER_TEMP/egress-receipts/remnic.json" \
+            --neuralsplice-receipt "$RUNNER_TEMP/egress-receipts/neuralsplice.json" \
+            --coreglass-receipt "$RUNNER_TEMP/egress-receipts/coreglass.json" \
+            --repo remnic=projects/remnic \
+            --repo coreglass=projects/coreglass \
+            --repo neuralsplice=.
+      - name: airgap_verdict
+        run: |
+          set -o pipefail
+          python projects/selfforge/tools/airgap_verdict.py "$RUNNER_TEMP/egress-receipts" \
+            --out airgap-verdict.json \
+            --smoke airgap-stack-receipt.json \
+            --recorded darkhorse=projects/selfforge/data/receipts/darkhorse_airgap.json \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: g16_neuralsplice_stack_egress_assert
+        run: |
+          python tools/ci_g16_stack_egress_assert.py \
+            --stack-receipt airgap-stack-receipt.json \
+            --neuralsplice-receipt "$RUNNER_TEMP/egress-receipts/neuralsplice.json" \
+            --verdict airgap-verdict.json \
+            --commit "$(git rev-parse HEAD)" \
+            --out g16-stack-egress-assertion.json
+      - name: "Negative controls: NeuralSplice outbound call and missing receipt must fail"
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+
+          status=0
+          python tools/airgap_smoke.py --json "$RUNNER_TEMP/leaky-neuralsplice.json" -- \
+            bash -c '(exec 3<>/dev/tcp/192.0.2.77/443) 2>/dev/null || true' || status=$?
+          test "$status" -eq 3
+
+          status=0
+          python projects/selfforge/tools/airgap_stack_smoke.py \
+            --receipt "$RUNNER_TEMP/leaky-stack.json" \
+            --without-darkhorse \
+            --darkhorse-receipt projects/selfforge/data/receipts/darkhorse_airgap.json \
+            --selfforge-receipt "$RUNNER_TEMP/egress-receipts/selfforge.json" \
+            --remnic-receipt "$RUNNER_TEMP/egress-receipts/remnic.json" \
+            --neuralsplice-receipt "$RUNNER_TEMP/leaky-neuralsplice.json" \
+            --coreglass-receipt "$RUNNER_TEMP/egress-receipts/coreglass.json" \
+            --repo remnic=projects/remnic \
+            --repo coreglass=projects/coreglass \
+            --repo neuralsplice=. || status=$?
+          test "$status" -eq 3
+          got="$(jq -r '"\(.verdict) \(.outbound_cloud_calls) \(.components.neuralsplice.outbound_cloud_calls)"' "$RUNNER_TEMP/leaky-stack.json")"
+          test "$got" = "FAIL 1 1"
+
+          status=0
+          python tools/ci_g16_stack_egress_assert.py \
+            --stack-receipt "$RUNNER_TEMP/leaky-stack.json" \
+            --neuralsplice-receipt "$RUNNER_TEMP/leaky-neuralsplice.json" \
+            --verdict airgap-verdict.json \
+            --commit "$commit" \
+            --out "$RUNNER_TEMP/must-not-exist-leaky.json" || status=$?
+          test "$status" -eq 3
+          test ! -e "$RUNNER_TEMP/must-not-exist-leaky.json"
+
+          status=0
+          python tools/ci_g16_stack_egress_assert.py \
+            --stack-receipt airgap-stack-receipt.json \
+            --neuralsplice-receipt "$RUNNER_TEMP/no-such-neuralsplice.json" \
+            --verdict airgap-verdict.json \
+            --commit "$commit" \
+            --out "$RUNNER_TEMP/must-not-exist-missing.json" || status=$?
+          test "$status" -eq 2
+          test ! -e "$RUNNER_TEMP/must-not-exist-missing.json"
+      - name: Cross-stack assertion tests
+        run: python -m pytest -q tools/test_ci_g16_stack_egress_assert.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: g16-stack-egress-assertion
+          path: g16-stack-egress-assertion.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: airgap-stack-receipt
+          path: |
+            airgap-stack-receipt.json
+            airgap-verdict.json
+          if-no-files-found: ignore

@@ -118,12 +118,16 @@ Hugging Face discovery.
 On Linux, `python tools/airgap_smoke.py` checks the offline path: it runs
 `splice init` and both doors in a network namespace and exits non-zero if any
 process tries to open an outbound connection. Add `-- CMD ...` to check a
-command of your own. `--json FILE` writes a receipt with the
-`HF_HUB_OFFLINE` value used and every outbound attempt; CI does this in the
+command of your own. `--json FILE` writes a receipt with the checked-out commit,
+the `HF_HUB_OFFLINE` value used and every outbound attempt; CI does this in the
 `airgap_audit_neuralsplice` step. When that audit and the counter tests both
 pass, the `g16_egress_receipt` step records the G16 receipt — zero outbound
 cloud network calls plus the run SHA — prints it in the job log and attaches
-it to the workflow run as the `g16-egress-receipt` artifact.
+it to the workflow run as the `g16-egress-receipt` artifact. The cross-stack
+`airgap-stack-smoke` workflow also runs NeuralSplice in the 5-component
+air-gapped integration test alongside pinned SelfForge, Remnic, Coreglass and
+Darkhorse's recorded receipt, and gates the run with
+`tools/ci_g16_stack_egress_assert.py` (0 outbound cloud calls logged).
 
 `splice up MODEL.gguf` compares the local DFlash2, DSpark and EAGLE3 candidates
 against the native server. A candidate must match the reference output,
