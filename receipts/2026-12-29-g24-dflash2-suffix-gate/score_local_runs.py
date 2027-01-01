@@ -77,14 +77,16 @@ def jsonl_rows(path):
 
 def score(label, rows, path, receipt):
     ratios, _ = g.per_prompt_ratios(rows)
+    # repo-relative, so the verdict names the committed file and not this checkout
+    where = path.relative_to(ROOT).as_posix()
     if not ratios:
-        return {"run": label, "rows": str(path), "rows_sha256": sha256(path), "verdict": "UNSCORABLE"}
+        return {"run": label, "rows": where, "rows_sha256": sha256(path), "verdict": "UNSCORABLE"}
     values = list(ratios.values())
     low, high, mean = g.bootstrap_ci(values)
     verdict = g.gate(ratios, low, high, None)
     parity = (receipt or {}).get("token_parity") or {}
     return {
-        "run": label, "rows": str(path), "rows_sha256": sha256(path),
+        "run": label, "rows": where, "rows_sha256": sha256(path),
         "prompts_paired": len(ratios),
         "prompt_ratio_min": min(values), "prompt_ratio_max": max(values),
         "prompts_at_or_above_2x": sum(v >= g.RATIO_FLOOR for v in values),

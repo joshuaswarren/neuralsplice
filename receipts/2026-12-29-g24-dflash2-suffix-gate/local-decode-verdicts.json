@@ -16,7 +16,7 @@
     "prompts_at_or_above_2x": 0,
     "prompts_paired": 12,
     "receipt_speedup": 1.369,
-    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-17-gb10-llamacpp-dflash2-managed/panel-3190633/rows.json",
+    "rows": "receipts/2026-12-17-gb10-llamacpp-dflash2-managed/panel-3190633/rows.json",
     "rows_sha256": "ce78ad8494bd8061b9454774cda071a9b3a82dc6518d476ac1373a9e779f58d6",
     "run": "GB10 (dgx-spark), llama.cpp, Qwen4-35B-A3B UD-Q4_K_M, DFlash2 Q8_0, k=3",
     "token_parity": {
@@ -41,7 +41,7 @@
     "prompts_at_or_above_2x": 0,
     "prompts_paired": 12,
     "receipt_speedup": 1.1882,
-    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-15-gb10-dflash2-managed-decode/rows.json",
+    "rows": "receipts/2026-12-15-gb10-dflash2-managed-decode/rows.json",
     "rows_sha256": "1c56f1aec71392d95bb39efac0d46891f4845ac33838addde085594c1e93c296",
     "run": "GB10 (dgx-spark), managed, Swift-Qwen4-35B-A3B Q4_K_M, DFlash2 Q8_0, k=3",
     "token_parity": {
@@ -66,7 +66,7 @@
     "prompts_at_or_above_2x": 0,
     "prompts_paired": 12,
     "receipt_speedup": 1.0017,
-    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-16-gb10-dflash2-base-quiet/run-fixed/rows.json",
+    "rows": "receipts/2026-12-16-gb10-dflash2-base-quiet/run-fixed/rows.json",
     "rows_sha256": "c3167224061a55d982cb41510b40af0312be19ca8f93b46d7c8e56e6594a7834",
     "run": "GB10 (gb10-host), Qwen4-35B-A3B UD-Q4_K_M, DFlash2 Q8_0, k=4",
     "token_parity": {
@@ -91,7 +91,7 @@
     "prompts_at_or_above_2x": 0,
     "prompts_paired": 8,
     "receipt_speedup": 1.0597,
-    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-16-rtx3090-qwen4-dflash2-managed/heldout-k2/rows.json",
+    "rows": "receipts/2026-12-16-rtx3090-qwen4-dflash2-managed/heldout-k2/rows.json",
     "rows_sha256": "51d877f91374414a5d305b273679ee5590abd267cdd11b12615a1f1919984902",
     "run": "RTX 3090, Qwen4-35B-A3B IQ3_XXS, DFlash2 Q8_0, k=2 (held-out panel)",
     "token_parity": {
@@ -116,7 +116,7 @@
     "prompts_at_or_above_2x": 0,
     "prompts_paired": 11,
     "receipt_speedup": 0.7135,
-    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-16-5060ti-dflash2-managed-decode/rows.json",
+    "rows": "receipts/2026-12-16-5060ti-dflash2-managed-decode/rows.json",
     "rows_sha256": "12ca89955d314997bbb092d09d1688abb83797b0b7340069ab5f4d6f0159618c",
     "run": "RTX 5060 Ti, Qwen4-35B-A3B IQ2X-mix, DFlash2 Q4_K_M, k=3",
     "token_parity": {
@@ -141,7 +141,7 @@
     "prompts_at_or_above_2x": 0,
     "prompts_paired": 12,
     "receipt_speedup": 0.8917,
-    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-17-gb10-prismml-dflash2-managed/panel-3286775/rows.json",
+    "rows": "receipts/2026-12-17-gb10-prismml-dflash2-managed/panel-3286775/rows.json",
     "rows_sha256": "77fd99a02a7f32d6549d90dc04e74832f175dea314eef4671eb202d4cffbd22a",
     "run": "GB10 (dgx-spark), PrismML, Qwen4-35B-A3B UD-Q4_K_M, DFlash2 Q8_0, k=3",
     "token_parity": {
@@ -166,7 +166,7 @@
     "prompts_at_or_above_2x": 0,
     "prompts_paired": 11,
     "receipt_speedup": null,
-    "rows": "/home/joshuawarren/src/neuralsplice/.ai/squawk/worktrees/a2593f4a-a6a9-46e6-a138-725ba16bf937/receipts/2026-12-18-b60-vulkan-iq2x-dflash2/abba/rows.jsonl",
+    "rows": "receipts/2026-12-18-b60-vulkan-iq2x-dflash2/abba/rows.jsonl",
     "rows_sha256": "c7c1ccc444f8b6c9b0211f0a7a6098a3ba99cfe353e9fb8131b78381e6faa657",
     "run": "Intel Arc Pro B60 (Vulkan), Qwen4-35B-A3B IQ2X",
     "token_parity": null
