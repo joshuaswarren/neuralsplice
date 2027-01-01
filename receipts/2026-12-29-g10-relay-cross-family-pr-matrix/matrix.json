@@ -1,0 +1,2377 @@
+{
+ "pr352": {
+  "number": 352,
+  "state": "MERGED",
+  "head": "dd6cf66039e918bc258cff63a39f64bcad4eedbc",
+  "title": "composer: plan prefill and decode across the devices found, from measurements",
+  "run_id": 52560184646,
+  "families": {
+   "qwen3": {
+    "cells": {
+     "f16-relay": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 24
+         },
+         {
+          "prompt": 3,
+          "first_difference": 45
+         }
+        ]
+       }
+      ],
+      "commit": "5d0b11d660212b3beb9db1c4a77593a81ece57a9"
+     },
+     "f16-shared": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 24
+         },
+         {
+          "prompt": 3,
+          "first_difference": 45
+         }
+        ]
+       }
+      ],
+      "commit": "5d0b11d660212b3beb9db1c4a77593a81ece57a9"
+     },
+     "q8_0-relay": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 9
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 40
+         },
+         {
+          "prompt": 3,
+          "first_difference": 25
+         }
+        ]
+       }
+      ],
+      "commit": "5d0b11d660212b3beb9db1c4a77593a81ece57a9"
+     },
+     "q8_0-shared": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 9
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 40
+         },
+         {
+          "prompt": 3,
+          "first_difference": 25
+         }
+        ]
+       }
+      ],
+      "commit": "5d0b11d660212b3beb9db1c4a77593a81ece57a9"
+     }
+    },
+    "job_conclusion": "failure",
+    "job_id": 162625066660,
+    "errors": {
+     "f16-relay": "records 16 prompt 0: first difference at token 3",
+     "f16-shared": "records 16 prompt 0: first difference at token 3",
+     "q8_0-relay": "records 8 prompt 0: first difference at token 1",
+     "q8_0-shared": "records 8 prompt 0: first difference at token 1"
+    }
+   },
+   "llama": {
+    "cells": {
+     "f16-relay": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         },
+         {
+          "prompt": 2,
+          "first_difference": 23
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 8
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       }
+      ],
+      "commit": "5d0b11d660212b3beb9db1c4a77593a81ece57a9"
+     },
+     "f16-shared": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         },
+         {
+          "prompt": 2,
+          "first_difference": 23
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 8
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       }
+      ],
+      "commit": "5d0b11d660212b3beb9db1c4a77593a81ece57a9"
+     },
+     "q8_0-relay": {
+      "parity_exact": 5,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 1,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 24
+         },
+         {
+          "prompt": 2,
+          "first_difference": 5
+         },
+         {
+          "prompt": 3,
+          "first_difference": 8
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 3,
+          "first_difference": 2
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 1,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 11
+         },
+         {
+          "prompt": 1,
+          "first_difference": 32
+         },
+         {
+          "prompt": 2,
+          "first_difference": 3
+         }
+        ]
+       }
+      ],
+      "commit": "5d0b11d660212b3beb9db1c4a77593a81ece57a9"
+     },
+     "q8_0-shared": {
+      "parity_exact": 5,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 1,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 24
+         },
+         {
+          "prompt": 2,
+          "first_difference": 5
+         },
+         {
+          "prompt": 3,
+          "first_difference": 8
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 3,
+          "first_difference": 2
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 1,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 11
+         },
+         {
+          "prompt": 1,
+          "first_difference": 32
+         },
+         {
+          "prompt": 2,
+          "first_difference": 3
+         }
+        ]
+       }
+      ],
+      "commit": "5d0b11d660212b3beb9db1c4a77593a81ece57a9"
+     }
+    },
+    "job_conclusion": "failure",
+    "job_id": 162625067385,
+    "errors": {
+     "f16-relay": "records 8 prompt 0: first difference at token 3",
+     "f16-shared": "records 8 prompt 0: first difference at token 3",
+     "q8_0-relay": "records 8 prompt 0: first difference at token 24",
+     "q8_0-shared": "records 8 prompt 0: first difference at token 24"
+    }
+   },
+   "gemma3": {
+    "cells": {
+     "f16-relay": {
+      "parity_exact": 10,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       }
+      ],
+      "commit": "5d0b11d660212b3beb9db1c4a77593a81ece57a9"
+     },
+     "f16-shared": {
+      "parity_exact": 10,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       }
+      ],
+      "commit": "5d0b11d660212b3beb9db1c4a77593a81ece57a9"
+     },
+     "q8_0-relay": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 0
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 31
+         },
+         {
+          "prompt": 3,
+          "first_difference": 1
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 0
+         }
+        ]
+       }
+      ],
+      "commit": "5d0b11d660212b3beb9db1c4a77593a81ece57a9"
+     },
+     "q8_0-shared": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 0
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 31
+         },
+         {
+          "prompt": 3,
+          "first_difference": 1
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 0
+         }
+        ]
+       }
+      ],
+      "commit": "5d0b11d660212b3beb9db1c4a77593a81ece57a9"
+     }
+    },
+    "job_conclusion": "failure",
+    "job_id": 162625067476,
+    "errors": {
+     "f16-relay": "records 48 prompt 0: first difference at token 1",
+     "f16-shared": "records 48 prompt 0: first difference at token 1",
+     "q8_0-relay": "records 8 prompt 1: first difference at token 0",
+     "q8_0-shared": "records 8 prompt 1: first difference at token 0"
+    }
+   },
+   "lfm2": {
+    "cells": {},
+    "job_conclusion": "failure",
+    "job_id": 162625067239,
+    "errors": {
+     "f16-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot",
+     "f16-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot",
+     "q8_0-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot",
+     "q8_0-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot"
+    }
+   }
+  }
+ },
+ "pr355": {
+  "number": 355,
+  "state": "CLOSED",
+  "head": "5e2c584c289b51fadb6301c8ed644bd4782f49ff",
+  "title": "Recurrent masks rule out native speculation; request limit tested over HTTP",
+  "run_id": 52560199287,
+  "families": {
+   "qwen3": {
+    "cells": {},
+    "job_conclusion": "failure",
+    "job_id": 162625116886,
+    "errors": {
+     "f16-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}",
+     "f16-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}",
+     "q8_0-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}",
+     "q8_0-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}"
+    }
+   },
+   "llama": {
+    "cells": {},
+    "job_conclusion": "failure",
+    "job_id": 162625116755,
+    "errors": {
+     "f16-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}",
+     "f16-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}",
+     "q8_0-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}",
+     "q8_0-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}"
+    }
+   },
+   "gemma3": {
+    "cells": {},
+    "job_conclusion": "failure",
+    "job_id": 162625116677,
+    "errors": {
+     "f16-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}",
+     "f16-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}",
+     "q8_0-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}",
+     "q8_0-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}"
+    }
+   },
+   "lfm2": {
+    "cells": {},
+    "job_conclusion": "failure",
+    "job_id": 162625116155,
+    "errors": {
+     "f16-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}",
+     "f16-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}",
+     "q8_0-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}",
+     "q8_0-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the reply has no positive prompt_tokens: {}"
+    }
+   }
+  }
+ },
+ "pr356": {
+  "number": 356,
+  "state": "MERGED",
+  "head": "54b1a62e875bb5f9da5cd2c09530b4e57478c1de",
+  "title": "Qwen3.8 hybrids: verify up to 8 drafted rows per pass, after a startup exactness check",
+  "run_id": 52560211582,
+  "families": {
+   "qwen3": {
+    "cells": {
+     "f16-relay": {
+      "parity_exact": 11,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 24
+         }
+        ]
+       }
+      ],
+      "commit": "cb48e91edb2142c285aeda920bb4cbacb50ef956"
+     },
+     "f16-shared": {
+      "parity_exact": 11,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 24
+         }
+        ]
+       }
+      ],
+      "commit": "cb48e91edb2142c285aeda920bb4cbacb50ef956"
+     },
+     "q8_0-relay": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 47
+         },
+         {
+          "prompt": 2,
+          "first_difference": 10
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 24
+         },
+         {
+          "prompt": 2,
+          "first_difference": 13
+         }
+        ]
+       }
+      ],
+      "commit": "cb48e91edb2142c285aeda920bb4cbacb50ef956"
+     },
+     "q8_0-shared": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 47
+         },
+         {
+          "prompt": 2,
+          "first_difference": 10
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 24
+         },
+         {
+          "prompt": 2,
+          "first_difference": 13
+         }
+        ]
+       }
+      ],
+      "commit": "cb48e91edb2142c285aeda920bb4cbacb50ef956"
+     }
+    },
+    "job_conclusion": "failure",
+    "job_id": 162625160253,
+    "errors": {
+     "f16-relay": "records 48 prompt 0: first difference at token 24",
+     "f16-shared": "records 48 prompt 0: first difference at token 24",
+     "q8_0-relay": "records 8 prompt 0: first difference at token 47",
+     "q8_0-shared": "records 8 prompt 0: first difference at token 47"
+    }
+   },
+   "llama": {
+    "cells": {
+     "f16-relay": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 7
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 3,
+          "first_difference": 0
+         }
+        ]
+       }
+      ],
+      "commit": "cb48e91edb2142c285aeda920bb4cbacb50ef956"
+     },
+     "f16-shared": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 7
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 3,
+          "first_difference": 0
+         }
+        ]
+       }
+      ],
+      "commit": "cb48e91edb2142c285aeda920bb4cbacb50ef956"
+     },
+     "q8_0-relay": {
+      "parity_exact": 5,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 1,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         },
+         {
+          "prompt": 1,
+          "first_difference": 3
+         },
+         {
+          "prompt": 2,
+          "first_difference": 5
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 0
+         },
+         {
+          "prompt": 3,
+          "first_difference": 7
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 0
+         },
+         {
+          "prompt": 3,
+          "first_difference": 3
+         }
+        ]
+       }
+      ],
+      "commit": "cb48e91edb2142c285aeda920bb4cbacb50ef956"
+     },
+     "q8_0-shared": {
+      "parity_exact": 5,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 1,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         },
+         {
+          "prompt": 1,
+          "first_difference": 3
+         },
+         {
+          "prompt": 2,
+          "first_difference": 5
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 0
+         },
+         {
+          "prompt": 3,
+          "first_difference": 7
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 0
+         },
+         {
+          "prompt": 3,
+          "first_difference": 3
+         }
+        ]
+       }
+      ],
+      "commit": "cb48e91edb2142c285aeda920bb4cbacb50ef956"
+     }
+    },
+    "job_conclusion": "failure",
+    "job_id": 162625160264,
+    "errors": {
+     "f16-relay": "records 8 prompt 1: first difference at token 7",
+     "f16-shared": "records 8 prompt 1: first difference at token 7",
+     "q8_0-relay": "records 8 prompt 0: first difference at token 3",
+     "q8_0-shared": "records 8 prompt 0: first difference at token 3"
+    }
+   },
+   "gemma3": {
+    "cells": {
+     "f16-relay": {
+      "parity_exact": 10,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       }
+      ],
+      "commit": "cb48e91edb2142c285aeda920bb4cbacb50ef956"
+     },
+     "f16-shared": {
+      "parity_exact": 10,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       }
+      ],
+      "commit": "cb48e91edb2142c285aeda920bb4cbacb50ef956"
+     },
+     "q8_0-relay": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 0
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 31
+         },
+         {
+          "prompt": 3,
+          "first_difference": 1
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 0
+         }
+        ]
+       }
+      ],
+      "commit": "cb48e91edb2142c285aeda920bb4cbacb50ef956"
+     },
+     "q8_0-shared": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 0
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 31
+         },
+         {
+          "prompt": 3,
+          "first_difference": 1
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 0
+         }
+        ]
+       }
+      ],
+      "commit": "cb48e91edb2142c285aeda920bb4cbacb50ef956"
+     }
+    },
+    "job_conclusion": "failure",
+    "job_id": 162625159851,
+    "errors": {
+     "f16-relay": "records 48 prompt 0: first difference at token 1",
+     "f16-shared": "records 48 prompt 0: first difference at token 1",
+     "q8_0-relay": "records 8 prompt 1: first difference at token 0",
+     "q8_0-shared": "records 8 prompt 1: first difference at token 0"
+    }
+   },
+   "lfm2": {
+    "cells": {},
+    "job_conclusion": "failure",
+    "job_id": 162625160535,
+    "errors": {
+     "f16-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot",
+     "f16-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot",
+     "q8_0-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot",
+     "q8_0-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot"
+    }
+   }
+  }
+ },
+ "pr357": {
+  "number": 357,
+  "state": "MERGED",
+  "head": "22abb09d9ab098e3f75204a22df88792ce6c07c4",
+  "title": "vllm parity: log the stack of a hung or crashed worker",
+  "run_id": 52560217468,
+  "families": {
+   "qwen3": {
+    "cells": {
+     "f16-relay": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 24
+         },
+         {
+          "prompt": 3,
+          "first_difference": 45
+         }
+        ]
+       }
+      ],
+      "commit": "c72b85ee898bf23459f859621315a4d016f89c4b"
+     },
+     "f16-shared": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 24
+         },
+         {
+          "prompt": 3,
+          "first_difference": 45
+         }
+        ]
+       }
+      ],
+      "commit": "c72b85ee898bf23459f859621315a4d016f89c4b"
+     },
+     "q8_0-relay": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 9
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 40
+         },
+         {
+          "prompt": 3,
+          "first_difference": 25
+         }
+        ]
+       }
+      ],
+      "commit": "c72b85ee898bf23459f859621315a4d016f89c4b"
+     },
+     "q8_0-shared": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 9
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 40
+         },
+         {
+          "prompt": 3,
+          "first_difference": 25
+         }
+        ]
+       }
+      ],
+      "commit": "c72b85ee898bf23459f859621315a4d016f89c4b"
+     }
+    },
+    "job_conclusion": "failure",
+    "job_id": 162625181750,
+    "errors": {
+     "f16-relay": "records 16 prompt 0: first difference at token 3",
+     "f16-shared": "records 16 prompt 0: first difference at token 3",
+     "q8_0-relay": "records 8 prompt 0: first difference at token 1",
+     "q8_0-shared": "records 8 prompt 0: first difference at token 1"
+    }
+   },
+   "llama": {
+    "cells": {
+     "f16-relay": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         },
+         {
+          "prompt": 2,
+          "first_difference": 23
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 8
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       }
+      ],
+      "commit": "c72b85ee898bf23459f859621315a4d016f89c4b"
+     },
+     "f16-shared": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         },
+         {
+          "prompt": 2,
+          "first_difference": 23
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 8
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       }
+      ],
+      "commit": "c72b85ee898bf23459f859621315a4d016f89c4b"
+     },
+     "q8_0-relay": {
+      "parity_exact": 5,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 1,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 24
+         },
+         {
+          "prompt": 2,
+          "first_difference": 5
+         },
+         {
+          "prompt": 3,
+          "first_difference": 8
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 3,
+          "first_difference": 2
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 1,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 11
+         },
+         {
+          "prompt": 1,
+          "first_difference": 32
+         },
+         {
+          "prompt": 2,
+          "first_difference": 3
+         }
+        ]
+       }
+      ],
+      "commit": "c72b85ee898bf23459f859621315a4d016f89c4b"
+     },
+     "q8_0-shared": {
+      "parity_exact": 5,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 1,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 24
+         },
+         {
+          "prompt": 2,
+          "first_difference": 5
+         },
+         {
+          "prompt": 3,
+          "first_difference": 8
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 3,
+          "first_difference": 2
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 1,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 11
+         },
+         {
+          "prompt": 1,
+          "first_difference": 32
+         },
+         {
+          "prompt": 2,
+          "first_difference": 3
+         }
+        ]
+       }
+      ],
+      "commit": "c72b85ee898bf23459f859621315a4d016f89c4b"
+     }
+    },
+    "job_conclusion": "failure",
+    "job_id": 162625181917,
+    "errors": {
+     "f16-relay": "records 8 prompt 0: first difference at token 3",
+     "f16-shared": "records 8 prompt 0: first difference at token 3",
+     "q8_0-relay": "records 8 prompt 0: first difference at token 24",
+     "q8_0-shared": "records 8 prompt 0: first difference at token 24"
+    }
+   },
+   "gemma3": {
+    "cells": {
+     "f16-relay": {
+      "parity_exact": 10,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       }
+      ],
+      "commit": "c72b85ee898bf23459f859621315a4d016f89c4b"
+     },
+     "f16-shared": {
+      "parity_exact": 10,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       }
+      ],
+      "commit": "c72b85ee898bf23459f859621315a4d016f89c4b"
+     },
+     "q8_0-relay": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 0
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 31
+         },
+         {
+          "prompt": 3,
+          "first_difference": 1
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 0
+         }
+        ]
+       }
+      ],
+      "commit": "c72b85ee898bf23459f859621315a4d016f89c4b"
+     },
+     "q8_0-shared": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 0
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 31
+         },
+         {
+          "prompt": 3,
+          "first_difference": 1
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 0
+         }
+        ]
+       }
+      ],
+      "commit": "c72b85ee898bf23459f859621315a4d016f89c4b"
+     }
+    },
+    "job_conclusion": "failure",
+    "job_id": 162625181705,
+    "errors": {
+     "f16-relay": "records 48 prompt 0: first difference at token 1",
+     "f16-shared": "records 48 prompt 0: first difference at token 1",
+     "q8_0-relay": "records 8 prompt 1: first difference at token 0",
+     "q8_0-shared": "records 8 prompt 1: first difference at token 0"
+    }
+   },
+   "lfm2": {
+    "cells": {},
+    "job_conclusion": "failure",
+    "job_id": 162625181841,
+    "errors": {
+     "f16-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot",
+     "f16-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot",
+     "q8_0-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot",
+     "q8_0-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot"
+    }
+   }
+  }
+ },
+ "pr358": {
+  "number": 358,
+  "state": "CLOSED",
+  "head": "87f9cb5051ab890a417ad15cf4833516620f2ed3",
+  "title": "recommend, onboard, sdk: ask the driver what a GPU is, with no name or generation table",
+  "run_id": 52560225469,
+  "families": {
+   "qwen3": {
+    "cells": {
+     "f16-relay": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 24
+         },
+         {
+          "prompt": 3,
+          "first_difference": 45
+         }
+        ]
+       }
+      ],
+      "commit": "89b38a42ca775e24e364f80d943ddd863fe6d013"
+     },
+     "f16-shared": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 24
+         },
+         {
+          "prompt": 3,
+          "first_difference": 45
+         }
+        ]
+       }
+      ],
+      "commit": "89b38a42ca775e24e364f80d943ddd863fe6d013"
+     },
+     "q8_0-relay": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 9
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 40
+         },
+         {
+          "prompt": 3,
+          "first_difference": 25
+         }
+        ]
+       }
+      ],
+      "commit": "89b38a42ca775e24e364f80d943ddd863fe6d013"
+     },
+     "q8_0-shared": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 9
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 261,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 750,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 40
+         },
+         {
+          "prompt": 3,
+          "first_difference": 25
+         }
+        ]
+       }
+      ],
+      "commit": "89b38a42ca775e24e364f80d943ddd863fe6d013"
+     }
+    },
+    "job_conclusion": "failure",
+    "job_id": 162625209139,
+    "errors": {
+     "f16-relay": "records 16 prompt 0: first difference at token 3",
+     "f16-shared": "records 16 prompt 0: first difference at token 3",
+     "q8_0-relay": "records 8 prompt 0: first difference at token 1",
+     "q8_0-shared": "records 8 prompt 0: first difference at token 1"
+    }
+   },
+   "llama": {
+    "cells": {
+     "f16-relay": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 7
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 3,
+          "first_difference": 0
+         }
+        ]
+       }
+      ],
+      "commit": "89b38a42ca775e24e364f80d943ddd863fe6d013"
+     },
+     "f16-shared": {
+      "parity_exact": 9,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 7
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 3,
+          "first_difference": 0
+         }
+        ]
+       }
+      ],
+      "commit": "89b38a42ca775e24e364f80d943ddd863fe6d013"
+     },
+     "q8_0-relay": {
+      "parity_exact": 5,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 1,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         },
+         {
+          "prompt": 1,
+          "first_difference": 3
+         },
+         {
+          "prompt": 2,
+          "first_difference": 5
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 0
+         },
+         {
+          "prompt": 3,
+          "first_difference": 7
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 0
+         },
+         {
+          "prompt": 3,
+          "first_difference": 3
+         }
+        ]
+       }
+      ],
+      "commit": "89b38a42ca775e24e364f80d943ddd863fe6d013"
+     },
+     "q8_0-shared": {
+      "parity_exact": 5,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 156,
+        "parity_exact": 1,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 3
+         },
+         {
+          "prompt": 1,
+          "first_difference": 3
+         },
+         {
+          "prompt": 2,
+          "first_difference": 5
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 282,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 0
+         },
+         {
+          "prompt": 3,
+          "first_difference": 7
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 806,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 0
+         },
+         {
+          "prompt": 3,
+          "first_difference": 3
+         }
+        ]
+       }
+      ],
+      "commit": "89b38a42ca775e24e364f80d943ddd863fe6d013"
+     }
+    },
+    "job_conclusion": "failure",
+    "job_id": 162625209712,
+    "errors": {
+     "f16-relay": "records 8 prompt 1: first difference at token 7",
+     "f16-shared": "records 8 prompt 1: first difference at token 7",
+     "q8_0-relay": "records 8 prompt 0: first difference at token 3",
+     "q8_0-shared": "records 8 prompt 0: first difference at token 3"
+    }
+   },
+   "gemma3": {
+    "cells": {
+     "f16-relay": {
+      "parity_exact": 10,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       }
+      ],
+      "commit": "89b38a42ca775e24e364f80d943ddd863fe6d013"
+     },
+     "f16-shared": {
+      "parity_exact": 10,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 4,
+        "parity_prompts": 4,
+        "differs": []
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 2,
+          "first_difference": 12
+         }
+        ]
+       }
+      ],
+      "commit": "89b38a42ca775e24e364f80d943ddd863fe6d013"
+     },
+     "q8_0-relay": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 0
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 31
+         },
+         {
+          "prompt": 3,
+          "first_difference": 1
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 0
+         }
+        ]
+       }
+      ],
+      "commit": "89b38a42ca775e24e364f80d943ddd863fe6d013"
+     },
+     "q8_0-shared": {
+      "parity_exact": 7,
+      "parity_prompts": 12,
+      "cells": [
+       {
+        "prompt_tokens": 142,
+        "parity_exact": 3,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 0
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 262,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 1,
+          "first_difference": 31
+         },
+         {
+          "prompt": 3,
+          "first_difference": 1
+         }
+        ]
+       },
+       {
+        "prompt_tokens": 743,
+        "parity_exact": 2,
+        "parity_prompts": 4,
+        "differs": [
+         {
+          "prompt": 0,
+          "first_difference": 1
+         },
+         {
+          "prompt": 3,
+          "first_difference": 0
+         }
+        ]
+       }
+      ],
+      "commit": "89b38a42ca775e24e364f80d943ddd863fe6d013"
+     }
+    },
+    "job_conclusion": "failure",
+    "job_id": 162625209524,
+    "errors": {
+     "f16-relay": "records 48 prompt 0: first difference at token 1",
+     "f16-shared": "records 48 prompt 0: first difference at token 1",
+     "q8_0-relay": "records 8 prompt 1: first difference at token 0",
+     "q8_0-shared": "records 8 prompt 1: first difference at token 0"
+    }
+   },
+   "lfm2": {
+    "cells": {},
+    "job_conclusion": "failure",
+    "job_id": 162625209503,
+    "errors": {
+     "f16-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot",
+     "f16-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot",
+     "q8_0-relay": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot",
+     "q8_0-shared": "xkv:cpu-a->cpu-b via relay failed: ValueError: the decode reused 131 of its 135 prompt tokens from the restored slot"
+    }
+   }
+  }
+ }
+}
