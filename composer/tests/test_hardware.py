@@ -623,6 +623,7 @@ def test_m6_ane_driver_is_an_apple_npu(tmp_path: Path):
     assert ane.kind == "npu"
     assert ane.vendor == "apple"
 
+
 def test_strix_halo_is_identified_without_inventing_a_memory_pool(tmp_path: Path):
     # Values from a Strix Halo Linux host: the iGPU and XDNA are headless, with no Vulkan report.
     make_linux_base(tmp_path)
@@ -661,14 +662,20 @@ def test_an_unknown_xdna_label_keeps_the_generic_npu_name(tmp_path: Path, vbnv):
     assert npu.driver_version is None
 
 
-def test_an_unrelated_amd_gpu_is_not_marked_unified(tmp_path: Path):
+@pytest.mark.parametrize(("device_id", "gfx_target_version", "gfx_target"), [
+    ("0x7550", 120001, "gfx1201"),  # a discrete card: neither half of the match
+    ("0x1586", 120001, "gfx1201"),  # the Strix Halo id alone, on another target
+    ("0x7550", 110501, "gfx1151"),  # the Strix Halo target alone, on another id
+], ids=["discrete-card", "id-only", "target-only"])
+def test_an_unrelated_amd_gpu_is_not_marked_unified(tmp_path: Path, device_id, gfx_target_version, gfx_target):
+    # The match is a conjunction: either half by itself must not mark a card unified.
     make_linux_base(tmp_path)
-    make_pci_gpu(tmp_path, "0000:03:00.0", "amdgpu", "0x1002", "0x7550", vram=str(32 << 30))
+    make_pci_gpu(tmp_path, "0000:03:00.0", "amdgpu", "0x1002", device_id, vram=str(32 << 30))
     node = tmp_path / "sys/class/kfd/kfd/topology/nodes/0"
     node.mkdir(parents=True)
-    (node / "properties").write_text("gfx_target_version 120001\nlocation_id 768\ndomain 0\n")
+    (node / "properties").write_text(f"gfx_target_version {gfx_target_version}\nlocation_id 768\ndomain 0\n")
     (gpu,) = probe(tmp_path, {}).accelerators
-    assert gpu.gfx_target == "gfx1201"
+    assert gpu.gfx_target == gfx_target
     assert gpu.unified_memory is None
     assert gpu.dedicated_memory_bytes == 32 << 30
 

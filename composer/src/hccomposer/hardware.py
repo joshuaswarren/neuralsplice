@@ -338,9 +338,10 @@ def _sysfs_npus(root: Path) -> list[Accelerator]:
             # table lags by design, and an unlisted ane* driver is still Apple's.
             known = _ANE
         vendor, name, unified = known or ("unknown", driver, None)
-        vbnv = _read(device / "vbnv")
-        if driver == "amdxdna" and vbnv == "NPU Strix Halo":
-            name = vbnv
+        # amdxdna is the one driver here with a `vbnv` label, and this is the one label the inventory
+        # can vouch for; the read stays behind the driver so no other NPU touches the path.
+        if driver == "amdxdna" and _read(device / "vbnv") == "NPU Strix Halo":
+            name = "NPU Strix Halo"
         npus.append(
             Accelerator(
                 kind="npu",
