@@ -18,13 +18,16 @@ Zero-drop safety invariants:
   unpinned tools — and when ``len(pinned) >= top_k``, still admits up to
   ``min(2, len(unpinned))`` top-scoring fresh tools so multi-step agent loops
   can always transition to a new tool.
-- Preserves the exact original ordering of ``body["tools"]``, never mutates the
-  caller's ``body`` or ``tools`` list in-place, and fails open on any Hub error
-  or malformed response.
+- Preserves the exact original ordering of ``body["tools"]``, holds a
+  prefix-stable per-session working set across same-domain turns (refreshing
+  immediately whenever a pinned tool or top-ranked unpinned tool falls outside
+  the cached set), never mutates the caller's ``body`` or ``tools`` list
+  in-place, and fails open on any Hub error or malformed response.
 """
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import math
@@ -34,7 +37,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterable, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -42,8 +46,12 @@ DEFAULT_HUB_URL = "http://127.0.0.1:8895"
 DEFAULT_TOP_K = 8
 DEFAULT_MIN_TOOLS = 12
 DEFAULT_MODEL = "hailo-rerank"
-DEFAULT_TIMEOUT_S = 0.5
+DEFAULT_TIMEOUT_S = 1.5
 DEFAULT_MIN_FRESH_WHEN_FULL = 2
+DEFAULT_STICKY = True
+DEFAULT_STICKY_MAX_SESSIONS = 256
+DEFAULT_STICKY_TTL_S = 900.0
+DEFAULT_STICKY_TOP_CHECK = 2
 _MAX_DOC_CHARS = 280
 _MAX_PARAM_NAMES = 8
 _MAX_QUERY_CHARS = 512
@@ -51,10 +59,22 @@ _MAX_HTTP_BYTES = 16 * 1024 * 1024
 _MIN_MENTION_NAME_LEN = 3
 
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV = frozenset({"0", "false", "no", "off"})
 
 
 def _env_truthy(env: Mapping[str, str], key: str) -> bool:
     return str(env.get(key, "") or "").strip().lower() in _TRUTHY_ENV
+
+
+def _env_bool(env: Mapping[str, str], key: str, default: bool) -> bool:
+    raw = str(env.get(key, "") or "").strip().lower()
+    if not raw:
+        return default
+    if raw in _TRUTHY_ENV:
+        return True
+    if raw in _FALSY_ENV:
+        return False
+    raise ValueError(f"{key} must be a boolean (1/0/true/false/yes/no/on/off), got {raw!r}")
 
 
 def _env_int(env: Mapping[str, str], key: str, default: int, *, min_val: int) -> int:
@@ -87,6 +107,20 @@ def _normalize_ws(text: str) -> str:
     return " ".join(text.split())
 
 
+def _extract_message_text(msg: Mapping[str, Any]) -> str:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [
+            p["text"]
+            for p in content
+            if isinstance(p, Mapping) and p.get("type") == "text" and isinstance(p.get("text"), str)
+        ]
+        return " ".join(parts).strip()
+    return ""
+
+
 def extract_latest_user_query(body: Mapping[str, Any]) -> str:
     """Return the latest non-empty user message text from ``body['messages']``, or ``''``."""
     messages = body.get("messages")
@@ -97,18 +131,9 @@ def extract_latest_user_query(body: Mapping[str, Any]) -> str:
             continue
         if str(msg.get("role") or "").strip().lower() != "user":
             continue
-        content = msg.get("content")
-        if isinstance(content, str) and content.strip():
-            return content.strip()
-        if isinstance(content, list):
-            parts = [
-                p["text"]
-                for p in content
-                if isinstance(p, Mapping) and p.get("type") == "text" and isinstance(p.get("text"), str)
-            ]
-            joined = " ".join(parts).strip()
-            if joined:
-                return joined
+        text = _extract_message_text(msg)
+        if text:
+            return text
     return ""
 
 
@@ -193,6 +218,68 @@ def format_tool_document(tool: Mapping[str, Any], *, max_chars: int = _MAX_DOC_C
     return f"{prefix}{desc}{params_suffix}"[:max_chars].strip()
 
 
+_BODY_SCOPE_KEYS = ("user", "session_id", "conversation_id")
+_META_SCOPE_KEYS = ("session_id", "conversation_id", "user_id")
+
+
+def _extract_caller_scope(body: Mapping[str, Any]) -> dict[str, str]:
+    scope: dict[str, str] = {}
+    for key in _BODY_SCOPE_KEYS:
+        val = body.get(key)
+        if isinstance(val, str) and val.strip():
+            scope[key] = val.strip()
+    meta = body.get("metadata")
+    if isinstance(meta, Mapping):
+        for key in _META_SCOPE_KEYS:
+            val = meta.get(key)
+            if isinstance(val, str) and val.strip():
+                scope[f"metadata.{key}"] = val.strip()
+    return scope
+
+
+def _extract_session_info(body: Mapping[str, Any], tools: Sequence[Any]) -> tuple[str, bool] | None:
+    """Return ``(session_key, is_followup_turn)`` from full catalog + caller scope + root."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return None
+    leading_system: list[list[str]] = []
+    first_user: str | None = None
+    non_system_count = 0
+    post_first_user_count = 0
+    for msg in messages:
+        if not isinstance(msg, Mapping):
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if role in ("system", "developer"):
+            if non_system_count == 0:
+                leading_system.append([role, _normalize_ws(_extract_message_text(msg))])
+            continue
+        non_system_count += 1
+        if first_user is not None:
+            post_first_user_count += 1
+        elif role == "user":
+            text = _normalize_ws(_extract_message_text(msg))
+            if text:
+                first_user = text
+    if not first_user:
+        return None
+    catalog_digest = hashlib.sha256(
+        json.dumps(list(tools), sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
+    payload = json.dumps(
+        {
+            "catalog": catalog_digest,
+            "scope": _extract_caller_scope(body),
+            "system": leading_system,
+            "first_user": first_user,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest(), post_first_user_count >= 1
+
+
 def _should_bypass_tool_choice(tool_choice: Any) -> bool:
     if isinstance(tool_choice, str) and tool_choice.strip().lower() == "none":
         return True
@@ -250,6 +337,7 @@ class ToolPruneResult:
     pinned_tools: int
     elapsed_ms: float
     reason: str
+    sticky: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -262,16 +350,20 @@ class ToolPruneResult:
             "pinned_tools": self.pinned_tools,
             "elapsed_ms": round(self.elapsed_ms, 3),
             "reason": self.reason,
+            "sticky": self.sticky,
         }
 
     def response_headers(self) -> dict[str, str]:
-        return {
+        headers = {
             "X-NeuralSplice-NPU-Tools-Total": str(self.total_tools),
             "X-NeuralSplice-NPU-Tools-Kept": str(self.kept_tools),
             "X-NeuralSplice-NPU-Tools-Pruned": str(self.pruned_tools),
             "X-NeuralSplice-NPU-Tools-Pinned": str(self.pinned_tools),
             "X-NeuralSplice-NPU-Tool-Prune-Ms": f"{self.elapsed_ms:.2f}",
         }
+        if self.pruned and self.sticky:
+            headers["X-NeuralSplice-NPU-Tools-Sticky"] = self.sticky
+        return headers
 
 
 class NpuToolSetPruner:
@@ -287,6 +379,11 @@ class NpuToolSetPruner:
         timeout_s: float = DEFAULT_TIMEOUT_S,
         always_keep_names: Iterable[str] | None = None,
         enabled: bool = True,
+        sticky: bool = DEFAULT_STICKY,
+        sticky_max_sessions: int = DEFAULT_STICKY_MAX_SESSIONS,
+        sticky_ttl_s: float = DEFAULT_STICKY_TTL_S,
+        sticky_top_check: int = DEFAULT_STICKY_TOP_CHECK,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         clean_url = str(hub_url or "").strip().rstrip("/")
         if not clean_url or not clean_url.startswith(("http://", "https://")):
@@ -302,6 +399,19 @@ class NpuToolSetPruner:
             or float(timeout_s) <= 0.0
         ):
             raise ValueError(f"timeout_s must be finite and > 0, got {timeout_s!r}")
+        if isinstance(sticky_max_sessions, bool) or not isinstance(sticky_max_sessions, int) or sticky_max_sessions < 1:
+            raise ValueError(f"sticky_max_sessions must be an integer >= 1, got {sticky_max_sessions!r}")
+        if (
+            isinstance(sticky_ttl_s, bool)
+            or not isinstance(sticky_ttl_s, (int, float))
+            or not math.isfinite(float(sticky_ttl_s))
+            or float(sticky_ttl_s) <= 0.0
+        ):
+            raise ValueError(f"sticky_ttl_s must be finite and > 0, got {sticky_ttl_s!r}")
+        if isinstance(sticky_top_check, bool) or not isinstance(sticky_top_check, int) or sticky_top_check < 1:
+            raise ValueError(f"sticky_top_check must be an integer >= 1, got {sticky_top_check!r}")
+        if clock is not None and not callable(clock):
+            raise ValueError("clock must be callable")
         clean_model = str(model or "").strip() or DEFAULT_MODEL
 
         self.hub_url = clean_url
@@ -315,8 +425,14 @@ class NpuToolSetPruner:
             else frozenset()
         )
         self.enabled = bool(enabled)
+        self.sticky = bool(sticky)
+        self.sticky_max_sessions = sticky_max_sessions
+        self.sticky_ttl_s = float(sticky_ttl_s)
+        self.sticky_top_check = sticky_top_check
+        self._clock: Callable[[], float] = time.monotonic if clock is None else clock
 
         self._lock = threading.Lock()
+        self._sticky_cache: OrderedDict[str, tuple[tuple[int, ...], float]] = OrderedDict()
         self._calls = 0
         self._pruned_requests = 0
         self._bypassed_requests = 0
@@ -327,6 +443,8 @@ class NpuToolSetPruner:
         self._rerank_calls = 0
         self._total_ms = 0.0
         self._last_ms = 0.0
+        self._sticky_hits = 0
+        self._sticky_refreshes = 0
 
     @classmethod
     def _build_from_env(cls, source: Mapping[str, str], *, enabled: bool) -> NpuToolSetPruner:
@@ -336,6 +454,11 @@ class NpuToolSetPruner:
         model = str(source.get("SPLICE_NPU_TOOL_PRUNE_MODEL", "") or "").strip() or DEFAULT_MODEL
         timeout_s = _env_float(source, "SPLICE_NPU_TOOL_PRUNE_TIMEOUT_S", DEFAULT_TIMEOUT_S, min_val=0.001)
         keep_names = _parse_keep_names(source.get("SPLICE_NPU_TOOL_KEEP_NAMES"))
+        sticky = _env_bool(source, "SPLICE_NPU_TOOL_STICKY", DEFAULT_STICKY)
+        sticky_max_sessions = _env_int(
+            source, "SPLICE_NPU_TOOL_STICKY_MAX_SESSIONS", DEFAULT_STICKY_MAX_SESSIONS, min_val=1
+        )
+        sticky_ttl_s = _env_float(source, "SPLICE_NPU_TOOL_STICKY_TTL_S", DEFAULT_STICKY_TTL_S, min_val=0.001)
         return cls(
             hub_url=hub_url,
             top_k=top_k,
@@ -344,6 +467,9 @@ class NpuToolSetPruner:
             timeout_s=timeout_s,
             always_keep_names=keep_names,
             enabled=enabled,
+            sticky=sticky,
+            sticky_max_sessions=sticky_max_sessions,
+            sticky_ttl_s=sticky_ttl_s,
         )
 
     @classmethod
@@ -472,6 +598,47 @@ class NpuToolSetPruner:
             return min(self.top_k - pinned_count, unpinned_count)
         return min(DEFAULT_MIN_FRESH_WHEN_FULL, unpinned_count)
 
+    def _evict_expired_locked(self, now: float) -> None:
+        expired = [key for key, (_, updated_at) in self._sticky_cache.items() if now - updated_at >= self.sticky_ttl_s]
+        for key in expired:
+            del self._sticky_cache[key]
+
+    def _resolve_sticky_locked(
+        self,
+        session_key: str,
+        tool_count: int,
+        must_have: set[int],
+        fresh_kept: tuple[int, ...],
+        now: float,
+        *,
+        allow_hit: bool,
+    ) -> tuple[tuple[int, ...], str]:
+        self._evict_expired_locked(now)
+        if allow_hit:
+            prev = self._sticky_cache.get(session_key)
+            if prev is not None:
+                prev_kept, _ = prev
+                if (
+                    prev_kept
+                    and len(prev_kept) == len(fresh_kept)
+                    and all(0 <= idx < tool_count for idx in prev_kept)
+                    and must_have.issubset(prev_kept)
+                ):
+                    self._sticky_cache[session_key] = (prev_kept, now)
+                    self._sticky_cache.move_to_end(session_key)
+                    self._sticky_hits += 1
+                    return prev_kept, "hit"
+                self._sticky_cache[session_key] = (fresh_kept, now)
+                self._sticky_cache.move_to_end(session_key)
+                self._sticky_refreshes += 1
+                return fresh_kept, "refresh"
+
+        self._sticky_cache[session_key] = (fresh_kept, now)
+        self._sticky_cache.move_to_end(session_key)
+        while len(self._sticky_cache) > self.sticky_max_sessions:
+            self._sticky_cache.popitem(last=False)
+        return fresh_kept, "seed"
+
     def prune_request(
         self,
         body: Mapping[str, Any],
@@ -500,6 +667,7 @@ class NpuToolSetPruner:
         if budget >= len(unpinned_indices):
             return body, self._record_bypass(tool_count, pinned_count, "all_within_budget")
 
+        session_info = _extract_session_info(body, tools) if self.sticky else None
         rerank_query = _normalize_ws(latest_user_text)[:_MAX_QUERY_CHARS]
         docs = [format_tool_document(tools[idx]) for idx in unpinned_indices]
 
@@ -516,15 +684,25 @@ class NpuToolSetPruner:
 
         scored.sort(key=lambda pair: (-pair[1], pair[0]))
         selected_orig = {unpinned_indices[doc_idx] for doc_idx, _ in scored[:budget]}
-        keep_orig = pinned_indices | selected_orig
-        pruned_tools = [tool for orig_idx, tool in enumerate(tools) if orig_idx in keep_orig]
-        kept_count = len(pruned_tools)
-        dropped_count = tool_count - kept_count
-
-        new_body = dict(body)
-        new_body["tools"] = pruned_tools
+        fresh_kept = tuple(sorted(pinned_indices | selected_orig))
+        check_count = min(self.sticky_top_check, budget, len(scored))
+        must_have = pinned_indices | {unpinned_indices[doc_idx] for doc_idx, _ in scored[:check_count]}
 
         with self._lock:
+            if self.sticky and session_info is not None:
+                session_key, is_followup = session_info
+                final_kept, sticky_status = self._resolve_sticky_locked(
+                    session_key,
+                    tool_count,
+                    must_have,
+                    fresh_kept,
+                    self._clock(),
+                    allow_hit=is_followup,
+                )
+            else:
+                final_kept, sticky_status = fresh_kept, ""
+            kept_count = len(final_kept)
+            dropped_count = tool_count - kept_count
             self._calls += 1
             if dropped_count > 0:
                 self._pruned_requests += 1
@@ -534,6 +712,9 @@ class NpuToolSetPruner:
             self._rerank_calls += 1
             self._total_ms += elapsed_ms
             self._last_ms = elapsed_ms
+
+        new_body = dict(body)
+        new_body["tools"] = [tools[idx] for idx in final_kept]
 
         return new_body, ToolPruneResult(
             pruned=dropped_count > 0,
@@ -545,11 +726,14 @@ class NpuToolSetPruner:
             pinned_tools=pinned_count,
             elapsed_ms=elapsed_ms,
             reason="pruned",
+            sticky=sticky_status,
         )
 
     def stats(self) -> dict[str, Any]:
         """Return thread-safe runtime counters and configuration."""
         with self._lock:
+            if self.sticky:
+                self._evict_expired_locked(self._clock())
             avg_ms = (self._total_ms / self._rerank_calls) if self._rerank_calls else 0.0
             return {
                 "enabled": self.enabled,
@@ -565,6 +749,10 @@ class NpuToolSetPruner:
                 "top_k": self.top_k,
                 "min_tools": self.min_tools,
                 "model": self.model,
+                "sticky_enabled": self.sticky,
+                "sticky_hits": self._sticky_hits,
+                "sticky_refreshes": self._sticky_refreshes,
+                "sticky_sessions": len(self._sticky_cache),
             }
 
     def telemetry(self) -> dict[str, Any]:
