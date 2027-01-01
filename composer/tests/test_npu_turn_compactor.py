@@ -830,6 +830,13 @@ def test_bypass_invariants_never_call_hub(
 # ------------------------------------------------------ fail-open resilience --
 
 
+def _full_rerank_override(doc_count: int, *, mutate_pos: int, entry: dict[str, Any]) -> tuple[int, bytes]:
+    """Build a full-length ``/v1/rerank`` response with exactly one malformed entry at ``mutate_pos``."""
+    results = [{"index": i, "relevance_score": 0.5} for i in range(doc_count)]
+    results[mutate_pos] = entry
+    return 200, json.dumps({"results": results}, allow_nan=True).encode("utf-8")
+
+
 @pytest.mark.parametrize(
     "label,override",
     [
@@ -837,21 +844,14 @@ def test_bypass_invariants_never_call_hub(
         ("malformed_json", (200, b"{bad json")),
         ("non_dict_json", (200, b"[1,2,3]")),
         ("empty_results", (200, b'{"results":[]}')),
-        ("nan_score", (200, b'{"results":[{"index":0,"relevance_score":NaN}]}')),
-        ("inf_score", (200, b'{"results":[{"index":0,"relevance_score":Infinity}]}')),
-        ("bool_score", (200, b'{"results":[{"index":0,"relevance_score":true}]}')),
-        ("bool_index", (200, b'{"results":[{"index":true,"relevance_score":0.9}]}')),
-        ("neg_index", (200, b'{"results":[{"index":-1,"relevance_score":0.9}]}')),
-        ("oob_index", (200, b'{"results":[{"index":99,"relevance_score":0.9}]}')),
-        (
-            "duplicate_index",
-            (
-                200,
-                json.dumps(
-                    {"results": [{"index": 0, "relevance_score": 0.9} for _ in range(7)]}
-                ).encode("utf-8"),
-            ),
-        ),
+        ("nan_score", _full_rerank_override(7, mutate_pos=3, entry={"index": 3, "relevance_score": float("nan")})),
+        ("inf_score", _full_rerank_override(7, mutate_pos=3, entry={"index": 3, "relevance_score": float("inf")})),
+        ("bool_score", _full_rerank_override(7, mutate_pos=3, entry={"index": 3, "relevance_score": True})),
+        ("non_numeric_score", _full_rerank_override(7, mutate_pos=3, entry={"index": 3, "relevance_score": "0.9"})),
+        ("bool_index", _full_rerank_override(7, mutate_pos=1, entry={"index": True, "relevance_score": 0.9})),
+        ("neg_index", _full_rerank_override(7, mutate_pos=3, entry={"index": -1, "relevance_score": 0.9})),
+        ("oob_index", _full_rerank_override(7, mutate_pos=3, entry={"index": 7, "relevance_score": 0.9})),
+        ("duplicate_index", _full_rerank_override(7, mutate_pos=3, entry={"index": 2, "relevance_score": 0.9})),
         (
             "partial_coverage",
             (
@@ -865,10 +865,12 @@ def test_bypass_invariants_never_call_hub(
 )
 def test_fail_open_on_bad_hub_responses(label: str, override: tuple[int, bytes]):
     body = {"model": "test-model", "messages": _build_agentic_session(10)}
-    with _mock_rerank_hub(raw_override=override) as (hub_url, _reqs):
+    with _mock_rerank_hub(raw_override=override) as (hub_url, reqs):
         compactor = NpuTurnCompactor(hub_url=hub_url, min_chars=512, keep_ratio=0.35, sink_turns=1, recent_turns=2)
         out_body, res = compactor.compact_request(body)
 
+    assert len(reqs) == 1
+    assert len(reqs[0]["documents"]) == 7
     assert out_body is body, label
     assert res.compacted is False
     assert res.bypassed is False
@@ -876,6 +878,101 @@ def test_fail_open_on_bad_hub_responses(label: str, override: tuple[int, bytes])
     assert res.dropped_turns == 0
     assert res.kept_turns == res.total_turns
     assert compactor.stats()["fail_open_count"] == 1
+
+
+def test_review_regressions_ambiguous_tools_mid_turn_developer_and_malformed_messages():
+    # 1a. Duplicate tool_call_id across two assistant messages -> bypass cleanly ("ambiguous_tool_pairing").
+    dup_tc_messages = _build_agentic_session(10, needle_turn=2, include_tools=False)
+    dup_tc_messages.insert(
+        4,
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "dup_1", "type": "function", "function": {"name": "a", "arguments": "{}"}}],
+        },
+    )
+    dup_tc_messages.insert(5, {"role": "tool", "tool_call_id": "dup_1", "name": "a", "content": "ok1"})
+    dup_tc_messages.insert(
+        8,
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "dup_1", "type": "function", "function": {"name": "b", "arguments": "{}"}}],
+        },
+    )
+    dup_tc_messages.insert(9, {"role": "tool", "tool_call_id": "dup_1", "name": "b", "content": "ok2"})
+    dup_body = {"model": "m", "messages": dup_tc_messages}
+
+    # 1b. Unmatched role="tool" (no preceding assistant declaration) -> bypass cleanly.
+    orphan_tool_messages = _build_agentic_session(10, needle_turn=2, include_tools=False)
+    orphan_tool_messages.insert(4, {"role": "tool", "tool_call_id": "ghost_id", "name": "x", "content": "orphan"})
+    orphan_body = {"model": "m", "messages": orphan_tool_messages}
+
+    # 1c. Overlapping legacy function_call (second function_call before first is answered) -> bypass cleanly.
+    overlap_fc_messages = _build_agentic_session(10, needle_turn=2, include_tools=False)
+    overlap_fc_messages.insert(
+        4, {"role": "assistant", "content": None, "function_call": {"name": "fn1", "arguments": "{}"}}
+    )
+    overlap_fc_messages.insert(
+        7, {"role": "assistant", "content": None, "function_call": {"name": "fn2", "arguments": "{}"}}
+    )
+    overlap_fc_messages.insert(8, {"role": "function", "name": "fn2", "content": "res2"})
+    overlap_fc_body = {"model": "m", "messages": overlap_fc_messages}
+
+    # 1d. Unmatched role="function" without preceding function_call -> bypass cleanly.
+    orphan_fn_messages = _build_agentic_session(10, needle_turn=2, include_tools=False)
+    orphan_fn_messages.insert(4, {"role": "function", "name": "ghost_fn", "content": "res"})
+    orphan_fn_body = {"model": "m", "messages": orphan_fn_messages}
+
+    with _mock_rerank_hub() as (hub_url, reqs):
+        compactor = NpuTurnCompactor(hub_url=hub_url, min_chars=512, keep_ratio=0.35, sink_turns=1, recent_turns=2)
+        for bad_body in (dup_body, orphan_body, overlap_fc_body, orphan_fn_body):
+            out_b, res_b = compactor.compact_request(bad_body)
+            assert out_b is bad_body
+            assert res_b.compacted is False
+            assert res_b.bypassed is True
+            assert res_b.reason == "ambiguous_tool_pairing"
+        assert reqs == []
+
+        # 2. Mid-conversation developer message inside a turn MUST keep [user, developer, assistant] atomic & pinned!
+        mid_dev_messages: list[dict[str, Any]] = [
+            {"role": "user", "content": "sink " + _make_filler(0, 4)},
+            {"role": "assistant", "content": "sink_reply " + _make_filler(0, 4)},
+            {"role": "user", "content": "q " + _make_filler(1, 4)},
+            {"role": "assistant", "content": "q_reply " + _make_filler(1, 4)},
+            {"role": "user", "content": "other " + _make_filler(2, 4)},
+            {"role": "assistant", "content": "other_reply " + _make_filler(2, 4)},
+            {"role": "user", "content": "real query"},
+            {"role": "developer", "content": "policy"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": "tail_1 " + _make_filler(4, 4)},
+            {"role": "assistant", "content": "tail_1_reply " + _make_filler(4, 4)},
+            {"role": "user", "content": "final_q"},
+        ]
+        comp_mid = NpuTurnCompactor(hub_url=hub_url, min_chars=512, keep_ratio=0.5, sink_turns=1, recent_turns=2)
+        out_mid, res_mid = comp_mid.compact_request({"model": "m", "messages": mid_dev_messages})
+        assert res_mid.compacted is True
+        # The pinned mid-developer turn must NOT be sent as a droppable rerank candidate.
+        assert len(reqs) == 1
+        assert all("real query" not in doc and "policy" not in doc for doc in reqs[0]["documents"])
+        kept_contents = [m["content"] for m in out_mid["messages"]]
+        assert "real query" in kept_contents
+        assert "policy" in kept_contents
+        assert "answer" in kept_contents
+        idx_real = kept_contents.index("real query")
+        assert kept_contents[idx_real : idx_real + 3] == ["real query", "policy", "answer"]
+
+        # 3. Malformed messages containing non-Mapping elements (None, str, int) bypass cleanly.
+        for bad_elem in (None, "raw string", 42):
+            malformed_body = {
+                "model": "m",
+                "messages": [*_build_agentic_session(6, include_tools=False), bad_elem],
+            }
+            out_m, res_m = compactor.compact_request(malformed_body)
+            assert out_m is malformed_body
+            assert res_m.compacted is False
+            assert res_m.bypassed is True
+            assert res_m.reason == "malformed_messages"
 
 
 def test_fail_open_on_connection_refused_and_timeout():

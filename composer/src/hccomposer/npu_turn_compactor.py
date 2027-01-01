@@ -203,24 +203,10 @@ def _merge_group_spans(
 def _collect_tool_spans(
     messages: Sequence[Any],
     raw_groups: Sequence[tuple[list[int], bool]],
-) -> list[tuple[int, int]]:
-    first_decl_by_id: dict[str, int] = {}
-    for g_idx, (indices, _) in enumerate(raw_groups):
-        for m_idx in indices:
-            msg = messages[m_idx]
-            if _msg_role(msg) != "assistant":
-                continue
-            tool_calls = msg.get("tool_calls")
-            if isinstance(tool_calls, list):
-                for tc in tool_calls:
-                    if not isinstance(tc, Mapping):
-                        continue
-                    tc_id = tc.get("id")
-                    if isinstance(tc_id, str) and tc_id.strip():
-                        first_decl_by_id.setdefault(tc_id.strip(), g_idx)
-
+) -> tuple[list[tuple[int, int]], bool]:
+    """Collect cross-group tool/function spans and report ``ambiguous=True`` on unsafe pairing."""
     spans: list[tuple[int, int]] = []
-    latest_decl_by_id: dict[str, int] = {}
+    declared_by_id: dict[str, int] = {}
     pending_fc_group: int | None = None
     for g_idx, (indices, _) in enumerate(raw_groups):
         for m_idx in indices:
@@ -231,35 +217,39 @@ def _collect_tool_spans(
                 if isinstance(tool_calls, list):
                     for tc in tool_calls:
                         if not isinstance(tc, Mapping):
-                            continue
+                            return [], True
                         tc_id = tc.get("id")
-                        if isinstance(tc_id, str) and tc_id.strip():
-                            latest_decl_by_id[tc_id.strip()] = g_idx
+                        if not isinstance(tc_id, str) or not tc_id.strip():
+                            return [], True
+                        key = tc_id.strip()
+                        if key in declared_by_id:
+                            return [], True
+                        declared_by_id[key] = g_idx
                 if isinstance(msg.get("function_call"), Mapping):
+                    if pending_fc_group is not None:
+                        return [], True
                     pending_fc_group = g_idx
             elif role == "tool":
                 tc_id = msg.get("tool_call_id")
-                if isinstance(tc_id, str) and tc_id.strip():
-                    key = tc_id.strip()
-                    decl_g = latest_decl_by_id.get(key)
-                    if decl_g is None:
-                        decl_g = first_decl_by_id.get(key)
-                    if decl_g is not None and decl_g != g_idx:
-                        spans.append((min(decl_g, g_idx), max(decl_g, g_idx)))
+                if not isinstance(tc_id, str) or not tc_id.strip():
+                    return [], True
+                key = tc_id.strip()
+                decl_g = declared_by_id.get(key)
+                if decl_g is None:
+                    return [], True
+                if decl_g != g_idx:
+                    spans.append((decl_g, g_idx))
             elif role == "function":
-                if pending_fc_group is not None and pending_fc_group != g_idx:
-                    spans.append((min(pending_fc_group, g_idx), max(pending_fc_group, g_idx)))
+                if pending_fc_group is None:
+                    return [], True
+                if pending_fc_group != g_idx:
+                    spans.append((pending_fc_group, g_idx))
                 pending_fc_group = None
-    return spans
+    return spans, False
 
 
-def group_messages_into_turns(messages: Sequence[Any]) -> tuple[list[int], list[TurnGroup]]:
-    """Partition ``messages`` into ``(leading_system_indices, atomic_turn_groups)``.
-
-    Every atomic turn starts at a ``user`` message and keeps all following
-    ``assistant`` / ``tool`` / ``function`` messages together; any cross-boundary
-    ``tool_call_id`` or legacy ``function_call`` spans are merged atomically.
-    """
+def _group_messages_checked(messages: Sequence[Any]) -> tuple[list[int], list[TurnGroup], bool]:
+    """Partition ``messages`` into ``(leading_system_indices, atomic_turn_groups, ambiguous_tools)``."""
     lead_end = 0
     while lead_end < len(messages) and _msg_role(messages[lead_end]) in _SYSTEM_ROLES:
         lead_end += 1
@@ -267,36 +257,54 @@ def group_messages_into_turns(messages: Sequence[Any]) -> tuple[list[int], list[
 
     raw_groups: list[tuple[list[int], bool]] = []
     cur_indices: list[int] = []
-    cur_is_system = False
+    cur_pinned = False
 
     def _flush() -> None:
-        nonlocal cur_indices, cur_is_system
+        nonlocal cur_indices, cur_pinned
         if cur_indices:
-            raw_groups.append((cur_indices, cur_is_system))
+            raw_groups.append((cur_indices, cur_pinned))
             cur_indices = []
-            cur_is_system = False
+            cur_pinned = False
 
     for idx in range(lead_end, len(messages)):
         role = _msg_role(messages[idx])
-        if role in _SYSTEM_ROLES:
-            _flush()
-            raw_groups.append(([idx], True))
-            continue
         if role == "user":
             _flush()
             cur_indices = [idx]
-            cur_is_system = False
+            cur_pinned = False
             continue
-        if not cur_indices or cur_is_system:
-            _flush()
+        if role in _SYSTEM_ROLES:
+            if not cur_indices:
+                cur_indices = [idx]
+                cur_pinned = True
+            else:
+                cur_indices.append(idx)
+                cur_pinned = True
+            continue
+        if not cur_indices:
             cur_indices = [idx]
-            cur_is_system = False
+            cur_pinned = False
         else:
             cur_indices.append(idx)
     _flush()
 
-    spans = _collect_tool_spans(messages, raw_groups)
-    return leading, _merge_group_spans(raw_groups, spans)
+    spans, ambiguous = _collect_tool_spans(messages, raw_groups)
+    if ambiguous:
+        return leading, [TurnGroup(indices=tuple(idxs), pinned=p) for idxs, p in raw_groups], True
+    return leading, _merge_group_spans(raw_groups, spans), False
+
+
+def group_messages_into_turns(messages: Sequence[Any]) -> tuple[list[int], list[TurnGroup]]:
+    """Partition ``messages`` into ``(leading_system_indices, atomic_turn_groups)``.
+
+    Every atomic turn starts at a ``user`` message and keeps all following
+    ``assistant`` / ``tool`` / ``function`` messages (plus any mid-turn
+    ``system``/``developer`` messages, which pin the containing turn) together;
+    any cross-boundary ``tool_call_id`` or legacy ``function_call`` spans are
+    merged atomically.
+    """
+    leading, groups, _ = _group_messages_checked(messages)
+    return leading, groups
 
 
 def _extract_turn_tool_names(turn_messages: Sequence[Any]) -> list[str]:
@@ -609,7 +617,7 @@ class NpuTurnCompactor:
         chars = 0
         if isinstance(body, Mapping):
             messages = body.get("messages")
-            if isinstance(messages, list) and messages:
+            if isinstance(messages, list) and messages and all(isinstance(m, Mapping) for m in messages):
                 _, groups = group_messages_into_turns(messages)
                 total_turns = len(groups)
                 chars = _messages_char_count(messages)
@@ -704,7 +712,7 @@ class NpuTurnCompactor:
         """Return ``(effective_body, TurnCompactResult)`` without mutating ``body``."""
         messages = body.get("messages")
         if force is False or (force is None and not self.enabled):
-            if isinstance(messages, list) and messages:
+            if isinstance(messages, list) and messages and all(isinstance(m, Mapping) for m in messages):
                 _, groups = group_messages_into_turns(messages)
                 return body, self._record_bypass(len(groups), _messages_char_count(messages), "disabled")
             return body, self._record_bypass(0, 0, "disabled")
@@ -712,9 +720,15 @@ class NpuTurnCompactor:
         if not isinstance(messages, list) or not messages:
             return body, self._record_bypass(0, 0, "invalid_messages")
 
+        if not all(isinstance(m, Mapping) for m in messages):
+            return body, self._record_bypass(0, 0, "malformed_messages")
+
         chars_before = _messages_char_count(messages)
-        leading_indices, groups = group_messages_into_turns(messages)
+        leading_indices, groups, ambiguous_tools = _group_messages_checked(messages)
         total_turns = len(groups)
+
+        if ambiguous_tools:
+            return body, self._record_bypass(total_turns, chars_before, "ambiguous_tool_pairing")
 
         if force is not True and chars_before < self.min_chars:
             return body, self._record_bypass(total_turns, chars_before, "below_min_chars")
