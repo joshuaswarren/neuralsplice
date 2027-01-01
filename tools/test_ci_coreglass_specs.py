@@ -441,16 +441,30 @@ def test_the_bundle_must_carry_the_checks_the_gate_exists_for(checkout, pack):
     assert "PASS" not in log
 
 
-def test_a_valid_but_stale_ane_hardware_pack_is_refused(checkout):
-    path = checkout / "specs" / "ane-hardware.json"
-    reviewed = hashlib.sha256(path.read_bytes()).hexdigest()
-    assert attempt(checkout, ane_hardware_sha256=reviewed)[0] == 0
-    path.write_text(json.dumps({**ANE_HARDWARE, "title": "an older revision"}))
-    assert attempt(checkout)[0] == 0, "the runner alone accepts the older pack"
-    code, log = attempt(checkout, ane_hardware_sha256=reviewed)
-    assert code is None and "stale ane-hardware pack: ane-hardware.json has SHA-256" in log
-    assert gate.main(["--coreglass", str(checkout), "--ane-hardware-sha256", reviewed]) == 1
-    assert gate.main(["--coreglass", str(checkout), "--ane-hardware-sha256", ""]) == 1, "an unset digest"
+def reviewed_bundle(checkout):
+    """The SHA-256 of the bundle as reviewed: one "<name> <sha256>" line per specs/*.json file."""
+    lines = "".join(f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n"
+                    for path in sorted((checkout / "specs").glob("*.json")))
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
+def test_a_valid_but_stale_spec_bundle_is_refused(checkout):
+    reviewed = reviewed_bundle(checkout)
+    assert attempt(checkout, specs_sha256=reviewed)[0] == 0
+    hardware = hashlib.sha256((checkout / "specs" / "ane-hardware.json").read_bytes()).hexdigest()
+    write_spec(checkout, "numerics.json", {**NUMERICS, "title": "an older revision of the numerics pack"})
+    assert attempt(checkout)[0] == 0, "the runner alone accepts the older bundle"
+    assert hashlib.sha256((checkout / "specs" / "ane-hardware.json").read_bytes()).hexdigest() == hardware, \
+        "an older numerics pack with the same ANE hardware pack: only the bundle digest can tell"
+    code, log = attempt(checkout, specs_sha256=reviewed)
+    assert code is None and "stale spec bundle: specs/*.json at this pin hash to" in log
+    assert gate.main(["--coreglass", str(checkout), "--specs-sha256", reviewed]) == 1
+    assert gate.main(["--coreglass", str(checkout), "--specs-sha256", ""]) == 1, "an unset digest"
+
+
+def test_an_empty_pin_is_refused(checkout, capsys):
+    assert gate.main(["--coreglass", str(checkout), "--pin", ""]) == 1
+    assert "not at the pinned (empty pin)" in capsys.readouterr().out
 
 
 def test_every_required_pack_has_a_planted_violation():
@@ -515,8 +529,10 @@ def test_the_workflow_runs_the_gate_on_the_commit_it_pins():
     assert 'coreglass.git "$COREGLASS_PIN_SHA"' in text
     gate_step = text.split("- name: Coreglass spec runner", 1)[1].split("\n      - uses:", 1)[0]
     assert "tools/ci_coreglass_specs.py" in gate_step and '--pin "$COREGLASS_PIN_SHA"' in gate_step
-    assert re.search(r"^\s+COREGLASS_ANE_HARDWARE_SHA256: [0-9a-f]{64}$", text, re.M)
-    assert '--ane-hardware-sha256 "$COREGLASS_ANE_HARDWARE_SHA256"' in gate_step
+    digest = re.search(r"^\s+COREGLASS_SPECS_SHA256: ([0-9a-f]{64})$", text, re.M)
+    assert digest, "the workflow must pin the reviewed spec bundle by its SHA-256"
+    assert text.count(digest[1]) == 1, "the digest is named once and used by reference"
+    assert '--specs-sha256 "$COREGLASS_SPECS_SHA256"' in gate_step
     assert "continue-on-error" not in gate_step, "a spec violation must fail the check"
     assert re.search(r"^on:\n  push:\n    branches: \[main\]\n  pull_request:\n  workflow_dispatch:", text, re.M)
     assert "\n  coreglass-spec-gate:\n" in text
