@@ -20,11 +20,11 @@ permissions:
 
 jobs:
   abba:
-    strategy:
-      fail-fast: false
-      matrix:
-        name: [ct168-ns-a, ct340-ns-a, ct341-ns-a, ct342-ns-a]
-    runs-on: [self-hosted, "${{ matrix.name }}"]
+    # One leg per dispatch: the fleet runners expose no per-host labels, so a
+    # matrix over runner names just queues forever. Dispatch this workflow once
+    # per idle runner instead; each run lands on whichever self-hosted runner
+    # is free and stamps its host into hardware.txt + the artifact name.
+    runs-on: [self-hosted]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -86,7 +86,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: merlin-abba-${{ matrix.name }}
+          name: merlin-abba
           path: |
             abba/
             hardware.txt
