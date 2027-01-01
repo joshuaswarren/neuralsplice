@@ -149,7 +149,7 @@ def is_tool_mentioned_in_text(name: str, text: str) -> bool:
         return False
     escaped = re.escape(name)
     if len(name) < _MIN_MENTION_NAME_LEN:
-        pattern = rf"(?<![A-Za-z0-9_]){escaped}\s*\(|`{escaped}`"
+        pattern = rf"(?<![A-Za-z0-9_]){escaped}\(|`{escaped}`"
         return re.search(pattern, text, re.IGNORECASE) is not None
     pattern = rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])"
     return re.search(pattern, text, re.IGNORECASE) is not None

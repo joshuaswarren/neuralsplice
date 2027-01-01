@@ -435,12 +435,14 @@ def test_explicit_mention_pinning_boundaries_and_short_names():
     assert is_tool_mentioned_in_text("read", "use read() here")
     assert not is_tool_mentioned_in_text("read", "I am reading a book")
     assert not is_tool_mentioned_in_text("read", "use fs_read instead")
-    # Short (<3-char) names: ignored in plain prose, pinned on call() or `backtick` syntax.
+    # Short (<3-char) names: ignored in plain & parenthetical prose, pinned on immediate call() or `backtick` syntax.
     assert not is_tool_mentioned_in_text("go", "go to the store")
     assert not is_tool_mentioned_in_text("to", "go to the store")
+    assert not is_tool_mentioned_in_text("go", "Where should I go (if anywhere)?")
+    assert not is_tool_mentioned_in_text("is", "What is (2 + 3)?")
     assert not is_tool_mentioned_in_text("ls", "Check tools() output")
     assert is_tool_mentioned_in_text("ls", "Call ls()")
-    assert is_tool_mentioned_in_text("ls", "Call LS (/tmp)")
+    assert is_tool_mentioned_in_text("ls", "Call LS('/tmp')")
     assert is_tool_mentioned_in_text("ls", "Run `ls` on /tmp")
     assert is_tool_mentioned_in_text("cd", "Run `CD` now")
 
