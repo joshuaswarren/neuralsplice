@@ -207,7 +207,8 @@ def _collect_tool_spans(
     """Collect cross-group tool/function spans and report ``ambiguous=True`` on unsafe pairing."""
     spans: list[tuple[int, int]] = []
     declared_by_id: dict[str, int] = {}
-    pending_fc_group: int | None = None
+    answered_ids: set[str] = set()
+    pending_fc: tuple[int, str | None] | None = None
     for g_idx, (indices, _) in enumerate(raw_groups):
         for m_idx in indices:
             msg = messages[m_idx]
@@ -225,26 +226,35 @@ def _collect_tool_spans(
                         if key in declared_by_id:
                             return [], True
                         declared_by_id[key] = g_idx
-                if isinstance(msg.get("function_call"), Mapping):
-                    if pending_fc_group is not None:
+                fc = msg.get("function_call")
+                if isinstance(fc, Mapping):
+                    if pending_fc is not None:
                         return [], True
-                    pending_fc_group = g_idx
+                    fc_name = fc.get("name")
+                    norm_fc_name = fc_name.strip() if isinstance(fc_name, str) and fc_name.strip() else None
+                    pending_fc = (g_idx, norm_fc_name)
             elif role == "tool":
                 tc_id = msg.get("tool_call_id")
                 if not isinstance(tc_id, str) or not tc_id.strip():
                     return [], True
                 key = tc_id.strip()
                 decl_g = declared_by_id.get(key)
-                if decl_g is None:
+                if decl_g is None or key in answered_ids:
                     return [], True
+                answered_ids.add(key)
                 if decl_g != g_idx:
                     spans.append((decl_g, g_idx))
             elif role == "function":
-                if pending_fc_group is None:
+                if pending_fc is None:
                     return [], True
-                if pending_fc_group != g_idx:
-                    spans.append((pending_fc_group, g_idx))
-                pending_fc_group = None
+                pending_g, pending_name = pending_fc
+                resp_name = msg.get("name")
+                norm_resp_name = resp_name.strip() if isinstance(resp_name, str) and resp_name.strip() else None
+                if pending_name is not None and norm_resp_name != pending_name:
+                    return [], True
+                if pending_g != g_idx:
+                    spans.append((pending_g, g_idx))
+                pending_fc = None
     return spans, False
 
 

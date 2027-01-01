@@ -1368,3 +1368,38 @@ def test_disabled_configured_compactor_overridden_by_force_header_and_leading_no
         assert int(h_on["X-NeuralSplice-NPU-Turns-Dropped"]) > 0
         assert seen_upstream[-1]["messages"][1]["content"] == "Initial greeting before first user turn."
         _assert_tool_protocol_valid(seen_upstream[-1]["messages"])
+
+
+def test_duplicate_tool_result_and_mismatched_legacy_function_name_bypass():
+    with _mock_rerank_hub() as (hub_url, reqs):
+        comp = NpuTurnCompactor(hub_url=hub_url, min_chars=512, recent_turns=2)
+
+        # 1. Duplicate role=tool results for one declared tool_call_id bypass unchanged.
+        dup_res_msgs = [{"role": "user", "content": f"Turn {i}"} for i in range(10)]
+        dup_res_msgs[2:2] = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_x", "type": "function", "function": {"name": "foo", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "call_x", "content": "ok-1"},
+            {"role": "tool", "tool_call_id": "call_x", "content": "ok-2"},
+        ]
+        body1 = {"model": "test", "messages": dup_res_msgs}
+        out1, res1 = comp.compact_request(body1, force=True)
+        assert out1 is body1
+        assert res1.bypassed is True
+        assert res1.reason == "ambiguous_tool_pairing"
+
+        # 2. Legacy role=function result with mismatched name bypasses unchanged.
+        mismatch_fn_msgs = [{"role": "user", "content": f"Turn {i}"} for i in range(10)]
+        mismatch_fn_msgs[2:2] = [
+            {"role": "assistant", "content": None, "function_call": {"name": "foo", "arguments": "{}"}},
+            {"role": "function", "name": "bar", "content": "ok"},
+        ]
+        body2 = {"model": "test", "messages": mismatch_fn_msgs}
+        out2, res2 = comp.compact_request(body2, force=True)
+        assert out2 is body2
+        assert res2.bypassed is True
+        assert res2.reason == "ambiguous_tool_pairing"
+        assert len(reqs) == 0
