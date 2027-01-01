@@ -248,6 +248,28 @@ def test_recurrent_cache_reuses_only_matching_prefill_cuts(start):
         assert limit(worker) == 8
 
 
+def test_a_root_image_survives_later_snapshots(start):
+    """An ON_DEVICE snapshot must not invalidate the parked root image.
+
+    The root lease is HOST-only in the worker; if a restore reads the live
+    device state instead of the parked image, the sibling request reuses the
+    last COMMIT state and its tokens diverge from plain decode."""
+    prompt = PROMPT[:400]
+    want = plain(start, prompt, 50)
+    with start(*DRAFT, FAKE_DRAFT_MISS=3, LS_LCP="0", LS_SNAP_ON_DEVICE="1") as worker:
+        worker.start([0])  # calibration, no cached prefix
+        worker.send(RESET, mb.FLAG_COMMIT | mb.FLAG_RESET)
+        worker.send(prompt, 0x20000 | mb.FLAG_COMMIT)  # LSP1_ROOT_SNAP
+        ack, _shape, reply_flags = worker.recv()
+        assert ack[0] == 0, (ack, reply_flags)  # status, pos (0 across a snap)
+        worker.send(prompt)
+        out = worker.recv()[0][:1]
+        while len(out) < 50:
+            emitted, _ = worker.round(out[-1], min(7, 50 - len(out) - 1))
+            out += emitted
+        assert out == want
+
+
 def test_draft_chain_stops_at_a_pad_block(start):
     """A chained round that met a short pad block ended the worker."""
     want = plain(start, PROMPT[:250], 60)

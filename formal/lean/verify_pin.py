@@ -55,7 +55,16 @@ PINS = {
     # state restores (root, LCP, commit trim) clear the cache first so the
     # restored cells land at the pool indices a fresh prefill would use. VERIFY
     # still requests every row and uses the same COMMIT.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "4a54d2ed6edc0f7ef1c5cadd68d2dfc5d89b40cd14e6cd8cde66024d10f2590c",
+    # Update (G24 lease-exact layouts): with the exact-KV state flag the root
+    # and COMMIT images carry their cell ranges + ring head and a restore
+    # replays them, so the restored seq sits at the same physical cells a
+    # continuous prefill held (lfm3 lease 12/16 -> 16/16, combined 8/16 ->
+    # 16/16 on CI run 53151290743). Root and LCP images stay HOST (an
+    # ON_DEVICE image is invalidated by the next snapshot, and a device
+    # restore re-reads the live state, not the image — that mismatch flipped
+    # 4/16 gemma4 pairs on the same run); only the COMMIT-window snapshot
+    # follows ON_DEVICE.
+    "layer-splice/native/ls_worker_llamacpp.cpp": "d51bd96a2bbf23475aeea0a9a0a8b9e5194a5046bee823b7aaf96c13e99813c6",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     # The startup calibration's submit batching (scalar continuation row) is likewise below the

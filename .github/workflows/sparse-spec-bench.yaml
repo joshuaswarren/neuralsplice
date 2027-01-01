@@ -293,8 +293,13 @@ jobs:
           # free the page cache again after pip (wheels land in the cache)
           sync || true
           echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null 2>&1 || true
-          timeout 1200 python3 llama-stock/convert_hf_to_gguf.py "$src" --outtype bf16 --outfile "$REFERENCE" \
-            2>&1 | tail -5
+          # --use-temp-file: spool tensor bytes as they are converted (a SpooledTemporaryFile
+          # up to 256 MB in memory, then the runner disk). Without it every tensor stays
+          # resident until write_tensors_to_file, and the 16 GB runner's page cache alone
+          # OOM-kills the writer mid-write (CI runs 53099830130 attempt 2 and 53151290743,
+          # both SIGKILLed around 9% of the write with ~15 GB free listed in `free -m`).
+          timeout 1200 python3 llama-stock/convert_hf_to_gguf.py "$src" --outtype bf16 --use-temp-file \
+            --outfile "$REFERENCE" 2>&1 | tail -5
           [ -f "$REFERENCE" ] || { echo "::error::the conversion produced no $REFERENCE"; exit 1; }
           rm -rf "$src"
           { echo "### Converted reference: $REFERENCE"; sha256sum "$REFERENCE"; } | tee -a "$GITHUB_STEP_SUMMARY"
