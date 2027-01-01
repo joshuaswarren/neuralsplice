@@ -226,11 +226,17 @@ jobs:
             llama-stock
             llama-src
           key: g24-llama-${{ env.LLAMA_COMMIT }}-${{ hashFiles('layer-splice/native/llama-ls-partial.patch', 'layer-splice/native/ls_managed.h') }}-v1
-      - name: Free the runner disk for the gemma4 conversion (safetensors + BF16 side by side)
+      - name: Free the runner disk and RAM for the gemma4 conversion (safetensors + BF16 side by side)
         if: matrix.mode == 'combined' && matrix.reference_source != ''
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/lib/jvm 2>/dev/null || true
+          # the converter touches the whole mmap'd safetensors + writes 9.3 GB: on a
+          # 16 GB runner the page cache alone OOM-kills it mid-write (CI run
+          # 53099830130 attempt 2, exit 137 at 9%). Drop caches right before.
+          sync || true
+          echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null 2>&1 || true
           df -h / | sed 's/^/disk: /'
+          free -m | sed 's/^/mem:  /' || true'
       - name: Fetch the target, its DFlash2 drafter and (combined) the full-precision reference
         env:
           MODE: ${{ matrix.mode }}
@@ -284,6 +290,9 @@ jobs:
           EOF
           fetch "https://huggingface.co/$REFERENCE_SOURCE" "${{ matrix.reference_source_sha256 }}"
           python3 -m pip install -q -r llama-stock/requirements/requirements-convert_hf_to_gguf.txt
+          # free the page cache again after pip (wheels land in the cache)
+          sync || true
+          echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null 2>&1 || true
           timeout 1200 python3 llama-stock/convert_hf_to_gguf.py "$src" --outtype bf16 --outfile "$REFERENCE" \
             2>&1 | tail -5
           [ -f "$REFERENCE" ] || { echo "::error::the conversion produced no $REFERENCE"; exit 1; }
