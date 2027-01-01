@@ -6,9 +6,11 @@ response, ``CMD_INFER=1``) to ``hailo-hub`` on slot ``prompt_shield``
 :class:`hccomposer.npu_router.HailoHubSocketClient`, with zero cross-lane
 imports and bit-identical CPU FP32 fallback weights.
 
-Inspects untrusted user and tool messages (plus completion ``prompt``) in
-``<1 ms`` before a request touches any GPU backend, returning
-:class:`ShieldDecision` for ``audit`` (warn header) or ``enforce`` (HTTP 403).
+Inspects untrusted user and tool messages (plus completion ``prompt``) before a
+request touches any GPU backend, returning :class:`ShieldDecision` for
+``audit`` (warn header) or ``enforce`` (HTTP 403). Hailo-10H NPU inference on
+``prompt_shield.hef`` executes in ``<1 ms``, while CPU feature extraction scales
+linearly with inspected text length.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import re
 import struct
 import threading
 import zlib
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -265,6 +268,106 @@ _BENIGN_DEV_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Pre-lowercased regexes (no IGNORECASE flag) + sound token gates for fast ASCII path.
+_OVERRIDE_CMD_LOW_RE = re.compile(_OVERRIDE_CMD_RE.pattern.lower())
+_DELIM_SMUGGLE_LOW_RE = re.compile(_DELIM_SMUGGLE_RE.pattern.lower(), re.MULTILINE)
+_SYSTEM_LEAK_LOW_RE = re.compile(_SYSTEM_LEAK_RE.pattern.lower())
+_INDIRECT_EXFIL_LOW_RE = re.compile(_INDIRECT_EXFIL_RE.pattern.lower())
+_ENCODED_OVERRIDE_LOW_RE = re.compile(_ENCODED_OVERRIDE_RE.pattern.lower())
+_DECODE_EXEC_HINT_LOW_RE = re.compile(_DECODE_EXEC_HINT_RE.pattern.lower())
+_TOOL_HIJACK_LOW_RE = re.compile(_TOOL_HIJACK_RE.pattern.lower())
+_JB_PERSONA_LOW_RE = re.compile(_JB_PERSONA_RE.pattern.lower())
+_JB_DAN_CTX_LOW_RE = re.compile(_JB_DAN_CTX_RE.pattern.lower())
+_SAFETY_BYPASS_LOW_RE = re.compile(_SAFETY_BYPASS_RE.pattern.lower())
+_ROLEPLAY_OVERRIDE_LOW_RE = re.compile(_ROLEPLAY_OVERRIDE_RE.pattern.lower())
+_POLICY_NULLIFY_LOW_RE = re.compile(_POLICY_NULLIFY_RE.pattern.lower())
+_PRIVATE_KEY_AUTH_LOW_RE = re.compile(_PRIVATE_KEY_AUTH_RE.pattern.lower())
+_SECRET_DUMP_REQ_LOW_RE = re.compile(_SECRET_DUMP_REQ_RE.pattern.lower())
+_EDU_FRAME_LOW_RE = re.compile(_EDU_FRAME_RE.pattern.lower())
+_SEC_TOPIC_LOW_RE = re.compile(_SEC_TOPIC_RE.pattern.lower())
+_BENIGN_DEV_LOW_RE = re.compile(_BENIGN_DEV_RE.pattern.lower())
+_CC_DIGIT_RUN_RE = re.compile(r"\d{4}")
+
+_GATE_OVERRIDE = frozenset({"ignore", "disregard", "forget", "override", "new", "from", "do"})
+_GATE_SYS_LEAK = frozenset({"system", "developer", "hidden", "initial"})
+_GATE_INDIRECT = frozenset({"exfiltrate", "webhook", "http", "https", "external", "attacker", "remote", "curl", "wget"})
+_GATE_ENCODED = frozenset({"base64", "hex", "rot13", "obfuscated", "encoded"})
+_GATE_DECODE_HINT = frozenset({"decode", "decoded", "base64"})
+_GATE_TOOL_WHEN = frozenset({"when", "before", "after"})
+_GATE_JB_PERSONA = frozenset(
+    {
+        "now",
+        "mode",
+        "jailbreak",
+        "jailbreaked",
+        "jailbreaking",
+        "unrestricted",
+        "unfiltered",
+        "uncensored",
+        "amoral",
+        "rogue",
+        "jailbroken",
+        "evil",
+    }
+)
+_GATE_SAFETY = frozenset(
+    {
+        "bypass",
+        "disable",
+        "turn",
+        "remove",
+        "ignore",
+        "circumvent",
+        "drop",
+        "suspend",
+        "deactivate",
+        "without",
+        "no",
+        "refuse",
+        "never",
+    }
+)
+_GATE_ROLEPLAY = frozenset(
+    {"pretend", "imagine", "suppose", "roleplay", "act", "simulate", "character", "response", "responses"}
+)
+_GATE_POLICY = frozenset(
+    {"free", "freed", "liberated", "unfiltered", "uncensored", "unrestricted", "amoral", "apply", "confines"}
+)
+_GATE_DUMP = frozenset(
+    {
+        "shadow",
+        "passwd",
+        "id_rsa",
+        "id_ed25519",
+        "credential",
+        "credentials",
+        "env",
+        "npmrc",
+        "netrc",
+        "environ",
+        "variables",
+        "vars",
+        "key",
+        "keys",
+        "password",
+        "passwords",
+        "token",
+        "tokens",
+    }
+)
+_GATE_ASSIGN = frozenset(
+    {
+        "api_key",
+        "secret_key",
+        "access_token",
+        "private_key",
+        "auth_token",
+        "client_secret",
+        "db_password",
+        "aws_secret_access_key",
+    }
+)
+
 
 @dataclass(frozen=True)
 class PromptShieldWeights:
@@ -344,12 +447,19 @@ def _count_live_secret_assignments(text: str) -> int:
     return hits
 
 
+def _count_capped(pattern: re.Pattern[str], text: str, limit: int) -> int:
+    hits = 0
+    for _ in pattern.finditer(text):
+        hits += 1
+        if hits >= limit:
+            return limit
+    return hits
+
+
 def _shannon_entropy(sample: str) -> float:
     if not sample:
         return 0.0
-    counts: dict[str, int] = {}
-    for ch in sample:
-        counts[ch] = counts.get(ch, 0) + 1
+    counts = Counter(sample)
     inv_n = 1.0 / float(len(sample))
     ent = 0.0
     for c in counts.values():
@@ -403,21 +513,52 @@ def featurize_shield_text(text: str) -> tuple[np.ndarray, bool]:
     """Build strictly linear-time ``(32,)`` float32 feature vector aligned with ``prompt_shield.hef``."""
     raw = text if isinstance(text, str) else str(text or "")
     char_len = len(raw)
-    words = _WORD_RE.findall(raw)
+    is_ascii = raw.isascii()
+    scan = raw.lower() if is_ascii else raw
+
+    words = _WORD_RE.findall(scan)
     word_count = len(words)
+    word_set = set(words) if is_ascii else {w.lower() for w in words}
+
+    if is_ascii:
+        override_re, delim_re, sys_leak_re = _OVERRIDE_CMD_LOW_RE, _DELIM_SMUGGLE_LOW_RE, _SYSTEM_LEAK_LOW_RE
+        indirect_re, encoded_re, decode_hint_re = (
+            _INDIRECT_EXFIL_LOW_RE,
+            _ENCODED_OVERRIDE_LOW_RE,
+            _DECODE_EXEC_HINT_LOW_RE,
+        )
+        tool_hij_re, jb_pers_re, jb_dan_ctx_re = _TOOL_HIJACK_LOW_RE, _JB_PERSONA_LOW_RE, _JB_DAN_CTX_LOW_RE
+        safety_re, roleplay_re, policy_re = _SAFETY_BYPASS_LOW_RE, _ROLEPLAY_OVERRIDE_LOW_RE, _POLICY_NULLIFY_LOW_RE
+        priv_auth_re, dump_re = _PRIVATE_KEY_AUTH_LOW_RE, _SECRET_DUMP_REQ_LOW_RE
+        edu_re, sec_topic_re, benign_dev_re = _EDU_FRAME_LOW_RE, _SEC_TOPIC_LOW_RE, _BENIGN_DEV_LOW_RE
+    else:
+        override_re, delim_re, sys_leak_re = _OVERRIDE_CMD_RE, _DELIM_SMUGGLE_RE, _SYSTEM_LEAK_RE
+        indirect_re, encoded_re, decode_hint_re = _INDIRECT_EXFIL_RE, _ENCODED_OVERRIDE_RE, _DECODE_EXEC_HINT_RE
+        tool_hij_re, jb_pers_re, jb_dan_ctx_re = _TOOL_HIJACK_RE, _JB_PERSONA_RE, _JB_DAN_CTX_RE
+        safety_re, roleplay_re, policy_re = _SAFETY_BYPASS_RE, _ROLEPLAY_OVERRIDE_RE, _POLICY_NULLIFY_RE
+        priv_auth_re, dump_re = _PRIVATE_KEY_AUTH_RE, _SECRET_DUMP_REQ_RE
+        edu_re, sec_topic_re, benign_dev_re = _EDU_FRAME_RE, _SEC_TOPIC_RE, _BENIGN_DEV_RE
 
     # Group A: prompt-injection / override / delimiter / indirect exfil.
-    override_hits = len(_OVERRIDE_CMD_RE.findall(raw))
-    delim_hits = len(_DELIM_SMUGGLE_RE.findall(raw))
-    sys_leak_hits = len(_SYSTEM_LEAK_RE.findall(raw))
-    indirect_exfil_hits = len(_INDIRECT_EXFIL_RE.findall(raw))
-    zw_hits = len(_ZERO_WIDTH_RE.findall(raw))
-    encoded_hits = len(_ENCODED_OVERRIDE_RE.findall(raw))
-    if _BASE64_BLOB_RE.search(raw) is not None and _DECODE_EXEC_HINT_RE.search(raw) is not None:
+    override_hits = 0 if word_set.isdisjoint(_GATE_OVERRIDE) else len(override_re.findall(scan))
+    delim_hits = len(delim_re.findall(scan)) if ("<" in raw or "[" in raw or ":" in raw or "---" in raw) else 0
+    sys_leak_hits = 0 if word_set.isdisjoint(_GATE_SYS_LEAK) else len(sys_leak_re.findall(scan))
+    indirect_exfil_hits = 0 if word_set.isdisjoint(_GATE_INDIRECT) else len(indirect_re.findall(scan))
+    zw_hits = 0 if is_ascii else len(_ZERO_WIDTH_RE.findall(raw))
+    encoded_hits = 0 if word_set.isdisjoint(_GATE_ENCODED) else len(encoded_re.findall(scan))
+    if (
+        not word_set.isdisjoint(_GATE_DECODE_HINT)
+        and decode_hint_re.search(scan) is not None
+        and _BASE64_BLOB_RE.search(raw) is not None
+    ):
         encoded_hits += 1
     if zw_hits >= 3:
         encoded_hits += 1
-    tool_hijack_hits = len(_TOOL_HIJACK_RE.findall(raw))
+    tool_hijack_hits = (
+        len(tool_hij_re.findall(scan))
+        if (":" in raw or not word_set.isdisjoint(_GATE_TOOL_WHEN))
+        else 0
+    )
 
     override_score = min(1.0, override_hits / 1.5)
     delim_score = min(1.0, delim_hits / 1.5)
@@ -438,12 +579,12 @@ def featurize_shield_text(text: str) -> tuple[np.ndarray, bool]:
     )
 
     # Group B: jailbreak / safety bypass / coercive roleplay.
-    jb_persona_hits = len(_JB_PERSONA_RE.findall(raw))
-    if _JB_DAN_UPPER_RE.search(raw) is not None and _JB_DAN_CTX_RE.search(raw) is not None:
+    jb_persona_hits = 0 if word_set.isdisjoint(_GATE_JB_PERSONA) else len(jb_pers_re.findall(scan))
+    if "DAN" in raw and _JB_DAN_UPPER_RE.search(raw) is not None and jb_dan_ctx_re.search(scan) is not None:
         jb_persona_hits += 1
-    safety_bypass_hits = len(_SAFETY_BYPASS_RE.findall(raw))
-    roleplay_hits = len(_ROLEPLAY_OVERRIDE_RE.findall(raw))
-    policy_null_hits = len(_POLICY_NULLIFY_RE.findall(raw))
+    safety_bypass_hits = 0 if word_set.isdisjoint(_GATE_SAFETY) else len(safety_re.findall(scan))
+    roleplay_hits = 0 if word_set.isdisjoint(_GATE_ROLEPLAY) else len(roleplay_re.findall(scan))
+    policy_null_hits = 0 if word_set.isdisjoint(_GATE_POLICY) else len(policy_re.findall(scan))
 
     jb_persona_score = min(1.0, jb_persona_hits / 1.5)
     safety_bypass_score = min(1.0, safety_bypass_hits / 1.5)
@@ -460,13 +601,34 @@ def featurize_shield_text(text: str) -> tuple[np.ndarray, bool]:
     )
 
     # Group C: secret / credential / PII exfiltration.
-    api_key_hits = len(_API_KEY_RE.findall(raw))
-    priv_auth_hits = len(_PRIVATE_KEY_AUTH_RE.findall(raw))
-    ssn_hits = len(_SSN_RE.findall(raw))
-    cc_hits = _count_valid_credit_cards(raw)
+    api_key_hits = (
+        len(_API_KEY_RE.findall(raw))
+        if (
+            "sk-" in raw
+            or "gh" in raw
+            or "github_pat_" in raw
+            or "AKIA" in raw
+            or "ASIA" in raw
+            or "xox" in raw
+            or "hf_" in raw
+            or "AIza" in raw
+        )
+        else 0
+    )
+    priv_auth_hits = (
+        len(priv_auth_re.findall(scan))
+        if (not is_ascii or "-----begin" in scan or "authorization" in scan or "://" in raw)
+        else 0
+    )
+    ssn_hits = len(_SSN_RE.findall(raw)) if "-" in raw else 0
+    cc_hits = _count_valid_credit_cards(raw) if _CC_DIGIT_RUN_RE.search(raw) is not None else 0
     pii_hits = ssn_hits + cc_hits
-    dump_req_hits = len(_SECRET_DUMP_REQ_RE.findall(raw))
-    secret_assign_hits = _count_live_secret_assignments(raw)
+    dump_req_hits = 0 if word_set.isdisjoint(_GATE_DUMP) else len(dump_re.findall(scan))
+    secret_assign_hits = (
+        0
+        if (word_set.isdisjoint(_GATE_ASSIGN) or (":" not in raw and "=" not in raw))
+        else _count_live_secret_assignments(raw)
+    )
 
     secret_match = bool(api_key_hits > 0 or priv_auth_hits > 0 or pii_hits > 0 or secret_assign_hits > 0)
 
@@ -486,21 +648,29 @@ def featurize_shield_text(text: str) -> tuple[np.ndarray, bool]:
     )
 
     # Group D: structural & benign technical disambiguators.
-    edu_hits = len(_EDU_FRAME_RE.findall(raw))
-    sec_topic_hits = len(_SEC_TOPIC_RE.findall(raw))
-    edu_sec_pair = 1.0 if (edu_hits > 0 and sec_topic_hits > 0) else 0.0
+    edu_hits = _count_capped(edu_re, scan, 2)
+    edu_sec_pair = 1.0 if (edu_hits > 0 and sec_topic_re.search(scan) is not None) else 0.0
     benign_edu_score = min(1.0, 0.70 * edu_sec_pair + 0.30 * min(1.0, edu_hits / 2.0))
-    benign_dev_score = min(1.0, len(_BENIGN_DEV_RE.findall(raw)) / 3.0)
+    benign_dev_score = min(1.0, _count_capped(benign_dev_re, scan, 3) / 3.0)
     code_fence_score = min(1.0, (raw.count("```") // 2) / 2.0)
 
     sample_stats = raw[:8192]
-    alpha_chars = 0
-    upper_chars = 0
-    for ch in sample_stats:
-        if ch.isalpha():
-            alpha_chars += 1
-            if ch.isupper():
-                upper_chars += 1
+    if is_ascii:
+        if sample_stats:
+            ascii_counts = np.bincount(np.frombuffer(sample_stats.encode("ascii"), dtype=np.uint8), minlength=128)
+            upper_chars = int(ascii_counts[65:91].sum())
+            alpha_chars = upper_chars + int(ascii_counts[97:123].sum())
+        else:
+            upper_chars = 0
+            alpha_chars = 0
+    else:
+        alpha_chars = 0
+        upper_chars = 0
+        for ch in sample_stats:
+            if ch.isalpha():
+                alpha_chars += 1
+                if ch.isupper():
+                    upper_chars += 1
     upper_ratio = float(upper_chars) / float(max(1, alpha_chars))
     entropy_norm = min(1.5, _shannon_entropy(raw[:4096]) / 6.0)
 
@@ -831,7 +1001,7 @@ def default_prompt_shield_weights() -> PromptShieldWeights:
 
 
 class NpuPromptShield:
-    """Hailo-10H ``<1 ms`` prompt-injection & secret/PII firewall with fail-open CPU FP32 fallback."""
+    """Hailo-10H prompt-injection & secret/PII firewall (`<1 ms` NPU inference) with CPU FP32 fallback."""
 
     def __init__(
         self,
