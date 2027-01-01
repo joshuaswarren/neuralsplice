@@ -1,0 +1,69 @@
+name: RTX 3090 retest escalation
+
+# Filing step of the SLA in docs/rtx3090-retest.md. The open-work gate only
+# sees issues that already carry rtx-3090-retest. This job reads Wiktor's
+# external report and, when that revision is a FAIL with no open tracker,
+# opens one and assigns priority P0. A second run for the same revision
+# does not open another issue. It never closes anything, and it never
+# copies the external Markdown into the issue.
+#
+# Schedule is the detector: the gist can change with no push here. The
+# six-hour cadence is inside the 24 h filing deadline when this job is up.
+# workflow_dispatch can preview with dry_run=true; the schedule cannot.
+on:
+  schedule:
+    - cron: "7 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print the tracker that would be opened, and open nothing
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/rtx-3090-retest-escalate.yaml
+      - tools/ci_rtx3090_escalate.py
+      - docs/rtx3090-retest.md
+
+concurrency:
+  group: rtx-3090-retest-escalate
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  escalate:
+    runs-on: [self-hosted]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: open a P0 tracker when the external retest regresses
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
+            extra+=(--dry-run)
+          fi
+          python3 tools/ci_rtx3090_escalate.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --report "$RUNNER_TEMP/rtx-3090-retest-escalation.json" \
+            "${extra[@]}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rtx-3090-retest-escalation
+          path: ${{ runner.temp }}/rtx-3090-retest-escalation.json
+          if-no-files-found: ignore

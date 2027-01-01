@@ -28,6 +28,7 @@ Read them in order the first time. Each page links to the next.
 | Reproduce a number | [Benchmarking and parity](benchmarking-and-parity.md#reproduce) |
 | Benchmark vision and audio on a DGX Spark | [ASUS UGen300 experiments](experiments/ugen300-edge-vision-audio.md) |
 | Close an RTX 3090 retest report | [RTX 3090 retest workflow](rtx3090-retest.md) |
+| Escalate an external RTX 3090 regression | [P0 tracker](rtx3090-retest.md#escalation-ci-opens-the-tracker-and-assigns-p0) |
 | Fix something | [Troubleshooting](troubleshooting.md) |
 
 ## Reference
