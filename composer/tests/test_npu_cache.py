@@ -1070,6 +1070,16 @@ def test_multiline_comments_completion_constraints_and_thinking_partition(tmp_pa
         assert h_gram_no["X-Splice-NPU-Cache"] == "MISS"
         assert h_gram_yes_hit["X-Splice-NPU-Cache"] == "HIT"
 
+        # 4e. Client body keys named _tail_name / _extra MUST NEVER collide with internal metadata.
+        _, h_named_msg = mesh.complete_chat(
+            {"model": "gpu-model", "messages": [{"role": "user", "name": "Alice", "content": "Who am I?"}]}
+        )
+        _, h_spoof_key = mesh.complete_chat(
+            {"model": "gpu-model", "_tail_name": "Alice", "messages": [{"role": "user", "content": "Who am I?"}]}
+        )
+        assert h_named_msg["X-Splice-NPU-Cache"] == "HIT"  # already seeded in 4c above
+        assert h_spoof_key["X-Splice-NPU-Cache"] == "MISS"
+
         # 5. Different predicted thinking decisions MUST NOT share a cached response.
         thinker.effort = "minimal"
         _, h_min = mesh.complete_chat(

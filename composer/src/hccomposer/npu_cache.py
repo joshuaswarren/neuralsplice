@@ -416,14 +416,17 @@ def _extract_eligible_request(
             constraints[k] = float(val)
         else:
             constraints[k] = val
-    if tail_name is not None:
-        constraints["_tail_name"] = tail_name
-    if extra_partition:
-        constraints["_extra"] = dict(extra_partition)
+    # Keep client options strictly separate from internal metadata (tail_name, extra_partition)
+    # in a 3-tuple JSON envelope so no client body key can ever collide with internal fields.
+    partition_envelope = [
+        constraints,
+        tail_name,
+        dict(extra_partition) if extra_partition else None,
+    ]
     try:
         sys_json = json.dumps(context_messages, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         constraints_json = json.dumps(
-            constraints, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            partition_envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
         )
     except (TypeError, ValueError):
         return None, "", "unserializable_constraints"
