@@ -149,6 +149,27 @@ def test_the_startup_check_reads_each_deep_prompt_once(start):
         assert long_reads == [4095, 16383]
 
 
+@pytest.mark.parametrize("fault, n_ctx, prefixes", [
+    ("deep", 4200, [4095]),
+    ("deeper", 8400, [4095, 8191]),
+], ids=["just past 4096", "just past 8192"])
+def test_a_just_past_context_fails_in_the_probed_band(start, fault, n_ctx, prefixes):
+    """A context that ends just past a kernel change probes exactly that band: the fault trips there on the padded
+    boundary itself (>=), the same probes pass a clean target, and only that fault is caught."""
+    want = plain(start, PROMPT[:300], 60, n_ctx=n_ctx)
+    for env, caught in (({}, None), ({"FAKE_LLAMA_FAULT": fault}, prefixes[-1])):
+        with start(*DRAFT, n_ctx=n_ctx, **env) as worker:
+            worker.start([0])  # answered once the startup check is over
+            before = len(worker.batches())
+            assert [sum(batch) for batch in worker.batches()[:before] if sum(batch) > 255] == prefixes
+            assert worker.plain(PROMPT[:300], 60) == want
+            rows, rolls = (int(n) for n in re.search(r"calibration rows=(\d+) rollbacks=(\d+)", worker.text()).groups())
+            assert rows > 0 if caught else rows == rolls == 0
+            assert limit(worker) == (1 if caught else 8)
+            assert ("-> off, snapshot path" in worker.text()) == bool(caught)
+            assert (f"FAIL prefix={caught} " in worker.text()) == bool(caught)
+
+
 def test_a_refused_trim_replays_the_request(start):
     """The startup check passes, then llama.cpp refuses every trim. A managed round keeps no snapshot to go back to."""
     want = plain(start, PROMPT[:600], 60)
