@@ -1333,18 +1333,41 @@ def test_single_message_tail_query_extraction_and_zero_overlap_needle_preservati
     single_user_text = f"{doc}\n\n{question}"
     assert len(single_user_text) > 1024
 
-    # Direct helper checks: clean trailing paragraph extraction + safe fallbacks.
+    # Direct helper checks: clean trailing paragraph extraction + whitespace-only blank lines + code fence preservation.
     assert _tail_query_from_text(single_user_text) == question
     assert _tail_query_from_text(f"{doc}\n\n{question}\n\n   \n") == question
     assert _tail_query_from_text(f"{doc}\r\n\r\n{question}") == question
 
-    # Fallback cases: short message (<=1024), trailing paragraph <12 chars, or >512 chars.
+    # Whitespace-only blank line separator (\n   \n) still extracts the clean trailing question.
+    ws_doc = "Reference section: " + ("baseline system configuration notes " * 35)
+    assert len(ws_doc) > 1100
+    assert _tail_query_from_text(f"{ws_doc}\n   \nQuestion: What is the reset token?") == (
+        "Question: What is the reset token?"
+    )
+
+    # Trailing fenced code block must walk back to preserve the preceding question paragraph.
+    code_fence = "```py\nprint(value)\n```"
+    fenced_prompt = f"{ws_doc}\n\nWhy does this fail?\n\n{code_fence}"
+    assert _tail_query_from_text(fenced_prompt) == f"Why does this fail?\n\n{code_fence}"
+
+    # Two consecutive fenced code blocks also walk back to keep the question.
+    fence2 = "```py\nprint(other)\n```"
+    two_fences = f"{ws_doc}\n\nWhy do these two snippets diverge?\n\n{code_fence}\n\n{fence2}"
+    assert _tail_query_from_text(two_fences) == f"Why do these two snippets diverge?\n\n{code_fence}\n\n{fence2}"
+
+    # Short non-question follow-up walks back to include the question; tiny tail after >512-char block falls back.
+    assert _tail_query_from_text(f"{doc}\n\nWhat is the reset token?\n\nAnswer briefly.") == (
+        "What is the reset token?\n\nAnswer briefly."
+    )
+    unbroken_doc = "word " * 300
+    tiny_tail = f"{unbroken_doc}\n\nThanks."
+    assert _tail_query_from_text(tiny_tail) == tiny_tail[-512:]
+
+    # Fallback cases: short message (<=1024) or trailing paragraph >512 chars.
     short_msg = "Short doc.\n\nQuestion: What is the coolant?"
     assert _tail_query_from_text(short_msg) == short_msg[-512:]
-    tiny_tail = f"{doc}\n\nThanks."
-    assert _tail_query_from_text(tiny_tail) == tiny_tail[-512:]
     huge_tail = f"{doc}\n\n" + ("word " * 130)
-    assert _tail_query_from_text(huge_tail) == huge_tail[-512:]
+    assert _tail_query_from_text(huge_tail) == huge_tail.rstrip()[-512:]
 
     single_user_body = {
         "model": "compact-4b",

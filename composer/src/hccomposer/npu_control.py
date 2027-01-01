@@ -350,21 +350,44 @@ def _find_longest_text_block(body: Mapping[str, Any]) -> tuple[str | None, Any, 
     return best_kind, best_loc, best_text
 
 
+_BLANK_LINE_SPLIT_RE = re.compile(r"\r?\n[ \t]*\r?\n+")
+
+
+def _is_code_fence_paragraph(paragraph: str) -> bool:
+    return paragraph.startswith(("```", "~~~"))
+
+
 def _tail_query_from_text(text: str) -> str:
     """Extract the trailing non-empty paragraph query from a long single-turn text block."""
-    if len(text) > 1024:
-        stripped = text.rstrip()
-        sep = stripped.rfind("\n\n")
-        sep_len = 2
-        crlf_sep = stripped.rfind("\r\n\r\n")
-        if crlf_sep > sep:
-            sep = crlf_sep
-            sep_len = 4
-        if sep != -1:
-            tail = stripped[sep + sep_len :].strip()
-            if 12 <= len(tail) <= 512:
-                return tail
-    return text[-512:]
+    stripped = text.rstrip()
+    if len(stripped) <= 1024:
+        return stripped[-512:]
+    window = stripped[-1536:]
+    paragraphs = [p.strip() for p in _BLANK_LINE_SPLIT_RE.split(window) if p.strip()]
+    if len(paragraphs) < 2:
+        return stripped[-512:]
+
+    min_idx = 1 if len(stripped) > 1536 else 0
+    idx = len(paragraphs) - 1
+    candidate = paragraphs[idx]
+    used = 1
+    while idx > min_idx and used < 3 and (
+        _is_code_fence_paragraph(paragraphs[idx])
+        or (len(candidate) < 40 and "?" not in candidate and not candidate.lower().startswith("question:"))
+    ):
+        prev = paragraphs[idx - 1]
+        combined = f"{prev}\n\n{candidate}"
+        if len(combined) > 512:
+            break
+        candidate = combined
+        idx -= 1
+        used += 1
+        if not _is_code_fence_paragraph(prev):
+            break
+
+    if 12 <= len(candidate) <= 512:
+        return candidate
+    return stripped[-512:]
 
 
 def _extract_query_text(body: Mapping[str, Any], fallback_text: str) -> str:
