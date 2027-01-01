@@ -1,0 +1,28 @@
+{
+  "schema": "rtx3090-native-default/1",
+  "mode": "plan",
+  "issue": "joshuaswarren/neuralsplice#663",
+  "case": "Default native: three starts and coding follow-up parity",
+  "report": "https://gist.github.com/wjarka/2b59912554fb0513dc6a6a2a01677413/889b0affdff3cd031129028f626c735fc268eb69",
+  "retested_commit": "b7d047b624281971c2bc7dd6629eb21ea2e9bc8f",
+  "tree_head": "b7d047b624281971c2bc7dd6629eb21ea2e9bc8f",
+  "breaker_commit": "b7d047b624281971c2bc7dd6629eb21ea2e9bc8f Stabilize recurrent GGUF launches and budget cold Compact startup (#569)",
+  "code_sites": {
+    "plain_handoff": "layer-splice/layersplice/splice_cli.py:2082"
+  },
+  "started": "2027-01-01T05:00:33Z",
+  "profile": {
+    "arch": "qwen4exp",
+    "quant": "IQ4_XS",
+    "file_type": 30,
+    "nextn_layers": 1,
+    "recurrent_state": true,
+    "is_recurrent": true,
+    "is_iq4_xs": true
+  },
+  "planned_context": 8192,
+  "native_reference_context": 8192,
+  "handoff": "deterministic plain llama-server (fixed_native)",
+  "door_offered": true,
+  "serves_240k": false
+}

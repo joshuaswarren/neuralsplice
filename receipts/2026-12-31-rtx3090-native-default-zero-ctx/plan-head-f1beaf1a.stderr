@@ -1,0 +1,4 @@
+FAIL: the zero-flag default start plans 8192 tokens (native reference 8192); the retest's 245760-token coding follow-up cannot run. deterministic plain llama-server (fixed_native).
+This is joshuaswarren/neuralsplice#663 as retested at b7d047b62428.
+Mechanics: layer-splice/layersplice/splice_cli.py:2100 counts this model's embedded MTP (qwen4exp, nextn_predict_layers=1) as a drafter, so the zero-flag IQ4_XS context step (layer-splice/layersplice/splice_cli.py:2101) never promotes the 8192-token default; the recurrent plain handoff (layer-splice/layersplice/splice_cli.py:2138) then execs llama-server --ctx-size 8192 directly.
+Commit that flipped the default start to the plain handoff: b7d047b624281971c2bc7dd6629eb21ea2e9bc8f Stabilize recurrent GGUF launches and budget cold Compact startup (#569)

@@ -1,0 +1,26 @@
+{
+  "schema": "rtx3090-native-default/1",
+  "mode": "plan",
+  "issue": "joshuaswarren/neuralsplice#663",
+  "case": "Default native: three starts and coding follow-up parity",
+  "report": "https://gist.github.com/wjarka/2b59912554fb0513dc6a6a2a01677413/889b0affdff3cd031129028f626c735fc268eb69",
+  "retested_commit": "b7d047b624281971c2bc7dd6629eb21ea2e9bc8f",
+  "tree_head": "45d9f36ad8fecca3bb699754b093c843d4b10f82",
+  "breaker_commit": null,
+  "code_sites": {},
+  "started": "2027-01-01T05:00:33Z",
+  "profile": {
+    "arch": "qwen4exp",
+    "quant": "IQ4_XS",
+    "file_type": 30,
+    "nextn_layers": 1,
+    "recurrent_state": false,
+    "is_recurrent": true,
+    "is_iq4_xs": true
+  },
+  "planned_context": 8192,
+  "native_reference_context": 8192,
+  "handoff": "admission race: the door may win",
+  "door_offered": true,
+  "serves_240k": false
+}
