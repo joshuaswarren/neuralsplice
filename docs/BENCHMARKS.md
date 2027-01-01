@@ -530,7 +530,8 @@ default), and it halves that ceiling while the OS reports thermal throttling
 actually sustain: it sweeps 4, 8 and 16 concurrent chats, times each burst, and
 reports aggregate tokens per second against the peak CPU and GPU temperature
 reached during that burst. Nothing here is measured yet on a GPU host, so this
-section states the method and not a figure.
+section states the method and not a figure; the one measured slot ceiling is
+[16 slots on one eGPU](#measured-thermal-safe-agent-slot-ceiling-16-slots-on-one-egpu).
 
 Two properties of the sweep are the reason to trust a number it produces:
 
@@ -592,6 +593,60 @@ aborts the sweep. In-flight requests may drain. Only a pass exits zero. The
 script never changes clocks, fan controls or thermal protections; do not
 force a threshold crossing. A completed run checks service continuity, not
 the absence of every possible hardware fault.
+
+## Measured thermal-safe agent-slot ceiling: 16 slots on one eGPU
+
+**The maximum sustainable concurrent agent slot count measured before thermal
+throttling engages is 16.** That figure comes from the eGPU pool benchmark in
+[omarchy-mlx](https://github.com/joshuaswarren/omarchy-mlx), not from the two
+harnesses above: merged receipt
+[`2026-12-31-g29-egpu-slot-throughput`](https://github.com/joshuaswarren/omarchy-mlx/blob/main/receipts/2026-12-31-g29-egpu-slot-throughput/README.md)
+([PR #3200](https://github.com/joshuaswarren/omarchy-mlx/pull/3200), merge
+commit `923dd7324`), from CI run
+[52903069772](https://github.com/joshuaswarren/omarchy-mlx/actions/runs/52903069772)
+(workflow `eGPU shared-prefix slots`, `workflow_dispatch` on `main`, head
+`d70ac85a4199`).
+
+One Intel Arc Pro B60 eGPU (BMG G21, xe driver, ANV Mesa 26.3.1-arch1.3,
+firmware GuC 70.72.1 / HuC 8.2.10 / DMC 2.6, kernel 7.3.0-6-2-egpu-ARCH) served
+one pinned mlx-lm 0.31.3 server: Qwen3-4B-Instruct-2507 (4 bit), a 696-token
+agent prompt per slot of which 655 were shared and served from the server
+prompt cache after the cold wave, 128 greedy tokens per slot, three waves per
+level. The in-repo gate `scripts/ci/egpu_slots_receipt.py` recomputed every
+published number from the raw waves (`exit 0`, schema `egpu-slots-v1`), and the
+committed receipt is sha256
+`d05a4a5afbdea864dd3fbafd22a2666337054092e5bdcf5848db512972f797bb`.
+
+| Slots | Aggregate tok/s | vs 4 | Median slot tok/s | Worst slot tok/s | TTFT s | Peak °C |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4  | 22.46 | 1.000× | 5.91 | 5.90 | 1.319 | 43.0 |
+| 8  | 29.55 | 1.316× | 3.97 | 3.97 | 2.322 | 50.0 |
+| 16 | 51.58 | 2.297× | 3.54 | 3.54 | 3.789 | 57.0 |
+
+At 16 slots the card peaked at **57.0 °C** (`pci:hwmon:max`, sampled every
+0.5 s; 319 samples at that level, 863 over the run, 25.0 °C at start and
+56.0 °C after the final wave). The receipt carries no throttle counter or
+event — its thermal evidence is that temperature series, and the run's lab
+entry records the card governor as nominal, below thermal throttle.
+Aggregate throughput rose 2.30× from 4 to 16 slots while the per-slot share
+fell to 1.000 / 0.673 / 0.599, so 16 is also the highest aggregate rate in the
+matrix rather than a width whose throughput had begun to fall.
+
+What the ceiling does and does not bound:
+
+- **16 is the top of the measured matrix.** It is the highest concurrent slot
+  count this receipt sustains without throttling; no width above 16 was
+  measured, so the receipt does not establish where throttling begins.
+- **One card, one model, one prompt shape.** Shared-prefix batched decode on a
+  single external Vulkan GPU, not a multi-device pool and not a mixed workload.
+- **A slot here is a server slot, not a Composer grant.** The measured slots
+  are mlx-lm server slots on one eGPU; they are neither `max_inflight` grants
+  nor physical SandRunes `id_slot`s, and the door's own halving rule reads host
+  CPU and GPU sensors (90 °C CPU, 85 °C GPU, #582/#596/#606), not this card's
+  hwmon sensor. This figure therefore does not validate those thresholds.
+- **This repository's own sweeps are still unmeasured.** The scheduled
+  `slot-throughput-bench` artifacts are `SKIPPED.md` because no runner sets
+  `SLOT_BENCH_DOOR`, and no `bench_sandrunes_thermal.py` receipt has landed.
 
 ## Model draft on dense Qwen3, DGX Spark GB10
 
