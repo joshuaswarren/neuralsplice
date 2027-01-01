@@ -239,6 +239,18 @@ def test_external_patch_budget():
     # it the restored cache's padded KV length differs from the live one at
     # every position and hybrid lease restores flip greedy tokens.
     # Measured total at this commit is 11999.
-    assert sum(len(path.read_bytes().splitlines()) for path in patches) <= 11999
+    # Budget 11999 -> 12094: llama-ls-partial.patch (+95) makes a seq-state
+    # restore replay the saved cell ranges and stream heads exactly. find_slot
+    # placement depends on the ring's history, so a restored seq's rows sat at
+    # other physical indices than a continuous prefill's; the padded attention
+    # reductions then rounded differently and flipped greedy tokens at near-ties
+    # (lfm3 12/16 lease, first divergent logit at the second post-restore
+    # decode). The image now carries n_ranges + ranges + head per stream, the
+    # reader rebuilds the slot layout from them (the mirrored-restore path
+    # already validated this flow), LLAMA_STATE_SEQ_VERSION bumps 4 -> 5 for
+    # the file format, and a 2564-row lfm3 snapshot/continuation probe went
+    # 16/64 -> 64/64 greedy-exact with a byte-identical image round trip.
+    # Measured total at this commit is 12094.
+    assert sum(len(path.read_bytes().splitlines()) for path in patches) <= 12094
     for path in [*patches, visitor, prefill, parity, winexact]:
         assert subprocess.check_output(["git", "apply", "--numstat", str(path)], cwd=ROOT).strip(), path

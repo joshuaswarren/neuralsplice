@@ -570,12 +570,20 @@ bit-identical to a continuous pass:
   hybrid state save keeps SWA-masked cells (`llama-kv-cache.cpp` in
   `llama-ls-partial.patch`) so a restored seq carries the same used-cell
   presence a continuous prefill has — a save that drops them restores a cache
-  whose padded KV length differs from the live one at every position — and
-  the restores clear the cache first so the restored cells sit where a fresh
-  prefill's would; host snapshots skip the patched device staging, which
-  aborts on a compact member. LFM3 leases at a recurrent prefill boundary and
-  additionally runs `--flash-attn off` on stock and `--cpu-no-fa` on the
-  worker, so the unfused attention reduction is identical too.
+  whose padded KV length differs from the live one at every position. The
+  patched state image also carries the saved cell ranges and stream heads
+  (`LLAMA_STATE_SEQ_VERSION` 5): a restore replays them, so the restored seq
+  sits at the same physical cells in the same order the live seq held —
+  without that, `find_slot` places cells by the ring's history, the padded
+  attention reductions round differently from a continuous prefill at the
+  same positions, and greedy tokens flip at near-ties (a 2564-row lfm3
+  snapshot/continuation probe went 16/64 to 64/64 greedy-exact when the
+  layout replay landed; local e2e at the CI geometry then held 4/4 requests
+  exact, including the request that had flipped at generated index 1). Host
+  snapshots skip the patched device staging, which aborts on a compact
+  member. LFM3 leases at a recurrent prefill boundary and additionally runs
+  `--flash-attn off` on stock and `--cpu-no-fa` on the worker, so the
+  unfused attention reduction is identical too.
 
 The gate also names the reference's graph before any tensor is scored: the
 target's attention layout (which blocks carry their own K/V) must be the
