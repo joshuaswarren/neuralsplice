@@ -232,6 +232,13 @@ def test_external_patch_budget():
     # llama_ls_seq_staging_failed() lets the worker skip dst growth and take
     # the host image instead of null-derefing or repeating the OOM alloc.
     # Measured total at this commit is 11886.
-    assert sum(len(path.read_bytes().splitlines()) for path in patches) <= 11886
+    # Budget 11886 -> 11999: llama-ls-partial.patch regenerated (+113, the diff
+    # now carries explicit per-file headers) and its llama-kv-cache.cpp hunks
+    # grow by LS_STATE_KEEP_MASKED — the state save keeps SWA-masked cells so a
+    # lease restore reproduces a continuous run's used-cell presence; without
+    # it the restored cache's padded KV length differs from the live one at
+    # every position and hybrid lease restores flip greedy tokens.
+    # Measured total at this commit is 11999.
+    assert sum(len(path.read_bytes().splitlines()) for path in patches) <= 11999
     for path in [*patches, visitor, prefill, parity, winexact]:
         assert subprocess.check_output(["git", "apply", "--numstat", str(path)], cwd=ROOT).strip(), path
