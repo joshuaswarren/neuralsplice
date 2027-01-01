@@ -1854,6 +1854,7 @@ class FleetMeshRouter:
         npu_thinking_budget: Any = None,
         npu_shield: Any = None,
         npu_cache: Any = None,
+        npu_tool_pruner: Any = None,
     ) -> None:
         self.config = config
         self._clock = clock
@@ -1867,8 +1868,10 @@ class FleetMeshRouter:
         self.npu_thinking_budget = npu_thinking_budget
         self.npu_shield = npu_shield
         self.npu_cache = npu_cache
+        self.npu_tool_pruner = npu_tool_pruner
         self._ondemand_kv: Any = None
         self._ondemand_pruner: Any = None
+        self._ondemand_tool_pruner: Any = None
         self._lock = threading.RLock()
         # Bounded LRU: (prefix_hash, model_key) -> (endpoint_id, expires_at)
         self._prefix_affinity: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
@@ -1988,6 +1991,15 @@ class FleetMeshRouter:
             cache = NpuSemanticResponseCache.from_env(source)
             if cache is not None:
                 init_kwargs["npu_cache"] = cache
+        if (
+            "npu_tool_pruner" not in init_kwargs
+            and str(source.get("SPLICE_NPU_TOOL_PRUNE", "") or "").strip().lower() in _HEADER_TRUE
+        ):
+            from hccomposer.npu_tool_pruner import NpuToolSetPruner
+
+            tool_pruner = NpuToolSetPruner.from_env(source)
+            if tool_pruner is not None:
+                init_kwargs["npu_tool_pruner"] = tool_pruner
         return cls(config, **init_kwargs)
 
     @classmethod
@@ -2515,12 +2527,22 @@ class FleetMeshRouter:
                 self._ondemand_pruner = NpuTreePrunerClient(hub_sock=sock, enabled=True)
             return self._ondemand_pruner
 
-    def _prepare_npu_body(
+    def _get_tool_pruner(self) -> Any:
+        if self.npu_tool_pruner is not None:
+            return self.npu_tool_pruner
+        with self._lock:
+            if self._ondemand_tool_pruner is None:
+                from hccomposer.npu_tool_pruner import NpuToolSetPruner
+
+                self._ondemand_tool_pruner = NpuToolSetPruner.from_env_ondemand()
+            return self._ondemand_tool_pruner
+
+    def _prepare_npu_pre_cache(
         self,
         body: Mapping[str, Any],
         headers: Mapping[str, str] | None,
     ) -> tuple[Mapping[str, Any], dict[str, str], dict[str, Any], Any | None]:
-        """Run Invention #8 (prompt shield), #3 (multimodal pre-splice), #6 (thinking budget), and #1 (sparse-KV)."""
+        """Run Invention #8 (prompt shield), #3 (multimodal pre-splice), and #6 (thinking budget)."""
         eff_body: Mapping[str, Any] = body
         extra_headers: dict[str, str] = {}
         meta: dict[str, Any] = {}
@@ -2575,6 +2597,37 @@ class FleetMeshRouter:
                 extra_headers["X-Splice-NPU-Thinking-Budget"] = str(recorded_decision.effort)
                 meta["npu_thinking_budget"] = recorded_decision.to_dict()
 
+        return eff_body, extra_headers, meta, tb_decision
+
+    def _prepare_npu_post_cache(
+        self,
+        body: Mapping[str, Any],
+        headers: Mapping[str, str] | None,
+        *,
+        endpoint_path: str = "/v1/chat/completions",
+    ) -> tuple[Mapping[str, Any], dict[str, str], dict[str, Any]]:
+        """Run Invention #10 (agentic tool-set pruner) and #1 (sparse-KV compactor)."""
+        eff_body: Mapping[str, Any] = body
+        extra_headers: dict[str, str] = {}
+        meta: dict[str, Any] = {}
+
+        if endpoint_path == "/v1/chat/completions":
+            tool_prune_flag = _header_flag(headers, "X-NeuralSplice-NPU-Tool-Prune")
+            if tool_prune_flag is False:
+                if self.npu_tool_pruner is not None:
+                    note_bypass = getattr(self.npu_tool_pruner, "note_bypass", None)
+                    if callable(note_bypass):
+                        tools_val = eff_body.get("tools")
+                        note_bypass(len(tools_val) if isinstance(tools_val, list) else 0)
+            elif tool_prune_flag is True or (
+                self.npu_tool_pruner is not None and getattr(self.npu_tool_pruner, "enabled", True)
+            ):
+                pruner = self._get_tool_pruner()
+                eff_body, prune_res = pruner.prune_request(eff_body, force=tool_prune_flag)
+                if not prune_res.bypassed:
+                    extra_headers.update(prune_res.response_headers())
+                    meta["npu_tool_pruner"] = prune_res.to_dict()
+
         kv_flag = _header_flag(headers, "X-Splice-Sparse-KV")
         if kv_flag is not False and (self.npu_kv_compactor is not None or kv_flag is True):
             compactor = self._get_kv_compactor()
@@ -2583,6 +2636,22 @@ class FleetMeshRouter:
                 extra_headers["X-Splice-NPU-KV-Evicted"] = f"{kv_stats['pages_evicted']}/{kv_stats['pages_total']}"
                 meta["npu_kv_evict"] = kv_stats
 
+        return eff_body, extra_headers, meta
+
+    def _prepare_npu_body(
+        self,
+        body: Mapping[str, Any],
+        headers: Mapping[str, str] | None,
+        *,
+        endpoint_path: str = "/v1/chat/completions",
+    ) -> tuple[Mapping[str, Any], dict[str, str], dict[str, Any], Any | None]:
+        """Run Invention #8 (prompt shield), #3 (multimodal), #6 (thinking), #10 (tool pruner), and #1 (sparse-KV)."""
+        eff_body, extra_headers, meta, tb_decision = self._prepare_npu_pre_cache(body, headers)
+        eff_body, post_headers, post_meta = self._prepare_npu_post_cache(
+            eff_body, headers, endpoint_path=endpoint_path
+        )
+        extra_headers.update(post_headers)
+        meta.update(post_meta)
         return eff_body, extra_headers, meta, tb_decision
 
     def _apply_thinking_for_candidate(
@@ -2755,7 +2824,7 @@ class FleetMeshRouter:
         endpoint_path: str = "/v1/chat/completions",
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Execute a buffered chat or completion request with pre-first-byte failover."""
-        effective_body, npu_headers, npu_meta, tb_decision = self._prepare_npu_body(body, headers)
+        effective_body, npu_headers, npu_meta, tb_decision = self._prepare_npu_pre_cache(body, headers)
         cache_res: Any = None
         if self.npu_cache is not None and getattr(self.npu_cache, "enabled", True):
             if _header_flag(headers, "X-Splice-NPU-Cache") is False:
@@ -2793,6 +2862,11 @@ class FleetMeshRouter:
                     return cached_reply, hit_headers
                 if cache_res.eligible:
                     npu_headers["X-Splice-NPU-Cache"] = "MISS"
+        effective_body, post_headers, post_meta = self._prepare_npu_post_cache(
+            effective_body, headers, endpoint_path=endpoint_path
+        )
+        npu_headers.update(post_headers)
+        npu_meta.update(post_meta)
         plan, npu_emb, npu_decision = self._plan_route_for_execution(effective_body, headers=headers)
         if npu_decision is not None:
             npu_headers["X-Splice-NPU-Tier"] = str(npu_decision.tier)
@@ -2981,7 +3055,9 @@ class FleetMeshRouter:
         strictly before the first SSE event is yielded so a client never sees
         spliced half-streams from two engines.
         """
-        effective_body, npu_headers, _npu_meta, tb_decision = self._prepare_npu_body(body, headers)
+        effective_body, npu_headers, _npu_meta, tb_decision = self._prepare_npu_body(
+            body, headers, endpoint_path=endpoint_path
+        )
         plan, npu_emb, npu_decision = self._plan_route_for_execution(effective_body, headers=headers)
         if npu_decision is not None:
             npu_headers["X-Splice-NPU-Tier"] = str(npu_decision.tier)
@@ -3227,6 +3303,7 @@ class FleetMeshRouter:
             "thinking_budget": _tele(self.npu_thinking_budget),
             "prompt_shield": _tele(self.npu_shield),
             "semantic_cache": _tele(self.npu_cache),
+            "tool_pruner": _tele(self.npu_tool_pruner),
         }
 
     def prune_tree(self, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -3482,7 +3559,17 @@ def make_mesh_server(router: FleetMeshRouter, bind: str = "127.0.0.1", port: int
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             if path == "/health":
-                self._reply(200, {"status": "ok", "mode": "fleet-mesh", "spec_decode_active": False})
+                health_payload: dict[str, Any] = {
+                    "status": "ok",
+                    "mode": "fleet-mesh",
+                    "spec_decode_active": False,
+                }
+                pruner = router.npu_tool_pruner or router._ondemand_tool_pruner
+                if pruner is not None:
+                    stats_fn = getattr(pruner, "stats", None) or getattr(pruner, "telemetry", None)
+                    if callable(stats_fn):
+                        health_payload["npu_tool_pruner"] = stats_fn()
+                self._reply(200, health_payload)
             elif path == "/v1/models":
                 self._reply(
                     200,

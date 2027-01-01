@@ -315,6 +315,7 @@ def test_zero_env_backward_compat_and_from_env_parsing(tmp_path: Path):
     assert mesh_default.npu_thinking_budget is None
     assert mesh_default.npu_shield is None
     assert mesh_default.npu_cache is None
+    assert mesh_default.npu_tool_pruner is None
     assert mesh_default.npu_status() == {
         "router": {"enabled": False},
         "multimodal": {"enabled": False},
@@ -324,6 +325,7 @@ def test_zero_env_backward_compat_and_from_env_parsing(tmp_path: Path):
         "thinking_budget": {"enabled": False},
         "prompt_shield": {"enabled": False},
         "semantic_cache": {"enabled": False},
+        "tool_pruner": {"enabled": False},
     }
 
     assert NpuFleetRouter.from_env({}) is None
@@ -355,6 +357,7 @@ def test_zero_env_backward_compat_and_from_env_parsing(tmp_path: Path):
         "SPLICE_NPU_THINKING_BUDGET": "1",
         "SPLICE_NPU_SHIELD": "1",
         "SPLICE_NPU_CACHE": "1",
+        "SPLICE_NPU_TOOL_PRUNE": "1",
         "SPLICE_NPU_EMBED_MODEL": "siglip2",
     }
     mesh_all = fleet_mesh.FleetMeshRouter.from_env_defaults(cfg, env=full_env)
@@ -375,6 +378,7 @@ def test_zero_env_backward_compat_and_from_env_parsing(tmp_path: Path):
     assert mesh_all.npu_thinking_budget is not None and mesh_all.npu_thinking_budget.hub_sock == sock
     assert mesh_all.npu_shield is not None and mesh_all.npu_shield.hub_sock == sock
     assert mesh_all.npu_cache is not None and mesh_all.npu_cache.embed_model == "siglip2"
+    assert mesh_all.npu_tool_pruner is not None and mesh_all.npu_tool_pruner.enabled is True
 
 
 @pytest.mark.parametrize("auto_model", ["auto", "splice/auto"])
@@ -1067,6 +1071,7 @@ def test_mesh_server_npu_endpoints_and_ready_healthcheck(tmp_path: Path):
                     "thinking_budget",
                     "prompt_shield",
                     "semantic_cache",
+                    "tool_pruner",
                 }
                 assert status_doc["tree_pruner"]["npu_calls"] == 1
                 assert status_doc["kv_evict"]["npu_calls"] == 1
