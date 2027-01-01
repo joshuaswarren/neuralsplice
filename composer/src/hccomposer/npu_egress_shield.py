@@ -22,6 +22,7 @@ import math
 import os
 import re
 import threading
+import urllib.parse
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -78,12 +79,9 @@ _SENSITIVE_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9])(?P<key>AWS_SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|DB_PASSWORD|DATABASE_URL)$",
     re.IGNORECASE,
 )
-_URL_EMBEDDED_CRED_RE = re.compile(r"://[^/\s@]+:[^/\s@]+@")
-_DB_SCHEME_RE = re.compile(
-    r"^(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://",
-    re.IGNORECASE,
+_DB_URL_SCHEMES: frozenset[str] = frozenset(
+    {"postgres", "postgresql", "mysql", "mariadb", "mongodb", "redis", "rediss", "amqp", "amqps", "mssql", "sqlserver"}
 )
-_HTTP_SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 _LOWER_IDENT_RE = re.compile(r"[a-z_]+(?:\.[a-z_]+)*")
 
 _ASSIGN_PLACEHOLDER_HINTS: tuple[str, ...] = (
@@ -204,14 +202,22 @@ def _is_placeholder_or_code_value(val: str, *, quoted: bool) -> bool:
 
 
 def _is_secret_database_url(val: str) -> bool:
-    """True only for DB/broker URLs or URLs with embedded credentials, never benign http(s) URLs."""
+    """True only for DB/broker URLs or URLs with embedded authority credentials."""
     if len(val) < 12 or _is_placeholder_or_code_value(val, quoted=True):
         return False
-    if _URL_EMBEDDED_CRED_RE.search(val) is not None:
-        return True
-    if _HTTP_SCHEME_RE.match(val) is not None:
+    try:
+        parsed = urllib.parse.urlsplit(val)
+    except ValueError:
         return False
-    return _DB_SCHEME_RE.match(val) is not None
+    scheme = parsed.scheme.lower()
+    if not scheme or not parsed.netloc:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return True
+    if scheme in ("http", "https"):
+        return False
+    base_scheme = scheme.split("+", 1)[0]
+    return base_scheme in _DB_URL_SCHEMES
 
 
 def _match_sensitive_key(key: str) -> str | None:
@@ -279,7 +285,9 @@ def redact_secret_spans(text: str) -> tuple[str, list[str]]:
             elif len(core_val) < 12 or _is_placeholder_or_code_value(core_val, quoted=bool(quote)):
                 return match.group(0)
             kinds.append("SECRET")
-            return f"{prefix}[REDACTED:SECRET]{trailing}"
+            is_json_unquoted = not quote and '"' in prefix and ":" in prefix
+            replacement = '"[REDACTED:SECRET]"' if is_json_unquoted else "[REDACTED:SECRET]"
+            return f"{prefix}{replacement}{trailing}"
 
         out = _ASSIGN_RE.sub(_sub_assign, out)
 
@@ -337,7 +345,10 @@ def _redact_tool_arguments(raw_args: str) -> tuple[str, list[str]]:
     redacted_obj = _redact_json_value(parsed, kinds)
     if not kinds:
         return raw_args, []
-    return json.dumps(redacted_obj), kinds
+    try:
+        return json.dumps(redacted_obj, allow_nan=False), kinds
+    except ValueError:
+        return redact_secret_spans(raw_args)
 
 
 def _holdback_split(text: str) -> tuple[str, str]:

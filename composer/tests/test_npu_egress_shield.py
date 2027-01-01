@@ -1322,3 +1322,61 @@ def test_review_database_url_ignores_credential_less_http_and_redacts_real_db_ur
     assert redacted_https_cred == "DATABASE_URL=[REDACTED:SECRET]"
     assert kinds_https_cred == ["SECRET"]
 
+    benign_query_at = "DATABASE_URL=https://localhost:8080?email=a@b.org"
+    redacted_q, kinds_q = redact_secret_spans(benign_query_at)
+    assert redacted_q == benign_query_at
+    assert kinds_q == []
+
+    pg_driver = "DATABASE_URL=postgresql+psycopg://db.internal/app"
+    redacted_drv, kinds_drv = redact_secret_spans(pg_driver)
+    assert redacted_drv == "DATABASE_URL=[REDACTED:SECRET]"
+    assert kinds_drv == ["SECRET"]
+
+
+def test_review_streamed_tool_arguments_and_overflow_json_preserve_valid_json():
+    """Streamed tool_calls/function_call numeric credentials and buffered 1e400 stay valid JSON."""
+    from hccomposer.npu_egress_shield import _redact_tool_arguments
+
+    shield = NpuEgressShield(hub_sock="/nonexistent/egress.sock", mode="redact")
+    for field_kind in ("tool_calls", "function_call"):
+        session = shield.start_stream(mode="redact")
+        raw_args = '{"api_key":123456789012345,"region":"west"}'
+        delta = (
+            {"tool_calls": [{"index": 0, "function": {"arguments": raw_args}}]}
+            if field_kind == "tool_calls"
+            else {"function_call": {"arguments": raw_args}}
+        )
+        frame = {
+            "id": f"chatcmpl-{field_kind}",
+            "object": "chat.completion.chunk",
+            "model": "demo-model",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": "tool_calls"}],
+        }
+        out_chunks, blk = session.process_sse_chunk(
+            b"data: " + json.dumps(frame).encode("utf-8") + b"\n\n",
+            endpoint_path="/v1/chat/completions",
+            fallback_model="demo-model",
+        )
+        assert blk is False
+        flush_chunks, flush_blk = session.flush(endpoint_path="/v1/chat/completions", fallback_model="demo-model")
+        assert flush_blk is False
+        out_chunks.extend(flush_chunks)
+        pieces: list[str] = []
+        for raw_c in out_chunks:
+            for ln in raw_c.decode("utf-8").splitlines():
+                if ln.startswith("data: "):
+                    ev = json.loads(ln[6:])
+                    d = ev["choices"][0]["delta"]
+                    if field_kind == "tool_calls" and d.get("tool_calls"):
+                        pieces.append(d["tool_calls"][0]["function"]["arguments"])
+                    elif field_kind == "function_call" and d.get("function_call"):
+                        pieces.append(d["function_call"]["arguments"])
+        parsed_args = json.loads("".join(pieces))
+        assert parsed_args == {"api_key": "[REDACTED:SECRET]", "region": "west"}
+
+    # Overflowing numeric JSON (1e400) never emits non-standard Infinity.
+    out_inf, kinds_inf = _redact_tool_arguments('{"api_key":123456789012345,"amount":1e400}')
+    assert "Infinity" not in out_inf
+    assert '"api_key":"[REDACTED:SECRET]"' in out_inf
+    assert kinds_inf == ["SECRET"]
+
