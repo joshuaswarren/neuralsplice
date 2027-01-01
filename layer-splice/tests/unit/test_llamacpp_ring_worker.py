@@ -86,9 +86,11 @@ def plain(start, prompt, n, **kwargs):
 
 
 @pytest.mark.parametrize("opts, expected", [
-    ((), "100 100 0"),
-    (("--cpu-last-logits",), "100 1 0"),
-    (("--cpu-last-logits", "--cpu-no-fa"), "100 1 1"),
+    # rows, projected rows, FA disabled, SWA cache: the CPU comparison flags force
+    # swa_full=false (a stock llama-server's default) over the library's true
+    ((), "100 100 0 1"),
+    (("--cpu-last-logits",), "100 1 0 0"),
+    (("--cpu-last-logits", "--cpu-no-fa"), "100 1 1 0"),
 ])
 def test_cpu_comparison_controls_apply_to_prefill_not_verify(start, tmp_path, opts, expected):
     trace = tmp_path / "outputs"

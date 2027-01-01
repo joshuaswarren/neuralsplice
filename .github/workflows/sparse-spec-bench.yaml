@@ -335,25 +335,33 @@ jobs:
           # the last. Match stock, including in the drafter admission probe.
           stock_opts=()
           worker_opts=(--cpu-last-logits)
-          # LFM3 is the one SWA-hybrid here, and both sides must see the same attention reduction
-          # shapes. llama.cpp pads n_kv to 256 cells from the cells in use, and its seq-state writer
-          # keeps only unmasked (in-window) cells, so a restored seq's SWA cache always holds the
-          # window (256 cells) whatever the cache size is. Stock must therefore run the default
-          # compact SWA cache - its own mid-prefill compaction lands on the same 256-cell window the
-          # restore brings back, and both arms reduce over identical padded shapes. A full-size cache
-          # on either side alone would break that (CI run 52994744668: --swa-full on stock vs the
-          # worker's compact cache was 0/16; the same run with --cpu-swa-full also stayed 0/16
-          # because the image still carries the window). Unfused attention on both sides keeps the
-          # reduction itself identical too.
+          # Both arms must reduce SWA attention over the same padded KV lengths. llama.cpp pads
+          # n_kv to 256 cells from the cells in use, a stock llama-server runs the compact SWA
+          # cache (common swa_full defaults to false) and trims it to the window once a prompt
+          # outgrows n_swa + n_ubatch cells, and the library default the worker gets is a
+          # full-size cache that never trims - so mid-suffix the two arms padded different
+          # lengths and the reduction noise flipped greedy tokens (CI run 53001088521: the seed
+          # request itself diverged at generated index 1, no restore involved; reproduced
+          # locally with the real worker). The CPU comparison flags now force the worker's
+          # swa_full=false, so both sides trim at the same cells; the restored seq's SWA
+          # member holds exactly the window stock's mid-prefill compaction lands on.
+          # LFM3 is the one family whose suffix crosses that trim; --cpu-no-fa keeps the
+          # unfused attention identical there too.
           if [ "${{ matrix.family }}" = lfm3 ]; then
             stock_opts+=(--flash-attn off)
             worker_opts+=(--cpu-no-fa)
           fi
           # A, and the door's detokenizer: a stock server with no drafter.
           # Keep the patched libllama out of the stock server's search path.
+          # --samplers temperature serves plain greedy: some GGUFs carry general.sampling.*
+          # metadata (LFM3 ships penalty_repeat=1.1), and llama-server folds that into its
+          # sampler chain while the worker is a raw-argmax engine - the ABBA would then
+          # compare a penalized engine against an unpenalized one and flip greedy tokens
+          # wherever a high-logit token repeats inside the penalty window (reproduced
+          # locally: LFM3's second greedy token was 5974 raw, 3121 penalized).
           LD_LIBRARY_PATH="$PWD/llama-stock/build-ls/bin" \
             llama-stock/build-ls/bin/llama-server --model "$TARGET" --alias "$TARGET" --host 127.0.0.1 --port 8080 \
-            --ctx-size "$N_CTX" --parallel 1 --threads 4 "${stock_opts[@]}" > bench/stock-server.log 2>&1 &
+            --ctx-size "$N_CTX" --parallel 1 --threads 4 --samplers temperature "${stock_opts[@]}" > bench/stock-server.log 2>&1 &
           up 8080 || { echo "::error::the stock server did not start"; tail -20 bench/stock-server.log; exit 1; }
           # B: the door owns the channels, the worker joins them. `combined` attaches the DFlash2 drafter and
           # verifies one row per pass (LS_VERIFY_LIMIT=1, the serial control), and keeps drafting: the worker's

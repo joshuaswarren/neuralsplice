@@ -1,23 +1,151 @@
-0.00.009.548 I srv  llama_server: initializing ...
-0.00.020.393 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
-0.00.031.191 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
-0.00.035.269 I srv    load_model: loading model '/tmp/LFM3-1.7B-Q8_0.gguf'
-0.29.345.658 W llama_kv_cache: the V embeddings have different sizes across layers and FA is not enabled - padding V cache to 512
-0.29.404.607 W llama_kv_cache: the V embeddings have different sizes across layers and FA is not enabled - padding V cache to 512
-0.29.425.850 I cmn          init: llama threadpool init, n_threads = 2
-0.30.204.486 I srv    load_model: initializing, n_slots = 1, n_ctx_slot = 4096, kv_unified = 'false'
-0.30.388.734 W srv          init: chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)
-0.30.393.962 I srv  server_run_i: model loaded
-0.30.398.192 I srv  server_on_li: listening on http://127.0.0.1:8080
-0.35.263.008 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
-0.35.263.196 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
-1.47.807.183 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =    764, progress = 0.60, t =  72.53 s / 10.53 tokens per second
-2.42.389.185 I slot print_timing: id  0 | task 0 | prompt processing, n_tokens =   1276, progress = 1.00, t = 127.13 s / 10.04 tokens per second
-2.54.067.683 I slot print_timing: id  0 | task 0 | prompt eval time =  127669.37 ms /  1280 tokens (   99.74 ms per token,    10.03 tokens per second)
-2.54.067.710 I slot print_timing: id  0 | task 0 |        eval time =   11134.77 ms /    64 tokens (  176.74 ms per token,     5.66 tokens per second)
-2.54.067.712 I slot print_timing: id  0 | task 0 |       total time =  138804.14 ms /  1344 tokens
-2.54.067.720 I slot print_timing: id  0 | task 0 |    graphs reused =         63
-2.54.067.722 I slot print_timing: id  0 | task 0 |   graph reallocs =          0    /     0        (same size) / (changed size)
-2.54.067.838 I slot      release: id  0 | task 0 | stop processing: n_tokens = 1343, truncated = 0
-5.20.219.793 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 1.000 (> 0.100 thold), f_keep = 0.953
-5.20.219.864 I slot launch_slot_: id  0 | task 67 | processing task, is_child = 0
+0.00.001.767 I srv  llama_server: initializing ...
+0.00.006.551 I cmn  common_param: common_params_print_info: verbosity = 3 (adjust with the `-lv N` CLI arg)
+0.00.010.501 W srv  server_setup: security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)
+0.00.012.414 I srv    load_model: loading model '/tmp/LFM3-1.7B-Q8_0.gguf'
+0.01.827.598 W llama_kv_cache: the V embeddings have different sizes across layers and FA is not enabled - padding V cache to 512
+0.01.868.046 W llama_kv_cache: the V embeddings have different sizes across layers and FA is not enabled - padding V cache to 512
+0.01.878.901 I cmn          init: llama threadpool init, n_threads = 2
+UBATCH rows=2 pos0=0
+UBATCH rows=2 pos0=0
+0.02.521.714 I srv    load_model: initializing, n_slots = 1, n_ctx_slot = 4096, kv_unified = 'false'
+0.02.529.668 W srv          init: chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)
+0.02.529.748 I srv  server_run_i: model loaded
+0.02.530.010 I srv  server_on_li: listening on http://127.0.0.1:8080
+0.04.452.770 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.04.452.873 I slot launch_slot_: id  0 | task 0 | processing task, is_child = 0
+UBATCH rows=512 pos0=0
+UBATCH rows=512 pos0=512
+UBATCH rows=256 pos0=1024
+UBATCH rows=1 pos0=1280
+DECODELOGITS pos=1280 top=5974(19.389000) 2nd=1583(18.488295)
+UBATCH rows=1 pos0=1281
+DECODELOGITS pos=1281 top=5974(18.565681) 2nd=2331(18.462233)
+UBATCH rows=1 pos0=1282
+DECODELOGITS pos=1282 top=5974(18.822931) 2nd=2331(18.818447)
+UBATCH rows=1 pos0=1283
+DECODELOGITS pos=1283 top=5974(19.423130) 2nd=2331(18.203547)
+UBATCH rows=1 pos0=1284
+DECODELOGITS pos=1284 top=5974(20.233231) 2nd=2331(17.355362)
+UBATCH rows=1 pos0=1285
+DECODELOGITS pos=1285 top=5974(20.772968) 2nd=1263(16.801506)
+UBATCH rows=1 pos0=1286
+DECODELOGITS pos=1286 top=5974(20.982189) 2nd=1263(16.524471)
+UBATCH rows=1 pos0=1287
+DECODELOGITS pos=1287 top=5974(21.526184) 2nd=1263(16.505829)
+UBATCH rows=1 pos0=1288
+DECODELOGITS pos=1288 top=5974(21.760632) 2nd=2180(16.460560)
+UBATCH rows=1 pos0=1289
+DECODELOGITS pos=1289 top=5974(21.742840) 2nd=1263(16.274321)
+UBATCH rows=1 pos0=1290
+DECODELOGITS pos=1290 top=5974(21.556572) 2nd=1263(16.165707)
+UBATCH rows=1 pos0=1291
+DECODELOGITS pos=1291 top=5974(21.625549) 2nd=1263(16.175774)
+UBATCH rows=1 pos0=1292
+DECODELOGITS pos=1292 top=5974(22.051701) 2nd=1263(16.223467)
+UBATCH rows=1 pos0=1293
+DECODELOGITS pos=1293 top=5974(22.065845) 2nd=22(16.070721)
+UBATCH rows=1 pos0=1294
+DECODELOGITS pos=1294 top=5974(22.120689) 2nd=1263(16.107546)
+UBATCH rows=1 pos0=1295
+DECODELOGITS pos=1295 top=5974(21.938765) 2nd=1263(16.256451)
+UBATCH rows=1 pos0=1296
+DECODELOGITS pos=1296 top=5974(21.735558) 2nd=1263(16.134003)
+UBATCH rows=1 pos0=1297
+DECODELOGITS pos=1297 top=5974(21.654781) 2nd=1263(16.055164)
+UBATCH rows=1 pos0=1298
+DECODELOGITS pos=1298 top=5974(21.648941) 2nd=207(15.831237)
+UBATCH rows=1 pos0=1299
+DECODELOGITS pos=1299 top=5974(21.552607) 2nd=207(15.903856)
+UBATCH rows=1 pos0=1300
+DECODELOGITS pos=1300 top=5974(21.551458) 2nd=207(16.069277)
+UBATCH rows=1 pos0=1301
+DECODELOGITS pos=1301 top=5974(21.605486) 2nd=207(16.045799)
+UBATCH rows=1 pos0=1302
+DECODELOGITS pos=1302 top=5974(21.545898) 2nd=207(16.152931)
+UBATCH rows=1 pos0=1303
+DECODELOGITS pos=1303 top=5974(21.446938) 2nd=207(16.126389)
+UBATCH rows=1 pos0=1304
+DECODELOGITS pos=1304 top=5974(21.469925) 2nd=207(16.135151)
+UBATCH rows=1 pos0=1305
+DECODELOGITS pos=1305 top=5974(21.429871) 2nd=207(16.088373)
+UBATCH rows=1 pos0=1306
+DECODELOGITS pos=1306 top=5974(21.521297) 2nd=207(16.115299)
+UBATCH rows=1 pos0=1307
+DECODELOGITS pos=1307 top=5974(21.580456) 2nd=207(16.135592)
+UBATCH rows=1 pos0=1308
+DECODELOGITS pos=1308 top=5974(21.551252) 2nd=207(16.236568)
+UBATCH rows=1 pos0=1309
+DECODELOGITS pos=1309 top=5974(21.498825) 2nd=207(16.201155)
+UBATCH rows=1 pos0=1310
+DECODELOGITS pos=1310 top=5974(21.364601) 2nd=207(16.192314)
+UBATCH rows=1 pos0=1311
+DECODELOGITS pos=1311 top=5974(21.227591) 2nd=207(16.153385)
+UBATCH rows=1 pos0=1312
+DECODELOGITS pos=1312 top=5974(21.221725) 2nd=207(16.156979)
+UBATCH rows=1 pos0=1313
+DECODELOGITS pos=1313 top=5974(21.284164) 2nd=207(16.215134)
+UBATCH rows=1 pos0=1314
+DECODELOGITS pos=1314 top=5974(21.407825) 2nd=207(16.211517)
+UBATCH rows=1 pos0=1315
+DECODELOGITS pos=1315 top=5974(21.498053) 2nd=207(16.234234)
+UBATCH rows=1 pos0=1316
+DECODELOGITS pos=1316 top=5974(21.635931) 2nd=207(16.399015)
+UBATCH rows=1 pos0=1317
+DECODELOGITS pos=1317 top=5974(21.782207) 2nd=207(16.359119)
+UBATCH rows=1 pos0=1318
+DECODELOGITS pos=1318 top=5974(21.829958) 2nd=207(16.296921)
+UBATCH rows=1 pos0=1319
+DECODELOGITS pos=1319 top=5974(21.894695) 2nd=207(16.168932)
+UBATCH rows=1 pos0=1320
+DECODELOGITS pos=1320 top=5974(21.859970) 2nd=207(16.215469)
+UBATCH rows=1 pos0=1321
+DECODELOGITS pos=1321 top=5974(21.925482) 2nd=207(16.309933)
+UBATCH rows=1 pos0=1322
+DECODELOGITS pos=1322 top=5974(22.009140) 2nd=207(16.338453)
+UBATCH rows=1 pos0=1323
+DECODELOGITS pos=1323 top=5974(22.101780) 2nd=207(16.334202)
+UBATCH rows=1 pos0=1324
+DECODELOGITS pos=1324 top=5974(22.149630) 2nd=207(16.243092)
+UBATCH rows=1 pos0=1325
+DECODELOGITS pos=1325 top=5974(22.090878) 2nd=207(16.249687)
+UBATCH rows=1 pos0=1326
+DECODELOGITS pos=1326 top=5974(22.013466) 2nd=207(16.265581)
+UBATCH rows=1 pos0=1327
+DECODELOGITS pos=1327 top=5974(21.943544) 2nd=207(16.281956)
+UBATCH rows=1 pos0=1328
+DECODELOGITS pos=1328 top=5974(21.982103) 2nd=207(16.282780)
+UBATCH rows=1 pos0=1329
+DECODELOGITS pos=1329 top=5974(21.923508) 2nd=207(16.321337)
+UBATCH rows=1 pos0=1330
+DECODELOGITS pos=1330 top=5974(21.929153) 2nd=207(16.216236)
+UBATCH rows=1 pos0=1331
+DECODELOGITS pos=1331 top=5974(22.042339) 2nd=207(16.270388)
+UBATCH rows=1 pos0=1332
+DECODELOGITS pos=1332 top=5974(22.152613) 2nd=207(16.298035)
+UBATCH rows=1 pos0=1333
+DECODELOGITS pos=1333 top=5974(22.232178) 2nd=207(16.362230)
+UBATCH rows=1 pos0=1334
+DECODELOGITS pos=1334 top=5974(22.345284) 2nd=207(16.531471)
+UBATCH rows=1 pos0=1335
+DECODELOGITS pos=1335 top=5974(22.338120) 2nd=207(16.477772)
+UBATCH rows=1 pos0=1336
+DECODELOGITS pos=1336 top=5974(22.361113) 2nd=207(16.394466)
+UBATCH rows=1 pos0=1337
+DECODELOGITS pos=1337 top=5974(22.531065) 2nd=207(16.348364)
+UBATCH rows=1 pos0=1338
+DECODELOGITS pos=1338 top=5974(22.561939) 2nd=207(16.364889)
+UBATCH rows=1 pos0=1339
+DECODELOGITS pos=1339 top=5974(22.679762) 2nd=207(16.444880)
+UBATCH rows=1 pos0=1340
+DECODELOGITS pos=1340 top=5974(22.751465) 2nd=207(16.590895)
+UBATCH rows=1 pos0=1341
+DECODELOGITS pos=1341 top=5974(22.846628) 2nd=207(16.639404)
+UBATCH rows=1 pos0=1342
+DECODELOGITS pos=1342 top=5974(22.839947) 2nd=207(16.580368)
+2.18.854.084 I slot print_timing: id  0 | task 0 | prompt eval time =  124144.11 ms /  1280 tokens (   96.99 ms per token,    10.31 tokens per second)
+2.18.854.094 I slot print_timing: id  0 | task 0 |        eval time =   10257.04 ms /    64 tokens (  162.81 ms per token,     6.14 tokens per second)
+2.18.854.096 I slot print_timing: id  0 | task 0 |       total time =  134401.16 ms /  1344 tokens
+2.18.854.103 I slot print_timing: id  0 | task 0 |    graphs reused =         63
+2.18.854.104 I slot print_timing: id  0 | task 0 |   graph reallocs =          0    /     0        (same size) / (changed size)
+2.18.854.768 I slot      release: id  0 | task 0 | stop processing: n_tokens = 1343, truncated = 0
+5.30.856.867 I srv    operator(): operator(): cleaning up before exit...

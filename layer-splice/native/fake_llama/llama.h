@@ -70,6 +70,7 @@ struct llama_context_params {
     uint32_t n_ctx, n_batch, n_ubatch, n_outputs_max_per_seq, n_rs_seq;
     int n_threads, n_threads_batch;
     llama_flash_attn_type flash_attn_type;
+    bool swa_full; // the real library default is true; llama-server's is false
     ggml_type type_k, type_v;
     bool embeddings;
     bool (*cb_eval)(ggml_tensor *, bool, void *);
@@ -146,7 +147,11 @@ struct llama_embd { const float * data; size_t n, width; };
 inline void llama_backend_init() {}
 inline bool llama_supports_gpu_offload() { return true; }
 inline llama_model_params llama_model_default_params() { return {}; }
-inline llama_context_params llama_context_default_params() { return {}; }
+inline llama_context_params llama_context_default_params() {
+    llama_context_params p{};
+    p.swa_full = true; // mirror the real library default the worker must override
+    return p;
+}
 inline llama_model * llama_model_load_from_file(const char * path, llama_model_params) {
     std::string arch = path;
     arch = arch.substr(arch.find_last_of('/') + 1);
@@ -217,8 +222,8 @@ inline int32_t llama_process(llama_context * c, llama_process_type, llama_batch_
     static FILE * trace = getenv("FAKE_LLAMA_TRACE") ? fopen(getenv("FAKE_LLAMA_TRACE"), "a") : nullptr;
     if (const char * path = getenv("FAKE_LLAMA_OUTPUT_TRACE")) {
         if (FILE * log = fopen(path, "a")) {
-            fprintf(log, "%d %d %d\n", n, (int) std::count(b->out.begin(), b->out.end(), 1),
-                    c->params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED);
+            fprintf(log, "%d %d %d %d\n", n, (int) std::count(b->out.begin(), b->out.end(), 1),
+                    c->params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED, c->params.swa_full);
             fclose(log);
         }
     }

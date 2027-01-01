@@ -552,17 +552,18 @@ the overlap check; a manual `workflow_dispatch` run can raise the bar
 
 CI re-evaluates 128 shared tokens on Qwen3 and Gemma4, and 512 on LFM3,
 plus 256 private tokens in each case. `--cpu-last-logits` matches stock's
-prompt output selection. LFM3 leases at a recurrent prefill boundary and uses
-`--flash-attn off` on stock and `--cpu-no-fa` on the worker, and stock keeps
-the default compact SWA cache: llama.cpp pads every attention read to 256
-cells from the cells in use, and its seq-state writer keeps only in-window
-cells, so a restored seq always reduces over the 256-cell window — the same
-shape stock's own mid-prefill compaction lands on. A full-size SWA cache on
-either side alone would break that symmetry (`--swa-full` on stock was 0/16;
-adding a matching worker flag stayed 0/16, because the saved image still
-carries only the window). The same unfused attention on both sides and the
-lease at a whole stock prefill batch make a restored prefix bit-identical to
-the prefix a full prefill evaluated.
+prompt output selection, and the CPU comparison flags also force the worker's
+SWA cache to the compact layout a stock llama-server runs (the llama.cpp
+library default is a full-size one): llama.cpp pads every attention read to
+256 cells from the cells in use, so once stock's compact cache trims to the
+window mid-prompt, a full-size worker cache would reduce over a different
+padded length and the noise flips greedy tokens — the worker's own seed
+request diverged at generated index 1, no restore involved (reproduced with
+the real worker; CI run 53001088521). Compact on both sides trims at the same
+cells, and the restored seq's SWA member holds exactly the window stock's
+mid-prefill compaction lands on. LFM3 leases at a recurrent prefill boundary
+and additionally runs `--flash-attn off` on stock and `--cpu-no-fa` on the
+worker, so the unfused attention reduction is identical too.
 
 The gate also names the reference's graph before any tensor is scored: the
 target's attention layout (which blocks carry their own K/V) must be the
@@ -570,14 +571,20 @@ reference's. Every published gemma-4-E2B-it BF16 GGUF materializes per-block
 K/V for the 20 blocks the real graph shares (`num_kv_shared_layers`), so the
 workflow converts Google's own safetensors with the pinned tree instead.
 
+The stock arm also serves plain greedy (`--samplers temperature`): some GGUFs
+ship `general.sampling.*` metadata that llama-server folds into its sampler
+chain — LFM3 carries `penalty_repeat = 1.1` — while the worker is a raw-argmax
+engine, and an ABBA between a penalized engine and an unpenalized one flips
+greedy tokens wherever a high-logit token repeats inside the penalty window.
+
 [The earlier full-prefix control](../receipts/2026-12-29-g24-sparse-spec-cpu/README.md)
 on a 4-thread hosted CPU passed
 the whole gate on two of three families: Qwen3-1.7B 4.12x and gemma-4-E2B-it
 2.90x, 16/16 token IDs equal to the stateless pass and to the stock server's
 own prompt cache, drafts accepted 64% and 44%. The speed is the prefill not
 redone; decode-only ran at 0.92x to 0.95x with the drafter on the same cores.
-LFM3-1.7B failed with and without the drafter: stock ran a full-size SWA cache
-against the worker's compact one (`lease-only` 0/16), and stock's own cache
+LFM3-1.7B failed with and without the drafter: the worker ran a full-size SWA
+cache against stock's compact one (`lease-only` 0/16), and stock's own cache
 also differed from its stateless pass (8/16). A 3-row VERIFY pass changed one
 gemma4 answer at the CPU start width, so the run sets `LS_VERIFY_LIMIT=1`.
 

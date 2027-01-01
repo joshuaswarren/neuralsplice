@@ -49,8 +49,13 @@ PINS = {
     # verdicts, trims or commits the models bind. The CPU start width of 3 is not exact on every
     # target (receipts/2026-12-29-g24-sparse-spec-cpu, gemma-4-E2B-it Q4_0: one answer at index 10).
     # CPU comparison flags select the attention implementation and which prefill
-    # logits are projected. VERIFY still requests every row and uses the same COMMIT.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "3394f1f0a982bc20e9b173595d88249fb54d6c005a3a63f0724b67bc1db3ae42",
+    # logits are projected, and force the compact SWA cache a stock llama-server
+    # runs (the library default is a full-size one, whose untrimmed cells pad the
+    # SWA attention's KV length differently from stock's trimmed cache). The
+    # state restores (root, LCP, commit trim) clear the cache first so the
+    # restored cells land at the pool indices a fresh prefill would use. VERIFY
+    # still requests every row and uses the same COMMIT.
+    "layer-splice/native/ls_worker_llamacpp.cpp": "4a54d2ed6edc0f7ef1c5cadd68d2dfc5d89b40cd14e6cd8cde66024d10f2590c",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     # The startup calibration's submit batching (scalar continuation row) is likewise below the

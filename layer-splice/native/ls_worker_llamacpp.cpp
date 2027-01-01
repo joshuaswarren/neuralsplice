@@ -567,6 +567,16 @@ int main(int argc, char ** argv) {
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     if (cpu_no_fa)
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    // A stock llama-server runs the compact SWA cache: its common swa_full defaults to
+    // false, while the library default here is true. The two layouts only agree while
+    // neither cache trims - and a compact cache trims as soon as a suffix outgrows
+    // n_swa + n_ubatch cells, which changes the padded KV length (n_kv) the SWA
+    // attention reduces over from there on. The SWA member of a restored seq holds
+    // only the window anyway, so a full-size worker cache diverges from stock's
+    // trimmed one mid-suffix (CI run 53001088521: lfm3's second greedy token). Match
+    // stock: compact, so both arms trim at the same cells and pad n_kv identically.
+    if (cpu_last_logits || cpu_no_fa)
+        cparams.swa_full = false;
 #ifdef HAVE_LLAMA_CHONK
     if (chonk_cache) {
         char family[64] = {}, experts[32] = {};
@@ -807,8 +817,8 @@ int main(int argc, char ** argv) {
     const bool prompt_all_rows = chonk_cache || mparams.load_mtp ||
                                  (!cuda && !vulkan && !cpu_last_logits);
     if (cpu_last_logits || cpu_no_fa)
-        fprintf(stderr, "ls-worker-llamacpp: cpu_prefill_logits=%s no_fa=%d\n",
-                prompt_all_rows ? "all" : "last", (int) cpu_no_fa);
+        fprintf(stderr, "ls-worker-llamacpp: cpu_prefill_logits=%s no_fa=%d swa_full=%d\n",
+                prompt_all_rows ? "all" : "last", (int) cpu_no_fa, (int) cparams.swa_full);
     int verify_limit = ls_start_verify_limit(cpu_only, cuda, vulkan);
     // Recurrent multi-row VERIFY can change later greedy tokens even on CPU.
     if (snap_state || bonsai) verify_limit = 1;
@@ -1007,9 +1017,17 @@ int main(int argc, char ** argv) {
 #define LS_SNAP_GET_DATA(c, d, n)    (snap_on_device ? \
     llama_state_seq_get_data_ext((c), (d), (n), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) : \
     llama_state_seq_get_data((c), (d), (n), 0))
-#define LS_SNAP_SET_DATA(c, d, n)    (snap_on_device ? \
+/* A state image serializes cells without their pool indices: restoring onto a
+   cache whose ring head has drifted lands the cells at different physical
+   indices than a fresh prefill would place them, and the padded KV lengths
+   (n_kv) of the two histories then differ, which flips greedy tokens on SWA
+   layers (reproduced live on lfm3: the restored request's second decode chose
+   a different runner-up). Clear first, so the restored cells sit exactly where
+   a fresh prefill's would. */
+#define LS_SNAP_SET_DATA(c, d, n)    (llama_memory_clear(llama_get_memory(c), true), \
+    (snap_on_device ? \
     llama_state_seq_set_data_ext((c), (d), (n), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) : \
-    llama_state_seq_set_data((c), (d), (n), 0))
+    llama_state_seq_set_data((c), (d), (n), 0)))
 #ifdef LLAMA_LS_SEQ_STAGING_STATUS
     // True when the last ON_DEVICE get_data returned 0 because the
     // device-side staging allocation failed (VRAM OOM) rather than because
@@ -1024,7 +1042,8 @@ int main(int argc, char ** argv) {
 #else
 #define LS_SNAP_GET_SIZE(c)          llama_state_seq_get_size((c), 0)
 #define LS_SNAP_GET_DATA(c, d, n)    llama_state_seq_get_data((c), (d), (n), 0)
-#define LS_SNAP_SET_DATA(c, d, n)    llama_state_seq_set_data((c), (d), (n), 0)
+#define LS_SNAP_SET_DATA(c, d, n)    (llama_memory_clear(llama_get_memory(c), true), \
+    llama_state_seq_set_data((c), (d), (n), 0))
     auto snap_staging_failed = []() { return false; };
 #endif
     auto take_snap = [&]() {
@@ -1281,8 +1300,10 @@ int main(int argc, char ** argv) {
             const size_t keep = history.size() - n_trim;
             const bool restore = n_trim && snap_pos >= 0 && goal >= snap_pos;
             if (restore) {
+                /* fresh cell placement, see LS_SNAP_SET_DATA (the macro clears too) */
                 const size_t restored = snap_host
-                    ? llama_state_seq_set_data(ctx, snap_buf.data(), snap_len, 0)
+                    ? (llama_memory_clear(llama_get_memory(ctx), true),
+                       llama_state_seq_set_data(ctx, snap_buf.data(), snap_len, 0))
                     : (size_t) LS_SNAP_SET_DATA(ctx, snap_buf.data(), snap_len);
                 if (restored == 0)
                     die("commit state restore failed");
@@ -1465,6 +1486,10 @@ int main(int argc, char ** argv) {
                     /* Proven still parked on the image: free no-op. */
                     root_stats.on_restore(true);
                 } else {
+                    /* Clear first: cells restored onto a drifted ring head land at other
+                       physical indices than a fresh prefill's, and the differing padded KV
+                       lengths flip greedy tokens on SWA layers. See LS_SNAP_SET_DATA. */
+                    llama_memory_clear(llama_get_memory(ctx), true);
                     if (llama_state_seq_set_data(ctx, root_img.data.get(), root_img.len, 0) == 0)
                         status = 4;
                     else {
@@ -1836,6 +1861,7 @@ int main(int argc, char ** argv) {
                     lcp_wipe();
                 } else {
                     const llama_pos c = best->pos;
+                    llama_memory_clear(llama_get_memory(ctx), true); /* fresh cell placement, see LS_SNAP_SET_DATA */
                     if (llama_state_seq_set_data(ctx, best->buf.data(), best->len, 0) == 0) {
                         lcp_wipe(); /* restore failed: cold path */
                     } else {
