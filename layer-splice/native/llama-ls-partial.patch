@@ -1,7 +1,9 @@
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index c454f6b..bcc3fd4 100644
 --- a/common/CMakeLists.txt
 +++ b/common/CMakeLists.txt
 @@ -154,6 +154,11 @@ endif()
-
+ 
  target_link_libraries(${TARGET} PUBLIC  llama-common-base)
  target_link_libraries(${TARGET} PRIVATE cpp-httplib)
 +if (NEURAL_REFLEX_DIR)
@@ -9,36 +11,38 @@
 +                                INCLUDE_DIRECTORIES "${NEURAL_REFLEX_DIR}")
 +    target_link_libraries(${TARGET} PRIVATE "${NEURAL_REFLEX_DIR}/libreflex.so")
 +endif()
-
+ 
  if (LLAMA_LLGUIDANCE)
      include(ExternalProject)
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef..7b49097 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2877,6 +2877,10 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
-
+ 
 +#ifdef NEURAL_REFLEX
 +#include "reflex_strategy.h"
 +#endif
 +
  struct common_speculative {
      common_speculative_draft_params_vec dparams;
-
+ 
 @@ -2887,6 +2891,9 @@ struct common_speculative {
      std::vector<common_speculative_impl *> impl_last;
-
+ 
      std::vector<double> synth_probs;
 +#ifdef NEURAL_REFLEX
 +    neural_reflex reflex{};
 +#endif
  };
-
+ 
  static common_ngram_map get_common_ngram_map(
 @@ -3490,6 +3497,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          /* .synth_probs = */ {},
      });
-
+ 
 +#ifdef NEURAL_REFLEX
 +    result->reflex.init(params, n_seq);
 +#endif
@@ -48,7 +52,7 @@
 @@ -3540,6 +3550,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
          return;
      }
-
+ 
 +#ifdef NEURAL_REFLEX
 +    spec->reflex.begin(prompt, spec->impls);
 +#endif
@@ -58,7 +62,7 @@
 @@ -3547,6 +3560,15 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
      }
  }
-
+ 
 +bool common_speculative_needs_kv(const common_speculative * spec) {
 +#ifdef NEURAL_REFLEX
 +    return !spec || spec->reflex.needs_kv();
@@ -70,10 +74,10 @@
 +
  bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
      bool result = true;
-
+ 
 @@ -3585,6 +3607,9 @@ void common_speculative_draft(common_speculative * spec) {
      }
-
+ 
      for (auto & impl : spec->impls) {
 +#ifdef NEURAL_REFLEX
 +        if (!spec->reflex.allow(impl->type)) continue;
@@ -83,28 +87,32 @@
              impl->draft(dparams);
 @@ -3676,6 +3701,9 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
          }
-
+ 
          impl->accept(seq_id, n_accepted, false);
 +#ifdef NEURAL_REFLEX
 +        spec->reflex.accepted(n_accepted);
 +#endif
          impl->n_call_accept++;
      }
-
+ 
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f..d07f2ae 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
 @@ -86,6 +86,8 @@ common_speculative_draft_params & common_speculative_get_draft_params(common_spe
  // optionally call once at the beginning of a new generation
  void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
-
+ 
 +bool common_speculative_needs_kv(const common_speculative * spec);
 +
  // process the batch and update the internal state of the speculative context
  bool common_speculative_process(common_speculative * spec, const common_batch & batch);
-
+ 
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..78ed9a9 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -1150,6 +1150,43 @@ extern "C" {
+@@ -1150,6 +1150,52 @@ extern "C" {
      // TODO: deprecate in favor of llama_get_logits_ith() (ref: https://github.com/ggml-org/llama.cpp/pull/14853#issuecomment-3113143522)
      LLAMA_API float * llama_get_logits(struct llama_context * ctx);
  
@@ -144,10 +152,21 @@
 +    // standard archs, n_embd*hc on hyperconnection archs (e.g. qwen4exp).
 +    LLAMA_API int32_t llama_ls_resid_width(struct llama_context * ctx);
 +
++    // layersplice: nonzero when the most recent llama_state_seq_get_data_ext
++    // with LLAMA_STATE_SEQ_FLAGS_ON_DEVICE returned 0 because the device-side
++    // staging allocation failed (e.g. VRAM OOM) rather than because dst was
++    // too small. Callers should fall back to the host (flags = 0) path
++    // instead of growing dst and retrying the same device allocation.
++    LLAMA_API int llama_ls_seq_staging_failed(struct llama_context * ctx);
++
++#define LLAMA_LS_SEQ_STAGING_STATUS 1
++
 +
      // Logits for the ith token. For positive indices, Equivalent to:
      // llama_get_logits(ctx) + ctx->output_ids[i]*n_vocab
      // Negative indices can be used to access logits in reverse order, -1 is the last logit.
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index b13a81a..1afdcee 100644
 --- a/src/llama-batch.cpp
 +++ b/src/llama-batch.cpp
 @@ -56,6 +56,7 @@ bool llama_batch_allocr::init(
@@ -198,6 +217,8 @@
  void llama_batch_ext_free(llama_batch_ext * batch) {
      delete batch;
  }
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index f46bb65..ab4184a 100644
 --- a/src/llama-batch.h
 +++ b/src/llama-batch.h
 @@ -87,6 +87,10 @@ struct llama_ubatch {
@@ -228,6 +249,8 @@
      // the array of output indices in the order they were encountered during the ubatch splitting
      std::vector<int32_t> & get_out_ids();
  
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 54b30f8..bafc5dd 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -6,6 +6,7 @@
@@ -250,7 +273,37 @@
          LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
                  __func__, batch_inp.n_embd, batch_inp.n_embd_inp);
          return -1;
-@@ -3128,6 +3132,9 @@ llm_graph_params llama_context::graph_params(
+@@ -2378,6 +2382,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+     do {
+         const auto & ubatch = mctx->get_ubatch();
++        fprintf(stderr, "UBATCH rows=%u pos0=%lld\n", ubatch.n_tokens,
++                ubatch.n_tokens > 0 && ubatch.pos ? (long long) ubatch.pos[0] : -1LL);
+ 
+         // count the outputs in this ubatch
+         {
+@@ -2461,6 +2467,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         }
+ 
+         // extract embeddings
++        if (ubatch.n_tokens == 1) {
++            const float * lg = llama_get_logits_ith((llama_context *) this, -1);
++            if (lg) {
++                int b1 = 0, b2 = 0;
++                for (int t = 1; t < model.vocab.n_tokens(); ++t) {
++                    if (lg[t] > lg[b1]) { b2 = b1; b1 = t; } else if (lg[t] > lg[b2]) b2 = t;
++                }
++                fprintf(stderr, "DECODELOGITS pos=%lld top=%d(%.6f) 2nd=%d(%.6f)\n",
++                        (long long) ubatch.pos[0], b1, lg[b1], b2, lg[b2]);
++            } else {
++                fprintf(stderr, "DECODELOGITS pos=%lld no-logits\n", (long long) ubatch.pos[0]);
++            }
++        }
++
+         if (embd.data && t_embd_span) {
+             output_embd_spans(ubatch, t_embd_span);
+         } else if (embd.data && t_embd && n_outputs > 0) {
+@@ -3128,6 +3148,9 @@ llm_graph_params llama_context::graph_params(
          /*.n_outputs   =*/ n_outputs,
          /*.cb          =*/ graph_get_cb(),
          /*.res         =*/ res,
@@ -260,7 +313,143 @@
      };
  }
  
-@@ -4817,6 +4824,169 @@ float * llama_get_embeddings_nextn(llama_context * ctx) {
+@@ -3538,6 +3561,19 @@ public:
+     }
+ 
+     ~llama_io_write_device() {
++        finish();
++    }
++
++    // layersplice: run the deferred device-side staging eagerly so that
++    // state_seq_get_data can report a staging allocation failure (return 0 +
++    // flag) instead of crashing in this destructor after the return value
++    // has already been computed. Idempotent: the destructor calls it too.
++    void finish() {
++        if (done_) {
++            return;
++        }
++        done_ = true;
++
+         llama_memory_buffers mbufs_new;
+ 
+         for (const auto & winfo : winfos) {
+@@ -3602,7 +3638,11 @@ public:
+                 if (!mbuf_cur.buf || mbuf_cur.total_size != mbuf.total_size) {
+                     mbuf_cur = std::move(mbuf);
+ 
+-                    mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
++                    // layersplice: LLAMA_LS_STAGING_FAIL_ALLOC is a test hook
++                    // that simulates a backend allocation failure.
++                    if (getenv("LLAMA_LS_STAGING_FAIL_ALLOC") == nullptr) {
++                        mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
++                    }
+ 
+                     LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
+                 } else {
+@@ -3624,12 +3664,38 @@ public:
+                 }
+             }
+ 
++            if (mbuf_cur.total_size == 0) {
++                continue; // nothing to stage
++            }
++
++            // layersplice: a failed staging alloc leaves the cpy tensors
++            // bufferless and ggml_backend_tensor_copy_n would dereference
++            // null on either side. Skip the copy and flag the failure so
++            // the caller can fall back to the host image instead of crashing.
++            bool staging_ok = static_cast<bool>(mbuf_cur.buf);
++            for (const auto * t : mbuf_cur.org) {
++                staging_ok = staging_ok && (t->buffer != nullptr);
++            }
++            for (const auto * t : mbuf_cur.cpy) {
++                staging_ok = staging_ok && (t->buffer != nullptr);
++            }
++            if (!staging_ok) {
++                LLAMA_LOG_ERROR("%s: staging allocation failed for '%s' buffer %.3f MiB\n",
++                        __func__, ggml_backend_buft_name(buft), mbuf_cur.total_size/1024.0/1024.0);
++                failed_ = true;
++                continue;
++            }
++
+             std::vector<const ggml_tensor *> srcs(mbuf_cur.org.begin(), mbuf_cur.org.end());
+             std::vector<ggml_tensor *> dsts(mbuf_cur.cpy.begin(), mbuf_cur.cpy.end());
+             ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), mbuf_cur.org.size());
+         }
+     }
+ 
++    bool failed() const {
++        return failed_;
++    }
++
+     void write(const void * src, size_t size) override {
+         if (size > buf_size) {
+             throw std::runtime_error("unexpectedly reached end of buffer");
+@@ -3663,6 +3729,11 @@ private:
+     std::vector<write_info> winfos;
+ 
+     llama_memory_buffers & mbufs;
++
++    // layersplice: finish() bookkeeping - the deferred staging runs once,
++    // either eagerly from state_seq_get_data or from the destructor.
++    bool done_ = false;
++    bool failed_ = false;
+ };
+ 
+ class llama_io_read_device : public llama_io_read_i {
+@@ -3897,21 +3968,49 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
+ 
+ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+     std::unique_ptr<llama_io_write_i> io;
++    llama_io_write_device * io_dev = nullptr;
++    ls_seq_staging_failed = false;
+     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+-        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
++        io_dev = new llama_io_write_device(dst, size, mem_storage[seq_id]);
++        io.reset(io_dev);
+     } else {
+         io = std::make_unique<llama_io_write_host>(dst, size);
+     }
+ 
++    size_t n = 0;
+     try {
+         io->write(&io_magic, sizeof(io_magic));
+         io->write(&seq_id, sizeof(seq_id));
+ 
+-        return state_seq_write_data(*io, seq_id, flags);
++        n = state_seq_write_data(*io, seq_id, flags);
+     } catch (const std::exception & err) {
+         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+         return 0;
+     }
++
++    // materialize deferred host tensor copies, then dump
++    io.reset(nullptr);
++
++    if (getenv("LS_DUMP_STATE_DIR") && n > 0 && !(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
++        static int dump_n = 0;
++        char path[512];
++        snprintf(path, sizeof(path), "%s/snap_%d_pos.bin", getenv("LS_DUMP_STATE_DIR"), dump_n++);
++        FILE * f = fopen(path, "wb");
++        if (f) { fwrite(dst, 1, n, f); fclose(f); fprintf(stderr, "STATE DUMP %s n=%zu\n", path, n); }
++    }
++
++    if (io_dev != nullptr) {
++        // layersplice: run the device staging inside the try so an
++        // allocation failure is reported as 0 + ls_seq_staging_failed
++        // instead of a null dereference in the destructor.
++        io_dev->finish();
++        if (io_dev->failed()) {
++            ls_seq_staging_failed = true;
++            return 0;
++        }
++    }
++
++    return n;
+ }
+ 
+ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
+@@ -4817,6 +4916,177 @@ float * llama_get_embeddings_nextn(llama_context * ctx) {
      return ctx->get_embeddings_nextn();
  }
  
@@ -427,18 +616,32 @@
 +    return (int32_t) ctx->get_model().hparams.n_embd_out();
 +}
 +
++bool llama_context::seq_staging_failed() const {
++    return ls_seq_staging_failed;
++}
++
++int llama_ls_seq_staging_failed(llama_context * ctx) {
++    return ctx->seq_staging_failed() ? 1 : 0;
++}
++
  float * llama_get_embeddings_nextn_ith(llama_context * ctx, int32_t i) {
      ctx->synchronize();
  
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..9233105 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -119,6 +119,17 @@ struct llama_context {
+@@ -119,6 +119,21 @@ struct llama_context {
  
      void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
  
 +    // layersplice: restrict decode to transformer layers [lo, hi); hi < 0 = all
 +    void set_layer_range(int32_t layer_lo, int32_t layer_hi);
 +    void set_layer_parts(int32_t parts);
++
++    // layersplice: true when the last ON_DEVICE state_seq_get_data failed at
++    // device staging allocation (VRAM OOM) rather than dst capacity
++    bool seq_staging_failed() const;
 +
 +    // layersplice: per-layer KV export, [n_kv, n_pos, head_dim] fp32 out
 +    int32_t ls_kv_shape(int32_t il, int32_t * n_kv, int32_t * n_pos,
@@ -450,7 +653,7 @@
      void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
  
      void set_embeddings (bool value);
-@@ -498,6 +509,11 @@ private:
+@@ -498,6 +513,14 @@ private:
  
      bool has_evaluated_once = false;
  
@@ -459,9 +662,14 @@
 +    int32_t ls_layer_hi = -1;
 +    int32_t ls_layer_parts = 0;
 +
++    // layersplice: set by state_seq_get_data when ON_DEVICE staging alloc fails
++    bool ls_seq_staging_failed = false;
++
      // env: LLAMA_GRAPH_REUSE_DISABLE
      bool graph_reuse_disable = false;
  
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e14fd2a..e709798 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1806,6 +1806,9 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
@@ -474,6 +682,8 @@
      ctx0             (res->get_ctx()),
      gf               (res->get_gf()) {
          res->set_params(params);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4406399..0f5a422 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -921,6 +921,10 @@ struct llm_graph_params {
@@ -530,6 +740,8 @@
      ggml_context * ctx0 = nullptr;
      ggml_cgraph  * gf   = nullptr;
  
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 80742ed..0cc8af1 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1035,6 +1035,31 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
@@ -667,6 +879,48 @@
  const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
      GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
  
+@@ -2376,6 +2490,15 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+ 
+     io.write(&n_stream, sizeof(n_stream));
+ 
++    // layersplice: a lease restore needs the seq's full cell presence. The compact
++    // SWA cache pads its attention KV length from the used cells, so a save that
++    // drops SWA-masked cells restores a cache whose used count differs from a
++    // continuous prefill's, and the padded reductions diverge. LS_STATE_KEEP_MASKED=1
++    // saves masked cells too; the model masks them by position on read, so their
++    // content contributes exactly zero to any query.
++    static const bool ls_keep_masked_cells = getenv("LS_STATE_KEEP_MASKED") != nullptr &&
++        atoi(getenv("LS_STATE_KEEP_MASKED")) != 0;
++
+     for (uint32_t s = 0; s < n_stream; ++s) {
+         cell_ranges_t cr { s, {} };
+ 
+@@ -2394,7 +2517,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+             add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
+ 
+             // check the cell is not SWA-masked
+-            if (add_cell && seq_id != -1) {
++            if (add_cell && seq_id != -1 && !ls_keep_masked_cells) {
+                 const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+ 
+                 add_cell = !is_masked;
+@@ -2579,6 +2702,14 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
+         for (const auto & range : cr.data) {
+             const size_t range_size = range.second - range.first;
+             const size_t buf_size = range_size * k_size_row;
++            {
++                static std::vector<uint8_t> probe_buf;
++                probe_buf.resize(buf_size);
++                ggml_backend_tensor_get(k, probe_buf.data(), range.first * k_size_row, buf_size);
++                unsigned long long sum = 0; int nz = 0;
++                for (size_t b = 0; b < buf_size; ++b) { sum += probe_buf[b]; nz += probe_buf[b] != 0; }
++                fprintf(stderr, "KSTATE il=%d off=%zu size=%zu sum=%llu nz=%d\n", il, range.first * k_size_row, buf_size, sum, nz);
++            }
+             io.write_tensor(k, range.first * k_size_row, buf_size);
+         }
+     }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index acff46e..513b02a 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -168,6 +168,10 @@ public:
@@ -680,6 +934,8 @@
  
      const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
  
+diff --git a/src/models/deepseek.cpp b/src/models/deepseek.cpp
+index 8b7865f..fe156da 100644
 --- a/src/models/deepseek.cpp
 +++ b/src/models/deepseek.cpp
 @@ -93,8 +93,12 @@ llama_model_deepseek::graph::graph(const llm_graph_params & params) :
@@ -722,6 +978,8 @@
      cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
  
      cb(cur, "result_norm", -1);
+diff --git a/src/models/deepseek2.cpp b/src/models/deepseek2.cpp
+index dff61a9..13f94a4 100644
 --- a/src/models/deepseek2.cpp
 +++ b/src/models/deepseek2.cpp
 @@ -451,14 +451,19 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
@@ -775,6 +1033,8 @@
      cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
  
      cb(cur, "h_nextn", -1);
+diff --git a/src/models/deepseek32.cpp b/src/models/deepseek32.cpp
+index 0f22161..327d63b 100644
 --- a/src/models/deepseek32.cpp
 +++ b/src/models/deepseek32.cpp
 @@ -200,8 +200,12 @@ llama_model_deepseek32::graph::graph(const llm_graph_params & params) :
@@ -817,6 +1077,8 @@
      cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
  
      // post-norm hidden state feeds the NextN/MTP draft head
+diff --git a/src/models/gemma3.cpp b/src/models/gemma3.cpp
+index 8c4f235..08d629c 100644
 --- a/src/models/gemma3.cpp
 +++ b/src/models/gemma3.cpp
 @@ -90,21 +90,28 @@ llama_model_gemma3::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
@@ -885,6 +1147,8 @@
      cur = build_norm(cur,
              model.output_norm, NULL,
              LLM_NORM_RMS, -1);
+diff --git a/src/models/glm-dsa.cpp b/src/models/glm-dsa.cpp
+index 5881933..122d628 100644
 --- a/src/models/glm-dsa.cpp
 +++ b/src/models/glm-dsa.cpp
 @@ -241,8 +241,12 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
@@ -927,6 +1191,8 @@
      cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
  
      // post-norm hidden state feeds the NextN/MTP draft head
+diff --git a/src/models/glm4-moe.cpp b/src/models/glm4-moe.cpp
+index 73de9cb..dea40db 100644
 --- a/src/models/glm4-moe.cpp
 +++ b/src/models/glm4-moe.cpp
 @@ -301,8 +301,12 @@ llama_model_glm4_moe::graph::graph(const llm_graph_params & params) : llm_graph_
@@ -969,6 +1235,8 @@
      cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
  
      cb(cur, "h_nextn", -1);
+diff --git a/src/models/glm4.cpp b/src/models/glm4.cpp
+index f2f9c2f..febfc21 100644
 --- a/src/models/glm4.cpp
 +++ b/src/models/glm4.cpp
 @@ -94,8 +94,12 @@ llama_model_glm4::graph::graph(const llm_graph_params & params) : llm_graph_cont
@@ -1015,6 +1283,8 @@
      cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
  
      cb(cur, "result_norm", -1);
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 87cb21a..b689912 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
 @@ -468,14 +468,23 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
@@ -1042,6 +1312,8 @@
 +
      build_output(cur, blocks);
  }
+diff --git a/src/models/kimi-linear.cpp b/src/models/kimi-linear.cpp
+index 81b1471..c39e615 100644
 --- a/src/models/kimi-linear.cpp
 +++ b/src/models/kimi-linear.cpp
 @@ -272,9 +272,13 @@ llama_model_kimi_linear::graph::graph(const llm_graph_params & params) :
@@ -1087,6 +1359,8 @@
      // Final Norm
      cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
  
+diff --git a/src/models/llama.cpp b/src/models/llama.cpp
+index 8e1dbed..ddec5fc 100644
 --- a/src/models/llama.cpp
 +++ b/src/models/llama.cpp
 @@ -108,26 +108,32 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
@@ -1155,6 +1429,8 @@
      cur = build_norm(cur,
              model.output_norm, NULL,
              LLM_NORM_RMS, -1);
+diff --git a/src/models/minimax-m2.cpp b/src/models/minimax-m2.cpp
+index cced2eb..caffdf3 100644
 --- a/src/models/minimax-m2.cpp
 +++ b/src/models/minimax-m2.cpp
 @@ -59,10 +59,14 @@ llama_model_minimax_m2::graph::graph(const llm_graph_params & params) : llm_grap
@@ -1192,14 +1468,16 @@
  
          // MoE branch
 @@ -142,6 +149,8 @@ llama_model_minimax_m2::graph::graph(const llm_graph_params & params) : llm_grap
-
+ 
      cur = inpL;
-
+ 
 +    if (emit_partial(hi, cur)) return;
 +
      cur = build_norm(cur,
              model.output_norm, NULL,
              LLM_NORM_RMS, -1);
+diff --git a/src/models/minimax-m3.cpp b/src/models/minimax-m3.cpp
+index bcc3928..93bdbf1 100644
 --- a/src/models/minimax-m3.cpp
 +++ b/src/models/minimax-m3.cpp
 @@ -309,10 +309,14 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
@@ -1239,6 +1517,8 @@
      cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
+diff --git a/src/models/mistral3.cpp b/src/models/mistral3.cpp
+index 83ac758..f780bf8 100644
 --- a/src/models/mistral3.cpp
 +++ b/src/models/mistral3.cpp
 @@ -137,7 +137,8 @@ llama_model_mistral3::graph::graph(const llm_graph_params & params) : llm_graph_
@@ -1301,6 +1581,8 @@
      cur = build_norm(cur,
              model.output_norm, NULL,
              LLM_NORM_RMS, -1);
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f21..7c03287 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -662,6 +662,8 @@ struct llama_model_qwen3moe : public llama_model_base {
@@ -1312,6 +1594,8 @@
      };
  
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+diff --git a/src/models/qwen2.cpp b/src/models/qwen2.cpp
+index 7846a59..bc98906 100644
 --- a/src/models/qwen2.cpp
 +++ b/src/models/qwen2.cpp
 @@ -62,15 +62,19 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
@@ -1364,6 +1648,8 @@
      cur = build_norm(cur,
              model.output_norm, NULL,
              LLM_NORM_RMS, -1);
+diff --git a/src/models/qwen3.cpp b/src/models/qwen3.cpp
+index 5059166..b80d071 100644
 --- a/src/models/qwen3.cpp
 +++ b/src/models/qwen3.cpp
 @@ -57,11 +57,17 @@ std::unique_ptr<llm_graph_context> llama_model_qwen3::build_arch_graph(const llm
@@ -1441,6 +1727,8 @@
      cur = build_norm(cur,
              model.output_norm, NULL,
              LLM_NORM_RMS, -1);
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 129f6dd..35cb7ac 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
 @@ -157,15 +157,20 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
@@ -1502,6 +1790,8 @@
      cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
  
      cb(cur, "h_nextn", -1);
+diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
+index cf6dd9e..c3eb6f6 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
 @@ -166,15 +166,20 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
@@ -1562,6 +1852,8 @@
      // post-norm hidden state feeds both the LM head and the MTP seed below
      cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
  
+diff --git a/src/models/qwen3moe.cpp b/src/models/qwen3moe.cpp
+index 53e2304..2c36ebd 100644
 --- a/src/models/qwen3moe.cpp
 +++ b/src/models/qwen3moe.cpp
 @@ -60,6 +60,22 @@ std::unique_ptr<llm_graph_context> llama_model_qwen3moe::build_arch_graph(const
@@ -1650,6 +1942,8 @@
 -    res->t_logits = cur;
 +    return cur;
  }
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e88a12e..e493172 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -459,6 +459,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
@@ -1723,6 +2017,8 @@
      // the MTP head reads the hc-wide residual, before the final mixer
      res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
      cb(res->t_h_nextn, "h_nextn", -1);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 85eb49e..48cd8c1 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -312,6 +312,7 @@ struct server_slot {
@@ -1731,10 +2027,10 @@
      bool spec_is_replay = false;
 +    bool bypass_draft_kv = false;
      std::mt19937 spec_synth_rng;
-
+ 
      // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
 @@ -695,7 +696,8 @@ struct server_slot {
-
+ 
              // do not keep context of the child slots - the parent's context is enough
              // nor of the stateless slots - no task ever reuses it
 -            if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -1742,7 +2038,7 @@
 +                bypass_draft_kv = false;
                  prompt_clear();
              }
-
+ 
 @@ -4728,7 +4730,14 @@ private:
          // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
          //       for now, always re-evaluate for simplicity
@@ -1759,186 +2055,3 @@
              bool ok = true;
              queue_tasks.yield_to_queue([&]() {
                  ok = common_speculative_process(spec.get(), batch.view);
-diff --git a/include/llama.h b/include/llama.h
-index 5e36b71b8..78ed9a9ab 100644
---- a/include/llama.h
-+++ b/include/llama.h
-@@ -1186,6 +1186,15 @@ extern "C" {
-     // standard archs, n_embd*hc on hyperconnection archs (e.g. qwen4exp).
-     LLAMA_API int32_t llama_ls_resid_width(struct llama_context * ctx);
- 
-+    // layersplice: nonzero when the most recent llama_state_seq_get_data_ext
-+    // with LLAMA_STATE_SEQ_FLAGS_ON_DEVICE returned 0 because the device-side
-+    // staging allocation failed (e.g. VRAM OOM) rather than because dst was
-+    // too small. Callers should fall back to the host (flags = 0) path
-+    // instead of growing dst and retrying the same device allocation.
-+    LLAMA_API int llama_ls_seq_staging_failed(struct llama_context * ctx);
-+
-+#define LLAMA_LS_SEQ_STAGING_STATUS 1
-+
- 
-     // Logits for the ith token. For positive indices, Equivalent to:
-     // llama_get_logits(ctx) + ctx->output_ids[i]*n_vocab
-diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index e97630708..20486656e 100644
---- a/src/llama-context.cpp
-+++ b/src/llama-context.cpp
-@@ -3545,6 +3545,19 @@ public:
-     }
- 
-     ~llama_io_write_device() {
-+        finish();
-+    }
-+
-+    // layersplice: run the deferred device-side staging eagerly so that
-+    // state_seq_get_data can report a staging allocation failure (return 0 +
-+    // flag) instead of crashing in this destructor after the return value
-+    // has already been computed. Idempotent: the destructor calls it too.
-+    void finish() {
-+        if (done_) {
-+            return;
-+        }
-+        done_ = true;
-+
-         llama_memory_buffers mbufs_new;
- 
-         for (const auto & winfo : winfos) {
-@@ -3609,7 +3622,11 @@ public:
-                 if (!mbuf_cur.buf || mbuf_cur.total_size != mbuf.total_size) {
-                     mbuf_cur = std::move(mbuf);
- 
--                    mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
-+                    // layersplice: LLAMA_LS_STAGING_FAIL_ALLOC is a test hook
-+                    // that simulates a backend allocation failure.
-+                    if (getenv("LLAMA_LS_STAGING_FAIL_ALLOC") == nullptr) {
-+                        mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
-+                    }
- 
-                     LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
-                 } else {
-@@ -3631,12 +3648,38 @@ public:
-                 }
-             }
- 
-+            if (mbuf_cur.total_size == 0) {
-+                continue; // nothing to stage
-+            }
-+
-+            // layersplice: a failed staging alloc leaves the cpy tensors
-+            // bufferless and ggml_backend_tensor_copy_n would dereference
-+            // null on either side. Skip the copy and flag the failure so
-+            // the caller can fall back to the host image instead of crashing.
-+            bool staging_ok = static_cast<bool>(mbuf_cur.buf);
-+            for (const auto * t : mbuf_cur.org) {
-+                staging_ok = staging_ok && (t->buffer != nullptr);
-+            }
-+            for (const auto * t : mbuf_cur.cpy) {
-+                staging_ok = staging_ok && (t->buffer != nullptr);
-+            }
-+            if (!staging_ok) {
-+                LLAMA_LOG_ERROR("%s: staging allocation failed for '%s' buffer %.3f MiB\n",
-+                        __func__, ggml_backend_buft_name(buft), mbuf_cur.total_size/1024.0/1024.0);
-+                failed_ = true;
-+                continue;
-+            }
-+
-             std::vector<const ggml_tensor *> srcs(mbuf_cur.org.begin(), mbuf_cur.org.end());
-             std::vector<ggml_tensor *> dsts(mbuf_cur.cpy.begin(), mbuf_cur.cpy.end());
-             ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), mbuf_cur.org.size());
-         }
-     }
- 
-+    bool failed() const {
-+        return failed_;
-+    }
-+
-     void write(const void * src, size_t size) override {
-         if (size > buf_size) {
-             throw std::runtime_error("unexpectedly reached end of buffer");
-@@ -3670,6 +3713,11 @@ private:
-     std::vector<write_info> winfos;
- 
-     llama_memory_buffers & mbufs;
-+
-+    // layersplice: finish() bookkeeping - the deferred staging runs once,
-+    // either eagerly from state_seq_get_data or from the destructor.
-+    bool done_ = false;
-+    bool failed_ = false;
- };
- 
- class llama_io_read_device : public llama_io_read_i {
-@@ -3904,8 +3952,11 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
- 
- size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
-     std::unique_ptr<llama_io_write_i> io;
-+    llama_io_write_device * io_dev = nullptr;
-+    ls_seq_staging_failed = false;
-     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
--        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
-+        io_dev = new llama_io_write_device(dst, size, mem_storage[seq_id]);
-+        io.reset(io_dev);
-     } else {
-         io = std::make_unique<llama_io_write_host>(dst, size);
-     }
-@@ -3914,7 +3965,20 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
-         io->write(&io_magic, sizeof(io_magic));
-         io->write(&seq_id, sizeof(seq_id));
- 
--        return state_seq_write_data(*io, seq_id, flags);
-+        const size_t n = state_seq_write_data(*io, seq_id, flags);
-+
-+        if (io_dev != nullptr) {
-+            // layersplice: run the device staging inside the try so an
-+            // allocation failure is reported as 0 + ls_seq_staging_failed
-+            // instead of a null dereference in the destructor.
-+            io_dev->finish();
-+            if (io_dev->failed()) {
-+                ls_seq_staging_failed = true;
-+                return 0;
-+            }
-+        }
-+
-+        return n;
-     } catch (const std::exception & err) {
-         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
-         return 0;
-@@ -4987,6 +5051,14 @@ int32_t llama_ls_resid_width(llama_context * ctx) {
-     return (int32_t) ctx->get_model().hparams.n_embd_out();
- }
- 
-+bool llama_context::seq_staging_failed() const {
-+    return ls_seq_staging_failed;
-+}
-+
-+int llama_ls_seq_staging_failed(llama_context * ctx) {
-+    return ctx->seq_staging_failed() ? 1 : 0;
-+}
-+
- float * llama_get_embeddings_nextn_ith(llama_context * ctx, int32_t i) {
-     ctx->synchronize();
- 
-diff --git a/src/llama-context.h b/src/llama-context.h
-index 70b3741b7..92331055d 100644
---- a/src/llama-context.h
-+++ b/src/llama-context.h
-@@ -123,6 +123,10 @@ struct llama_context {
-     void set_layer_range(int32_t layer_lo, int32_t layer_hi);
-     void set_layer_parts(int32_t parts);
- 
-+    // layersplice: true when the last ON_DEVICE state_seq_get_data failed at
-+    // device staging allocation (VRAM OOM) rather than dst capacity
-+    bool seq_staging_failed() const;
-+
-     // layersplice: per-layer KV export, [n_kv, n_pos, head_dim] fp32 out
-     int32_t ls_kv_shape(int32_t il, int32_t * n_kv, int32_t * n_pos,
-                         int32_t * head_dim) const;
-@@ -514,6 +518,9 @@ private:
-     int32_t ls_layer_hi = -1;
-     int32_t ls_layer_parts = 0;
- 
-+    // layersplice: set by state_seq_get_data when ON_DEVICE staging alloc fails
-+    bool ls_seq_staging_failed = false;
-+
-     // env: LLAMA_GRAPH_REUSE_DISABLE
-     bool graph_reuse_disable = false;
- 

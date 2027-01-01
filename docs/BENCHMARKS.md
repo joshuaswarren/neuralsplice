@@ -551,19 +551,31 @@ the overlap check; a manual `workflow_dispatch` run can raise the bar
 (`min_quality`) to watch the gate fail on a real measurement.
 
 CI re-evaluates 128 shared tokens on Qwen3 and Gemma4, and 512 on LFM3,
-plus 256 private tokens in each case. `--cpu-last-logits` matches stock's
-prompt output selection, and the CPU comparison flags also force the worker's
-SWA cache to the compact layout a stock llama-server runs (the llama.cpp
-library default is a full-size one): llama.cpp pads every attention read to
-256 cells from the cells in use, so once stock's compact cache trims to the
-window mid-prompt, a full-size worker cache would reduce over a different
-padded length and the noise flips greedy tokens — the worker's own seed
-request diverged at generated index 1, no restore involved (reproduced with
-the real worker; CI run 53001088521). Compact on both sides trims at the same
-cells, and the restored seq's SWA member holds exactly the window stock's
-mid-prefill compaction lands on. LFM3 leases at a recurrent prefill boundary
-and additionally runs `--flash-attn off` on stock and `--cpu-no-fa` on the
-worker, so the unfused attention reduction is identical too.
+plus 256 private tokens in each case. Three pins make a restored lease
+bit-identical to a continuous pass:
+
+- `--samplers temperature` on stock: some GGUFs ship `general.sampling.*`
+  metadata that llama-server folds into its sampler chain — LFM3 carries
+  `penalty_repeat = 1.1` — while the worker is a raw-argmax engine, and an
+  ABBA between a penalized engine and an unpenalized one flips greedy tokens
+  wherever a high-logit token repeats inside the penalty window (LFM3's
+  second greedy token: 5974 raw, 3121 penalized).
+- The CPU comparison flags force the worker's SWA cache to the compact layout
+  a stock llama-server runs (the llama.cpp library default is a full-size
+  one): llama.cpp pads every attention read to 256 cells from the cells in
+  use, so a full-size worker cache and a trimmed stock cache reduce over
+  different lengths and the noise flips greedy tokens (the worker's own seed
+  request diverged at generated index 1, no restore involved).
+- `LS_SNAP_ON_DEVICE=0` and `LS_STATE_KEEP_MASKED=1` on the worker: the
+  hybrid state save keeps SWA-masked cells (`llama-kv-cache.cpp` in
+  `llama-ls-partial.patch`) so a restored seq carries the same used-cell
+  presence a continuous prefill has — a save that drops them restores a cache
+  whose padded KV length differs from the live one at every position — and
+  the restores clear the cache first so the restored cells sit where a fresh
+  prefill's would; host snapshots skip the patched device staging, which
+  aborts on a compact member. LFM3 leases at a recurrent prefill boundary and
+  additionally runs `--flash-attn off` on stock and `--cpu-no-fa` on the
+  worker, so the unfused attention reduction is identical too.
 
 The gate also names the reference's graph before any tensor is scored: the
 target's attention layout (which blocks carry their own K/V) must be the
