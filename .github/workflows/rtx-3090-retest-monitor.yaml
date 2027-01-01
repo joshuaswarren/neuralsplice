@@ -1,35 +1,93 @@
-name: RTX 3090 retest regression monitor
+name: Merlin ABBA verify (G10)
 
-# Poll even when nothing is pushed. This checks Wiktor's actual report,
-# independently of any open-work label gate. A fix PR should contain a
-# line `Addresses <gist revision permalink>` or `Addresses #<issue>`.
+# G10 cross-family verification of PR #540 (perf/merlin-simd-threshold):
+# matched cross-commit ABBA of stock merlin_head.h (origin/main) vs the PR head,
+# token-exact argmax digests, single pinned core, one dispatch leg per fleet
+# runner host.
+#
+# NOTE: this file lives at the rtx-3090-retest-monitor.yaml path on the scratch
+# branch g10/merlin-abba-fleet ONLY because GitHub requires a workflow to be
+# registered on the default branch before workflow_dispatch can target it;
+# dispatching a registered workflow id with --ref runs the file from that ref.
+# Scratch verification: workflow_dispatch only, never gates, delete with the
+# branch.
+
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/rtx-3090-retest-monitor.yaml
-      - tools/ci_rtx3090_monitor.py
-  schedule:
-    - cron: "37 */6 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
-  issues: read
-  pull-requests: read
 
 jobs:
-  check-retest:
-    runs-on: [self-hosted]
-    timeout-minutes: 5
+  abba:
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [ct168-ns-a, ct340-ns-a, ct341-ns-a, ct342-ns-a]
+    runs-on: [self-hosted, "${{ matrix.name }}"]
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+
+      - name: hardware probe (GPU family + CPU)
+        run: |
+          {
+            echo "## host $(hostname)"
+            uname -srm; nproc
+            lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|Socket|CPU max MHz|NUMA)' || true
+            if command -v nvidia-smi >/dev/null 2>&1; then
+              nvidia-smi --query-gpu=index,name,compute_cap,driver_version,memory.total --format=csv,noheader || true
+            else
+              echo "nvidia-smi: absent"
+            fi
+            (command -v lspci >/dev/null 2>&1 && lspci | grep -Ei 'vga|3d|display|nvidia') || true
+            command -v g++ c++ clang++ taskset python3 || true
+            g++ --version 2>/dev/null | head -1 || true
+          } | tee hardware.txt
+
+      - name: build stock and head benches from one harness
+        run: |
+          set -euo pipefail
+          CXX=$(command -v g++ || command -v c++)
+          echo "CXX=$CXX"
+          # stock arm: PR's bench harness compiled against main's header.
+          mkdir -p /tmp/abba/stock /tmp/abba/head /tmp/abba/stockinc
+          cp layer-splice/native/merlin_head_base_ref.h /tmp/abba/stockinc/merlin_head.h
+          cp layer-splice/native/bench_merlin_head.cpp /tmp/abba/stock/bench.cpp
+          cp layer-splice/native/bench_merlin_head.cpp /tmp/abba/head/bench.cpp
+          # quoted include resolves to the first -I dir (base header) for stock.
+          $CXX -O2 -Wall -Wextra -Werror -std=c++17 -I /tmp/abba/stockinc /tmp/abba/stock/bench.cpp -o /tmp/abba/stock/bench
+          $CXX -O2 -Wall -Wextra -Werror -std=c++17 /tmp/abba/head/bench.cpp -o /tmp/abba/head/bench
+          # PR's parity tests must pass before any timing is trusted.
+          $CXX -O2 -Wall -Wextra -Werror -std=c++17 layer-splice/native/test_merlin_head.cpp -o /tmp/abba/test_head
+          /tmp/abba/test_head
+
+      - name: ABBA stock vs head (7 cycles, ABBA then BAAB)
+        run: |
+          set -euo pipefail
+          mkdir -p abba
+          NPROC=$(nproc); CORE=$(( NPROC > 2 ? NPROC - 2 : 0 ))
+          PIN=(); command -v taskset >/dev/null 2>&1 && PIN=(taskset -c "$CORE")
+          echo "core pin: ${PIN[*]:-none} (core $CORE)"
+          for cycle in 1 2 3 4 5 6 7; do
+            if [ $(( cycle % 2 )) -eq 1 ]; then order="stock head head stock"; else order="head stock stock head"; fi
+            for arm in $order; do
+              echo "==== cycle=$cycle arm=$arm ====" >> abba/all.log
+              "${PIN[@]}" /tmp/abba/$arm/bench 1 >> abba/all.log
+            done
+          done
+
+      - name: aggregate + token-exact digest gate
+        run: |
+          python3 tools/abba_aggregate.py abba/all.log | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          python-version: "3.12"
-      - name: Require an open fix PR for each reported regression
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 tools/ci_rtx3090_monitor.py
+          name: merlin-abba-${{ matrix.name }}
+          path: |
+            abba/
+            hardware.txt
+          if-no-files-found: error
