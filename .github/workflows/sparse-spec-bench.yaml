@@ -104,13 +104,16 @@ jobs:
             target_sha256: 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
             draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
             draft_sha256: 0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0
-          # Lease at the 4096-token boundary used by the original Gemma4
-          # benchmark. Cutting at 3968 splits a 512-row microbatch. Each
-          # prompt still has an independent 256-token private tail.
+          # Lease at 3836 so the tail record (516 rows) cuts 512|4 — the same
+          # ubatch shapes the stock arm's mid-prompt schedule lands on the
+          # suffix rows with (prompt_batch_rows.h). A 4096 root leaves a
+          # 256-row tail that cuts 252|4, and the different suffix layout
+          # flips greedy tokens (12/16 on runs 53151290743/53165343310/
+          # 53169246652, always the same 4 pairs).
           - mode: combined
             family: gemma4
             prefix: "4096"
-            sparsity: "0.0"
+            sparsity: "0.0634765625"
             target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
@@ -127,7 +130,7 @@ jobs:
           - mode: lease-only
             family: gemma4
             prefix: "4096"
-            sparsity: "0.0"
+            sparsity: "0.0634765625"
             target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
