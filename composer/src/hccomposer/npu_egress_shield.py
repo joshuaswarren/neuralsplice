@@ -693,7 +693,7 @@ class EgressStreamSession:
         is_tool_arg = key[1] == "function_call" or key[1].startswith("tool:")
         pending = self._holdbacks.pop(key, "") + text
         if is_tool_arg:
-            if flush or len(pending) >= _MAX_PEM_BODY_CHARS:
+            if flush or len(pending.encode("utf-8")) >= _MAX_PEM_BODY_CHARS:
                 safe, hold = pending, ""
             else:
                 self._holdbacks[key] = pending

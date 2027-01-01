@@ -1399,3 +1399,28 @@ def test_review_streamed_tool_arguments_and_overflow_json_preserve_valid_json():
         assert "123456789012345" not in out_inf
         assert kinds_inf == ["SECRET"]
 
+    # Multibyte UTF-8 tool arguments > 16 KiB UTF-8 bytes flush immediately rather than exceeding 16 KiB.
+    big_utf8 = json.dumps({"city": "\u6771" * 6000}, ensure_ascii=False)
+    assert len(big_utf8.encode("utf-8")) > 16_384
+    s_utf8 = shield.start_stream(mode="redact")
+    c_utf8, b_utf8 = s_utf8.process_sse_chunk(
+        b"data: "
+        + json.dumps(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": big_utf8}}]},
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        + b"\n\n",
+        endpoint_path="/v1/chat/completions",
+        fallback_model="demo-model",
+    )
+    assert b_utf8 is False
+    assert len(c_utf8) == 1
+    assert not s_utf8._holdbacks
+
