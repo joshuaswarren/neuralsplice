@@ -53,19 +53,23 @@ _SYSTEM_ROLES = frozenset({"system", "developer"})
 _MAX_TEMPERATURE = 0.2
 _MAX_NON_SYSTEM_MESSAGES = 2
 
-_PARTITION_CONSTRAINT_KEYS: tuple[str, ...] = (
-    "max_tokens",
-    "max_completion_tokens",
-    "stop",
-    "temperature",
-    "top_p",
-    "seed",
-    "presence_penalty",
-    "frequency_penalty",
-    "suffix",
-    "reasoning_effort",
-    "chat_template_kwargs",
-    "response_format",
+# Top-level request keys handled explicitly (query text, routing model, or eligibility gate).
+# Every OTHER non-None top-level key (max_tokens, stop, temperature, top_p, seed, suffix,
+# grammar, json_schema, repeat_penalty, top_k, min_p, reasoning_effort, chat_template_kwargs,
+# response_format, or any engine-specific option) is automatically folded into the canonical
+# partition hash so no unpartitioned generation constraint can ever cause a false hit.
+_PARTITION_SKIP_KEYS = frozenset(
+    {
+        "model",
+        "messages",
+        "prompt",
+        "stream",
+        "cache_prompt",
+        "n",
+        "best_of",
+        "echo",
+        "user",
+    }
 )
 
 # Linear-time Stage-2 invariant extractors (zero nested quantifiers).
@@ -405,10 +409,13 @@ def _extract_eligible_request(
             return None, "", "empty_query"
 
     constraints: dict[str, Any] = {}
-    for k in _PARTITION_CONSTRAINT_KEYS:
-        val = body.get(k)
-        if val is not None:
-            constraints[k] = float(val) if k == "temperature" else val
+    for k, val in body.items():
+        if k in _PARTITION_SKIP_KEYS or val is None:
+            continue
+        if k == "temperature":
+            constraints[k] = float(val)
+        else:
+            constraints[k] = val
     if tail_name is not None:
         constraints["_tail_name"] = tail_name
     if extra_partition:

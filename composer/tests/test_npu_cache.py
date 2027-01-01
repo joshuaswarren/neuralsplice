@@ -1044,6 +1044,32 @@ def test_multiline_comments_completion_constraints_and_thinking_partition(tmp_pa
         assert h_tail_1["X-Splice-NPU-Cache"] == "MISS"
         assert h_tail_2["X-Splice-NPU-Cache"] == "MISS"
 
+        # 4d. Engine-specific constraints (grammar, repeat_penalty, top_k, etc.) auto-partition cleanly.
+        _, h_gram_yes = mesh.complete_chat(
+            {
+                "model": "gpu-model",
+                "messages": [{"role": "user", "content": "Answer."}],
+                "grammar": 'root ::= "yes"',
+            }
+        )
+        _, h_gram_no = mesh.complete_chat(
+            {
+                "model": "gpu-model",
+                "messages": [{"role": "user", "content": "Answer."}],
+                "grammar": 'root ::= "no"',
+            }
+        )
+        _, h_gram_yes_hit = mesh.complete_chat(
+            {
+                "model": "gpu-model",
+                "messages": [{"role": "user", "content": "Answer."}],
+                "grammar": 'root ::= "yes"',
+            }
+        )
+        assert h_gram_yes["X-Splice-NPU-Cache"] == "MISS"
+        assert h_gram_no["X-Splice-NPU-Cache"] == "MISS"
+        assert h_gram_yes_hit["X-Splice-NPU-Cache"] == "HIT"
+
         # 5. Different predicted thinking decisions MUST NOT share a cached response.
         thinker.effort = "minimal"
         _, h_min = mesh.complete_chat(
