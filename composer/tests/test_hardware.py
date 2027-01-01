@@ -623,6 +623,54 @@ def test_m6_ane_driver_is_an_apple_npu(tmp_path: Path):
     assert ane.kind == "npu"
     assert ane.vendor == "apple"
 
+def test_strix_halo_is_identified_without_inventing_a_memory_pool(tmp_path: Path):
+    # Values from a Strix Halo Linux host: the iGPU and XDNA are headless, with no Vulkan report.
+    make_linux_base(tmp_path)
+    make_pci_gpu(tmp_path, "0000:c1:00.0", "amdgpu", "0x1002", "0x1586", vram="536870912")
+    node = tmp_path / "sys/class/kfd/kfd/topology/nodes/0"
+    node.mkdir(parents=True)
+    (node / "properties").write_text("gfx_target_version 110501\nlocation_id 49408\ndomain 0\n")
+    make_accel(tmp_path, "amdxdna")
+    npu_device = tmp_path / "sys/devices/platform/accel-dev"
+    (npu_device / "vbnv").write_text("NPU Strix Halo\n")
+    (npu_device / "fw_version").write_text("1.1.2.65\n")  # firmware, not the driver version
+    # GTT is explicitly not used as a capacity: it is a window into the unified pool, not another pool.
+    (tmp_path / "sys/devices/pci0000:00/0000:c1:00.0/mem_info_gtt_total").write_text("137438953472\n")
+
+    gpu, npu = probe(tmp_path, {}).accelerators
+    assert gpu == Accelerator(
+        kind="gpu", vendor="amd", name="amd amdgpu GPU", driver="amdgpu",
+        dedicated_memory_bytes=536870912, unified_memory=True, bus="0000:c1:00.0",
+        pci_id="1002:1586", sources=("sysfs",), gfx_target="gfx1151",
+    )
+    assert npu == Accelerator(
+        kind="npu", vendor="amd", name="NPU Strix Halo", driver="amdxdna",
+        unified_memory=True, bus="accel-dev", sources=("sysfs",),
+    )
+    assert npu.driver_version is None
+
+
+@pytest.mark.parametrize("vbnv", [None, "NPU Strix Halo Pro", "NPU Phoenix", ""])
+def test_an_unknown_xdna_label_keeps_the_generic_npu_name(tmp_path: Path, vbnv):
+    make_linux_base(tmp_path)
+    make_accel(tmp_path, "amdxdna")
+    if vbnv is not None:
+        (tmp_path / "sys/devices/platform/accel-dev/vbnv").write_text(f"{vbnv}\n")
+    (npu,) = probe(tmp_path, {}).accelerators
+    assert npu.name == "AMD XDNA NPU"
+    assert npu.driver_version is None
+
+
+def test_an_unrelated_amd_gpu_is_not_marked_unified(tmp_path: Path):
+    make_linux_base(tmp_path)
+    make_pci_gpu(tmp_path, "0000:03:00.0", "amdgpu", "0x1002", "0x7550", vram=str(32 << 30))
+    node = tmp_path / "sys/class/kfd/kfd/topology/nodes/0"
+    node.mkdir(parents=True)
+    (node / "properties").write_text("gfx_target_version 120001\nlocation_id 768\ndomain 0\n")
+    (gpu,) = probe(tmp_path, {}).accelerators
+    assert gpu.gfx_target == "gfx1201"
+    assert gpu.unified_memory is None
+    assert gpu.dedicated_memory_bytes == 32 << 30
 
 
 def test_isa_comes_from_compute_capability_or_the_gfx_target():
