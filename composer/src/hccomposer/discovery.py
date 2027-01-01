@@ -543,7 +543,10 @@ def probe_endpoint(url: str, *, get: GetJson = _get_json,
                    clock: Clock,
                    now: Callable[[], datetime], timeout_s: float = MODELS_TIMEOUT_S,
                    family_hint: str | None = None) -> DiscoveredEngine:
-    """One endpoint's health and model list. Health means /v1/models answers with a data list inside timeout.
+    """One endpoint's health and model list. Health means an OpenAI models
+    endpoint answers with a data list inside timeout (Lemonade's Python-server
+    generations keep theirs under /api/v1/models; the fallback canonicalizes
+    the base so `url` is always a real OpenAI prefix).
 
     `family_hint` is the operator-declared family for generic OpenAI-shaped
     servers (mlx-lm lines expose no family marker on the wire); a declared
