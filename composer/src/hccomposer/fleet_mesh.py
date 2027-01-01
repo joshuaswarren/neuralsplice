@@ -2636,12 +2636,29 @@ class FleetMeshRouter:
         *,
         endpoint_path: str = "/v1/chat/completions",
     ) -> tuple[Mapping[str, Any], dict[str, str], dict[str, Any]]:
-        """Run Invention #10 (tool pruner), #11 (multi-turn compactor), and #1 (sparse-KV compactor)."""
+        """Run Invention #11 (multi-turn compactor), #10 (tool pruner), and #1 (sparse-KV compactor)."""
         eff_body: Mapping[str, Any] = body
         extra_headers: dict[str, str] = {}
         meta: dict[str, Any] = {}
 
         if endpoint_path == "/v1/chat/completions":
+            # Compact stale middle turns BEFORE tool pruning so tools used only in dropped
+            # middle turns are not unnecessarily pinned into the surviving tool catalog.
+            turn_compact_flag = _header_flag(headers, "X-NeuralSplice-NPU-Turn-Compact")
+            if turn_compact_flag is False:
+                if self.npu_turn_compactor is not None:
+                    note_bypass = getattr(self.npu_turn_compactor, "note_bypass", None)
+                    if callable(note_bypass):
+                        note_bypass(eff_body)
+            elif turn_compact_flag is True or (
+                self.npu_turn_compactor is not None and getattr(self.npu_turn_compactor, "enabled", True)
+            ):
+                turn_compactor = self._get_turn_compactor()
+                eff_body, compact_res = turn_compactor.compact_request(eff_body, force=turn_compact_flag)
+                if not compact_res.bypassed:
+                    extra_headers.update(compact_res.response_headers())
+                    meta["npu_turn_compactor"] = compact_res.to_dict()
+
             tool_prune_flag = _header_flag(headers, "X-NeuralSplice-NPU-Tool-Prune")
             if tool_prune_flag is False:
                 if self.npu_tool_pruner is not None:
@@ -2657,21 +2674,6 @@ class FleetMeshRouter:
                 if not prune_res.bypassed:
                     extra_headers.update(prune_res.response_headers())
                     meta["npu_tool_pruner"] = prune_res.to_dict()
-
-            turn_compact_flag = _header_flag(headers, "X-NeuralSplice-NPU-Turn-Compact")
-            if turn_compact_flag is False:
-                if self.npu_turn_compactor is not None:
-                    note_bypass = getattr(self.npu_turn_compactor, "note_bypass", None)
-                    if callable(note_bypass):
-                        note_bypass(eff_body)
-            elif turn_compact_flag is True or (
-                self.npu_turn_compactor is not None and getattr(self.npu_turn_compactor, "enabled", True)
-            ):
-                turn_compactor = self._get_turn_compactor()
-                eff_body, compact_res = turn_compactor.compact_request(eff_body, force=turn_compact_flag)
-                if not compact_res.bypassed:
-                    extra_headers.update(compact_res.response_headers())
-                    meta["npu_turn_compactor"] = compact_res.to_dict()
 
         kv_flag = _header_flag(headers, "X-Splice-Sparse-KV")
         if kv_flag is not False and (self.npu_kv_compactor is not None or kv_flag is True):
