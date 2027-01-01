@@ -12,8 +12,8 @@ such a gate could pass without having checked anything:
 * the `coreglass` that ran is not the one in the checkout;
 * the bundle is not of schema `coreglass/spec-pack/v1`, or has no kernel-numerics,
   anti-hang, GPU-register-ceilings or ANE-hardware pack;
-* the ANE hardware pack is not the reviewed one, by SHA-256: an older pack is still valid, so the
-  runner alone passes a stale one;
+* the spec bundle (`specs/*.json`) is not the reviewed one, by SHA-256: an older bundle is still
+  valid, so the runner alone passes a stale pin;
 * a registered kernel produces no measurements or the runner does not judge them all;
 * the runner passes a planted violation: a rounding vector that is not nearest-even, a bound the
   code contradicts, an output 2 ULP from its reference, a watchdog range no value is within, a
@@ -22,7 +22,7 @@ such a gate could pass without having checked anything:
   the code contradicts, a kernel that spills, a register count that evicts warps, an ANE engine
   at an address the chip does not have.
 
-    python3 tools/ci_coreglass_specs.py --coreglass DIR [--pin SHA] [--ane-hardware-sha256 HEX] [--report FILE]
+    python3 tools/ci_coreglass_specs.py --coreglass DIR [--pin SHA] [--specs-sha256 HEX] [--report FILE]
 
 Exit 0 when the bundle and kernel observations hold and every planted violation is rejected, 1 otherwise.
 """
@@ -194,12 +194,20 @@ def bundle(specs):
     return table
 
 
+def bundle_digest(specs):
+    """The SHA-256 of the spec bundle the runner reads: one line per `specs/*.json` file, sorted by
+    name, each the file name and the SHA-256 of its bytes."""
+    lines = "".join(f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n"
+                    for path in sorted(specs.glob("*.json")))
+    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
+
+
 def commit_of(checkout, pin):
     """The commit the checkout is at, which must be the pin when one is given."""
     head = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"], capture_output=True, text=True)
     commit = head.stdout.strip() if head.returncode == 0 else None
-    if pin and commit != pin:
-        raise GateError(f"{checkout.name} is at {commit or 'no commit'}, not at the pinned {pin}")
+    if pin is not None and commit != pin:
+        raise GateError(f"{checkout.name} is at {commit or 'no commit'}, not at the pinned {pin or '(empty pin)'}")
     return commit
 
 
@@ -269,7 +277,7 @@ def about(report, table):
         raise GateError(f"the report says ok with {report['invariants']} valid invariants; the bundle has {rows} rows")
 
 
-def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.stdout, ane_hardware_sha256=None):
+def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.stdout, specs_sha256=None):
     """Run the spec runner on the registered kernels and the pinned bundle, then check the controls."""
     def say(text=""):
         print(text, file=out, flush=True)
@@ -285,12 +293,11 @@ def gate(checkout, pin=None, report_file=None, python=sys.executable, out=sys.st
     if missing:
         raise GateError(f"the bundle has no {', '.join(missing)} pack, so the checks this gate exists for "
                         f"did not run")
-    if ane_hardware_sha256 is not None:
-        file = table["ane-hardware"][0]
-        digest = hashlib.sha256((specs / file).read_bytes()).hexdigest()
-        if digest != ane_hardware_sha256:
-            raise GateError(f"stale ane-hardware pack: {file} has SHA-256 {digest}, not the reviewed "
-                            f"{ane_hardware_sha256}; review the pack at the new pin, then refresh its digest")
+    if specs_sha256 is not None:
+        digest = bundle_digest(specs)
+        if digest != specs_sha256:
+            raise GateError(f"stale spec bundle: specs/*.json at this pin hash to {digest}, not the reviewed "
+                            f"{specs_sha256}; review the bundle's diff at the pin, then refresh the digest")
     version = subprocess.run([python, "--version"], capture_output=True, text=True).stdout.strip()
     say(f"coreglass spec gate: {REPOSITORY} at {commit or 'an unversioned tree'}"
         f"{', the pinned commit' if pin else ''}, {version}, "
@@ -361,14 +368,14 @@ def main(argv=None):
                         help=f"a checkout of {REPOSITORY}: its specs/ folder and its runner")
     parser.add_argument("--pin", metavar="SHA",
                         help="the commit the checkout must be at; CI passes the workflow's pin")
-    parser.add_argument("--ane-hardware-sha256", metavar="HEX",
-                        help="the SHA-256 the ANE hardware pack must have; CI passes the workflow's digest")
+    parser.add_argument("--specs-sha256", metavar="HEX",
+                        help="the SHA-256 the specs/*.json bundle must have; CI passes the workflow's digest")
     parser.add_argument("--report", type=Path, metavar="FILE",
                         help="also write the runner's report of the bundle to this file")
     args = parser.parse_args(argv)
     try:
         return gate(args.coreglass, args.pin, args.report, out=sys.stdout,
-                    ane_hardware_sha256=args.ane_hardware_sha256)
+                    specs_sha256=args.specs_sha256)
     except GateError as exc:
         print(f"coreglass spec gate: FAIL: {exc}", flush=True)
         return 1

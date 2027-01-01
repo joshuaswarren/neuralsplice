@@ -132,8 +132,9 @@ A violation fails `coreglass-spec-gate`. The job needs Python 3 and a C++17 comp
 
 `tools/ci_coreglass_specs.py` runs the runner and refuses the ways the check could pass without
 having checked anything: another commit, a `coreglass` package that is not the checkout's own, a
-bundle without the numerics, anti-hang, GPU register or ANE hardware pack, an ANE hardware pack
-whose SHA-256 is not `COREGLASS_ANE_HARDWARE_SHA256` (a stale one), or a runner that passes
+bundle without the numerics, anti-hang, GPU register or ANE hardware pack, a bundle whose SHA-256
+is not `COREGLASS_SPECS_SHA256` (a stale pin: an older numerics, anti-hang, GPU register or ANE
+hardware pack, or another set of spec files), a pin given empty, or a runner that passes
 a planted violation of any of the four. It also runs each probe in `REGISTERED_KERNELS` against the PR
 checkout. The first, `tools/coreglass_q4_f16.cpp`, measures `ls_q4_f16_row` in the Strata Q4
 worker. Coreglass checks its output bits against `RND-F16-NEAREST-EVEN`. To register another
@@ -152,11 +153,13 @@ python3 tools/ci_coreglass_kernel_proofs.py --write-manifest
 
 ```sh
 python3 tools/ci_coreglass_specs.py --coreglass ../coreglass --pin "$COREGLASS_PIN_SHA" \
-  --ane-hardware-sha256 "$COREGLASS_ANE_HARDWARE_SHA256"
+  --specs-sha256 "$COREGLASS_SPECS_SHA256"
 ```
 
 To move the pin, pick the commit, run the command above with it, then change `COREGLASS_PIN_SHA`
-in the workflow. If `specs/ane-hardware.json` changed, review its diff and set
-`COREGLASS_ANE_HARDWARE_SHA256` to its new `sha256sum`. The bounds are Coreglass's
-(`specs/README.md` there has the file format and the evidence schema); this repo pins them and
-copies none of them.
+in the workflow. A pin whose `specs/*.json` bundle differs from the reviewed one fails as stale
+and the gate prints the digest it read: review the bundle's diff (numerics and rounding,
+anti-hang, GPU registers, ANE hardware) and, when it still holds, set `COREGLASS_SPECS_SHA256` to
+that digest. The digest is the SHA-256 of one `"<name> <sha256>"` line per `specs/*.json` file,
+sorted by name. The bounds are Coreglass's (`specs/README.md` there has the file format and the
+evidence schema); this repo pins them and copies none of them.
