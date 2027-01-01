@@ -350,6 +350,23 @@ def _find_longest_text_block(body: Mapping[str, Any]) -> tuple[str | None, Any, 
     return best_kind, best_loc, best_text
 
 
+def _tail_query_from_text(text: str) -> str:
+    """Extract the trailing non-empty paragraph query from a long single-turn text block."""
+    if len(text) > 1024:
+        stripped = text.rstrip()
+        sep = stripped.rfind("\n\n")
+        sep_len = 2
+        crlf_sep = stripped.rfind("\r\n\r\n")
+        if crlf_sep > sep:
+            sep = crlf_sep
+            sep_len = 4
+        if sep != -1:
+            tail = stripped[sep + sep_len :].strip()
+            if 12 <= len(tail) <= 512:
+                return tail
+    return text[-512:]
+
+
 def _extract_query_text(body: Mapping[str, Any], fallback_text: str) -> str:
     messages = body.get("messages")
     if isinstance(messages, list):
@@ -358,17 +375,17 @@ def _extract_query_text(body: Mapping[str, Any], fallback_text: str) -> str:
                 continue
             content = msg.get("content")
             if isinstance(content, str) and content.strip():
-                return content[-512:]
+                return _tail_query_from_text(content)
             if isinstance(content, list):
                 parts = [
                     p["text"]
                     for p in content
                     if isinstance(p, Mapping) and p.get("type") == "text" and isinstance(p.get("text"), str)
                 ]
-                joined = " ".join(parts).strip()
+                joined = ("\n\n" if len(parts) > 1 and sum(len(p) for p in parts) > 1024 else " ").join(parts).strip()
                 if joined:
-                    return joined[-512:]
-    return fallback_text[-512:]
+                    return _tail_query_from_text(joined)
+    return _tail_query_from_text(fallback_text)
 
 
 def _replace_text_block(body: Mapping[str, Any], kind: str, locator: Any, new_text: str) -> dict[str, Any]:
