@@ -68,9 +68,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p abba
-          NPROC=$(nproc); CORE=$(( NPROC > 2 ? NPROC - 2 : 0 ))
-          PIN=(); command -v taskset >/dev/null 2>&1 && PIN=(taskset -c "$CORE")
-          echo "core pin: ${PIN[*]:-none} (core $CORE)"
+          # Containers may expose a cgroup cpuset that disagrees with nproc,
+          # so pick the first CPU the process is actually allowed to run on
+          # and verify taskset accepts it before relying on the pin.
+          ALLOWED=$(grep '^Cpus_allowed_list' /proc/self/status | awk '{print $2}')
+          CORE=${ALLOWED%%,*}; CORE=${CORE%%-*}
+          echo "allowed cpus: $ALLOWED; core pin candidate: $CORE"
+          PIN=()
+          if command -v taskset >/dev/null 2>&1 && taskset -c "$CORE" true 2>/dev/null; then
+            PIN=(taskset -c "$CORE")
+          fi
+          echo "core pin: ${PIN[*]:-none}"
           for cycle in 1 2 3 4 5 6 7; do
             if [ $(( cycle % 2 )) -eq 1 ]; then order="stock head head stock"; else order="head stock stock head"; fi
             for arm in $order; do
