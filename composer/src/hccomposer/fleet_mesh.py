@@ -1853,6 +1853,7 @@ class FleetMeshRouter:
         npu_watchdog: Any = None,
         npu_thinking_budget: Any = None,
         npu_shield: Any = None,
+        npu_cache: Any = None,
     ) -> None:
         self.config = config
         self._clock = clock
@@ -1865,6 +1866,7 @@ class FleetMeshRouter:
         self.npu_watchdog = npu_watchdog
         self.npu_thinking_budget = npu_thinking_budget
         self.npu_shield = npu_shield
+        self.npu_cache = npu_cache
         self._ondemand_kv: Any = None
         self._ondemand_pruner: Any = None
         self._lock = threading.RLock()
@@ -1977,6 +1979,15 @@ class FleetMeshRouter:
             shield = NpuPromptShield.from_env(source)
             if shield is not None:
                 init_kwargs["npu_shield"] = shield
+        if (
+            "npu_cache" not in init_kwargs
+            and str(source.get("SPLICE_NPU_CACHE", "") or "").strip().lower() in _HEADER_TRUE
+        ):
+            from hccomposer.npu_cache import NpuSemanticResponseCache
+
+            cache = NpuSemanticResponseCache.from_env(source)
+            if cache is not None:
+                init_kwargs["npu_cache"] = cache
         return cls(config, **init_kwargs)
 
     @classmethod
@@ -2739,6 +2750,29 @@ class FleetMeshRouter:
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Execute a buffered chat or completion request with pre-first-byte failover."""
         effective_body, npu_headers, npu_meta, tb_decision = self._prepare_npu_body(body, headers)
+        cache_res: Any = None
+        if self.npu_cache is not None and getattr(self.npu_cache, "enabled", True):
+            if _header_flag(headers, "X-Splice-NPU-Cache") is False:
+                note_bypass = getattr(self.npu_cache, "note_bypass", None)
+                if callable(note_bypass):
+                    note_bypass()
+            else:
+                cache_res = self.npu_cache.lookup(effective_body, endpoint_path=endpoint_path)
+                if cache_res.hit and cache_res.response is not None:
+                    cached_reply = cache_res.response
+                    mesh_meta = dict(cached_reply.get("splice_mesh") or {})
+                    mesh_meta.update(npu_meta)
+                    cached_reply["splice_mesh"] = mesh_meta
+                    with self._lock:
+                        self._stats["requests"] += 1
+                    hit_headers = {
+                        "X-Splice-NPU-Cache": "HIT",
+                        "X-Splice-NPU-Cache-Sim": f"{cache_res.similarity:.4f}",
+                        **npu_headers,
+                    }
+                    return cached_reply, hit_headers
+                if cache_res.eligible:
+                    npu_headers["X-Splice-NPU-Cache"] = "MISS"
         plan, npu_emb, npu_decision = self._plan_route_for_execution(effective_body, headers=headers)
         if npu_decision is not None:
             npu_headers["X-Splice-NPU-Tier"] = str(npu_decision.tier)
@@ -2841,6 +2875,14 @@ class FleetMeshRouter:
                 )
                 self._record_prefix(plan, served_cand, _cached_tokens(parsed))
                 self._record_npu_prefix(plan, served_cand, npu_emb)
+                if (
+                    cache_res is not None
+                    and cache_res.eligible
+                    and cache_res.pending is not None
+                    and wd_trigger is None
+                ):
+                    with suppress(Exception):
+                        self.npu_cache.store(cache_res.pending, parsed)
                 parsed = dict(parsed)
                 parsed["splice_mesh"] = {
                     "mode": "fleet-mesh",
@@ -3164,6 +3206,7 @@ class FleetMeshRouter:
             "watchdog": _tele(self.npu_watchdog),
             "thinking_budget": _tele(self.npu_thinking_budget),
             "prompt_shield": _tele(self.npu_shield),
+            "semantic_cache": _tele(self.npu_cache),
         }
 
     def prune_tree(self, body: Mapping[str, Any]) -> dict[str, Any]:
