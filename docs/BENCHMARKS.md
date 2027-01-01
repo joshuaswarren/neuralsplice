@@ -563,36 +563,53 @@ an artifact either way, and a runner with no door leaves an artifact saying so.
 
 Run on the engine host with an idle local Composer door, an explicit model
 served by `sandrunes_slots`, and at least 16 slots in both `max_inflight` and
-SandRunes `/props`. This is a separate, opt-in run, not the nightly cool sweep.
+SandRunes `/props`.
 
 ```sh
-python3 tools/bench_sandrunes_thermal.py --door http://127.0.0.1:18092 \
-    --model "$MODEL" --seconds 120 --out sandrunes-thermal.json
+# CI sustained thermal gate (300 s per width; fails if any slot throttles or drops <90% of lowest-temp baseline)
+python3 tools/bench_sandrunes_thermal.py --mode sustained-gate \
+    --door http://127.0.0.1:18092 --model "$MODEL" --slots 4,8,16 \
+    --seconds 300 --out sandrunes-thermal.json
+python3 tools/bench_sandrunes_thermal.py --render sandrunes-thermal.json   # job summary
+
+# Opt-in cross-threshold drop check (requires entering the hot band and observing a >10% drop)
+python3 tools/bench_sandrunes_thermal.py --mode cross-threshold \
+    --door http://127.0.0.1:18092 --model "$MODEL" --seconds 120 --out sandrunes-thermal.json
 ```
 
 Each of 4, 8 and 16 agents immediately replaces its completed chat for the
-specified duration per width. The benchmark checks `/v1/telemetry` for the
-requested simultaneous grants while cool, then reconciles admission and
-output-token deltas against all completed chats. A slot here is a Composer
+specified duration per width (default **300 s**). The benchmark checks
+`/v1/telemetry` for the requested simultaneous grants, then reconciles admission
+and output-token deltas against all completed chats. A slot here is a Composer
 grant, not a physical `id_slot`. The SandRunes pool does not use the batch
 gate's automatic halving rule.
 
-The hot band starts at **90 °C CPU or 85 °C GPU** (`--cpu-c` and `--gpu-c`
-can lower these boundaries). For each width the script compares engine output
-tokens divided by summed chat seconds, hot versus initially cool. It excludes
-chats spanning a transition or draining after the deadline. A pass requires
-at least five measured seconds from **every** agent in each band and a hot
-rate **below 90%** of that width's cool rate at all three widths. A missing
-crossing or insufficient concurrency is inconclusive, not a pass. The ratio
-measures association with temperature, not proof of hardware clock throttling.
+In `--mode sustained-gate` (wired into the `sandrunes-thermal` job in
+`slot-throughput-bench.yaml` when `SANDRUNES_THERMAL_DOOR` / `SLOT_BENCH_DOOR`
+and `SANDRUNES_THERMAL_MODEL` / `SLOT_BENCH_MODEL` are configured), each
+concurrent slot records its own peak and minimum CPU/GPU temperatures, baseline
+throughput at the lowest temperature reading, and sustained/peak-temperature
+throughput ratios. The job exits non-zero if **any slot** reaches the device
+thermal throttle level (**90 °C CPU**, **85 °C GPU**, or OS `throttled` state)
+or drops **below 90%** of its lowest-temperature baseline throughput.
+
+In `--mode cross-threshold`, the hot band starts at **90 °C CPU or 85 °C GPU**
+(`--cpu-c` and `--gpu-c` can lower these boundaries). For each width the script
+compares engine output tokens divided by summed chat seconds, hot versus
+initially cool, excluding chats spanning a transition or draining after the
+deadline. A pass requires at least five measured seconds from **every** agent
+in each band and a hot rate **below 90%** of that width's cool rate at all
+three widths. A missing crossing or insufficient concurrency is inconclusive,
+not a pass. The ratio measures association with temperature, not proof of
+hardware clock throttling.
 
 The JSON separates peak hwmon fan RPM from NVIDIA's `fan.speed` target
-percentage. At least one fan and one temperature source are required. A lost
-sensor, CPU ≥95 °C, GPU ≥90 °C, failed chat or lost door stops new work and
-aborts the sweep. In-flight requests may drain. Only a pass exits zero. The
-script never changes clocks, fan controls or thermal protections; do not
-force a threshold crossing. A completed run checks service continuity, not
-the absence of every possible hardware fault.
+percentage. At least one temperature source is required (`cross-threshold` also
+requires a fan sensor). A lost sensor, CPU ≥95 °C, GPU ≥90 °C, failed chat or
+lost door stops new work and aborts the sweep. In-flight requests may drain.
+Only a pass exits zero. The script never changes clocks, fan controls or
+thermal protections; do not force a threshold crossing. A completed run checks
+service continuity, not the absence of every possible hardware fault.
 
 ## Measured thermal-safe agent-slot ceiling: 16 slots on one eGPU
 
