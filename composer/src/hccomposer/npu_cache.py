@@ -6,16 +6,18 @@ Serves repeated and paraphrased queries directly from Hailo-10H NPU embeddings
 semantic false hits via a two-stage verification pipeline:
 
 - Eligibility gate: skips streaming requests, tool/function calls,
-  ``cache_prompt=False``, ``temperature > 0.2``, ``n > 1``, multimodal parts,
-  and multi-turn conversations (> 2 non-system messages).
-- Stage 1 (NPU Semantic Embedding): embeds the normalized query on Hailo-10H
-  (failing open on hub errors) and finds non-expired candidates with
-  ``cosine >= sim_threshold`` inside the exact
-  ``(endpoint_path, model_key, system_prompt_sha256, max_tokens_bucket)``
-  partition.
+  ``cache_prompt=False``, ``temperature > 0.2``, ``n > 1``, ``logit_bias``,
+  ``logprobs`` / ``top_logprobs``, non-JSON-serializable constraints,
+  multimodal parts, and multi-turn conversations (> 2 non-system messages).
+- Stage 1 (NPU Semantic Embedding): embeds the query on Hailo-10H (failing open
+  on hub errors) and finds non-expired candidates with ``cosine >= sim_threshold``
+  inside the exact ``(embed_model, endpoint_path, model_key, system_roles_sha256,
+  constraints_sha256)`` partition.
 - Stage 2 (Zero-False-Hit Invariant Gate, pure Python <0.05 ms): requires exact
-  equality of numeric literals, code/technical identifiers & quoted spans, and
-  negation polarity count before serving any cached response.
+  equality of ordered numeric literals (including leading-dot decimals), ordered
+  code/technical identifiers & paths/calls/quoted spans, scoped negation tuples
+  ``(neg_word, next_word)`` + count, and raw code/indentation SHA-256 before
+  serving any cached response.
 """
 
 from __future__ import annotations
@@ -51,10 +53,24 @@ _SYSTEM_ROLES = frozenset({"system", "developer"})
 _MAX_TEMPERATURE = 0.2
 _MAX_NON_SYSTEM_MESSAGES = 2
 
+_PARTITION_CONSTRAINT_KEYS: tuple[str, ...] = (
+    "max_tokens",
+    "max_completion_tokens",
+    "stop",
+    "top_p",
+    "seed",
+    "presence_penalty",
+    "frequency_penalty",
+    "reasoning_effort",
+    "chat_template_kwargs",
+    "response_format",
+)
+
 # Linear-time Stage-2 invariant extractors (zero nested quantifiers).
 _NUM_RE = re.compile(
-    r"(?<![A-Za-z0-9_])-[0-9]+(?:\.[0-9]+)*"
+    r"(?<![A-Za-z0-9_.])-(?:[0-9]+(?:\.[0-9]+)+|\.[0-9]+|[0-9]+)"
     r"|(?<![A-Za-z0-9_])0[xX][0-9a-fA-F]+"
+    r"|(?<![A-Za-z0-9_.])\.[0-9]+"
     r"|[0-9]+(?:\.[0-9]+)*"
 )
 _BACKTICK_RE = re.compile(r"`([^`\n]{1,200})`")
@@ -62,14 +78,14 @@ _DQUOTE_RE = re.compile(r'"([^"\n]{1,120})"')
 _SQUOTE_RE = re.compile(r"(?<![A-Za-z0-9_])'([^'\n]{1,120})'(?![A-Za-z0-9_])")
 _URL_RE = re.compile(r"https?://[^\s<>\"'`)}\]]+")
 _PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:\.{0,2}/[A-Za-z0-9._/-]+"
-    r"|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){2,}"
-    r"|[A-Za-z0-9_.-]+/[A-Za-z0-9_-]+\.[A-Za-z0-9]+)"
+    r"(?<![A-Za-z0-9_])(?:\.{0,2}/[A-Za-z0-9._/-]+|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)"
 )
+_PROSE_SLASH_STOPWORDS = frozenset({"and/or", "he/she", "his/her", "him/her"})
 _DOTTED_SYMBOL_RE = re.compile(
     r"\b[A-Za-z_][A-Za-z0-9_-]*\.[A-Za-z_][A-Za-z0-9_-]+(?:\.[A-Za-z_][A-Za-z0-9_-]+)*\b"
 )
 _SHORT_EXT_FILE_RE = re.compile(r"\b[A-Za-z0-9_-]+\.(?:c|h|m|r|s)\b")
+_FUNC_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\(")
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([1-5][0-9]{2})\b", re.IGNORECASE)
 _CODE_ID_RE = re.compile(r"\b[A-Z][A-Z0-9]{1,}(?:[-_][A-Z0-9]+)+\b")
 _DASH_NUM_ID_RE = re.compile(r"\b[A-Za-z]+-[0-9]+[A-Za-z0-9-]*\b")
@@ -116,14 +132,27 @@ _ALL_CAPS_STOPWORDS = frozenset(
         "AN",
     }
 )
-_NEGATION_RE = re.compile(
-    r"\b(?:not|never|no|without|except|disabl(?:e|ed|es|ing)|false|off)\b"
-    r"|[A-Za-z]+n['\u2019]t\b",
+_NEGATION_SCOPE_RE = re.compile(
+    r"(?:"
+    r"\b(?P<word>not|never|no|without|except|disabl(?:e|ed|es|ing)|false|off)\b"
+    r"|[A-Za-z]+(?P<contr>n['\u2019]t)\b"
+    r")(?:[^\w\n]*(?P<next>[A-Za-z0-9_]+))?",
     re.IGNORECASE,
 )
+_INDENTED_LINE_RE = re.compile(r"(?:^|\n)[ \t]+\S")
 
-PartitionKey = tuple[str, str, str, str]
 EmbedFn = Callable[[str, str], tuple[np.ndarray, float]]
+
+
+@dataclass(frozen=True)
+class PartitionKey:
+    """Exact cache partition isolating embedder, endpoint, model, roles, and generation constraints."""
+
+    embed_model: str
+    endpoint_path: str
+    model_key: str
+    system_sha256: str
+    constraints_sha256: str
 
 
 @dataclass(frozen=True)
@@ -131,8 +160,10 @@ class InvariantSignature:
     """Deterministic Stage-2 fingerprint preventing semantic false hits."""
 
     numbers: tuple[str, ...]
-    identifiers: frozenset[str]
+    identifiers: tuple[str, ...]
+    negations: tuple[tuple[str, str], ...]
     negation_count: int
+    code_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -170,78 +201,94 @@ class _CacheEntry:
     expires_at: float
 
 
-def extract_invariant_signature(text: str) -> InvariantSignature:
-    """Extract numeric literals, technical identifiers/quoted spans, and negation polarity."""
-    numbers = tuple(m.group(0).lower() for m in _NUM_RE.finditer(text))
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
-    idents: set[str] = set()
-    for m in _BACKTICK_RE.finditer(text):
+
+def _embed_input_for(user_text: str, invariant: InvariantSignature) -> str:
+    if invariant.code_sha256 is not None:
+        return _normalize_newlines(user_text)
+    return " ".join(user_text.split())
+
+
+def extract_invariant_signature(text: str) -> InvariantSignature:
+    """Extract ordered numbers, ordered technical identifiers, scoped negations, and code/indent hash."""
+    raw_norm = _normalize_newlines(text)
+    numbers = tuple(m.group(0).lower() for m in _NUM_RE.finditer(raw_norm))
+
+    # Collect (start, -end, token) so identifiers preserve exact left-to-right order.
+    spans: list[tuple[int, int, str]] = []
+    seen_spans: set[tuple[int, int, str]] = set()
+
+    def _add(start: int, end: int, token: str) -> None:
+        item = (start, -end, token)
+        if token and item not in seen_spans:
+            seen_spans.add(item)
+            spans.append(item)
+
+    for m in _BACKTICK_RE.finditer(raw_norm):
         span = m.group(1).strip()
         if span:
-            idents.add(f"`{span}`")
-    for m in _DQUOTE_RE.finditer(text):
+            _add(m.start(), m.end(), f"`{span}`")
+    for m in _DQUOTE_RE.finditer(raw_norm):
         span = m.group(1).strip()
         if span:
-            idents.add(f'"{span}"')
-    for m in _SQUOTE_RE.finditer(text):
+            _add(m.start(), m.end(), f'"{span}"')
+    for m in _SQUOTE_RE.finditer(raw_norm):
         span = m.group(1).strip()
         if span:
-            idents.add(f"'{span}'")
-    for m in _URL_RE.finditer(text):
+            _add(m.start(), m.end(), f"'{span}'")
+    for m in _URL_RE.finditer(raw_norm):
         url = m.group(0).rstrip(".,;:!?")
         if url:
-            idents.add(url)
-    for m in _PATH_RE.finditer(text):
+            _add(m.start(), m.end(), url)
+    for m in _PATH_RE.finditer(raw_norm):
         path = m.group(0).rstrip(".,;:!?")
-        if path:
-            idents.add(path)
-    for m in _DOTTED_SYMBOL_RE.finditer(text):
-        idents.add(m.group(0))
-    for m in _SHORT_EXT_FILE_RE.finditer(text):
-        idents.add(m.group(0))
-    for m in _HTTP_STATUS_RE.finditer(text):
-        idents.add(f"http:{m.group(1)}")
-    for m in _CODE_ID_RE.finditer(text):
-        idents.add(m.group(0))
-    for m in _DASH_NUM_ID_RE.finditer(text):
-        idents.add(m.group(0))
-    for m in _SNAKE_CASE_RE.finditer(text):
-        idents.add(m.group(0))
-    for m in _CAMEL_CASE_RE.finditer(text):
-        idents.add(m.group(0))
-    for m in _ALL_CAPS_RE.finditer(text):
+        if path and path.lower() not in _PROSE_SLASH_STOPWORDS:
+            _add(m.start(), m.end(), path)
+    for m in _DOTTED_SYMBOL_RE.finditer(raw_norm):
+        _add(m.start(), m.end(), m.group(0))
+    for m in _SHORT_EXT_FILE_RE.finditer(raw_norm):
+        _add(m.start(), m.end(), m.group(0))
+    for m in _FUNC_CALL_RE.finditer(raw_norm):
+        _add(m.start(), m.end(), f"call:{m.group(1)}")
+    for m in _HTTP_STATUS_RE.finditer(raw_norm):
+        _add(m.start(), m.end(), f"http:{m.group(1)}")
+    for m in _CODE_ID_RE.finditer(raw_norm):
+        _add(m.start(), m.end(), m.group(0))
+    for m in _DASH_NUM_ID_RE.finditer(raw_norm):
+        _add(m.start(), m.end(), m.group(0))
+    for m in _SNAKE_CASE_RE.finditer(raw_norm):
+        _add(m.start(), m.end(), m.group(0))
+    for m in _CAMEL_CASE_RE.finditer(raw_norm):
+        _add(m.start(), m.end(), m.group(0))
+    for m in _ALL_CAPS_RE.finditer(raw_norm):
         tok = m.group(0)
         if tok not in _ALL_CAPS_STOPWORDS:
-            idents.add(tok)
+            _add(m.start(), m.end(), tok)
 
-    neg_count = sum(1 for _ in _NEGATION_RE.finditer(text))
+    spans.sort()
+    identifiers = tuple(tok for _, _, tok in spans)
+
+    neg_pairs: list[tuple[str, str]] = []
+    for m in _NEGATION_SCOPE_RE.finditer(raw_norm):
+        word = m.group("word")
+        neg_tok = word.lower() if word is not None else "n't"
+        nxt = (m.group("next") or "").lower()
+        neg_pairs.append((neg_tok, nxt))
+    negations = tuple(neg_pairs)
+
+    code_sha256: str | None = None
+    if "```" in raw_norm or ("\n" in raw_norm and _INDENTED_LINE_RE.search(raw_norm) is not None):
+        code_sha256 = sha256(raw_norm.encode("utf-8", errors="surrogatepass")).hexdigest()
+
     return InvariantSignature(
         numbers=numbers,
-        identifiers=frozenset(idents),
-        negation_count=neg_count,
+        identifiers=identifiers,
+        negations=negations,
+        negation_count=len(negations),
+        code_sha256=code_sha256,
     )
-
-
-def _max_tokens_bucket(body: Mapping[str, Any]) -> str:
-    raw = body.get("max_tokens")
-    if raw is None:
-        raw = body.get("max_completion_tokens")
-    if raw is None:
-        return "default"
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return "invalid"
-    val = float(raw)
-    if not math.isfinite(val) or val <= 0:
-        return "invalid"
-    if val <= 64:
-        return "<=64"
-    if val <= 256:
-        return "<=256"
-    if val <= 1024:
-        return "<=1024"
-    if val <= 4096:
-        return "<=4096"
-    return ">4096"
 
 
 def _extract_message_text(content: Any) -> tuple[str | None, str | None]:
@@ -261,9 +308,17 @@ def _extract_message_text(content: Any) -> tuple[str | None, str | None]:
     return None, "invalid_content"
 
 
+def _preserve_code_whitespace(text: str) -> str:
+    norm = _normalize_newlines(text)
+    if "\n" in norm or "```" in norm:
+        return norm
+    return norm.strip()
+
+
 def _extract_eligible_request(
     body: Mapping[str, Any],
     endpoint_path: str,
+    embed_model: str,
 ) -> tuple[PartitionKey | None, str, str | None]:
     """Validate cache eligibility and return ``(partition_key, query_text, bypass_reason)``."""
     if endpoint_path not in _ELIGIBLE_ENDPOINTS:
@@ -274,6 +329,11 @@ def _extract_eligible_request(
         return None, "", "cache_prompt_false"
     if body.get("tools") or body.get("functions"):
         return None, "", "tools"
+    if body.get("logit_bias"):
+        return None, "", "logit_bias"
+    logprobs = body.get("logprobs")
+    if (logprobs is not None and logprobs is not False) or body.get("top_logprobs") is not None:
+        return None, "", "logprobs"
 
     temp = body.get("temperature")
     if temp is not None:
@@ -291,18 +351,17 @@ def _extract_eligible_request(
         if not math.isfinite(fn) or fn > 1:
             return None, "", "multi_n"
 
-    system_text = ""
+    sys_messages: list[tuple[str, str]] = []
     user_text = ""
     if endpoint_path == "/v1/completions":
         prompt = body.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             return None, "", "invalid_prompt"
-        user_text = prompt.strip()
+        user_text = _preserve_code_whitespace(prompt)
     else:
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             return None, "", "invalid_messages"
-        sys_parts: list[str] = []
         non_sys: list[tuple[str, str]] = []
         for msg in messages:
             if not isinstance(msg, Mapping):
@@ -314,33 +373,37 @@ def _extract_eligible_request(
             if err is not None or txt is None:
                 return None, "", err or "invalid_content"
             if role in _SYSTEM_ROLES:
-                sys_parts.append(txt.strip())
+                sys_messages.append((role, _preserve_code_whitespace(txt)))
             else:
-                non_sys.append((role, txt.strip()))
+                non_sys.append((role, _preserve_code_whitespace(txt)))
         if not non_sys or len(non_sys) > _MAX_NON_SYSTEM_MESSAGES:
             return None, "", "multi_turn"
         if non_sys[-1][0] != "user":
             return None, "", "non_user_tail"
-        system_text = "\n".join(p for p in sys_parts if p)
-        user_text = non_sys[0][1] if len(non_sys) == 1 else "\n".join(f"{r}: {t}" for r, t in non_sys if t)
+        user_text = non_sys[0][1] if len(non_sys) == 1 else "\n".join(f"{r}: {t}" for r, t in non_sys if t.strip())
         if not user_text.strip():
             return None, "", "empty_query"
 
-    rf = body.get("response_format")
-    sys_hash_input = system_text
-    if rf is not None:
-        try:
-            sys_hash_input = f"{system_text}\x00rf:{json.dumps(rf, sort_keys=True)}"
-        except (TypeError, ValueError):
-            return None, "", "response_format"
+    constraints = {k: body[k] for k in _PARTITION_CONSTRAINT_KEYS if body.get(k) is not None}
+    try:
+        sys_json = json.dumps(sys_messages, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        constraints_json = json.dumps(
+            constraints, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        )
+    except (TypeError, ValueError):
+        return None, "", "unserializable_constraints"
 
     model_key = str(body.get("model") or "").strip()
-    sys_sha = sha256(sys_hash_input.encode("utf-8", errors="surrogatepass")).hexdigest()
-    mt_bucket = _max_tokens_bucket(body)
-    if mt_bucket == "invalid":
-        return None, "", "invalid_max_tokens"
+    sys_sha = sha256(sys_json.encode("utf-8", errors="surrogatepass")).hexdigest()
+    constraints_sha = sha256(constraints_json.encode("utf-8", errors="surrogatepass")).hexdigest()
 
-    partition: PartitionKey = (endpoint_path, model_key, sys_sha, mt_bucket)
+    partition = PartitionKey(
+        embed_model=embed_model,
+        endpoint_path=endpoint_path,
+        model_key=model_key,
+        system_sha256=sys_sha,
+        constraints_sha256=constraints_sha,
+    )
     return partition, user_text, None
 
 
@@ -490,10 +553,10 @@ class NpuSemanticResponseCache:
         with self._lock:
             self._bypasses += 1
 
-    def _embed_text(self, text: str) -> tuple[np.ndarray | None, float]:
+    def _embed_text(self, text: str, embed_model: str) -> tuple[np.ndarray | None, float]:
         if self._embed_fn is not None:
             try:
-                vec, ms = self._embed_fn(text, self.embed_model)
+                vec, ms = self._embed_fn(text, embed_model)
                 unit = _l2_unit(vec)
                 if unit is None:
                     return None, 0.0
@@ -504,7 +567,7 @@ class NpuSemanticResponseCache:
 
         if not self.hub_http_url:
             return None, 0.0
-        payload = json.dumps({"model": self.embed_model, "input": text}).encode("utf-8")
+        payload = json.dumps({"model": embed_model, "input": text}).encode("utf-8")
         req = urllib.request.Request(
             f"{self.hub_http_url}/v1/embeddings",
             data=payload,
@@ -565,18 +628,19 @@ class NpuSemanticResponseCache:
         if not self.enabled:
             return CacheLookupResult(eligible=False, hit=False, reason="disabled")
 
-        partition, user_text, bypass_reason = _extract_eligible_request(body, endpoint_path)
+        embed_model = normalize_embed_model(self.embed_model)
+        partition, user_text, bypass_reason = _extract_eligible_request(body, endpoint_path, embed_model)
         if partition is None or bypass_reason is not None:
             with self._lock:
                 self._bypasses += 1
             return CacheLookupResult(eligible=False, hit=False, reason=bypass_reason or "bypass")
 
-        normalized_query = " ".join(user_text.split())
-        query_hash = sha256(normalized_query.encode("utf-8", errors="surrogatepass")).hexdigest()
         invariant = extract_invariant_signature(user_text)
+        embed_input = _embed_input_for(user_text, invariant)
+        query_hash = sha256(embed_input.encode("utf-8", errors="surrogatepass")).hexdigest()
 
         # Stage 1: NPU embedding OUTSIDE the lock so concurrent requests never serialize on HTTP I/O.
-        query_vec, embed_ms = self._embed_text(normalized_query)
+        query_vec, embed_ms = self._embed_text(embed_input, embed_model)
         if query_vec is None:
             with self._lock:
                 self._lookups += 1
@@ -648,7 +712,7 @@ class NpuSemanticResponseCache:
                 "hit": True,
                 "similarity": round(sim, 5),
                 "embed_ms": round(embed_ms, 3),
-                "embed_model": self.embed_model,
+                "embed_model": embed_model,
                 "age_s": round(age_s, 3),
             },
         }
@@ -668,7 +732,7 @@ class NpuSemanticResponseCache:
         response: Mapping[str, Any],
     ) -> bool:
         """Store a verified clean GPU response using precomputed Stage-1/Stage-2 context."""
-        if not self.enabled or not _is_cacheable_response(response, pending.partition[0]):
+        if not self.enabled or not _is_cacheable_response(response, pending.partition.endpoint_path):
             return False
 
         clean_copy = copy.deepcopy(dict(response))
@@ -704,20 +768,22 @@ class NpuSemanticResponseCache:
         """Convenience helper to embed and store a request/response pair directly."""
         if not self.enabled:
             return False
-        partition, user_text, bypass_reason = _extract_eligible_request(body, endpoint_path)
+        embed_model = normalize_embed_model(self.embed_model)
+        partition, user_text, bypass_reason = _extract_eligible_request(body, endpoint_path, embed_model)
         if partition is None or bypass_reason is not None:
             return False
         if not _is_cacheable_response(response, endpoint_path):
             return False
-        normalized_query = " ".join(user_text.split())
-        query_vec, _embed_ms = self._embed_text(normalized_query)
+        invariant = extract_invariant_signature(user_text)
+        embed_input = _embed_input_for(user_text, invariant)
+        query_vec, _embed_ms = self._embed_text(embed_input, embed_model)
         if query_vec is None:
             return False
         pending = PendingCacheContext(
             partition=partition,
-            query_hash=sha256(normalized_query.encode("utf-8", errors="surrogatepass")).hexdigest(),
+            query_hash=sha256(embed_input.encode("utf-8", errors="surrogatepass")).hexdigest(),
             embedding=query_vec,
-            invariant=extract_invariant_signature(user_text),
+            invariant=invariant,
         )
         return self.store(pending, response)
 

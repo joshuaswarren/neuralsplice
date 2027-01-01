@@ -23,7 +23,7 @@ from hccomposer.npu_cache import (
     extract_invariant_signature,
 )
 from hccomposer.npu_control import NpuSparseKvCompactor
-from hccomposer.npu_router import DEFAULT_EMBED_MODEL, NpuFleetRouter, normalize_embed_model
+from hccomposer.npu_router import DEFAULT_EMBED_MODEL, NpuFleetRouter, SemanticPrefixCache, normalize_embed_model
 from hccomposer.npu_shield import NpuPromptShield
 
 
@@ -261,13 +261,52 @@ def test_invariant_signature_extracts_numbers_identifiers_and_negations() -> Non
     assert sig_neg_not.negation_count == 1
     assert sig_neg_cnt.negation_count == 1
     assert sig_neg_pos != sig_neg_not
-    assert sig_neg_not == sig_neg_cnt
+    assert sig_neg_pos != sig_neg_cnt
+    assert sig_neg_not.negations == (("not", "guarantee"),)
+    assert sig_neg_cnt.negations == (("n't", "tcp"),)
 
     # Arithmetic literals, HTTP statuses, dotted symbols, and 1-char C/H filenames.
     assert extract_invariant_signature("What is 2+3?") != extract_invariant_signature("What is 2+4?")
     assert extract_invariant_signature("Explain HTTP 404") != extract_invariant_signature("Explain HTTP 500")
     assert extract_invariant_signature("Inspect foo.bar.baz") != extract_invariant_signature("Inspect foo.bar.qux")
     assert extract_invariant_signature("Check main.c") != extract_invariant_signature("Check util.c")
+
+    # Review regressions: all 5 Stage-2 counterexamples + code/indentation semantics.
+    sig_dot5 = extract_invariant_signature("Convert .5 to percent")
+    sig_five = extract_invariant_signature("Convert 5 to percent")
+    assert sig_dot5.numbers == (".5",)
+    assert sig_five.numbers == ("5",)
+    assert sig_dot5 != sig_five
+
+    sig_copy_ab = extract_invariant_signature("Copy foo.py to bar.py")
+    sig_copy_ba = extract_invariant_signature("Copy bar.py to foo.py")
+    assert sig_copy_ab.identifiers == ("foo.py", "bar.py")
+    assert sig_copy_ba.identifiers == ("bar.py", "foo.py")
+    assert sig_copy_ab != sig_copy_ba
+
+    sig_rel_a = extract_invariant_signature("Read src/foo")
+    sig_rel_b = extract_invariant_signature("Read src/bar")
+    assert "src/foo" in sig_rel_a.identifiers
+    assert "src/bar" in sig_rel_b.identifiers
+    assert sig_rel_a != sig_rel_b
+
+    sig_call_a = extract_invariant_signature("Explain foo()")
+    sig_call_b = extract_invariant_signature("Explain bar()")
+    assert "call:foo" in sig_call_a.identifiers
+    assert "call:bar" in sig_call_b.identifiers
+    assert sig_call_a != sig_call_b
+
+    sig_scope_a = extract_invariant_signature("Use red not blue")
+    sig_scope_b = extract_invariant_signature("Use blue not red")
+    assert sig_scope_a.negations == (("not", "blue"),)
+    assert sig_scope_b.negations == (("not", "red"),)
+    assert sig_scope_a != sig_scope_b
+
+    sig_indent = extract_invariant_signature("if False:\n    print(2)")
+    sig_dedent = extract_invariant_signature("if False:\nprint(2)")
+    assert sig_indent.code_sha256 is not None
+    assert sig_dedent.code_sha256 is None
+    assert sig_indent != sig_dedent
 
 
 def test_paraphrased_repeat_hits_cache_with_zero_gpu_calls() -> None:
@@ -580,26 +619,32 @@ def test_ttl_expiry_lru_eviction_fail_open_and_thread_safety() -> None:
         assert hdrs["X-Splice-NPU-Cache"] == "MISS"
         assert fail_cache.telemetry()["hub_errors"] == 1
 
-    # 3. Concurrent thread safety across parallel lookups and stores.
+    # 3. Concurrent thread safety & strict answer correctness under active LRU eviction.
     conc_cache = NpuSemanticResponseCache(
         hub_http_url="http://127.0.0.1:1",
         sim_threshold=0.95,
-        max_entries=16,
-        embed_fn=lambda text, _m: (_topic_embed(text, "siglip2"), 1.0),
+        max_entries=4,
+        embed_fn=lambda _text, _m: (np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), 1.0),
     )
 
     def _worker(i: int) -> bool:
-        body = {"model": "m", "messages": [{"role": "user", "content": f"Topic query item {i % 6}"}]}
+        idx = i % 10
+        expected = f"ans-{idx}"
+        body = {"model": "m", "messages": [{"role": "user", "content": f"Lookup item KRYO-{1000 + idx}"}]}
         res = conc_cache.lookup(body)
-        if not res.hit and res.pending is not None:
-            conc_cache.store(res.pending, _resp(f"ans-{i % 6}"))
+        if res.hit:
+            assert res.response is not None
+            assert res.response["choices"][0]["message"]["content"] == expected
+        elif res.pending is not None:
+            conc_cache.store(res.pending, _resp(expected))
         return True
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        results = list(ex.map(_worker, range(64)))
+        results = list(ex.map(_worker, range(80)))
     assert all(results)
-    assert len(conc_cache) <= 16
-    assert conc_cache.telemetry()["lookups"] == 64
+    assert len(conc_cache) <= 4
+    assert conc_cache.telemetry()["lookups"] == 80
+    assert conc_cache.telemetry()["evictions"] > 0
 
 
 def test_splice_npu_embed_model_siglip2_for_compactor_and_router(tmp_path: Path) -> None:
@@ -716,3 +761,147 @@ def test_http_mesh_server_exposes_semantic_cache_status_and_hit_headers() -> Non
             finally:
                 server.shutdown()
                 t.join(timeout=2.0)
+
+
+def test_review_regressions_stage2_code_constraints_roles_and_embed_isolation(tmp_path: Path) -> None:
+    gpu_seen: list[dict[str, Any]] = []
+    unit_vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    embed_handler, _ = _make_embed_hub(lambda _t, _m: unit_vec)
+
+    with (
+        _serve_http(embed_handler) as (_, p_hub),
+        _serve_http(_make_upstream_gpu(gpu_seen)) as (_, p_gpu),
+    ):
+        cfg = _single_node_config(p_gpu)
+        cache = NpuSemanticResponseCache(
+            hub_http_url=f"http://127.0.0.1:{p_hub}",
+            embed_model="siglip2",
+            sim_threshold=0.92,
+        )
+        mesh = fleet_mesh.FleetMeshRouter(cfg, npu_cache=cache)
+
+        # 1. All 5 Stage-2 counterexamples MUST reject & call GPU even at cosine == 1.0.
+        counterexamples = [
+            ("Convert .5 to percent", "Convert 5 to percent"),
+            ("Copy foo.py to bar.py", "Copy bar.py to foo.py"),
+            ("Read src/foo", "Read src/bar"),
+            ("Explain foo()", "Explain bar()"),
+            ("Use red not blue", "Use blue not red"),
+        ]
+        for first, second in counterexamples:
+            before = len(gpu_seen)
+            _, h_a = mesh.complete_chat({"model": "gpu-model", "messages": [{"role": "user", "content": first}]})
+            _, h_b = mesh.complete_chat({"model": "gpu-model", "messages": [{"role": "user", "content": second}]})
+            assert h_a["X-Splice-NPU-Cache"] == "MISS"
+            assert h_b["X-Splice-NPU-Cache"] == "MISS"
+            assert len(gpu_seen) == before + 2
+
+        # 2. Python indentation sensitivity: indented vs unindented misses; exact indented repeat hits.
+        before = len(gpu_seen)
+        py_indented = {"model": "gpu-model", "messages": [{"role": "user", "content": "if False:\n    print(2)"}]}
+        py_dedented = {"model": "gpu-model", "messages": [{"role": "user", "content": "if False:\nprint(2)"}]}
+        r_ind1, h_ind1 = mesh.complete_chat(py_indented)
+        _, h_ded = mesh.complete_chat(py_dedented)
+        r_ind2, h_ind2 = mesh.complete_chat(py_indented)
+        assert h_ind1["X-Splice-NPU-Cache"] == "MISS"
+        assert h_ded["X-Splice-NPU-Cache"] == "MISS"
+        assert h_ind2["X-Splice-NPU-Cache"] == "HIT"
+        assert r_ind2["choices"][0]["message"]["content"] == r_ind1["choices"][0]["message"]["content"]
+        assert len(gpu_seen) == before + 2
+
+        # 3. Exact output constraints & sampling params partition separately (max_tokens=64 vs 1, stop, etc.).
+        base_msg = [{"role": "user", "content": "Summarize gravity cleanly"}]
+        constraint_variants: list[dict[str, Any]] = [
+            {"max_tokens": 64},
+            {"max_tokens": 1},
+            {"max_tokens": 64, "stop": ["\n"]},
+            {"max_tokens": 64, "stop": ["END"]},
+            {"max_tokens": 64, "top_p": 0.9},
+            {"max_tokens": 64, "seed": 7},
+            {"max_tokens": 64, "presence_penalty": 0.5},
+            {"max_tokens": 64, "frequency_penalty": 0.5},
+            {"max_tokens": 64, "reasoning_effort": "low"},
+            {"max_tokens": 64, "chat_template_kwargs": {"enable_thinking": False}},
+            {"max_tokens": 64, "response_format": {"type": "json_object"}},
+        ]
+        before = len(gpu_seen)
+        for extra in constraint_variants:
+            _, hv = mesh.complete_chat({"model": "gpu-model", "messages": base_msg, **extra})
+            assert hv["X-Splice-NPU-Cache"] == "MISS"
+        assert len(gpu_seen) == before + len(constraint_variants)
+
+        # Bypass when logit_bias, logprobs, top_logprobs, or non-JSON-serializable values are present.
+        for bad_extra in (
+            {"logit_bias": {"123": 5.0}},
+            {"logprobs": True},
+            {"top_logprobs": 2},
+            {"top_p": float("nan")},
+            {"stop": [object()]},
+        ):
+            res = cache.lookup({"model": "gpu-model", "messages": base_msg, **bad_extra})
+            assert res.eligible is False and res.hit is False
+
+        # 4. Structured system vs developer roles with identical text never share a partition.
+        before = len(gpu_seen)
+        _, h_sys = mesh.complete_chat(
+            {
+                "model": "gpu-model",
+                "messages": [
+                    {"role": "system", "content": "Be terse."},
+                    {"role": "user", "content": "Explain inertia"},
+                ],
+            }
+        )
+        _, h_dev = mesh.complete_chat(
+            {
+                "model": "gpu-model",
+                "messages": [
+                    {"role": "developer", "content": "Be terse."},
+                    {"role": "user", "content": "Explain inertia"},
+                ],
+            }
+        )
+        assert h_sys["X-Splice-NPU-Cache"] == "MISS"
+        assert h_dev["X-Splice-NPU-Cache"] == "MISS"
+        assert len(gpu_seen) == before + 2
+
+        # 5. Embed-model isolation in NpuSemanticResponseCache (switching siglip2 -> tinyclip never cross-hits).
+        before = len(gpu_seen)
+        iso_q = {"model": "gpu-model", "messages": [{"role": "user", "content": "Describe orbital mechanics"}]}
+        _, h_sig = mesh.complete_chat(iso_q)
+        assert h_sig["X-Splice-NPU-Cache"] == "MISS"
+        cache.embed_model = "tinyclip"
+        _, h_tiny = mesh.complete_chat(iso_q)
+        assert h_tiny["X-Splice-NPU-Cache"] == "MISS"
+        assert len(gpu_seen) == before + 2
+
+    # 6. Embed-model isolation in SemanticPrefixCache shared across two NpuFleetRouters.
+    shared_prefix = SemanticPrefixCache(max_entries=16, similarity_threshold=0.72)
+    r_tiny = NpuFleetRouter(
+        hub_sock=os.fspath(tmp_path / "absent.sock"),
+        hub_http_url="http://127.0.0.1:1",
+        embed_model="tinyclip",
+        tier_backends={"compact": "ep-a", "coding": "ep-a", "flagship": "ep-a"},
+        prefix_cache=shared_prefix,
+        embed_fn=lambda _p: (unit_vec, 1.0),
+    )
+    r_sig = NpuFleetRouter(
+        hub_sock=os.fspath(tmp_path / "absent.sock"),
+        hub_http_url="http://127.0.0.1:1",
+        embed_model="siglip2",
+        tier_backends={"compact": "ep-b", "coding": "ep-b", "flagship": "ep-b"},
+        prefix_cache=shared_prefix,
+        embed_fn=lambda _p: (unit_vec, 1.0),
+    )
+    d_tiny = r_tiny.route("What is the capital of France?")
+    assert d_tiny.target_backend == "ep-a"
+    assert d_tiny.prefix_backend is None
+
+    # Same embedding vector on siglip2 router MUST NOT cross-hit tinyclip's warm entry!
+    d_sig_first = r_sig.route("What is the capital of France?")
+    assert d_sig_first.prefix_backend is None
+    assert d_sig_first.target_backend == "ep-b"
+
+    # Second call on siglip2 router hits its OWN siglip2 entry (ep-b), never ep-a.
+    d_sig_second = r_sig.route("What is the capital of France?")
+    assert d_sig_second.prefix_backend == "ep-b"

@@ -2738,8 +2738,14 @@ class FleetMeshRouter:
             return
         prefix_cache = getattr(self.npu_router, "prefix_cache", None)
         if prefix_cache is not None:
+            embed_ns = getattr(self.npu_router, "embed_model", "tinyclip")
             with suppress(Exception):
-                prefix_cache.record(cand.endpoint.id, npu_emb, prompt_tokens=plan.prompt_tokens)
+                prefix_cache.record(
+                    cand.endpoint.id,
+                    npu_emb,
+                    prompt_tokens=plan.prompt_tokens,
+                    namespace=embed_ns,
+                )
 
     def complete_chat(
         self,
@@ -3425,11 +3431,13 @@ def choose_backend_with_npu(
         last_emb = getattr(thread_state, "last_embedding", None)
         prefix_cache = getattr(npu_router, "prefix_cache", None)
         if last_emb is not None and prefix_cache is not None:
+            embed_ns = getattr(npu_router, "embed_model", "tinyclip")
             with suppress(Exception):
                 prefix_cache.record(
                     final_plan.chosen.endpoint.id,
                     last_emb,
                     prompt_tokens=plan.prompt_tokens,
+                    namespace=embed_ns,
                 )
     return final_plan, decision
 
