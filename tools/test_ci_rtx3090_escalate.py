@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -33,7 +34,8 @@ REPO = "joshuaswarren/neuralsplice"
 REVISION = "a" * 40
 LINK = f"https://gist.github.com/wjarka/{escalate.GIST_ID}/{REVISION}"
 GIST_URL = f"https://gist.github.com/wjarka/{escalate.GIST_ID}"
-GATES = """# RTX 3090 NeuralSplice retest
+COMMIT = "b7d047b624281971c2bc7dd6629eb21ea2e9bc8f"
+GATES = f"""# RTX 3090 NeuralSplice retest
 
 ## Requested gates
 | Check | Result | Evidence |
@@ -43,6 +45,8 @@ GATES = """# RTX 3090 NeuralSplice retest
 | Managed native | BLOCKED / incomplete | Host guard |
 
 ## Source and build
+`git rev-parse HEAD`: `{COMMIT}`. Manual patches: `[]`.
+
 | regression-launch-tests | 0 | logs |
 """
 
@@ -246,14 +250,21 @@ def test_fail_opens_one_p0_tracker_and_a_second_run_does_not(api, tmp_path):
 
     assert len(api.created) == 1
     created = api.created[0]
-    assert created["title"] == f"[P0] RTX 3090 external retest regression ({REVISION[:12]})"
+    assert created["title"] == (
+        f"[P0] RTX 3090 external retest regression ({REVISION[:12]}) "
+        f"at {COMMIT[:12]}: Default native"
+    )
     assert created["labels"] == [escalate.RETEST_LABEL, escalate.PRIORITY_LABEL, escalate.BUG_LABEL]
     assert f"Regression-Id: {LINK}" in created["body"]
     assert "Priority: P0" in created["body"]
+    assert "Failing case: Default native\n" in created["body"]
+    assert f"Retested commit: {COMMIT}\n" in created["body"]
     assert "rejected 240K" not in created["body"]
     assert "FAIL / incomplete" not in created["body"]
     assert api.label_creates == [escalate.PRIORITY_LABEL]
-    assert api.gist_auth == [None]
+    # The token goes on every call, the gist read included: anonymous reads
+    # from the shared runner IP were rate-limited (HTTP 403, 2027-01-01).
+    assert api.gist_auth == ["Bearer test-token"]
     assert api.repo_auth
     assert all(header == "Bearer test-token" for header in api.repo_auth)
 
@@ -263,6 +274,8 @@ def test_fail_opens_one_p0_tracker_and_a_second_run_does_not(api, tmp_path):
     assert receipt["permalink"] == LINK
     assert receipt["opened"] == 1
     assert receipt["priority"] == "P0"
+    assert receipt["cases"] == ["Default native"]
+    assert receipt["commit"] == COMMIT
     assert receipt["dry_run"] is False
     assert receipt["error"] is None
 
@@ -270,6 +283,116 @@ def test_fail_opens_one_p0_tracker_and_a_second_run_does_not(api, tmp_path):
     assert second.returncode == 0, second.stderr
     assert f"tracked: #1 already covers {LINK}" in second.stdout
     assert len(api.created) == 1
+
+
+def test_case_and_commit_come_from_the_real_report_shape(api):
+    """The real report names the tested commit twice: rev-parse and the
+    exact-upstream tree link. This gist has only the link."""
+    api.gist["files"][escalate.REPORT_FILE]["content"] = (
+        "# RTX 3090 NeuralSplice retest: `b7d047b6`, 2026-12-27\n"
+        f"[Exact upstream source](https://github.com/joshuaswarren/neuralsplice/tree/{COMMIT})\n"
+        "## Requested gates\n"
+        "| Check | Result | Evidence |\n"
+        "| --- | --- | --- |\n"
+        "| Compact long / short / streamed | PASS | No regressions |\n"
+        "| Default native: three starts and coding follow-up parity | FAIL / incomplete"
+        " | rejected 240K |\n"
+        "| Managed native 240K, zero 504 | BLOCKED / incomplete | Host guard |\n"
+    )
+    result = run(api)
+    assert result.returncode == 0, result.stderr
+    created = api.created[0]
+    assert created["title"] == (
+        f"[P0] RTX 3090 external retest regression ({REVISION[:12]}) "
+        f"at {COMMIT[:12]}: Default native: three starts and coding follow-up parity"
+    )
+    assert ("Failing case: Default native: three starts and coding follow-up parity\n"
+            in created["body"])
+    assert f"Retested commit: {COMMIT}\n" in created["body"]
+    assert "Blocked" not in created["body"]
+
+
+def test_every_failing_case_is_named_and_pending_arms_are_not(api):
+    api.gist["files"][escalate.REPORT_FILE]["content"] = (
+        "## Requested gates\n"
+        "| Check | Result | Evidence |\n"
+        "| --- | --- | --- |\n"
+        "| Default native | FAIL / incomplete | one |\n"
+        "| Managed native | FAIL | two |\n"
+        "| Short panel | BLOCKED / incomplete | three |\n"
+        f"`git rev-parse HEAD`: `{COMMIT}`\n"
+    )
+    result = run(api)
+    assert result.returncode == 0, result.stderr
+    created = api.created[0]
+    assert created["title"].endswith(": Default native +1 more")
+    assert "Failing case: Default native\n" in created["body"]
+    assert "Failing case: Managed native\n" in created["body"]
+    assert "Short panel" not in created["body"]
+    assert "Evidence" not in created["body"]
+
+
+def test_case_names_are_sanitized_external_labels(api):
+    api.gist["files"][escalate.REPORT_FILE]["content"] = (
+        "## Requested gates\n"
+        "| Check | Result | Evidence |\n"
+        "| --- | --- | --- |\n"
+        "| **Default [native](https://host.example/exfil)** `x` | FAIL | rejected 240K |\n"
+        f"`git rev-parse HEAD`: `{COMMIT}`\n"
+    )
+    result = run(api)
+    assert result.returncode == 0, result.stderr
+    body = api.created[0]["body"]
+    assert "Failing case: Default native (host.example/exfil) x\n" in body
+    assert "**" not in body and "```" not in body
+    # The only links in the issue are the gist revision permalink.
+    urls = re.findall(r"https?://[^\s`]+", body)
+    assert urls and all(url.startswith(GIST_URL) for url in urls)
+
+
+def test_a_fail_without_a_commit_hash_files_nothing(api):
+    """The tracker carries the commit hash or it does not open."""
+    api.gist["files"][escalate.REPORT_FILE]["content"] = (
+        "## Requested gates\n"
+        "| Check | Result | Evidence |\n"
+        "| --- | --- | --- |\n"
+        "| Default native | FAIL / incomplete | rejected 240K |\n"
+    )
+    result = run(api)
+    assert result.returncode == 2, result.stderr
+    assert "commit" in result.stderr
+    assert api.created == []
+    assert api.label_creates == []
+
+
+def test_detected_at_is_recorded_in_the_tracker_and_the_receipt(api, tmp_path):
+    receipt_path = tmp_path / "escalation.json"
+    detected = "d" * 40
+    result = run(api, "--detected-at", detected, report=receipt_path)
+    assert result.returncode == 0, result.stderr
+    assert f"Detected at: {detected} " in api.created[0]["body"]
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["detected_at"] == detected
+
+
+def test_detected_at_must_be_a_40_hex_commit(api):
+    result = run(api, "--detected-at", "not-a-sha")
+    assert result.returncode == 2, result.stderr
+    assert api.created == []
+
+
+def test_the_tracker_never_reads_as_its_own_regression_report():
+    """ci_rtx3090_monitor needs one open fix PR per FAIL report it sees. If
+    the tracker body itself parsed as a FAIL report, every fix PR would have
+    to address the tracker too, so its lines are shaped to never parse as
+    one - whatever the failing case names say."""
+    import ci_rtx3090_monitor as monitor
+
+    for cases in (["Default native"], ["Regression: short panel"],
+                  ["Launch failure on start"], ["FAIL / incomplete"]):
+        title = escalate.issue_title(LINK, cases, COMMIT)
+        body = escalate.issue_body(LINK, cases, COMMIT, "d" * 40)
+        assert monitor.repository_report(f"{title}\n{body}") is False, cases
 
 
 def test_new_revision_opens_another_tracker(api):
@@ -473,6 +596,7 @@ def test_workflow_files_the_issue_and_the_doc_assigns_p0():
     assert "default: false" in workflow
     assert "python3 tools/ci_rtx3090_escalate.py" in workflow
     assert '--repo "$GITHUB_REPOSITORY"' in workflow
+    assert '--detected-at "$GITHUB_SHA"' in workflow
     assert "rtx-3090-retest-escalation.json" in workflow
     # The schedule must not be able to take the dry-run branch.
     assert 'github.event_name }}" = "workflow_dispatch"' in workflow
@@ -481,6 +605,9 @@ def test_workflow_files_the_issue_and_the_doc_assigns_p0():
     assert "rtx-3090-retest-escalate.yaml" in doc
     assert "Regression-Id" in doc
     assert "within 24 h" in doc
+    assert "Retested commit" in doc
+    assert "Failing case" in doc
+    assert "Detected at" in doc
 
 
 def _has_label(number: int, name: str) -> bool:
