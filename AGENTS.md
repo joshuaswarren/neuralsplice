@@ -141,7 +141,8 @@ worker. Coreglass checks its output bits against `RND-F16-NEAREST-EVEN`. To regi
 kernel, add a probe returning `coreglass/spec-evidence/v1` observations to that mapping. Empty
 probes and missing verdicts fail the job. Unregistered kernels are not measured.
 
-The same workflow also runs `coreglass-kernel-proof-receipts` on every pull request.
+The same workflow also runs `coreglass-kernel-proof-receipts` and
+`coreglass-numerics-spec-receipts` on every pull request.
 `formal/lean/kernel-proof-receipts.json` pins each Lean kernel proof under
 `formal/lean/NeuralSplice/Proofs` by SHA-256. A proof added without a pin, a pin left stale
 by a proof edit, or either side deleted fails CI. After reviewing an intentional proof diff,
@@ -149,6 +150,16 @@ refresh the receipts and commit the manifest with:
 
 ```sh
 python3 tools/ci_coreglass_kernel_proofs.py --write-manifest
+```
+
+`receipts/coreglass-numerics-spec-receipt.json` pins `COREGLASS_PIN_SHA`, the SHA-256 and
+invariant list of `specs/numerics.json`, the UTC refresh date (90-day window), and the watched
+numerics/rounding sources (`layer-splice/native/ls_strata_q4_loop.h`, `tools/coreglass_q4_f16.cpp`).
+Removing the receipt or leaving it stale fails `coreglass-numerics-spec-receipts`. Refresh it
+after reviewing a spec pin bump or rounding change with:
+
+```sh
+python3 tools/ci_coreglass_numerics_receipt.py --coreglass ../coreglass --write-receipt
 ```
 
 ```sh

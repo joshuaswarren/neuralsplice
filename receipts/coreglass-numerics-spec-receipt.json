@@ -1,0 +1,24 @@
+{
+  "schema": "neuralsplice/coreglass-numerics-spec-receipt/v1",
+  "spec": "coreglass/spec-pack/v1",
+  "pack": "numerics",
+  "coreglass_repo": "joshuaswarren/coreglass",
+  "coreglass_commit": "945c2ea542bfe1e6d2eb7935bab711382cc64553",
+  "numerics_pack_sha256": "af633aeed295cf457b15b6f4f65eed84336f4fec8a2dc83dd1ebbdf037ab8267",
+  "invariants": [
+    "NUM-BIT-DETERMINISM",
+    "NUM-ULP-ACCURACY",
+    "NUM-ULP-BATCH",
+    "NUM-KL-TOP-K",
+    "RND-F16-NEAREST-EVEN",
+    "RND-F32-NEAREST-EVEN",
+    "RND-BF16-LOW-BITS-CLEAR",
+    "RND-ANE-ACCUMULATOR"
+  ],
+  "refreshed": "2027-01-01",
+  "refresh_days": 90,
+  "watched_files": {
+    "layer-splice/native/ls_strata_q4_loop.h": "d3c74b9f6619159f1785ff5c3c7fbeeda964a578346da73a5c5cc42f8a7542ae",
+    "tools/coreglass_q4_f16.cpp": "659ecbae8ecf9e185e0a35ab25d0891117cfa6b9640e301d622c5a427a4d7eac"
+  }
+}
