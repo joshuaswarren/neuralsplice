@@ -22,7 +22,7 @@ import math
 import os
 import re
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -68,12 +68,22 @@ _JWT_RE = re.compile(
 _ASSIGN_RE = re.compile(
     r"(?P<prefix>"
     r"(?:(?<=\")|(?<=')|(?<![A-Za-z0-9]))"
-    r"(?:AWS_SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|DB_PASSWORD|DATABASE_URL)"
+    r"(?P<key>AWS_SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|DB_PASSWORD|DATABASE_URL)"
     r"[\"']?[ \t]*[:=][ \t]*(?P<quote>[\"']?)"
     r")"
     r"(?P<val>[^\s\"'`]{12,})",
     re.IGNORECASE,
 )
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?P<key>AWS_SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|DB_PASSWORD|DATABASE_URL)$",
+    re.IGNORECASE,
+)
+_URL_EMBEDDED_CRED_RE = re.compile(r"://[^/\s@]+:[^/\s@]+@")
+_DB_SCHEME_RE = re.compile(
+    r"^(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://",
+    re.IGNORECASE,
+)
+_HTTP_SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 _LOWER_IDENT_RE = re.compile(r"[a-z_]+(?:\.[a-z_]+)*")
 
 _ASSIGN_PLACEHOLDER_HINTS: tuple[str, ...] = (
@@ -193,6 +203,24 @@ def _is_placeholder_or_code_value(val: str, *, quoted: bool) -> bool:
     )
 
 
+def _is_secret_database_url(val: str) -> bool:
+    """True only for DB/broker URLs or URLs with embedded credentials, never benign http(s) URLs."""
+    if len(val) < 12 or _is_placeholder_or_code_value(val, quoted=True):
+        return False
+    if _URL_EMBEDDED_CRED_RE.search(val) is not None:
+        return True
+    if _HTTP_SCHEME_RE.match(val) is not None:
+        return False
+    return _DB_SCHEME_RE.match(val) is not None
+
+
+def _match_sensitive_key(key: str) -> str | None:
+    m = _SENSITIVE_KEY_RE.search(key)
+    if m is None:
+        return None
+    return "DATABASE_URL" if m.group("key").upper() == "DATABASE_URL" else "SECRET"
+
+
 def redact_secret_spans(text: str) -> tuple[str, list[str]]:
     """Deterministically redact secret spans in strictly linear time.
 
@@ -236,6 +264,7 @@ def redact_secret_spans(text: str) -> tuple[str, list[str]]:
     if ":" in out or "=" in out:
         def _sub_assign(match: re.Match[str]) -> str:
             prefix = match.group("prefix")
+            key_name = match.group("key").upper()
             quote = match.group("quote")
             raw_val = match.group("val")
             trailing = ""
@@ -244,7 +273,10 @@ def redact_secret_spans(text: str) -> tuple[str, list[str]]:
                 stripped = raw_val.rstrip(".,;)]}")
                 trailing = raw_val[len(stripped):]
                 core_val = stripped
-            if len(core_val) < 12 or _is_placeholder_or_code_value(core_val, quoted=bool(quote)):
+            if key_name == "DATABASE_URL":
+                if not _is_secret_database_url(core_val):
+                    return match.group(0)
+            elif len(core_val) < 12 or _is_placeholder_or_code_value(core_val, quoted=bool(quote)):
                 return match.group(0)
             kinds.append("SECRET")
             return f"{prefix}[REDACTED:SECRET]{trailing}"
@@ -252,6 +284,60 @@ def redact_secret_spans(text: str) -> tuple[str, list[str]]:
         out = _ASSIGN_RE.sub(_sub_assign, out)
 
     return out, kinds
+
+
+def _redact_json_value(value: Any, kinds: list[str], *, sensitive_key_kind: str | None = None) -> Any:
+    if isinstance(value, str):
+        if sensitive_key_kind == "DATABASE_URL" and _is_secret_database_url(value):
+            kinds.append("SECRET")
+            return "[REDACTED:SECRET]"
+        if (
+            sensitive_key_kind == "SECRET"
+            and len(value) >= 12
+            and not _is_placeholder_or_code_value(value, quoted=True)
+        ):
+            kinds.append("SECRET")
+            return "[REDACTED:SECRET]"
+        redacted_val, found = redact_secret_spans(value)
+        if found:
+            kinds.extend(found)
+            return redacted_val
+        return value
+    if (
+        sensitive_key_kind is not None
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+    ):
+        raw_num = str(value)
+        if len(raw_num) >= 12 and len(set(raw_num)) >= 4:
+            kinds.append("SECRET")
+            return "[REDACTED:SECRET]"
+        return value
+    if isinstance(value, dict):
+        return {
+            k: _redact_json_value(v, kinds, sensitive_key_kind=_match_sensitive_key(k) if isinstance(k, str) else None)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_json_value(item, kinds) for item in value]
+    return value
+
+
+def _redact_tool_arguments(raw_args: str) -> tuple[str, list[str]]:
+    """Redact tool/function arguments while preserving valid JSON syntax when input is JSON."""
+    if not isinstance(raw_args, str) or not raw_args:
+        return (raw_args if isinstance(raw_args, str) else ""), []
+    try:
+        parsed = json.loads(raw_args)
+    except (ValueError, TypeError):
+        return redact_secret_spans(raw_args)
+    if not isinstance(parsed, (dict, list)):
+        return redact_secret_spans(raw_args)
+    kinds: list[str] = []
+    redacted_obj = _redact_json_value(parsed, kinds)
+    if not kinds:
+        return raw_args, []
+    return json.dumps(redacted_obj), kinds
 
 
 def _holdback_split(text: str) -> tuple[str, str]:
@@ -392,6 +478,25 @@ def _scan_content_field(
     return content, False
 
 
+def _scan_tool_arguments_field(
+    val: Any,
+    *,
+    apply_redactions: bool,
+    fragments: list[str],
+    kinds: list[str],
+) -> tuple[Any, bool]:
+    if not isinstance(val, str) or not val:
+        return val, False
+    fragments.append(val)
+    redacted_val, found = _redact_tool_arguments(val)
+    if not found:
+        return val, False
+    kinds.extend(found)
+    if apply_redactions:
+        return redacted_val, True
+    return val, False
+
+
 def _scan_tool_calls(
     tool_calls: Any,
     *,
@@ -410,7 +515,7 @@ def _scan_tool_calls(
         if not isinstance(fn, Mapping):
             continue
         args = fn.get("arguments")
-        new_args, changed = _scan_text_field(
+        new_args, changed = _scan_tool_arguments_field(
             args, apply_redactions=apply_redactions, fragments=fragments, kinds=kinds
         )
         if changed:
@@ -486,7 +591,7 @@ def _scan_and_redact_response(
 
             fc = msg.get("function_call")
             if isinstance(fc, Mapping) and "arguments" in fc:
-                new_fc_args, changed = _scan_text_field(
+                new_fc_args, changed = _scan_tool_arguments_field(
                     fc["arguments"],
                     apply_redactions=apply_redactions,
                     fragments=fragments,
@@ -536,11 +641,17 @@ class EgressStreamSession:
         self._tool_meta: dict[tuple[int, int], dict[str, Any]] = {}
         self._audit_parts: list[str] = []
         self._audit_chars = 0
-        self._redacted_kinds: list[str] = []
+        self._redacted_kind_counts: dict[str, int] = {}
+        self._redaction_count = 0
         self._blocked = False
         self._finished = False
         self._last_id = "chatcmpl-egress"
         self._last_model = ""
+
+    def _record_redactions(self, found: Sequence[str]) -> None:
+        for kind in found:
+            self._redacted_kind_counts[kind] = self._redacted_kind_counts.get(kind, 0) + 1
+        self._redaction_count += len(found)
 
     def _record_audit(self, text: str) -> None:
         if not text or self._audit_chars >= _MAX_STREAM_AUDIT_CHARS:
@@ -555,7 +666,7 @@ class EgressStreamSession:
         if self.mode == "audit":
             _, found = redact_secret_spans(text)
             if found:
-                self._redacted_kinds.extend(found)
+                self._record_redactions(found)
             return text, False
 
         pending = self._holdbacks.pop(key, "") + text
@@ -570,7 +681,7 @@ class EgressStreamSession:
             return "", False
         redacted, found = redact_secret_spans(safe)
         if found:
-            self._redacted_kinds.extend(found)
+            self._record_redactions(found)
             if self.mode == "block":
                 self._blocked = True
                 return "", True
@@ -613,19 +724,32 @@ class EgressStreamSession:
         }
         return b"data: " + json.dumps(frame).encode("utf-8") + b"\n\n"
 
-    def flush(self, *, endpoint_path: str, fallback_model: str) -> tuple[list[bytes], bool]:
-        """Flush all pending cross-chunk holdback buffers before finish_reason or [DONE]."""
+    def flush(
+        self,
+        *,
+        endpoint_path: str,
+        fallback_model: str,
+        choice_indices: Collection[int] | None = None,
+    ) -> tuple[list[bytes], bool]:
+        """Flush pending cross-chunk holdback buffers (scoped to ``choice_indices`` when given)."""
         if not self._holdbacks:
             return [], False
-        pending_items = list(self._holdbacks.items())
-        self._holdbacks.clear()
+        if choice_indices is None:
+            pending_items = list(self._holdbacks.items())
+            self._holdbacks.clear()
+        else:
+            target = set(choice_indices)
+            keys = [k for k in self._holdbacks if k[0] in target]
+            if not keys:
+                return [], False
+            pending_items = [(k, self._holdbacks.pop(k)) for k in keys]
         out: list[bytes] = []
         for (choice_idx, field_key), text in pending_items:
             if not text:
                 continue
             redacted, found = redact_secret_spans(text)
             if found:
-                self._redacted_kinds.extend(found)
+                self._record_redactions(found)
                 if self.mode == "block":
                     self._blocked = True
                     return [], True
@@ -679,7 +803,7 @@ class EgressStreamSession:
             return [chunk], False
 
         pre_chunks: list[bytes] = []
-        any_finish = any(isinstance(c, Mapping) and c.get("finish_reason") is not None for c in choices)
+        finished_choice_indices: set[int] = set()
 
         mutated = False
         has_visible_payload = False
@@ -693,6 +817,7 @@ class EgressStreamSession:
             updated_choice = dict(choice)
             choice_finished = updated_choice.get("finish_reason") is not None
             if choice_finished:
+                finished_choice_indices.add(choice_idx)
                 has_visible_payload = True
 
             delta = choice.get("delta")
@@ -783,8 +908,12 @@ class EgressStreamSession:
 
             new_choices.append(updated_choice)
 
-        if any_finish:
-            flushed, blocked = self.flush(endpoint_path=endpoint_path, fallback_model=fallback_model)
+        if finished_choice_indices:
+            flushed, blocked = self.flush(
+                endpoint_path=endpoint_path,
+                fallback_model=fallback_model,
+                choice_indices=finished_choice_indices,
+            )
             if blocked:
                 return [], True
             pre_chunks.extend(flushed)
@@ -808,7 +937,8 @@ class EgressStreamSession:
         self._shield._record_stream_finish(
             mode=self.mode,
             transcript=transcript,
-            redacted_kinds=self._redacted_kinds,
+            redacted_kind_counts=self._redacted_kind_counts,
+            redaction_count=self._redaction_count,
             blocked=was_blocked,
         )
 
@@ -1006,11 +1136,12 @@ class NpuEgressShield:
         *,
         mode: str,
         transcript: str,
-        redacted_kinds: list[str],
+        redacted_kind_counts: Mapping[str, int],
+        redaction_count: int,
         blocked: bool,
     ) -> None:
         _label, _conf, _prob, npu_flagged, source, infer_us = self._classify_text(transcript)
-        span_count = len(redacted_kinds)
+        span_count = int(redaction_count)
         flagged = bool(span_count > 0 or npu_flagged or blocked)
         redacted = bool(mode == "redact" and span_count > 0 and not blocked)
 
@@ -1027,8 +1158,8 @@ class NpuEgressShield:
             elif redacted:
                 self._redacted += 1
                 self._redactions_total += span_count
-                for kind in redacted_kinds:
-                    self._redacted_kinds[kind] = self._redacted_kinds.get(kind, 0) + 1
+                for kind, count in redacted_kind_counts.items():
+                    self._redacted_kinds[kind] = self._redacted_kinds.get(kind, 0) + int(count)
             elif flagged:
                 self._warned += 1
             else:

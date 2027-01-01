@@ -1147,3 +1147,178 @@ def test_thread_safety_concurrent_inspection():
     assert stats["requests"] == 60
     assert stats["redacted"] == 30
     assert stats["clean"] == 30
+
+
+# ------------------------------------------- Review regression tests
+
+
+def test_review_multichoice_stream_flush_scoped_to_finished_choice_preserves_order():
+    """Finishing choice 0 must NOT flush or reorder held-back tokens on active choice 1."""
+    shield = NpuEgressShield(hub_sock="/nonexistent/mc.sock", mode="redact")
+    session = shield.start_stream(mode="redact")
+
+    frames = [
+        # Frame 1: choice 0 emits text + choice 1 ends with partial "sk" (held back)
+        {
+            "id": "chatcmpl-mc",
+            "object": "chat.completion.chunk",
+            "model": "demo-model",
+            "choices": [
+                {"index": 0, "delta": {"content": "choice0 done"}, "finish_reason": None},
+                {"index": 1, "delta": {"content": "hi sk"}, "finish_reason": None},
+            ],
+        },
+        # Frame 2: choice 0 finishes while choice 1 still has "sk" in holdback!
+        {
+            "id": "chatcmpl-mc",
+            "object": "chat.completion.chunk",
+            "model": "demo-model",
+            "choices": [
+                {"index": 0, "delta": {}, "finish_reason": "stop"},
+            ],
+        },
+        # Frame 3: choice 1 continues with "y is blue" and finishes
+        {
+            "id": "chatcmpl-mc",
+            "object": "chat.completion.chunk",
+            "model": "demo-model",
+            "choices": [
+                {"index": 1, "delta": {"content": "y is blue"}, "finish_reason": "stop"},
+            ],
+        },
+    ]
+
+    assembled: dict[int, list[str]] = {0: [], 1: []}
+    for frame in frames:
+        raw = b"data: " + json.dumps(frame).encode("utf-8") + b"\n\n"
+        out_chunks, blk = session.process_sse_chunk(
+            raw, endpoint_path="/v1/chat/completions", fallback_model="demo-model"
+        )
+        assert blk is False
+        for ch in out_chunks:
+            parsed = fleet_mesh._sse_json_frame(ch)
+            assert parsed is not None
+            for c in parsed.get("choices", []):
+                idx = int(c["index"])
+                txt = c.get("delta", {}).get("content")
+                if isinstance(txt, str):
+                    assembled[idx].append(txt)
+
+    flushed, blk = session.flush(endpoint_path="/v1/chat/completions", fallback_model="demo-model")
+    assert blk is False
+    assert flushed == []
+    session.finish()
+
+    assert "".join(assembled[0]) == "choice0 done"
+    assert "".join(assembled[1]) == "hi sky is blue"
+
+
+def test_review_tool_arguments_preserve_valid_json_for_numeric_and_string_secrets():
+    """Numeric and string secrets in JSON tool/function arguments stay valid JSON after redaction."""
+    shield = NpuEgressShield(hub_sock="/nonexistent/json.sock", mode="redact")
+    sk_tok = "sk-" + "proj-9a8b7c6d5e4f3a2b1c0d9e8f7a6b"
+    resp = {
+        "id": "chatcmpl-json",
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_num",
+                            "type": "function",
+                            "function": {
+                                "name": "deploy",
+                                "arguments": json.dumps({"api_key": 123456789012345, "region": "us-east-1"}),
+                            },
+                        },
+                        {
+                            "id": "call_str",
+                            "type": "function",
+                            "function": {
+                                "name": "auth",
+                                "arguments": json.dumps({"secret_key": sk_tok}),
+                            },
+                        },
+                    ],
+                    "function_call": {
+                        "name": "legacy_deploy",
+                        "arguments": json.dumps({"api_key": 987654321098765, "env": "prod"}),
+                    },
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+    }
+
+    out, dec = shield.inspect_response(resp)
+    assert dec.redacted is True
+    assert dec.redaction_count == 3
+
+    msg = out["choices"][0]["message"]
+    parsed_num = json.loads(msg["tool_calls"][0]["function"]["arguments"])
+    assert parsed_num == {"api_key": "[REDACTED:SECRET]", "region": "us-east-1"}
+
+    parsed_str = json.loads(msg["tool_calls"][1]["function"]["arguments"])
+    assert parsed_str == {"secret_key": "[REDACTED:SECRET]"}
+
+    parsed_legacy = json.loads(msg["function_call"]["arguments"])
+    assert parsed_legacy == {"api_key": "[REDACTED:SECRET]", "env": "prod"}
+
+
+def test_review_stream_redaction_tracking_uses_bounded_o1_counters():
+    """Stream redaction tracking stores O(1) kind counts instead of an unbounded per-span list."""
+    shield = NpuEgressShield(hub_sock="/nonexistent/o1.sock", mode="redact")
+    session = shield.start_stream(mode="redact")
+    aws_key = "AK" + "IAIOSFODNN7EXAMPLE"
+
+    for i in range(50):
+        frame = {
+            "id": f"chatcmpl-o1-{i}",
+            "object": "chat.completion.chunk",
+            "model": "demo-model",
+            "choices": [{"index": 0, "delta": {"content": f"k={aws_key} "}, "finish_reason": None}],
+        }
+        out_chunks, blk = session.process_sse_chunk(
+            b"data: " + json.dumps(frame).encode("utf-8") + b"\n\n",
+            endpoint_path="/v1/chat/completions",
+            fallback_model="demo-model",
+        )
+        assert blk is False
+        assert len(out_chunks) == 1
+
+    assert session._redaction_count == 50
+    assert session._redacted_kind_counts == {"AWS_ACCESS_KEY": 50}
+    assert len(session._redacted_kind_counts) == 1
+    session.finish()
+    stats = shield.stats()
+    assert stats["redactions_total"] == 50
+    assert stats["redacted_kinds"] == {"AWS_ACCESS_KEY": 50}
+
+
+def test_review_database_url_ignores_credential_less_http_and_redacts_real_db_urls():
+    """Credential-less http(s):// URLs in DATABASE_URL= must not be falsely redacted."""
+    benign = "DATABASE_URL=https://docs.python.org/3/"
+    redacted_benign, kinds_benign = redact_secret_spans(benign)
+    assert redacted_benign == benign
+    assert kinds_benign == []
+
+    benign_http = "DATABASE_URL=http://localhost:8080/status"
+    redacted_http, kinds_http = redact_secret_spans(benign_http)
+    assert redacted_http == benign_http
+    assert kinds_http == []
+
+    real_pg = "DATABASE_URL=postgresql://admin:Sup3rS3cretPass@db.prod.internal:5432/app"
+    redacted_pg, kinds_pg = redact_secret_spans(real_pg)
+    assert "Sup3rS3cretPass" not in redacted_pg
+    assert redacted_pg == "DATABASE_URL=[REDACTED:SECRET]"
+    assert kinds_pg == ["SECRET"]
+
+    https_with_creds = "DATABASE_URL=https://admin:Sup3rS3cretPass@db.prod.internal/api"
+    redacted_https_cred, kinds_https_cred = redact_secret_spans(https_with_creds)
+    assert "Sup3rS3cretPass" not in redacted_https_cred
+    assert redacted_https_cred == "DATABASE_URL=[REDACTED:SECRET]"
+    assert kinds_https_cred == ["SECRET"]
+
