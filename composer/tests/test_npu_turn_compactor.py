@@ -1083,10 +1083,10 @@ def test_fleet_mesh_end_to_end_turn_compaction_headers_streaming_health_and_tool
                     "tools": tools,
                 }
 
-                # 1. Buffered chat: tool_pruner -> turn_compactor -> kv_compactor!
+                # 1. Buffered chat: turn_compactor -> tool_pruner -> kv_compactor!
                 code, hdrs, doc = _http_json(f"{base}/v1/chat/completions", method="POST", body=chat_req)
                 assert code == 200
-                assert order_trace == ["tool_pruner", "turn_compactor", "kv_compactor"]
+                assert order_trace == ["turn_compactor", "tool_pruner", "kv_compactor"]
                 assert len(seen_upstream) == 1
                 assert len(seen_upstream[-1]["tools"]) == 6
                 assert len(seen_upstream[-1]["messages"]) < len(chat_req["messages"])
@@ -1403,3 +1403,57 @@ def test_duplicate_tool_result_and_mismatched_legacy_function_name_bypass():
         assert res2.bypassed is True
         assert res2.reason == "ambiguous_tool_pairing"
         assert len(reqs) == 0
+
+
+def test_turn_compactor_runs_before_tool_pruner_so_dropped_turn_tools_are_not_pinned():
+    seen_upstream: list[dict[str, Any]] = []
+    tools = [_fn_tool(f"filler_tool_{i:02d}", f"Irrelevant filler utility {i}") for i in range(24)]
+    tools[0] = _fn_tool("sql_query_select", "Execute SQL query against calibration valve specs")
+
+    # Build 18 turns where each middle turn calls a different filler_tool_XX, except turn 2 (sql_query_select).
+    msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "You are a precise assistant."},
+        {"role": "user", "content": "Start system audit."},
+        {"role": "assistant", "content": "Audit started."},
+    ]
+    for t in range(1, 17):
+        cid = f"c_{t}"
+        if t == 2:
+            tname = "sql_query_select"
+            ttext = "Calibration valve tolerance spec KRYO-9921 verified." + (" filler" * 40)
+        else:
+            tname = f"filler_tool_{t:02d}"
+            ttext = f"Routine office catering step {t} nominal." + (" filler" * 40)
+        msgs.append({"role": "user", "content": f"Run step {t}."})
+        msgs.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": cid, "type": "function", "function": {"name": tname, "arguments": "{}"}}],
+            }
+        )
+        msgs.append({"role": "tool", "tool_call_id": cid, "name": tname, "content": ttext})
+        msgs.append({"role": "assistant", "content": f"Done step {t}."})
+    msgs.append({"role": "user", "content": "Check calibration valve tolerance spec KRYO-9921 via SQL."})
+
+    with (
+        _mock_rerank_hub(score_fn=_keyword_score) as (hub_url, _reqs),
+        _serve_http(_make_capture_backend(seen_upstream)) as (_, backend_port),
+    ):
+        cfg = _single_node_cfg(backend_port)
+        turn_compactor = NpuTurnCompactor(
+            hub_url=hub_url, min_chars=2000, keep_ratio=0.25, sink_turns=1, recent_turns=2
+        )
+        tool_pruner = NpuToolSetPruner(hub_url=hub_url, top_k=6, min_tools=10)
+        router = fleet_mesh.FleetMeshRouter(
+            cfg, npu_turn_compactor=turn_compactor, npu_tool_pruner=tool_pruner
+        )
+        _, hdrs = router.complete_chat({"model": "test-model", "messages": msgs, "tools": tools})
+        kept_tools = seen_upstream[-1]["tools"]
+        kept_names = {t["function"]["name"] for t in kept_tools}
+        # Because turn_compactor ran first, dropped filler turns' tools were NOT pinned:
+        # without this order, 16 historical tools + 2 overflow = 18 tools would have been kept!
+        assert len(kept_tools) < 12, f"expected <12 kept tools after turn compaction, got {len(kept_tools)}"
+        assert "sql_query_select" in kept_names
+        assert int(hdrs["X-NeuralSplice-NPU-Turns-Dropped"]) >= 8
+        _assert_tool_protocol_valid(seen_upstream[-1]["messages"])
