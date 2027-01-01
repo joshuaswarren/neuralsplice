@@ -64,7 +64,10 @@ PINS = {
     # restore re-reads the live state, not the image — that mismatch flipped
     # 4/16 gemma4 pairs on the same run); only the COMMIT-window snapshot
     # follows ON_DEVICE.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "d51bd96a2bbf23475aeea0a9a0a8b9e5194a5046bee823b7aaf96c13e99813c6",
+    # Update again (G24, exact-KV is opt-in per worker process): LS_SNAP_EXACT_KV
+    # selects the host-only exact-layout path for every snapshot; unset (as in
+    # every other lane) keeps the byte-identical pre-G24 behavior.
+    "layer-splice/native/ls_worker_llamacpp.cpp": "88a74d1f1308a6847db475945b91b2ab6c19e8b7365311461d13a7a8974f0194",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     # The startup calibration's submit batching (scalar continuation row) is likewise below the

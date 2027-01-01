@@ -40,6 +40,7 @@ enum llama_split_mode { LLAMA_SPLIT_MODE_NONE };
 enum llama_flash_attn_type { LLAMA_FLASH_ATTN_TYPE_AUTO, LLAMA_FLASH_ATTN_TYPE_ENABLED, LLAMA_FLASH_ATTN_TYPE_DISABLED };
 enum llama_process_type { LLAMA_PROCESS_TYPE_DECODE };
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
+#define LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV (1u << 16)
 #define GGML_API   // ls_llama_kv.h looks for it
 
 static constexpr int FAKE_VOCAB = 512;
@@ -283,14 +284,30 @@ inline size_t llama_state_seq_set_data(llama_context * c, const uint8_t * src, s
     c->mem = m;
     return size;
 }
-inline size_t llama_state_seq_get_size_ext(llama_context *, llama_seq_id, uint32_t) { return 8; }
-inline size_t llama_state_seq_get_data_ext(llama_context * c, uint8_t * dst, size_t size, llama_seq_id, uint32_t) {
+inline size_t llama_state_seq_get_size_ext(llama_context * c, llama_seq_id seq, uint32_t flags) {
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) return 8;
+    return llama_state_seq_get_size(c, seq) + (flags & LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV ? 1 : 0);
+}
+inline size_t llama_state_seq_get_data_ext(llama_context * c, uint8_t * dst, size_t size, llama_seq_id seq, uint32_t flags) {
+    if (!(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+        if (!(flags & LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV)) return llama_state_seq_get_data(c, dst, size, seq);
+        if (!size) return 0;
+        size_t n = llama_state_seq_get_data(c, dst, size - 1, seq);
+        if (!n) return 0;
+        dst[n] = 0x58;
+        return n + 1;
+    }
     if (size < 8) return 0;
     c->device_copy = c->mem;
     memcpy(dst, &++c->device_id, 8);
     return 8;
 }
-inline size_t llama_state_seq_set_data_ext(llama_context * c, const uint8_t * src, size_t size, llama_seq_id, uint32_t) {
+inline size_t llama_state_seq_set_data_ext(llama_context * c, const uint8_t * src, size_t size, llama_seq_id seq, uint32_t flags) {
+    if (!(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+        if (!(flags & LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV)) return llama_state_seq_set_data(c, src, size, seq);
+        if (!size || src[size - 1] != 0x58) return 0;
+        return llama_state_seq_set_data(c, src, size - 1, seq) ? size : 0;
+    }
     if (size != 8 || memcmp(src, &c->device_id, 8)) return 0;
     c->mem = c->device_copy;
     c->mem.budget = 0;

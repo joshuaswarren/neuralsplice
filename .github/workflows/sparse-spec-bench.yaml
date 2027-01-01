@@ -104,10 +104,13 @@ jobs:
             target_sha256: 8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6
             draft: LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1/LFM3-1.7B-DFlash2-Q8_0.gguf
             draft_sha256: 0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0
+          # Lease at the 4096-token boundary used by the original Gemma4
+          # benchmark. Cutting at 3968 splits a 512-row microbatch. Each
+          # prompt still has an independent 256-token private tail.
           - mode: combined
             family: gemma4
             prefix: "4096"
-            sparsity: "0.03125"
+            sparsity: "0.0"
             target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
@@ -124,7 +127,7 @@ jobs:
           - mode: lease-only
             family: gemma4
             prefix: "4096"
-            sparsity: "0.03125"
+            sparsity: "0.0"
             target: ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4/gemma-4-E2B-it-Q4_0.gguf
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
@@ -289,17 +292,16 @@ jobs:
           print(f"stripped extra_special_tokens from {p}")
           EOF
           fetch "https://huggingface.co/$REFERENCE_SOURCE" "${{ matrix.reference_source_sha256 }}"
-          python3 -m pip install -q -r llama-stock/requirements/requirements-convert_hf_to_gguf.txt
+          # Install the pinned CPU wheel first; the converter never uses CUDA.
+          python3 -m pip install -q --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.11.0+cpu'
+          python3 -m pip install -q --no-cache-dir -r llama-stock/requirements/requirements-convert_hf_to_gguf.txt
           # free the page cache again after pip (wheels land in the cache)
           sync || true
           echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null 2>&1 || true
-          # --use-temp-file: spool tensor bytes as they are converted (a SpooledTemporaryFile
-          # up to 256 MB in memory, then the runner disk). Without it every tensor stays
-          # resident until write_tensors_to_file, and the 16 GB runner's page cache alone
-          # OOM-kills the writer mid-write (CI runs 53099830130 attempt 2 and 53151290743,
-          # both SIGKILLed around 9% of the write with ~15 GB free listed in `free -m`).
-          timeout 1200 python3 llama-stock/convert_hf_to_gguf.py "$src" --outtype bf16 --use-temp-file \
-            --outfile "$REFERENCE" 2>&1 | tail -5
+          # Spool converted tensors to disk rather than retaining them in RAM.
+          OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 timeout 1200 \
+            python3 -u llama-stock/convert_hf_to_gguf.py "$src" --outtype bf16 --use-temp-file \
+            --outfile "$REFERENCE"
           [ -f "$REFERENCE" ] || { echo "::error::the conversion produced no $REFERENCE"; exit 1; }
           rm -rf "$src"
           { echo "### Converted reference: $REFERENCE"; sha256sum "$REFERENCE"; } | tee -a "$GITHUB_STEP_SUMMARY"
@@ -356,11 +358,9 @@ jobs:
           # the window once a prompt outgrows n_swa + n_ubatch cells, while the library
           # default the worker gets is a full-size cache that never trims - so the two
           # arms padded different lengths and the reduction noise flipped greedy tokens.
-          # The CPU comparison flags force the worker's swa_full=false; the patch's
-          # state save keeps SWA-masked cells (LS_STATE_KEEP_MASKED=1) so a restored
-          # seq carries the same used-cell presence a continuous prefill has; and the
-          # restores clear the cache first so the restored cells sit where a fresh
-          # prefill's would. Host snapshots (LS_SNAP_ON_DEVICE=0) skip the patched
+          # The CPU comparison flags force the worker's swa_full=false. Exact
+          # host snapshots preserve even masked cells and restore their physical
+          # indices and allocation head. Host snapshots skip the patched
           # device staging, which aborts on a compact member. LFM3 is the one family
           # whose suffix crosses a trim; --cpu-no-fa keeps the unfused attention
           # identical there too.
@@ -390,10 +390,11 @@ jobs:
                 --detokenize-url http://127.0.0.1:8080/detokenize --chans "drv2a:u32:1x$N_CTX;b2drv:u32:1x1048576")
           worker=(--model "$TARGET" --layers 0:-1 --first --last --session g24-abba --chan-in drv2a --chan-out b2drv
                   --n-ctx "$N_CTX" --n-gpu-layers 0 --threads 4 --ready-file "$PWD/bench/worker.ready" "${worker_opts[@]}")
-          # Host-path state saves with full cell presence: the lease restores must
-          # reproduce a continuous run's cache byte for byte (see the patch's
-          # LS_STATE_KEEP_MASKED in llama-kv-cache.cpp).
-          export LS_SNAP_ON_DEVICE=0 LS_STATE_KEEP_MASKED=1
+          # Host-path state saves with full cell presence and their exact cell
+          # layout (ranges + ring head): the lease restores must reproduce a
+          # continuous run's cache byte for byte (see the patch's
+          # LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV in llama-kv-cache.cpp).
+          export LS_SNAP_ON_DEVICE=0 LS_SNAP_EXACT_KV=1
           if [ "$MODE" = combined ]; then
             door+=(--managed-decode --spec-k 2)
             worker+=(--draft-spec draft-dflash2 --draft-model "$DRAFT")
@@ -404,6 +405,7 @@ jobs:
             layer-splice/native/ls-worker-llamacpp "${worker[@]}" > bench/worker.log 2>&1 &
           for _ in $(seq 1 900); do [ -f bench/worker.ready ] && break; sleep 1; done
           grep -q "ls-worker-llamacpp: model=" bench/worker.log || { echo "::error::the worker did not start"; tail -40 bench/worker.log; exit 1; }
+          grep -q 'ls-worker-llamacpp: exact_kv_snapshot=1$' bench/worker.log
           if [ "$MODE" = combined ]; then
             grep -q 'in-worker drafter admitted' bench/worker.log || { echo "::error::the worker did not admit the DFlash2 drafter"; tail -40 bench/worker.log; exit 1; }
             grep -q 'ls-worker-llamacpp: verify_limit=1$' bench/worker.log || { echo "::error::LS_VERIFY_LIMIT=1 was not honored"; exit 1; }

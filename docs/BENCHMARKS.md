@@ -566,22 +566,22 @@ bit-identical to a continuous pass:
   use, so a full-size worker cache and a trimmed stock cache reduce over
   different lengths and the noise flips greedy tokens (the worker's own seed
   request diverged at generated index 1, no restore involved).
-- `LS_SNAP_ON_DEVICE=0` and `LS_STATE_KEEP_MASKED=1` on the worker: the
-  hybrid state save keeps SWA-masked cells (`llama-kv-cache.cpp` in
-  `llama-ls-partial.patch`) so a restored seq carries the same used-cell
-  presence a continuous prefill has — a save that drops them restores a cache
-  whose padded KV length differs from the live one at every position. The
-  patched state image also carries the saved cell ranges and stream heads
-  (`LLAMA_STATE_SEQ_VERSION` 5): a restore replays them, so the restored seq
+- `LS_SNAP_ON_DEVICE=0` and `LS_SNAP_EXACT_KV=1` on the worker. The exact
+  flag makes every snapshot a HOST image (`llama-kv-cache.cpp` in
+  `llama-ls-partial.patch`) that keeps SWA-masked cells and serializes its
+  cell ranges and stream heads: a restore replays them, so the restored seq
   sits at the same physical cells in the same order the live seq held —
   without that, `find_slot` places cells by the ring's history, the padded
   attention reductions round differently from a continuous prefill at the
   same positions, and greedy tokens flip at near-ties (a 2564-row lfm3
   snapshot/continuation probe went 16/64 to 64/64 greedy-exact when the
-  layout replay landed; local e2e at the CI geometry then held 4/4 requests
-  exact, including the request that had flipped at generated index 1). Host
-  snapshots skip the patched device staging, which aborts on a compact
-  member. LFM3 leases at a recurrent prefill boundary and additionally runs
+  layout replay landed, and CI run 53151290743 moved lfm3 from 12/16 lease /
+  8/16 combined to 16/16 in both modes). HOST-only is not just the staging
+  abort on a compact member: an ON_DEVICE image is invalidated by the next
+  such snapshot and a device restore re-reads the live state, not the image
+  being passed — pointing the parked root at that path made the door serve
+  the latest COMMIT state and flipped 4/16 gemma4 pairs on the same run.
+  LFM3 leases at a recurrent prefill boundary and additionally runs
   `--flash-attn off` on stock and `--cpu-no-fa` on the worker, so the
   unfused attention reduction is identical too.
 
