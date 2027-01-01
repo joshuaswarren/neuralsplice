@@ -350,12 +350,12 @@ def _find_longest_text_block(body: Mapping[str, Any]) -> tuple[str | None, Any, 
     return best_kind, best_loc, best_text
 
 
-def _fence_marker(line: str) -> str | None:
+def _fence_marker(line: str) -> tuple[str, int] | None:
     stripped = line.lstrip()
-    if stripped.startswith("```"):
-        return "```"
-    if stripped.startswith("~~~"):
-        return "~~~"
+    if stripped.startswith(("```", "~~~")):
+        ch = stripped[0]
+        count = len(stripped) - len(stripped.lstrip(ch))
+        return ch, count
     return None
 
 
@@ -363,7 +363,7 @@ def _split_tail_paragraphs(window: str) -> list[str]:
     """Split a bounded tail window into paragraphs without breaking inside fenced code blocks."""
     paragraphs: list[str] = []
     buf: list[str] = []
-    in_fence: str | None = None
+    in_fence: tuple[str, int] | None = None
     for line in window.splitlines():
         marker = _fence_marker(line)
         if in_fence is None:
@@ -373,11 +373,19 @@ def _split_tail_paragraphs(window: str) -> list[str]:
                     buf.clear()
                 continue
             if marker is not None:
-                in_fence = marker
+                ch, count = marker
+                rest = line.lstrip()[count:]
+                if ch == "~" or "`" not in rest:
+                    in_fence = marker
             buf.append(line)
         else:
             buf.append(line)
-            if marker == in_fence and line.strip().strip(in_fence[0]) == "":
+            if (
+                marker is not None
+                and marker[0] == in_fence[0]
+                and marker[1] >= in_fence[1]
+                and line.strip().strip(in_fence[0]) == ""
+            ):
                 in_fence = None
     if buf:
         paragraphs.append("\n".join(buf).strip())

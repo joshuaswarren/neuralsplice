@@ -1360,6 +1360,14 @@ def test_single_message_tail_query_extraction_and_zero_overlap_needle_preservati
     assert "print(missing_variable_that_is_not_defined)" in extracted_multi
     assert extracted_multi == "Why does this fail?\n\n```py\nx = 1\n\nprint(missing_variable_that_is_not_defined)\n```"
 
+    # Nested four-backtick fence containing a three-backtick example stays atomic and keeps the question.
+    nested_fence_code = (
+        "````markdown\n```py\nx = 1\n```\n\nExpected output:\n\n"
+        "The program should print the number one.\n````"
+    )
+    nested_prompt = "doc " * 500 + "\n\nWhy does this fail?\n\n" + nested_fence_code
+    assert _tail_query_from_text(nested_prompt) == f"Why does this fail?\n\n{nested_fence_code}"
+
     # Two consecutive fenced code blocks also walk back to keep the question.
     fence2 = "```py\nprint(other)\n```"
     two_fences = f"{ws_doc}\n\nWhy do these two snippets diverge?\n\n{code_fence}\n\n{fence2}"
