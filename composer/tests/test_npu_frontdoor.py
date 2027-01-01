@@ -313,6 +313,7 @@ def test_zero_env_backward_compat_and_from_env_parsing(tmp_path: Path):
     assert mesh_default.npu_tree_pruner is None
     assert mesh_default.npu_watchdog is None
     assert mesh_default.npu_thinking_budget is None
+    assert mesh_default.npu_shield is None
     assert mesh_default.npu_status() == {
         "router": {"enabled": False},
         "multimodal": {"enabled": False},
@@ -320,6 +321,7 @@ def test_zero_env_backward_compat_and_from_env_parsing(tmp_path: Path):
         "tree_pruner": {"enabled": False},
         "watchdog": {"enabled": False},
         "thinking_budget": {"enabled": False},
+        "prompt_shield": {"enabled": False},
     }
 
     assert NpuFleetRouter.from_env({}) is None
@@ -349,6 +351,7 @@ def test_zero_env_backward_compat_and_from_env_parsing(tmp_path: Path):
         "SPLICE_NPU_TREE_PRUNER": "true",
         "SPLICE_NPU_WATCHDOG": "yes",
         "SPLICE_NPU_THINKING_BUDGET": "1",
+        "SPLICE_NPU_SHIELD": "1",
     }
     mesh_all = fleet_mesh.FleetMeshRouter.from_env_defaults(cfg, env=full_env)
     assert mesh_all.npu_router is not None
@@ -364,6 +367,7 @@ def test_zero_env_backward_compat_and_from_env_parsing(tmp_path: Path):
     assert mesh_all.npu_tree_pruner is not None and mesh_all.npu_tree_pruner.hub_sock == sock
     assert mesh_all.npu_watchdog is not None and mesh_all.npu_watchdog.hub_sock == sock
     assert mesh_all.npu_thinking_budget is not None and mesh_all.npu_thinking_budget.hub_sock == sock
+    assert mesh_all.npu_shield is not None and mesh_all.npu_shield.hub_sock == sock
 
 
 @pytest.mark.parametrize("auto_model", ["auto", "splice/auto"])
@@ -1054,6 +1058,7 @@ def test_mesh_server_npu_endpoints_and_ready_healthcheck(tmp_path: Path):
                     "tree_pruner",
                     "watchdog",
                     "thinking_budget",
+                    "prompt_shield",
                 }
                 assert status_doc["tree_pruner"]["npu_calls"] == 1
                 assert status_doc["kv_evict"]["npu_calls"] == 1
