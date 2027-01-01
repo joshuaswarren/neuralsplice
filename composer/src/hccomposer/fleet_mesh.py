@@ -1855,6 +1855,7 @@ class FleetMeshRouter:
         npu_shield: Any = None,
         npu_cache: Any = None,
         npu_tool_pruner: Any = None,
+        npu_turn_compactor: Any = None,
     ) -> None:
         self.config = config
         self._clock = clock
@@ -1869,9 +1870,11 @@ class FleetMeshRouter:
         self.npu_shield = npu_shield
         self.npu_cache = npu_cache
         self.npu_tool_pruner = npu_tool_pruner
+        self.npu_turn_compactor = npu_turn_compactor
         self._ondemand_kv: Any = None
         self._ondemand_pruner: Any = None
         self._ondemand_tool_pruner: Any = None
+        self._ondemand_turn_compactor: Any = None
         self._npu_env: dict[str, str] | None = None
         self._lock = threading.RLock()
         # Bounded LRU: (prefix_hash, model_key) -> (endpoint_id, expires_at)
@@ -2001,6 +2004,15 @@ class FleetMeshRouter:
             tool_pruner = NpuToolSetPruner.from_env(source)
             if tool_pruner is not None:
                 init_kwargs["npu_tool_pruner"] = tool_pruner
+        if (
+            "npu_turn_compactor" not in init_kwargs
+            and str(source.get("SPLICE_NPU_TURN_COMPACT", "") or "").strip().lower() in _HEADER_TRUE
+        ):
+            from hccomposer.npu_turn_compactor import NpuTurnCompactor
+
+            turn_compactor = NpuTurnCompactor.from_env(source)
+            if turn_compactor is not None:
+                init_kwargs["npu_turn_compactor"] = turn_compactor
         router = cls(config, **init_kwargs)
         if env is not None:
             router._npu_env = {
@@ -2545,6 +2557,16 @@ class FleetMeshRouter:
                 self._ondemand_tool_pruner = NpuToolSetPruner.from_env_ondemand(self._npu_env)
             return self._ondemand_tool_pruner
 
+    def _get_turn_compactor(self) -> Any:
+        if self.npu_turn_compactor is not None:
+            return self.npu_turn_compactor
+        with self._lock:
+            if self._ondemand_turn_compactor is None:
+                from hccomposer.npu_turn_compactor import NpuTurnCompactor
+
+                self._ondemand_turn_compactor = NpuTurnCompactor.from_env_ondemand(self._npu_env)
+            return self._ondemand_turn_compactor
+
     def _prepare_npu_pre_cache(
         self,
         body: Mapping[str, Any],
@@ -2614,7 +2636,7 @@ class FleetMeshRouter:
         *,
         endpoint_path: str = "/v1/chat/completions",
     ) -> tuple[Mapping[str, Any], dict[str, str], dict[str, Any]]:
-        """Run Invention #10 (agentic tool-set pruner) and #1 (sparse-KV compactor)."""
+        """Run Invention #10 (tool pruner), #11 (multi-turn compactor), and #1 (sparse-KV compactor)."""
         eff_body: Mapping[str, Any] = body
         extra_headers: dict[str, str] = {}
         meta: dict[str, Any] = {}
@@ -2636,6 +2658,21 @@ class FleetMeshRouter:
                     extra_headers.update(prune_res.response_headers())
                     meta["npu_tool_pruner"] = prune_res.to_dict()
 
+            turn_compact_flag = _header_flag(headers, "X-NeuralSplice-NPU-Turn-Compact")
+            if turn_compact_flag is False:
+                if self.npu_turn_compactor is not None:
+                    note_bypass = getattr(self.npu_turn_compactor, "note_bypass", None)
+                    if callable(note_bypass):
+                        note_bypass(eff_body)
+            elif turn_compact_flag is True or (
+                self.npu_turn_compactor is not None and getattr(self.npu_turn_compactor, "enabled", True)
+            ):
+                turn_compactor = self._get_turn_compactor()
+                eff_body, compact_res = turn_compactor.compact_request(eff_body, force=turn_compact_flag)
+                if not compact_res.bypassed:
+                    extra_headers.update(compact_res.response_headers())
+                    meta["npu_turn_compactor"] = compact_res.to_dict()
+
         kv_flag = _header_flag(headers, "X-Splice-Sparse-KV")
         if kv_flag is not False and (self.npu_kv_compactor is not None or kv_flag is True):
             compactor = self._get_kv_compactor()
@@ -2653,7 +2690,7 @@ class FleetMeshRouter:
         *,
         endpoint_path: str = "/v1/chat/completions",
     ) -> tuple[Mapping[str, Any], dict[str, str], dict[str, Any], Any | None]:
-        """Run Invention #8 (prompt shield), #3 (multimodal), #6 (thinking), #10 (tool pruner), and #1 (sparse-KV)."""
+        """Run pre-cache (#8 shield, #3 multimodal, #6 thinking) and post-cache (#10 tools, #11 turns, #1 KV) hooks."""
         eff_body, extra_headers, meta, tb_decision = self._prepare_npu_pre_cache(body, headers)
         eff_body, post_headers, post_meta = self._prepare_npu_post_cache(
             eff_body, headers, endpoint_path=endpoint_path
@@ -2853,6 +2890,16 @@ class FleetMeshRouter:
                     and getattr(self.npu_kv_compactor, "enabled", True)
                 ):
                     extra_part["sparse_kv"] = "auto"
+                if endpoint_path == "/v1/chat/completions":
+                    turn_compact_flag = _header_flag(headers, "X-NeuralSplice-NPU-Turn-Compact")
+                    if turn_compact_flag is True:
+                        extra_part["turn_compact"] = "force"
+                    elif (
+                        turn_compact_flag is None
+                        and self.npu_turn_compactor is not None
+                        and getattr(self.npu_turn_compactor, "enabled", True)
+                    ):
+                        extra_part["turn_compact"] = "auto"
                 cache_res = (
                     self.npu_cache.lookup(
                         effective_body, endpoint_path=endpoint_path, extra_partition=extra_part
@@ -3317,6 +3364,7 @@ class FleetMeshRouter:
             "prompt_shield": _tele(self.npu_shield),
             "semantic_cache": _tele(self.npu_cache),
             "tool_pruner": _tele(self.npu_tool_pruner or self._ondemand_tool_pruner),
+            "turn_compactor": _tele(self.npu_turn_compactor or self._ondemand_turn_compactor),
         }
 
     def prune_tree(self, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -3582,6 +3630,13 @@ def make_mesh_server(router: FleetMeshRouter, bind: str = "127.0.0.1", port: int
                     stats_fn = getattr(pruner, "stats", None) or getattr(pruner, "telemetry", None)
                     if callable(stats_fn):
                         health_payload["npu_tool_pruner"] = stats_fn()
+                turn_compactor = router.npu_turn_compactor or router._ondemand_turn_compactor
+                if turn_compactor is not None:
+                    tc_stats_fn = getattr(turn_compactor, "stats", None) or getattr(
+                        turn_compactor, "telemetry", None
+                    )
+                    if callable(tc_stats_fn):
+                        health_payload["npu_turn_compactor"] = tc_stats_fn()
                 self._reply(200, health_payload)
             elif path == "/v1/models":
                 self._reply(
