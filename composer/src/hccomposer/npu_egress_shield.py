@@ -70,7 +70,7 @@ _ASSIGN_RE = re.compile(
     r"(?P<prefix>"
     r"(?:(?<=\")|(?<=')|(?<![A-Za-z0-9]))"
     r"(?P<key>AWS_SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|DB_PASSWORD|DATABASE_URL)"
-    r"[\"']?[ \t]*[:=][ \t]*(?P<quote>[\"']?)"
+    r"[\"']?[ \t]*[:=][ \t]*(?:\r?\n[ \t]*)?(?P<quote>[\"']?)"
     r")"
     r"(?P<val>[^\s\"'`]{12,})",
     re.IGNORECASE,
@@ -109,7 +109,7 @@ _ASSIGN_PLACEHOLDER_HINTS: tuple[str, ...] = (
 _STREAM_TAIL_ASSIGN_RE = re.compile(
     r"(?:(?<=\")|(?<=')|(?<![A-Za-z0-9]))"
     r"(?:AWS_SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|DB_PASSWORD|DATABASE_URL)"
-    r"[\"']?[ \t]*[:=][ \t]*[\"']?[^\s\"'`]*$",
+    r"[\"']?[ \t]*[:=][ \t]*(?:\r?\n[ \t]*)?[\"']?[^\s\"'`]*$",
     re.IGNORECASE,
 )
 _STREAM_TAIL_TOKEN_RE = re.compile(
@@ -210,7 +210,7 @@ def _is_secret_database_url(val: str) -> bool:
     except ValueError:
         return False
     scheme = parsed.scheme.lower()
-    if not scheme or not parsed.netloc:
+    if not scheme or "://" not in val:
         return False
     if parsed.username is not None or parsed.password is not None:
         return True
