@@ -688,6 +688,7 @@ class _PrefixEntry:
     key: str
     prompt_tokens: int
     seq: int = 0
+    namespace: str = "tinyclip"
 
 
 class SemanticPrefixCache:
@@ -724,20 +725,23 @@ class SemanticPrefixCache:
         *,
         key: str | None = None,
         prompt_tokens: int = 0,
+        namespace: str = "tinyclip",
     ) -> str:
         """Insert or refresh a backend's prompt embedding, evicting LRU over cap."""
         unit = _l2_normalize(np.asarray(embedding, dtype=np.float32))
         if unit.size == 0 or float(np.linalg.norm(unit)) <= 1e-12:
             return ""
+        ns = str(namespace or "").strip().lower() or "tinyclip"
         with self._lock:
             self._seq += 1
-            entry_key = key if key else f"{backend}#{self._seq}"
+            entry_key = (key if ns == "tinyclip" else f"{ns}\x00{key}") if key else f"{ns}:{backend}#{self._seq}"
             self._entries[entry_key] = _PrefixEntry(
                 backend=backend,
                 embedding=unit,
                 key=entry_key,
                 prompt_tokens=max(0, int(prompt_tokens)),
                 seq=self._seq,
+                namespace=ns,
             )
             self._entries.move_to_end(entry_key)
             self.records += 1
@@ -751,6 +755,7 @@ class SemanticPrefixCache:
         embedding: Sequence[float] | np.ndarray | None,
         *,
         allowed_backends: Collection[str] | None = None,
+        namespace: str | None = None,
     ) -> PrefixMatch | None:
         """Return the highest-cosine entry regardless of threshold (no hit/miss side effects)."""
         if embedding is None:
@@ -759,12 +764,15 @@ class SemanticPrefixCache:
         if query.size == 0 or float(np.linalg.norm(query)) <= 1e-12:
             return None
         allowed = set(allowed_backends) if allowed_backends is not None else None
+        ns = str(namespace).strip().lower() if namespace is not None else None
         best_key: str | None = None
         best_entry: _PrefixEntry | None = None
         best_sim = -math.inf
         best_seq = -1
         with self._lock:
             for k, entry in self._entries.items():
+                if ns is not None and entry.namespace != ns:
+                    continue
                 if allowed is not None and entry.backend not in allowed:
                     continue
                 if entry.embedding.shape != query.shape:
@@ -790,11 +798,12 @@ class SemanticPrefixCache:
         *,
         allowed_backends: Collection[str] | None = None,
         min_similarity: float | None = None,
+        namespace: str | None = None,
     ) -> PrefixMatch | None:
         """Find the warmest semantic match at or above ``similarity_threshold``."""
         thresh = self.similarity_threshold if min_similarity is None else min_similarity
         with self._lock:
-            match = self.best_match(embedding, allowed_backends=allowed_backends)
+            match = self.best_match(embedding, allowed_backends=allowed_backends, namespace=namespace)
             if match is None or match.similarity < thresh:
                 self.misses += 1
                 return None
@@ -1033,6 +1042,20 @@ def parse_npu_tier_endpoints(env: Mapping[str, str] | None = None) -> dict[str, 
     return out or None
 
 
+DEFAULT_EMBED_MODEL = "tinyclip"
+SUPPORTED_EMBED_MODELS: frozenset[str] = frozenset({"tinyclip", "siglip2", "siglip2-b-16", "siglip2_text"})
+
+
+def normalize_embed_model(value: str | None) -> str:
+    """Validate and normalize an NPU embedding model selector (default ``tinyclip``)."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return DEFAULT_EMBED_MODEL
+    if raw not in SUPPORTED_EMBED_MODELS:
+        raise ValueError(f"embed_model must be one of {sorted(SUPPORTED_EMBED_MODELS)}, got {value!r}")
+    return raw
+
+
 class NpuFleetRouter:
     """Semantic prefix + Hailo-10H Augur cost router with fail-open CPU fallback."""
 
@@ -1041,6 +1064,7 @@ class NpuFleetRouter:
         *,
         hub_sock: str = "/tmp/hailo-hub.sock",
         hub_http_url: str = "http://127.0.0.1:8895",
+        embed_model: str = DEFAULT_EMBED_MODEL,
         augur_slot: str = "augur_cost",
         weights: AugurWeights | None = None,
         tier_backends: Mapping[str, str] | None = None,
@@ -1052,6 +1076,7 @@ class NpuFleetRouter:
     ) -> None:
         self.hub_sock = hub_sock
         self.hub_http_url = hub_http_url.rstrip("/")
+        self.embed_model = normalize_embed_model(embed_model)
         self.augur_slot = augur_slot
         self.weights = weights if weights is not None else default_augur_weights()
         self.tier_backends = (
@@ -1088,6 +1113,7 @@ class NpuFleetRouter:
             return None
         hub_sock = str(source.get("SPLICE_HAILO_HUB_SOCK", "") or "").strip() or "/tmp/hailo-hub.sock"
         hub_url = str(source.get("SPLICE_NPU_HUB_URL", "") or "").strip() or "http://127.0.0.1:8895"
+        embed_model = normalize_embed_model(source.get("SPLICE_NPU_EMBED_MODEL"))
         thresh_raw = str(source.get("SPLICE_NPU_PREFIX_THRESHOLD", "") or "").strip()
         threshold = float(thresh_raw) if thresh_raw else 0.72
         if not math.isfinite(threshold) or not -1.0 <= threshold <= 1.0:
@@ -1096,6 +1122,7 @@ class NpuFleetRouter:
         return cls(
             hub_sock=hub_sock,
             hub_http_url=hub_url,
+            embed_model=embed_model,
             tier_backends=tier_endpoints,
             prefix_sim_threshold=threshold,
         )
@@ -1106,6 +1133,7 @@ class NpuFleetRouter:
                 "enabled": True,
                 "hub_sock": self.hub_sock,
                 "hub_http_url": self.hub_http_url,
+                "embed_model": self.embed_model,
                 "augur_slot": self.augur_slot,
                 "prefix_sim_threshold": self.prefix_sim_threshold,
                 "requests": self._requests,
@@ -1127,7 +1155,7 @@ class NpuFleetRouter:
                 return None, 0.0
         if not self.hub_http_url:
             return None, 0.0
-        payload = json.dumps({"input": prompt}).encode("utf-8")
+        payload = json.dumps({"model": self.embed_model, "input": prompt}).encode("utf-8")
         req = urllib.request.Request(
             f"{self.hub_http_url}/v1/embeddings",
             data=payload,
@@ -1212,8 +1240,13 @@ class NpuFleetRouter:
                 emb,
                 allowed_backends=available_backends,
                 min_similarity=self.prefix_sim_threshold,
+                namespace=self.embed_model,
             )
-            best_any = match or self.prefix_cache.best_match(emb, allowed_backends=available_backends)
+            best_any = match or self.prefix_cache.best_match(
+                emb,
+                allowed_backends=available_backends,
+                namespace=self.embed_model,
+            )
             prefix_sim = best_any.similarity if best_any is not None else 0.0
             prefix_backend = match.backend if match is not None else None
         else:
@@ -1248,7 +1281,12 @@ class NpuFleetRouter:
                     target_backend = avail[0]
 
         if record_prefix and use_prefix_cache and emb is not None:
-            self.prefix_cache.record(target_backend, emb, prompt_tokens=context_tokens)
+            self.prefix_cache.record(
+                target_backend,
+                emb,
+                prompt_tokens=context_tokens,
+                namespace=self.embed_model,
+            )
 
         with self._stats_lock:
             self._requests += 1

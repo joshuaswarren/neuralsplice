@@ -43,8 +43,10 @@ from hccomposer.npu_router import (
     CMD_INFER_BATCH as CMD_INFER_BATCH,
 )
 from hccomposer.npu_router import (
+    DEFAULT_EMBED_MODEL,
     HailoHubSocketClient,
     HailoHubSocketError,
+    normalize_embed_model,
 )
 
 DEFAULT_HAILO_HUB_SOCK = "/tmp/hailo-hub.sock"
@@ -570,6 +572,7 @@ class NpuSparseKvCompactor:
         *,
         hub_sock: str = DEFAULT_HAILO_HUB_SOCK,
         hub_http_url: str | None = None,
+        embed_model: str = DEFAULT_EMBED_MODEL,
         slot: str = CODA_KV_SLOT,
         enabled: bool = True,
         min_chars: int = 16000,
@@ -598,6 +601,7 @@ class NpuSparseKvCompactor:
 
         self.hub_sock = hub_sock
         self.hub_http_url = clean_url
+        self.embed_model = normalize_embed_model(embed_model)
         self.slot = slot
         self.enabled = bool(enabled)
         self.min_chars = int(min_chars)
@@ -640,6 +644,7 @@ class NpuSparseKvCompactor:
         return cls(
             hub_sock=str(source.get("SPLICE_HAILO_HUB_SOCK", "") or "").strip() or DEFAULT_HAILO_HUB_SOCK,
             hub_http_url=hub_url,
+            embed_model=normalize_embed_model(source.get("SPLICE_NPU_EMBED_MODEL")),
             min_chars=_env_int(source, "SPLICE_NPU_KV_EVICT_MIN_CHARS", 16000, min_val=0),
             keep_ratio=_env_float(source, "SPLICE_NPU_KV_EVICT_KEEP_RATIO", 0.35, min_val=0.01, max_val=1.0),
             sink_pages=_env_int(source, "SPLICE_NPU_KV_EVICT_SINK_PAGES", 2, min_val=0),
@@ -651,7 +656,7 @@ class NpuSparseKvCompactor:
         assert self.hub_http_url is not None
         req = urllib.request.Request(
             f"{self.hub_http_url}/v1/embeddings",
-            data=json.dumps({"input": payload_input}).encode("utf-8"),
+            data=json.dumps({"model": self.embed_model, "input": payload_input}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -714,7 +719,8 @@ class NpuSparseKvCompactor:
             return None, 0.0
         t0 = time.perf_counter()
         all_texts = [query, *(pages[i] for i in middle_indices)]
-        keys = [sha256(txt.encode("utf-8", errors="surrogatepass")).digest() for txt in all_texts]
+        model_prefix = f"{self.embed_model}\x00".encode()
+        keys = [sha256(model_prefix + txt.encode("utf-8", errors="surrogatepass")).digest() for txt in all_texts]
         cached = self._embed_cache.get_many(keys)
 
         hits = 0
@@ -964,6 +970,7 @@ class NpuSparseKvCompactor:
                 "enabled": self.enabled,
                 "hub_sock": self.hub_sock,
                 "hub_http_url": self.hub_http_url,
+                "embed_model": self.embed_model,
                 "slot": self.slot,
                 "min_chars": self.min_chars,
                 "keep_ratio": self.keep_ratio,
