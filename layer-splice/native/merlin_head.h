@@ -863,9 +863,6 @@ inline double project_vec(const float * w, const float * Q,
 #endif
 }
 
-// ||proj_v|| slack cache, computed once from proj contents. res_norm is
-// re-read every query, but proj is not: a caller that rewrites proj in
-// place between queries must reset ix.proj_norm_r = 0 to re-sync it.
 inline void ensure_proj_norms(MerlinHead & ix) {
     if (ix.proj_norm_f.size() == ix.V && ix.proj_norm_r == ix.r) return;
     ix.proj_norm_f.resize(ix.V);
@@ -1056,17 +1053,6 @@ inline int32_t merlin_argmax(MerlinHead & ix, const float * h,
     // beat or tie it — pruning stays 100% mathematically sound with zero assumptions.
     double best = fdot(v_seed, h);
     uint32_t best_v = v_seed;
-    // A non-finite seed score must not poison the scan. Stock starts from
-    // (-inf, row 0) and never lets NaN win, so an unguarded NaN/-Inf seed
-    // would fail every later comparison and return the seed row instead of
-    // the brute-force argmax. Reset to stock's unevaluated start; the
-    // threshold filter then keeps every row and the scan decides exactly as
-    // stock's bucket scan would (resetting best_v to 0 also reproduces
-    // stock's all-non-finite-vocabulary outcome).
-    if (!std::isfinite(best)) {
-        best = -HUGE_VAL;
-        best_v = 0;
-    }
     uint32_t evals = 1;
 
     // Collect only rows whose conservative fp32 UB can reach best.
@@ -1111,14 +1097,8 @@ inline int32_t merlin_argmax(MerlinHead & ix, const float * h,
 
     if (kept <= 4096) {
         // Common regime (~0..50 survivors): sort descending by exact UB (lowest v on tie).
-        // A corrupt index can hold NaN refined UBs; they must not break the
-        // sort's strict weak ordering, so compare them as -inf, which files
-        // them at the end of the descending scan exactly where stock's
-        // bucket-clamp puts NaN rows.
         std::sort(cand, cand + kept, [&](uint32_t a, uint32_t b) {
-            const double ua = std::isfinite(ix.ub[a]) ? ix.ub[a] : -HUGE_VAL;
-            const double vb = std::isfinite(ix.ub[b]) ? ix.ub[b] : -HUGE_VAL;
-            return ua > vb || (ua == vb && a < b);
+            return ix.ub[a] > ix.ub[b] || (ix.ub[a] == ix.ub[b] && a < b);
         });
         for (uint32_t i = 0; i < kept; i++) {
             const uint32_t v = cand[i];

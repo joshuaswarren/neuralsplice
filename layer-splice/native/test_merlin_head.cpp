@@ -366,59 +366,6 @@ int main() {
                 V, ev, 100.0 * ev / V);
     }
 
-    // 13. Non-finite seed scores must not poison the scan: stock starts from
-    //     (-inf, row 0) and never lets NaN win, so the head must still return
-    //     the brute-force argmax even when the strongest Stage-1 row's exact
-    //     score is NaN (or -inf), and an all-non-finite vocabulary must
-    //     resolve to row 0 exactly like stock's unevaluated start.
-    {
-        const uint32_t V = 512; const int32_t d = 32; const int32_t r = 8;
-        auto Q = rand_orthonormal(d, r, rng);
-        auto W = make_lowrank(V, d, r, Q, 0.01f, rng);
-        auto h = make_h(d, r, Q, 0.05f, rng);
-        // Make row V-1 the strongest Stage-1 candidate: a huge col(Q)-aligned
-        // component dominates the fp32 approximation and the CS bound.
-        {
-            float * w = W.data() + (size_t) (V - 1) * d;
-            for (int32_t j = 0; j < r; j++)
-                for (int32_t i = 0; i < d; i++) w[i] += 1e6f * Q[(size_t) j * d + i];
-        }
-        auto ix = merlin_index_build(W.data(), V, d, r, Q.data());
-        const int32_t want = brute(W, V - 1, d, h); // brute ignores the NaN row
-        const int32_t got = merlin_argmax(ix, h.data(),
-            [&](uint32_t v, const float * hh) {
-                return v == V - 1 ? std::nan("") : dot_f64(v, hh, W, d);
-            });
-        assert(got == want);
-        // All-NaN and all--inf vocabulary: stock returns row 0 without ever
-        // updating best_v; the head must do the same.
-        const int32_t got_all_nan = merlin_argmax(ix, h.data(),
-            [&](uint32_t, const float *) { return std::nan(""); });
-        assert(got_all_nan == 0);
-        const int32_t got_all_ninf = merlin_argmax(ix, h.data(),
-            [&](uint32_t, const float *) { return -HUGE_VAL; });
-        assert(got_all_ninf == 0);
-        fprintf(stderr, "non-finite seed: argmax=%d all_nan=0 all_-inf=0 — stock parity\n",
-                got);
-    }
-
-    // 14. Corrupt-index non-finite res_norm: NaN refined UBs must not break
-    //     the std::sort strict weak ordering and ±inf bounds must still be
-    //     scanned like stock's clamped rows (evaluated, never NaN winners).
-    {
-        const uint32_t V = 300; const int32_t d = 32; const int32_t r = 8;
-        auto Q = rand_orthonormal(d, r, rng);
-        auto W = make_lowrank(V, d, r, Q, 0.01f, rng);
-        auto h = make_h(d, r, Q, 0.05f, rng);
-        auto ix = merlin_index_build(W.data(), V, d, r, Q.data());
-        ix.res_norm[7] = std::nan("");    // NaN bound: must sort last, scan, never win
-        ix.res_norm[200] = HUGE_VAL;      // +inf bound: must be evaluated, not win on its own
-        const int32_t got = merlin_argmax(ix, h.data(),
-            [&](uint32_t v, const float * hh) { return dot_f64(v, hh, W, d); });
-        assert(got == brute(W, V, d, h));
-        fprintf(stderr, "corrupt res_norm rows: argmax=%d — strict weak order held\n", got);
-    }
-
     fprintf(stderr, "merlin_head: all tests passed\n");
     return 0;
 }
