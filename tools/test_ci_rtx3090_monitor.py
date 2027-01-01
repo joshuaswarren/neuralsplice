@@ -38,6 +38,7 @@ def api(monkeypatch):
     gist = {"id": monitor.GIST, "owner": {"login": "wjarka"}, "history": [{"version": REVISION}],
             "files": {monitor.REPORT: {"truncated": False, "content": GATES}}}
     pages = [[]]
+    created = []  # the P0 trackers the monitor POSTed, in order
     monkeypatch.setenv("GITHUB_TOKEN", "example-token")
 
     def fetch(request, timeout):
@@ -49,6 +50,18 @@ def api(monkeypatch):
             # it with 403 (run of 2027-01-01T04:15Z).
             assert request.get_header("Authorization") is None
             data = gist
+        elif request.selector == f"/repos/{monitor.REPO}/issues":
+            # The P0 auto-create (G33) is a bare POST: no query string, token
+            # required, and the report permalink must be in the body.
+            assert request.get_method() == "POST"
+            assert request.get_header("Authorization") == "Bearer example-token"
+            body = json.loads(request.data)
+            assert body["title"].startswith("P0: RTX 3090 retest regression detected")
+            assert body["body"] and "rtx-3090-retest" in body["labels"]
+            created.append(body)
+            number = 900 + len(created)
+            data = {"number": number,
+                    "html_url": f"https://github.com/{monitor.REPO}/issues/{number}"}
         else:
             assert request.get_header("Authorization") == "Bearer example-token"
             prefix = f"/repos/{monitor.REPO}/issues?state=open&per_page=100&page="
@@ -57,7 +70,7 @@ def api(monkeypatch):
         return io.BytesIO(json.dumps(data).encode())
 
     monkeypatch.setattr(monitor, "urlopen", fetch)
-    return gist, pages
+    return gist, pages, created
 
 
 @pytest.mark.parametrize("text,expected", [
@@ -78,12 +91,16 @@ def test_verdict(text, expected):
 
 
 def test_uncovered_then_covered_then_new_revision(api, capsys):
-    gist, pages = api
+    gist, pages, created = api
     assert monitor.main() == 1
-    assert f"Addresses {LINK}" in capsys.readouterr().err
+    out = capsys.readouterr()
+    assert f"Addresses {LINK}" in out.err
+    assert "Created P0 issue:" in out.out, "an uncovered regression opens its P0 tracker"
+    assert len(created) == 1
     pages[0].append(item(42, body=f"Addresses {LINK}", pr=True))
     assert monitor.main() == 0
     assert "open PR #42" in capsys.readouterr().out
+    assert len(created) == 1, "a covered regression opens no tracker"
     gist["history"].insert(0, {"version": "b" * 40})
     assert monitor.main() == 1
     gist["files"][monitor.REPORT]["content"] = "Overall: PASS"
@@ -91,7 +108,7 @@ def test_uncovered_then_covered_then_new_revision(api, capsys):
 
 
 def test_only_a_linked_fix_pr_counts(api):
-    _, pages = api
+    _, pages, _ = api
     pages[0].extend([
         item(1, f"Addresses {LINK}"),  # issue, not a PR
         item(2, "Fix RTX 3090", body=f"See {LINK}", pr=True, labelled=True),
@@ -104,7 +121,7 @@ def test_only_a_linked_fix_pr_counts(api):
 
 
 def test_tracking_issue_and_paginated_fix(api):
-    _, pages = api
+    _, pages, _ = api
     pages[0] = [item(n) for n in range(1, 100)] + [item(100, body=LINK, labelled=True)]
     pages.append([item(101, "Fixes #1000", pr=True)])
     assert monitor.main() == 1
@@ -113,7 +130,7 @@ def test_tracking_issue_and_paginated_fix(api):
 
 
 def test_independent_reports_need_independent_coverage(api):
-    gist, pages = api
+    gist, pages, _ = api
     gist["files"][monitor.REPORT]["content"] = "Status: PASS"
     pages[0] = [item(1, "RTX 3090 retest: FAIL"), item(2, "Regression: unrelated", author="wjarka")]
     assert monitor.main() == 0
@@ -127,7 +144,7 @@ def test_independent_reports_need_independent_coverage(api):
 
 @pytest.mark.parametrize("bad", ["owner", "truncated", "unknown", "closed", "merged", "shape"])
 def test_invalid_or_incomplete_answers_fail_closed(api, bad):
-    gist, pages = api
+    gist, pages, created = api
     pr = item(9, f"Addresses {LINK}", pr=True)
     pages[0].append(pr)
     if bad == "owner":
@@ -143,6 +160,7 @@ def test_invalid_or_incomplete_answers_fail_closed(api, bad):
     else:
         pages[0] = {}
     assert monitor.main() == 2
+    assert created == [], "a fail-closed poll opens no tracker"
 
 
 def test_rate_limit_is_not_a_pass(monkeypatch, capsys):
@@ -159,7 +177,7 @@ def test_rate_limit_is_not_a_pass(monkeypatch, capsys):
 def test_rate_limited_gist_read_is_retried_once(api, monkeypatch):
     """One 403 is the shared-runner burst (run of 2027-01-01T03:22Z): retry
     after the backoff instead of failing the poll."""
-    gist, _pages = api
+    gist, _pages, _created = api
     gist["files"][monitor.REPORT]["content"] = "Overall: PASS"
     state = {"blocked": True, "slept": None}
     monkeypatch.setattr(monitor.time, "sleep", lambda seconds: state.update(slept=seconds))
@@ -194,4 +212,7 @@ def test_scheduled_workflow_propagates_the_result():
     assert "workflow_dispatch:" in text
     assert "run: python3 tools/ci_rtx3090_monitor.py\n" in text
     assert "continue-on-error" not in text
-    assert ": write" not in text
+    # The P0 auto-create (G33) needs exactly issues: write; nothing broader.
+    assert "  issues: write\n" in text
+    for broad in ("contents: write", "pull-requests: write", "workflows: write", "packages: write"):
+        assert broad not in text
