@@ -1632,18 +1632,36 @@ def test_sticky_single_turn_never_hits_and_caller_scope_isolates_sessions():
 
     with _mock_rerank_hub(score_fn=_shifting_scorer) as (hub_url, _reqs):
         pruner = NpuToolSetPruner(hub_url=hub_url, top_k=8, min_tools=12)
-        # (a) Two identical single-turn Turn-1 requests NEVER sticky-hit each other.
+        # (a) Two identical single-turn Turn-1 requests NEVER sticky-hit each other
+        #     (including when preceded by a static assistant greeting).
         call_num[0] = 1
         out_s1, r_s1 = pruner.prune_request(single_turn)
         call_num[0] = 2
         out_s2, r_s2 = pruner.prune_request(single_turn)
 
+        greeted_turn1 = {
+            "model": "test-model",
+            "messages": [
+                {"role": "assistant", "content": "Welcome!"},
+                {"role": "user", "content": "Inspect GitHub PRs"},
+            ],
+            "tools": tools,
+        }
+        call_num[0] = 1
+        out_g1, r_g1 = pruner.prune_request(greeted_turn1)
+        call_num[0] = 2
+        out_g2, r_g2 = pruner.prune_request(greeted_turn1)
+
     assert r_s1.sticky == "seed"
     assert r_s2.sticky == "seed"
+    assert r_g1.sticky == "seed"
+    assert r_g2.sticky == "seed"
     assert pruner.stats()["sticky_hits"] == 0
     assert pruner.stats()["sticky_refreshes"] == 0
     assert any(t["function"]["name"].startswith("fs_") for t in out_s2["tools"])
     assert not any(t["function"]["name"].startswith("fs_") for t in out_s1["tools"])
+    assert any(t["function"]["name"].startswith("fs_") for t in out_g2["tools"])
+    assert not any(t["function"]["name"].startswith("fs_") for t in out_g1["tools"])
 
     # (b) Distinct caller-scoped identity fields (user, session_id, conversation_id, metadata.*) never share state.
     # (c) Same caller scope cleanly hits across Turn 1 (seed) -> Turn 2 (hit) -> Turn 3 (hit).

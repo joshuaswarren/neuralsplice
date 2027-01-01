@@ -237,14 +237,15 @@ def _extract_caller_scope(body: Mapping[str, Any]) -> dict[str, str]:
     return scope
 
 
-def _extract_session_info(body: Mapping[str, Any], tools: Sequence[Any]) -> tuple[str, int] | None:
-    """Return ``(session_key, non_system_msg_count)`` from full catalog + caller scope + root."""
+def _extract_session_info(body: Mapping[str, Any], tools: Sequence[Any]) -> tuple[str, bool] | None:
+    """Return ``(session_key, is_followup_turn)`` from full catalog + caller scope + root."""
     messages = body.get("messages")
     if not isinstance(messages, list):
         return None
     leading_system: list[list[str]] = []
     first_user: str | None = None
     non_system_count = 0
+    post_first_user_count = 0
     for msg in messages:
         if not isinstance(msg, Mapping):
             continue
@@ -254,7 +255,9 @@ def _extract_session_info(body: Mapping[str, Any], tools: Sequence[Any]) -> tupl
                 leading_system.append([role, _normalize_ws(_extract_message_text(msg))])
             continue
         non_system_count += 1
-        if role == "user" and first_user is None:
+        if first_user is not None:
+            post_first_user_count += 1
+        elif role == "user":
             text = _normalize_ws(_extract_message_text(msg))
             if text:
                 first_user = text
@@ -274,7 +277,7 @@ def _extract_session_info(body: Mapping[str, Any], tools: Sequence[Any]) -> tupl
         ensure_ascii=False,
         separators=(",", ":"),
     )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest(), non_system_count
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest(), post_first_user_count >= 1
 
 
 def _should_bypass_tool_choice(tool_choice: Any) -> bool:
@@ -687,14 +690,14 @@ class NpuToolSetPruner:
 
         with self._lock:
             if self.sticky and session_info is not None:
-                session_key, non_system_count = session_info
+                session_key, is_followup = session_info
                 final_kept, sticky_status = self._resolve_sticky_locked(
                     session_key,
                     tool_count,
                     must_have,
                     fresh_kept,
                     self._clock(),
-                    allow_hit=non_system_count >= 2,
+                    allow_hit=is_followup,
                 )
             else:
                 final_kept, sticky_status = fresh_kept, ""
