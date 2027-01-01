@@ -1,4 +1,0 @@
-chan drv2a dtype=4 cap=16384
-chan b2drv dtype=4 cap=4194304
-splice-core door on 127.0.0.1:18092
-splice-core door mode=managed-plain engine=unnamed: engine-native decode only, no Splice spec-decode active
