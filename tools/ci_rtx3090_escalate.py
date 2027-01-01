@@ -37,11 +37,14 @@ Exit codes:
      was not assigned
   2  the report or the open-issue list could not be proved; nothing written
 
-``GITHUB_TOKEN`` is sent on every call when present, the gist read included:
-the self-hosted runners share one egress IP, and anonymous api.github.com
-reads from that IP are rate-limited - the 2027-01-01 escalation run failed
-with HTTP 403 reading the gist while the token-authenticated gate on the
-same runner succeeded seconds earlier. ``--dry-run`` prints the writes and
+Gist reads stay anonymous and are retried once after a short backoff. Two
+HTTP 403s shaped this: the 2027-01-01T03:22Z run read the gist anonymously
+and the shared self-hosted runner's egress IP was burst-rate-limited while
+the token-authenticated gate on the same runner succeeded; the
+2027-01-01T04:15Z runs then showed the other side - ``GITHUB_TOKEN`` is an
+installation token and cannot read gists at all (public gists are
+anonymous-readable; the API answers 403 to installation tokens), so the
+token goes only on ``/repos/`` calls. ``--dry-run`` prints the writes and
 performs none.
 
 A FAIL report that names no 40-hex commit it tested (``git rev-parse HEAD``
@@ -58,6 +61,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -77,6 +81,7 @@ PER_PAGE = 100
 MAX_PAGES = 10
 MAX_BODY = 2_000_000
 TIMEOUT = 20.0
+GIST_RETRY_SECONDS = 8.0  # backoff before the one rate-limit retry
 
 # Created only when missing. Existing labels are not recolored.
 LABELS = {
@@ -136,18 +141,18 @@ def _token() -> str | None:
     return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or None
 
 
-def _call(method: str, url: str, timeout: float, payload: dict | None) -> tuple[int, Any, str]:
-    """One GitHub API call. Every call sends the token when one is set, the
-    gist read included: the self-hosted runners share one egress IP and
-    anonymous reads from it are rate-limited (HTTP 403, run of 2027-01-01).
-    """
+def _call(method: str, url: str, timeout: float, payload: dict | None,
+          authenticated: bool = True) -> tuple[int, Any, str]:
+    """One GitHub API call. Repo calls send the token when one is set; the
+    gist read stays anonymous even when one is set (an installation token
+    cannot read gists - 403, run of 2027-01-01T04:15Z)."""
     path = urllib.parse.urlparse(url).path
     request = urllib.request.Request(url, method=method)
     request.add_header("Accept", "application/vnd.github+json")
     request.add_header("X-GitHub-Api-Version", "2022-11-28")
     request.add_header("User-Agent", "neuralsplice-rtx-3090-escalate")
     token = _token()
-    if token:
+    if token and authenticated and path.startswith("/repos/"):
         request.add_header("Authorization", f"Bearer {token}")
     data = None
     if payload is not None:
@@ -341,9 +346,16 @@ def _has(names: set[str], label: str) -> bool:
 
 def latest_report(api: str, gist_id: str, author: str, report_file: str,
                   timeout: float) -> tuple[str, str]:
-    status, payload, _link = _call("GET", f"{api}/gists/{gist_id}", timeout, None)
+    """The gist is read anonymously; the shared runner IP is burst-rate-
+    limited (HTTP 403/429, run of 2027-01-01T03:22Z), so a rate-limited
+    read is retried once after a backoff instead of failing the SLA job."""
+    url = f"{api}/gists/{gist_id}"
+    status, payload, _link = _call("GET", url, timeout, None, authenticated=False)
+    if status in (403, 429):
+        time.sleep(min(GIST_RETRY_SECONDS, timeout))
+        status, payload, _link = _call("GET", url, timeout, None, authenticated=False)
     if status != 200 or not isinstance(payload, dict):
-        raise ReadError(f"HTTP {status} reading gist {gist_id}")
+        raise ReadError(f"HTTP {status} reading gist {gist_id} (retried after rate-limit backoff)")
     owner = payload.get("owner") if isinstance(payload.get("owner"), dict) else {}
     login = owner.get("login")
     if payload.get("id") != gist_id or not isinstance(login, str) or login.lower() != author.lower():
