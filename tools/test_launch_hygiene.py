@@ -251,6 +251,9 @@ def test_external_patch_budget():
     # the file format, and a 2564-row lfm3 snapshot/continuation probe went
     # 16/64 -> 64/64 greedy-exact with a byte-identical image round trip.
     # Measured total at this commit is 12094.
-    assert sum(len(path.read_bytes().splitlines()) for path in patches) <= 12094
+    # Budget 12094 -> 12116: the patch carries LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV
+    # (ranges + head per stream on save, replayed on restore) and the worker's
+    # LS_SNAP_EXACT_KV opt-in.
+    assert sum(len(path.read_bytes().splitlines()) for path in patches) <= 12116
     for path in [*patches, visitor, prefill, parity, winexact]:
         assert subprocess.check_output(["git", "apply", "--numstat", str(path)], cwd=ROOT).strip(), path

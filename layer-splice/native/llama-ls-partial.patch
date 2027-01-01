@@ -109,21 +109,21 @@ index 949114f..d07f2ae 100644
  bool common_speculative_process(common_speculative * spec, const common_batch & batch);
  
 diff --git a/include/llama.h b/include/llama.h
-index 9cc17a8..488d540 100644
+index 9cc17a8..e574b9f 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -46,7 +46,9 @@
- #define LLAMA_SESSION_VERSION 11
+@@ -935,6 +935,10 @@ extern "C" {
+ // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
+ #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
  
- #define LLAMA_STATE_SEQ_MAGIC   LLAMA_FILE_MAGIC_GGSQ
--#define LLAMA_STATE_SEQ_VERSION 4
-+// layersplice: v5 carries the saved cell ranges and stream heads so a lease
-+// restore lands cells at the same physical indices the live seq held
-+#define LLAMA_STATE_SEQ_VERSION 5
++// In-process LayerSplice snapshots only, for an exclusive single-sequence context.
++// Pass on both save and restore. Preserve all SWA cells, their indices, and the ring head.
++#define LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV (1u << 16)
++
+     typedef uint32_t llama_state_seq_flags;
  
- #ifdef __cplusplus
- extern "C" {
-@@ -1150,6 +1152,52 @@ extern "C" {
+     LLAMA_API size_t llama_state_seq_get_size_ext(
+@@ -1150,6 +1154,52 @@ extern "C" {
      // TODO: deprecate in favor of llama_get_logits_ith() (ref: https://github.com/ggml-org/llama.cpp/pull/14853#issuecomment-3113143522)
      LLAMA_API float * llama_get_logits(struct llama_context * ctx);
  
@@ -752,7 +752,7 @@ index 4406399..0f5a422 100644
      ggml_cgraph  * gf   = nullptr;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 80742ed..9d9bfe9 100644
+index 80742ed..7d10d1c 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1035,6 +1035,31 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
@@ -890,116 +890,138 @@ index 80742ed..9d9bfe9 100644
  const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
      GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
  
-@@ -2376,6 +2490,15 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2364,6 +2478,9 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
+     return gf;
+ }
  
-     io.write(&n_stream, sizeof(n_stream));
- 
-+    // layersplice: a lease restore needs the seq's full cell presence. The compact
-+    // SWA cache pads its attention KV length from the used cells, so a save that
-+    // drops SWA-masked cells restores a cache whose used count differs from a
-+    // continuous prefill's, and the padded reductions diverge. LS_STATE_KEEP_MASKED=1
-+    // saves masked cells too; the model masks them by position on read, so their
-+    // content contributes exactly zero to any query.
-+    static const bool ls_keep_masked_cells = getenv("LS_STATE_KEEP_MASKED") != nullptr &&
-+        atoi(getenv("LS_STATE_KEEP_MASKED")) != 0;
++// Distinguish an exact-layout image at the stream header, before any cell metadata is read.
++static constexpr uint32_t ls_exact_kv_header = 1u << 31;
 +
+ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+@@ -2374,7 +2491,12 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+         return;
+     }
+ 
+-    io.write(&n_stream, sizeof(n_stream));
++    const bool exact = flags & LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV;
++    if (exact && (seq_id != 0 || n_seq_max != 1 || n_stream != 1)) {
++        throw std::runtime_error("exact KV snapshots require an exclusive sequence");
++    }
++    const uint32_t stream_header = n_stream | (exact ? ls_exact_kv_header : 0);
++    io.write(&stream_header, sizeof(stream_header));
+ 
      for (uint32_t s = 0; s < n_stream; ++s) {
          cell_ranges_t cr { s, {} };
- 
-@@ -2394,7 +2517,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2394,7 +2516,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
              add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
  
              // check the cell is not SWA-masked
 -            if (add_cell && seq_id != -1) {
-+            if (add_cell && seq_id != -1 && !ls_keep_masked_cells) {
++            if (add_cell && seq_id != -1 && !exact) {
                  const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
  
                  add_cell = !is_masked;
-@@ -2431,6 +2554,20 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+@@ -2431,6 +2553,18 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
              continue;
          }
  
-+        // layersplice: save the source ranges and the stream head so a restore
-+        // can land cells at the same physical indices the live seq held. A
-+        // restore that re-places cells (find_slot) yields a cache whose rows a
-+        // continuous prefill would have in a different index order, and the
-+        // padded attention reductions then diverge at greedy near-ties.
-+        const uint32_t ls_n_ranges = (uint32_t) cr.data.size();
-+        io.write(&ls_n_ranges, sizeof(ls_n_ranges));
-+        for (const auto & ls_range : cr.data) {
-+            io.write(&ls_range.first,  sizeof(ls_range.first));
-+            io.write(&ls_range.second, sizeof(ls_range.second));
++        // Keep both occupied slots and the next scan position. Compaction on
++        // restore can change attention padding and summation order.
++        if (exact) {
++            const uint32_t n_ranges = cr.data.size();
++            io.write(&n_ranges, sizeof(n_ranges));
++            for (const auto & range : cr.data) {
++                io.write(&range.first,  sizeof(range.first));
++                io.write(&range.second, sizeof(range.second));
++            }
++            io.write(&v_heads[s], sizeof(v_heads[s]));
 +        }
-+        const uint32_t ls_head = v_heads[s];
-+        io.write(&ls_head, sizeof(ls_head));
 +
          state_write_meta(io, cr, seq_id);
          state_write_data(io, cr);
      }
-@@ -2492,10 +2629,50 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2466,10 +2600,14 @@ const slot_info_vec_t *   sinfos_in) {
+         throw std::runtime_error("failed to restore kv cache: mirrored slot layout has the wrong stream count");
+     }
+ 
+-    uint32_t n_stream_cur;
+-    io.read(&n_stream_cur, sizeof(n_stream_cur));
+-    if (n_stream_cur != n_stream) {
+-        throw std::runtime_error("n_stream mismatch");
++    const bool exact = flags & LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV;
++    if (exact && (seq_id != 0 || n_seq_max != 1 || n_stream != 1)) {
++        throw std::runtime_error("exact KV snapshots require an exclusive sequence");
++    }
++    uint32_t stream_header;
++    io.read(&stream_header, sizeof(stream_header));
++    if (stream_header != (n_stream | (exact ? ls_exact_kv_header : 0))) {
++        throw std::runtime_error("KV snapshot format or stream count mismatch");
+     }
+ 
+     // a whole-context restore replaces every stream, so the cache is emptied once here
+@@ -2492,10 +2630,47 @@ const slot_info_vec_t *   sinfos_in) {
  
          const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
  
-+        // layersplice: exact-layout replay. The image carries the saved cell
-+        // ranges and the stream head; rebuild the slot layout from them so the
-+        // restored seq occupies the same physical cells the live seq did. This
-+        // replaces find_slot (whose placement depends on the ring's history).
-+        uint32_t ls_n_ranges = 0;
-+        io.read(&ls_n_ranges, sizeof(ls_n_ranges));
-+        if (ls_n_ranges > (uint32_t) v_cells[strm].size()) {
-+            throw std::runtime_error("failed to restore kv cache: saved range count is out of bounds");
-+        }
-+        std::vector<std::pair<uint32_t, uint32_t>> ls_ranges(ls_n_ranges);
-+        for (auto & ls_range : ls_ranges) {
-+            io.read(&ls_range.first,  sizeof(ls_range.first));
-+            io.read(&ls_range.second, sizeof(ls_range.second));
-+        }
-+        uint32_t ls_head = 0;
-+        io.read(&ls_head, sizeof(ls_head));
-+
-+        const auto & ls_cells = v_cells[strm];
-+
-+        slot_info ls_layout = {
-+            /*.s0   =*/ strm,
-+            /*.s1   =*/ strm,
-+            /*.strm =*/ { },
-+            /*.idxs =*/ { },
-+        };
-+        ls_layout.resize(1);
-+        ls_layout.strm[0] = strm;
-+        ls_layout.idxs[0].reserve(cell_count);
-+        for (const auto & ls_range : ls_ranges) {
-+            if (ls_range.first > ls_range.second || ls_range.second > ls_cells.size()) {
-+                throw std::runtime_error("failed to restore kv cache: saved cell range is out of bounds");
++        slot_info saved_layout;
++        uint32_t saved_head = 0;
++        const slot_info * layout = sinfos_in ? &(*sinfos_in)[s] : nullptr;
++        if (exact) {
++            const uint32_t capacity = v_cells[strm].size();
++            uint32_t n_ranges;
++            io.read(&n_ranges, sizeof(n_ranges));
++            if (cell_count > capacity || n_ranges == 0 || n_ranges > cell_count) {
++                throw std::runtime_error("invalid exact KV snapshot range count");
 +            }
-+            for (uint32_t i = ls_range.first; i < ls_range.second; ++i) {
-+                ls_layout.idxs[0].push_back(i);
++            saved_layout.s0 = saved_layout.s1 = strm;
++            saved_layout.resize(1);
++            saved_layout.strm[0] = strm;
++            auto & indices = saved_layout.idxs[0];
++            indices.reserve(cell_count);
++            uint32_t prev_end = 0;
++            for (uint32_t r = 0; r < n_ranges; ++r) {
++                uint32_t begin, end;
++                io.read(&begin, sizeof(begin));
++                io.read(&end, sizeof(end));
++                if (begin < prev_end || begin >= end || end > capacity ||
++                        end - begin > cell_count - indices.size()) {
++                    throw std::runtime_error("invalid exact KV snapshot range");
++                }
++                for (uint32_t i = begin; i < end; ++i) {
++                    indices.push_back(i);
++                }
++                prev_end = end;
 +            }
-+        }
-+        if (ls_layout.idxs[0].size() != cell_count) {
-+            throw std::runtime_error("failed to restore kv cache: saved ranges do not cover the saved cell count");
++            io.read(&saved_head, sizeof(saved_head));
++            if (indices.size() != cell_count || saved_head > capacity ||
++                    (layout && (layout->n_stream() != 1 || layout->idxs[0] != indices))) {
++                throw std::runtime_error("invalid or inconsistent exact KV snapshot layout");
++            }
++            layout = &saved_layout;
 +        }
 +
          slot_info sinfo;
  
          bool res = true;
 -        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
-+        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : &ls_layout);
++        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, layout);
  
          try {
              res = res && state_read_data(io, strm, cell_count, sinfo);
-@@ -2508,6 +2685,10 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2508,6 +2683,10 @@ const slot_info_vec_t *   sinfos_in) {
              throw std::runtime_error("failed to restore kv cache");
          }
  
-+        // the restored seq resumes exactly where the live seq sat, so the next
-+        // find_slot scans in the same order a continuous prefill would
-+        v_heads[strm] = ls_head;
++        if (exact) {
++            v_heads[strm] = saved_head;
++        }
 +
          if (sinfos_out) {
              (*sinfos_out)[s] = sinfo;
          }
-@@ -2579,6 +2760,14 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
+@@ -2579,6 +2758,14 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
          for (const auto & range : cr.data) {
              const size_t range_size = range.second - range.first;
              const size_t buf_size = range_size * k_size_row;
