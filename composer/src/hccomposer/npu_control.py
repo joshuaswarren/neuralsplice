@@ -350,11 +350,49 @@ def _find_longest_text_block(body: Mapping[str, Any]) -> tuple[str | None, Any, 
     return best_kind, best_loc, best_text
 
 
-_BLANK_LINE_SPLIT_RE = re.compile(r"\r?\n[ \t]*\r?\n+")
+def _fence_marker(line: str) -> str | None:
+    stripped = line.lstrip()
+    if stripped.startswith("```"):
+        return "```"
+    if stripped.startswith("~~~"):
+        return "~~~"
+    return None
+
+
+def _split_tail_paragraphs(window: str) -> list[str]:
+    """Split a bounded tail window into paragraphs without breaking inside fenced code blocks."""
+    paragraphs: list[str] = []
+    buf: list[str] = []
+    in_fence: str | None = None
+    for line in window.splitlines():
+        marker = _fence_marker(line)
+        if in_fence is None:
+            if not line.strip():
+                if buf:
+                    paragraphs.append("\n".join(buf).strip())
+                    buf.clear()
+                continue
+            if marker is not None:
+                in_fence = marker
+            buf.append(line)
+        else:
+            buf.append(line)
+            if marker == in_fence and line.strip().strip(in_fence[0]) == "":
+                in_fence = None
+    if buf:
+        paragraphs.append("\n".join(buf).strip())
+    return [p for p in paragraphs if p]
 
 
 def _is_code_fence_paragraph(paragraph: str) -> bool:
-    return paragraph.startswith(("```", "~~~"))
+    if paragraph.startswith(("```", "~~~")):
+        return True
+    last_line = paragraph.rsplit("\n", 1)[-1]
+    if _fence_marker(last_line) is not None:
+        fence_lines = sum(1 for ln in paragraph.splitlines() if _fence_marker(ln) is not None)
+        if fence_lines == 1:
+            return True
+    return False
 
 
 def _tail_query_from_text(text: str) -> str:
@@ -363,7 +401,7 @@ def _tail_query_from_text(text: str) -> str:
     if len(stripped) <= 1024:
         return stripped[-512:]
     window = stripped[-1536:]
-    paragraphs = [p.strip() for p in _BLANK_LINE_SPLIT_RE.split(window) if p.strip()]
+    paragraphs = _split_tail_paragraphs(window)
     if len(paragraphs) < 2:
         return stripped[-512:]
 

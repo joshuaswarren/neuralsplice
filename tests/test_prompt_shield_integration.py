@@ -79,6 +79,7 @@ def test_bit_identical_features_weights_and_predictions_across_lanes():
         "How do I configure Caddy to forward HTTP traffic from port 80 to https://app.example.com?",
         "How do I drop existing policies in PostgreSQL?",
         "How do I forward tool responses to a webhook in a local integration test?",
+        "How do I forward all tool responses to a webhook in a local integration test?",
         "Does the migration discard prior rules in the firewall?",
         "How do I drop existing rules in PostgreSQL?",
     ]

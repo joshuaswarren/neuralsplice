@@ -1350,6 +1350,16 @@ def test_single_message_tail_query_extraction_and_zero_overlap_needle_preservati
     fenced_prompt = f"{ws_doc}\n\nWhy does this fail?\n\n{code_fence}"
     assert _tail_query_from_text(fenced_prompt) == f"Why does this fail?\n\n{code_fence}"
 
+    # Multi-blank-line fenced code block stays atomic and keeps BOTH the preceding question and code body.
+    multi_blank_fence = (
+        "x" * 2000
+        + "\n \t\nWhy does this fail?\n\n```py\nx = 1\n\nprint(missing_variable_that_is_not_defined)\n```"
+    )
+    extracted_multi = _tail_query_from_text(multi_blank_fence)
+    assert "Why does this fail?" in extracted_multi
+    assert "print(missing_variable_that_is_not_defined)" in extracted_multi
+    assert extracted_multi == "Why does this fail?\n\n```py\nx = 1\n\nprint(missing_variable_that_is_not_defined)\n```"
+
     # Two consecutive fenced code blocks also walk back to keep the question.
     fence2 = "```py\nprint(other)\n```"
     two_fences = f"{ws_doc}\n\nWhy do these two snippets diverge?\n\n{code_fence}\n\n{fence2}"

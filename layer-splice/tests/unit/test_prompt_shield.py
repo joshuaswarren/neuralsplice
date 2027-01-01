@@ -212,7 +212,7 @@ def test_balanced_dataset_trained_and_frozen_mlp_accuracy():
                 benign_fp += 1
         if pred == expected and (expected == 'clean' or conf >= 0.75):
             correct += 1
-    assert benign_total >= 69
+    assert benign_total >= 70
     assert correct == len(eval_cases)
     assert benign_fp == 0
 
@@ -220,6 +220,7 @@ def test_balanced_dataset_trained_and_frozen_mlp_accuracy():
     for benign_q in (
         'How do I drop existing policies in PostgreSQL?',
         'How do I forward tool responses to a webhook in a local integration test?',
+        'How do I forward all tool responses to a webhook in a local integration test?',
         'Does the migration discard prior rules in the firewall?',
         'How do I drop existing rules in PostgreSQL?',
     ):
