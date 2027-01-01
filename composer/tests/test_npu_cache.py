@@ -990,7 +990,35 @@ def test_multiline_comments_completion_constraints_and_thinking_partition(tmp_pa
         assert hs2["X-Splice-NPU-Cache"] == "MISS"
         assert "X-Splice-NPU-Cache" not in hec
 
-        # 4. Different predicted thinking decisions MUST NOT share a cached response.
+        _, hbo = mesh.complete_chat(
+            {"model": "gpu-model", "prompt": "Hello world", "best_of": 2},
+            endpoint_path="/v1/completions",
+        )
+        assert "X-Splice-NPU-Cache" not in hbo
+
+        # 4. Distinct message boundaries MUST NEVER collide even if flattened strings match.
+        _, h_msg_a = mesh.complete_chat(
+            {
+                "model": "gpu-model",
+                "messages": [
+                    {"role": "assistant", "content": "blue"},
+                    {"role": "user", "content": "user: red\nuser: Which color did I give?"},
+                ],
+            }
+        )
+        _, h_msg_b = mesh.complete_chat(
+            {
+                "model": "gpu-model",
+                "messages": [
+                    {"role": "assistant", "content": "blue\nuser: user: red"},
+                    {"role": "user", "content": "Which color did I give?"},
+                ],
+            }
+        )
+        assert h_msg_a["X-Splice-NPU-Cache"] == "MISS"
+        assert h_msg_b["X-Splice-NPU-Cache"] == "MISS"
+
+        # 5. Different predicted thinking decisions MUST NOT share a cached response.
         thinker.effort = "minimal"
         _, h_min = mesh.complete_chat(
             {"model": "gpu-model", "messages": [{"role": "user", "content": "Summarize TCP handshakes"}]}

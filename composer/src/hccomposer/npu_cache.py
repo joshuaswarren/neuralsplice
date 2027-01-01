@@ -390,7 +390,11 @@ def _extract_eligible_request(
             return None, "", "multi_turn"
         if non_sys[-1][0] != "user":
             return None, "", "non_user_tail"
-        user_text = non_sys[0][1] if len(non_sys) == 1 else "\n".join(f"{r}: {t}" for r, t in non_sys if t.strip())
+        # Fold any preceding non-system turn into the structured context partition so
+        # message boundaries can never be spoofed by embedded "role: ..." lines.
+        if len(non_sys) > 1:
+            sys_messages.extend(non_sys[:-1])
+        user_text = non_sys[-1][1]
         if not user_text.strip():
             return None, "", "empty_query"
 
