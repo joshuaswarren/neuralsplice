@@ -8,7 +8,6 @@ import re
 from pathlib import Path
 
 import pytest
-import yaml
 
 import ci_g16_stack_egress_assert as stack_assert
 
@@ -248,6 +247,8 @@ def test_invalid_expected_commit_fails_closed(tmp_path, capsys):
 
 
 def test_cross_stack_workflow_enforces_neuralsplice_egress_assertion():
+    # python-gates has no PyYAML; airgap-stack-smoke installs it and runs this test on every PR.
+    yaml = pytest.importorskip("yaml")
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     triggers = workflow.get("on") if "on" in workflow else workflow.get(True)
     assert isinstance(triggers, dict)
