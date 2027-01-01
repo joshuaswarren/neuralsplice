@@ -361,7 +361,8 @@ def _extract_eligible_request(
         if not math.isfinite(fn) or fn > 1:
             return None, "", "multi_n"
 
-    context_messages: list[tuple[str, str]] = []
+    context_messages: list[tuple[str, str | None, str]] = []
+    tail_name: str | None = None
     user_text = ""
     if endpoint_path == "/v1/completions":
         prompt = body.get("prompt")
@@ -372,28 +373,34 @@ def _extract_eligible_request(
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             return None, "", "invalid_messages"
-        parsed_msgs: list[tuple[str, str]] = []
+        parsed_msgs: list[tuple[str, str | None, str]] = []
         non_sys_count = 0
         for msg in messages:
             if not isinstance(msg, Mapping):
                 return None, "", "invalid_messages"
+            if any(k not in ("role", "content", "name") for k in msg):
+                return None, "", "extra_message_fields"
             role = str(msg.get("role") or "").strip().lower()
             if role in ("tool", "function"):
                 return None, "", "tools"
+            msg_name = msg.get("name")
+            if msg_name is not None and not isinstance(msg_name, str):
+                return None, "", "invalid_messages"
             txt, err = _extract_message_text(msg.get("content"))
             if err is not None or txt is None:
                 return None, "", err or "invalid_content"
-            parsed_msgs.append((role, _preserve_code_whitespace(txt)))
+            parsed_msgs.append((role, msg_name, _preserve_code_whitespace(txt)))
             if role not in _SYSTEM_ROLES:
                 non_sys_count += 1
         if non_sys_count == 0 or non_sys_count > _MAX_NON_SYSTEM_MESSAGES:
             return None, "", "multi_turn"
         if parsed_msgs[-1][0] != "user":
             return None, "", "non_user_tail"
-        # Preserve EVERY preceding message in its exact original conversation order so
-        # neither message boundaries nor interleaved system/developer turns can collide.
+        # Preserve EVERY preceding message (role, optional name, content) in exact order so
+        # message boundaries, interleaved turns, and named speakers can never collide.
         context_messages = parsed_msgs[:-1]
-        user_text = parsed_msgs[-1][1]
+        tail_name = parsed_msgs[-1][1]
+        user_text = parsed_msgs[-1][2]
         if not user_text.strip():
             return None, "", "empty_query"
 
@@ -402,6 +409,8 @@ def _extract_eligible_request(
         val = body.get(k)
         if val is not None:
             constraints[k] = float(val) if k == "temperature" else val
+    if tail_name is not None:
+        constraints["_tail_name"] = tail_name
     if extra_partition:
         constraints["_extra"] = dict(extra_partition)
     try:

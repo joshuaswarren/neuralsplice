@@ -1027,6 +1027,23 @@ def test_multiline_comments_completion_constraints_and_thinking_partition(tmp_pa
         assert h_ord_1["X-Splice-NPU-Cache"] == "MISS"
         assert h_ord_2["X-Splice-NPU-Cache"] == "MISS"
 
+        # 4c. Named messages MUST be isolated by speaker name (both context turns and tail user turn).
+        dev_alice = {"role": "developer", "name": "Alice", "content": "Continue."}
+        dev_bob = {"role": "developer", "name": "Bob", "content": "Continue."}
+        ask_first = {"role": "user", "content": "Who gave the first instruction?"}
+        _, h_nm_1 = mesh.complete_chat({"model": "gpu-model", "messages": [dev_alice, dev_bob, ask_first]})
+        _, h_nm_2 = mesh.complete_chat({"model": "gpu-model", "messages": [dev_bob, dev_alice, ask_first]})
+        _, h_tail_1 = mesh.complete_chat(
+            {"model": "gpu-model", "messages": [{"role": "user", "name": "Alice", "content": "Who am I?"}]}
+        )
+        _, h_tail_2 = mesh.complete_chat(
+            {"model": "gpu-model", "messages": [{"role": "user", "name": "Bob", "content": "Who am I?"}]}
+        )
+        assert h_nm_1["X-Splice-NPU-Cache"] == "MISS"
+        assert h_nm_2["X-Splice-NPU-Cache"] == "MISS"
+        assert h_tail_1["X-Splice-NPU-Cache"] == "MISS"
+        assert h_tail_2["X-Splice-NPU-Cache"] == "MISS"
+
         # 5. Different predicted thinking decisions MUST NOT share a cached response.
         thinker.effort = "minimal"
         _, h_min = mesh.complete_chat(
