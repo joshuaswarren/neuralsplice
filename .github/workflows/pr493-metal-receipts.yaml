@@ -1,0 +1,52 @@
+name: PR 493 Metal split-K receipts
+
+# G49: confirm the profiling receipts attached to PR #493 are fresh (within
+# 72 hours) and match PR #493's current Metal split-K implementation.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/pr493-metal-receipts.yaml'
+      - '.github/workflows/shared-prefix-metal.yaml'
+      - 'layer-splice/native/shared-prefix-metal/**'
+      - 'tools/ci_pr493_metal_receipts.py'
+      - 'tools/test_ci_pr493_metal_receipts.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pr493-metal-receipts.yaml'
+      - '.github/workflows/shared-prefix-metal.yaml'
+      - 'layer-splice/native/shared-prefix-metal/**'
+      - 'tools/ci_pr493_metal_receipts.py'
+      - 'tools/test_ci_pr493_metal_receipts.py'
+  schedule:
+    - cron: '17 */12 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+
+jobs:
+  pr493-metal-receipts:
+    runs-on: [self-hosted]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify PR #493 Metal split-K profiling receipts are fresh (<= 72h)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/ci_pr493_metal_receipts.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr 493 \
+            --max-age-hours 72
