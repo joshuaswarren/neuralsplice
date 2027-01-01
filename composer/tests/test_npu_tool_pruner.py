@@ -1474,10 +1474,7 @@ def test_sticky_tight_budget_single_unpinned_slot_still_hits():
         return 0.05
 
     with _mock_rerank_hub(score_fn=_scorer) as (hub_url, _reqs):
-        # Explicitly pass sticky_top_check=2 to verify budget-capping when unpinned budget (1) < sticky_top_check (2).
-        pruner = NpuToolSetPruner(
-            hub_url=hub_url, top_k=8, min_tools=12, always_keep_names=keep_7, sticky_top_check=2
-        )
+        pruner = NpuToolSetPruner(hub_url=hub_url, top_k=8, min_tools=12, always_keep_names=keep_7)
         out1, r1 = pruner.prune_request(turn1)
         out2, r2 = pruner.prune_request(turn2)
 

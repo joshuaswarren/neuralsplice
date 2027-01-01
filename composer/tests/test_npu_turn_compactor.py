@@ -1456,4 +1456,14 @@ def test_turn_compactor_runs_before_tool_pruner_so_dropped_turn_tools_are_not_pi
         assert len(kept_tools) < 12, f"expected <12 kept tools after turn compaction, got {len(kept_tools)}"
         assert "sql_query_select" in kept_names
         assert int(hdrs["X-NeuralSplice-NPU-Turns-Dropped"]) >= 8
-        _assert_tool_protocol_valid(seen_upstream[-1]["messages"])
+        surviving_msgs = seen_upstream[-1]["messages"]
+        _assert_tool_protocol_valid(surviving_msgs)
+        surviving_called_tools = {
+            tc["function"]["name"]
+            for m in surviving_msgs
+            if m.get("role") == "assistant"
+            for tc in (m.get("tool_calls") or [])
+        }
+        assert surviving_called_tools.issubset(kept_names), (
+            f"surviving tool calls missing from kept tools: {surviving_called_tools - kept_names}"
+        )
