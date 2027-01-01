@@ -1337,35 +1337,43 @@ def test_review_database_url_ignores_credential_less_http_and_redacts_real_db_ur
     assert redacted_unix == "DATABASE_URL=[REDACTED:SECRET]"
     assert kinds_unix == ["SECRET"]
 
+    # Empty .env assignment followed by benign DATABASE_URL on next line must NOT bleed across newline.
+    env_next_line = "API_KEY=\nDATABASE_URL=https://docs.python.org/3/"
+    redacted_nl, kinds_nl = redact_secret_spans(env_next_line)
+    assert redacted_nl == env_next_line
+    assert kinds_nl == []
+
 
 def test_review_streamed_tool_arguments_and_overflow_json_preserve_valid_json():
-    """Streamed tool_calls/function_call numeric credentials and buffered 1e400 stay valid JSON."""
+    """Streamed tool_calls/function_call numeric credentials at every split point and 1e400 stay valid JSON."""
     from hccomposer.npu_egress_shield import _redact_tool_arguments
 
     shield = NpuEgressShield(hub_sock="/nonexistent/egress.sock", mode="redact")
+    raw_nl = '{"api_key":\n123456789012345,"region":"west"}'
     for field_kind in ("tool_calls", "function_call"):
-        for raw_args in (
-            '{"api_key":123456789012345,"region":"west"}',
-            '{"api_key":\n123456789012345,"region":"west"}',
-        ):
+        for split_at in range(1, len(raw_nl)):
             session = shield.start_stream(mode="redact")
-            delta = (
-                {"tool_calls": [{"index": 0, "function": {"arguments": raw_args}}]}
-                if field_kind == "tool_calls"
-                else {"function_call": {"arguments": raw_args}}
-            )
-            frame = {
-                "id": f"chatcmpl-{field_kind}",
-                "object": "chat.completion.chunk",
-                "model": "demo-model",
-                "choices": [{"index": 0, "delta": delta, "finish_reason": "tool_calls"}],
-            }
-            out_chunks, blk = session.process_sse_chunk(
-                b"data: " + json.dumps(frame).encode("utf-8") + b"\n\n",
-                endpoint_path="/v1/chat/completions",
-                fallback_model="demo-model",
-            )
-            assert blk is False
+            parts = (raw_nl[:split_at], raw_nl[split_at:])
+            out_chunks: list[bytes] = []
+            for j, part in enumerate(parts):
+                delta = (
+                    {"tool_calls": [{"index": 0, "function": {"arguments": part}}]}
+                    if field_kind == "tool_calls"
+                    else {"function_call": {"arguments": part}}
+                )
+                frame = {
+                    "id": f"chatcmpl-{field_kind}-{split_at}",
+                    "object": "chat.completion.chunk",
+                    "model": "demo-model",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": "tool_calls" if j else None}],
+                }
+                c_out, blk = session.process_sse_chunk(
+                    b"data: " + json.dumps(frame).encode("utf-8") + b"\n\n",
+                    endpoint_path="/v1/chat/completions",
+                    fallback_model="demo-model",
+                )
+                assert blk is False
+                out_chunks.extend(c_out)
             flush_chunks, flush_blk = session.flush(endpoint_path="/v1/chat/completions", fallback_model="demo-model")
             assert flush_blk is False
             out_chunks.extend(flush_chunks)
@@ -1382,11 +1390,9 @@ def test_review_streamed_tool_arguments_and_overflow_json_preserve_valid_json():
             parsed_args = json.loads("".join(pieces))
             assert parsed_args == {"api_key": "[REDACTED:SECRET]", "region": "west"}
 
-    # Overflowing numeric JSON (1e400) never emits non-standard Infinity, including after newline.
-    for raw_inf in (
-        '{"api_key":123456789012345,"amount":1e400}',
-        '{"api_key":\n123456789012345,"amount":1e400}',
-    ):
+    # Overflowing numeric JSON (1e400) never emits non-standard Infinity, including after \n, \n\n, or \r.
+    for sep in ("", "\n", "\n\n", "\r"):
+        raw_inf = '{"api_key":' + sep + '123456789012345,"amount":1e400}'
         out_inf, kinds_inf = _redact_tool_arguments(raw_inf)
         assert "Infinity" not in out_inf
         assert '"[REDACTED:SECRET]"' in out_inf

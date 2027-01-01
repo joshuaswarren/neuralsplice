@@ -70,7 +70,15 @@ _ASSIGN_RE = re.compile(
     r"(?P<prefix>"
     r"(?:(?<=\")|(?<=')|(?<![A-Za-z0-9]))"
     r"(?P<key>AWS_SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|DB_PASSWORD|DATABASE_URL)"
-    r"[\"']?[ \t]*[:=][ \t]*(?:\r?\n[ \t]*)?(?P<quote>[\"']?)"
+    r"[\"']?[ \t]*[:=][ \t]*(?P<quote>[\"']?)"
+    r")"
+    r"(?P<val>[^\s\"'`]{12,})",
+    re.IGNORECASE,
+)
+_JSON_ASSIGN_RE = re.compile(
+    r"(?P<prefix>"
+    r"\"(?P<key>AWS_SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|DB_PASSWORD|DATABASE_URL)\""
+    r"[ \t]*:[ \t]*(?:[\r\n][ \t]*){1,8}(?P<quote>\"?)"
     r")"
     r"(?P<val>[^\s\"'`]{12,})",
     re.IGNORECASE,
@@ -109,7 +117,7 @@ _ASSIGN_PLACEHOLDER_HINTS: tuple[str, ...] = (
 _STREAM_TAIL_ASSIGN_RE = re.compile(
     r"(?:(?<=\")|(?<=')|(?<![A-Za-z0-9]))"
     r"(?:AWS_SECRET_ACCESS_KEY|SECRET_KEY|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|DB_PASSWORD|DATABASE_URL)"
-    r"[\"']?[ \t]*[:=][ \t]*(?:\r?\n[ \t]*)?[\"']?[^\s\"'`]*$",
+    r"[\"']?[ \t]*[:=][ \t]*[\"']?[^\s\"'`]*$",
     re.IGNORECASE,
 )
 _STREAM_TAIL_TOKEN_RE = re.compile(
@@ -290,6 +298,8 @@ def redact_secret_spans(text: str) -> tuple[str, list[str]]:
             return f"{prefix}{replacement}{trailing}"
 
         out = _ASSIGN_RE.sub(_sub_assign, out)
+        if ":" in out and ('"' in out) and ("\n" in out or "\r" in out):
+            out = _JSON_ASSIGN_RE.sub(_sub_assign, out)
 
     return out, kinds
 
@@ -680,17 +690,25 @@ class EgressStreamSession:
                 self._record_redactions(found)
             return text, False
 
+        is_tool_arg = key[1] == "function_call" or key[1].startswith("tool:")
         pending = self._holdbacks.pop(key, "") + text
-        if flush:
-            safe, hold = pending, ""
+        if is_tool_arg:
+            if flush or len(pending) >= _MAX_PEM_BODY_CHARS:
+                safe, hold = pending, ""
+            else:
+                self._holdbacks[key] = pending
+                return "", False
+            redacted, found = _redact_tool_arguments(safe)
         else:
-            safe, hold = _holdback_split(pending)
-            if hold:
-                self._holdbacks[key] = hold
-
-        if not safe:
-            return "", False
-        redacted, found = redact_secret_spans(safe)
+            if flush:
+                safe, hold = pending, ""
+            else:
+                safe, hold = _holdback_split(pending)
+                if hold:
+                    self._holdbacks[key] = hold
+            if not safe:
+                return "", False
+            redacted, found = redact_secret_spans(safe)
         if found:
             self._record_redactions(found)
             if self.mode == "block":
@@ -758,7 +776,8 @@ class EgressStreamSession:
         for (choice_idx, field_key), text in pending_items:
             if not text:
                 continue
-            redacted, found = redact_secret_spans(text)
+            is_tool_arg = field_key == "function_call" or field_key.startswith("tool:")
+            redacted, found = _redact_tool_arguments(text) if is_tool_arg else redact_secret_spans(text)
             if found:
                 self._record_redactions(found)
                 if self.mode == "block":
