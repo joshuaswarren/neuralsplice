@@ -43,13 +43,14 @@ def api(monkeypatch):
     def fetch(request, timeout):
         assert 0 < timeout <= 30
         assert request.host == "api.github.com"
-        # The token goes on every call, the gist read included: anonymous
-        # reads from the shared runner IP are rate-limited (HTTP 403, the
-        # 2027-01-01 escalation run) while authenticated ones are not.
-        assert request.get_header("Authorization") == "Bearer example-token"
         if request.selector == f"/gists/{monitor.GIST}":
+            # The gist read stays anonymous even with a token: the Actions
+            # GITHUB_TOKEN is an installation token and the gists API answers
+            # it with 403 (run of 2027-01-01T04:15Z).
+            assert request.get_header("Authorization") is None
             data = gist
         else:
+            assert request.get_header("Authorization") == "Bearer example-token"
             prefix = f"/repos/{monitor.REPO}/issues?state=open&per_page=100&page="
             assert request.selector.startswith(prefix)
             data = pages[int(request.selector.removeprefix(prefix)) - 1]
@@ -145,12 +146,45 @@ def test_invalid_or_incomplete_answers_fail_closed(api, bad):
 
 
 def test_rate_limit_is_not_a_pass(monkeypatch, capsys):
+    monkeypatch.setattr(monitor.time, "sleep", lambda seconds: None)
+
     def unavailable(request, timeout):
         raise HTTPError(request.full_url, 403, "rate limited", {}, None)
 
     monkeypatch.setattr(monitor, "urlopen", unavailable)
     assert monitor.main() == 2
     assert "403" in capsys.readouterr().err
+
+
+def test_rate_limited_gist_read_is_retried_once(api, monkeypatch):
+    """One 403 is the shared-runner burst (run of 2027-01-01T03:22Z): retry
+    after the backoff instead of failing the poll."""
+    gist, _pages = api
+    gist["files"][monitor.REPORT]["content"] = "Overall: PASS"
+    state = {"blocked": True, "slept": None}
+    monkeypatch.setattr(monitor.time, "sleep", lambda seconds: state.update(slept=seconds))
+    real = monitor.urlopen
+
+    def flaky(request, timeout):
+        if state["blocked"]:
+            state["blocked"] = False
+            raise HTTPError(request.full_url, 403, "rate limited", {}, None)
+        return real(request, timeout)
+
+    monkeypatch.setattr(monitor, "urlopen", flaky)
+    assert monitor.main() == 0
+    assert state["slept"] == monitor.GIST_RETRY_SECONDS
+
+
+def test_server_error_is_not_retried_as_a_rate_limit(monkeypatch, capsys):
+    monkeypatch.setattr(monitor.time, "sleep", lambda seconds: None)
+
+    def unavailable(request, timeout):
+        raise HTTPError(request.full_url, 500, "boom", {}, None)
+
+    monkeypatch.setattr(monitor, "urlopen", unavailable)
+    assert monitor.main() == 2
+    assert "500" in capsys.readouterr().err
 
 
 def test_scheduled_workflow_propagates_the_result():

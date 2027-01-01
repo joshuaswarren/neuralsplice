@@ -183,13 +183,16 @@ sanitized (markdown-active characters and link schemes stripped, length
 capped). Manual dispatch can set `dry_run` to print the action and write
 nothing; the schedule cannot.
 
-The job sends `GITHUB_TOKEN` on every read, the gist included: the
-self-hosted runners share one egress IP, and anonymous api.github.com reads
-from it are rate-limited — the 2027-01-01 escalation run failed that way
-(HTTP 403 reading the gist) while the token-authenticated gate on the same
-runner succeeded seconds earlier. A FAIL report that names no 40-hex commit
-it tested fails closed (exit 2) and files nothing: the tracker opens with
-the failing case name and the commit hash, or it does not open.
+The gist is read anonymously, with one retry after a backoff when GitHub
+rate-limits the read. Two HTTP 403s shaped this: the 2027-01-01T03:22Z run
+read the gist anonymously and hit the shared self-hosted runner's egress-IP
+burst limit while the token-authenticated gate on the same runner succeeded;
+the 2027-01-01T04:15Z runs then showed the other side — the Actions
+`GITHUB_TOKEN` is an installation token and the gists API answers it with
+403, so the token goes only on the `/repos/` calls. A FAIL report that
+names no 40-hex commit it tested fails closed (exit 2) and files nothing:
+the tracker opens with the failing case name and the commit hash, or it
+does not open.
 
 Filing on the next scheduled run is inside the 24 h deadline when the job is
 up. If the job cannot reach GitHub it exits 2 and files nothing, and the

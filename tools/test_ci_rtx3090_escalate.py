@@ -79,6 +79,8 @@ class Handler(BaseHTTPRequestHandler):
     fail_create: bool = False
     drop_labels: bool = False
     omit_next_link: bool = False
+    gist_failures: int = 0
+    gist_gets: list = []
 
     def log_message(self, *_args):
         pass
@@ -110,7 +112,14 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(parsed.path)
         self._record_auth(path)
         if path == f"/gists/{escalate.GIST_ID}":
-            self._send(self.gist_status, self.gist)
+            self.gist_gets.append(self.headers.get("Authorization"))
+            # Every request gets a fresh handler instance: the counter is
+            # decremented on the class, not on the instance.
+            if type(self).gist_failures > 0:
+                type(self).gist_failures -= 1
+                self._send(403, {"message": "rate limited"})
+            else:
+                self._send(self.gist_status, self.gist)
             return
         if path == f"/repos/{REPO}/issues":
             query = parse_qs(parsed.query)
@@ -193,6 +202,8 @@ def api():
     Handler.fail_create = False
     Handler.drop_labels = False
     Handler.omit_next_link = False
+    Handler.gist_failures = 0
+    Handler.gist_gets = []
     Handler.base = server.base
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -202,6 +213,25 @@ def api():
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_rate_limited_gist_read_is_retried_once(api):
+    """A burst-rate-limited anonymous read (403, run of 2027-01-01T03:22Z)
+    is retried once after a backoff instead of failing the SLA job."""
+    api.gist_failures = 1
+    result = run(api, "--timeout", "2")
+    assert result.returncode == 0, result.stderr
+    assert "escalated: opened #1 at priority P0" in result.stdout
+    assert len(api.gist_gets) == 2
+
+
+def test_persistently_rate_limited_gist_read_fails_closed(api):
+    api.gist_failures = 5
+    result = run(api, "--timeout", "2")
+    assert result.returncode == 2, result.stderr
+    assert "403" in result.stderr
+    assert api.created == []
+    assert api.label_creates == []
 
 
 def run(api, *extra: str, token: str | None = "test-token",
@@ -262,9 +292,10 @@ def test_fail_opens_one_p0_tracker_and_a_second_run_does_not(api, tmp_path):
     assert "rejected 240K" not in created["body"]
     assert "FAIL / incomplete" not in created["body"]
     assert api.label_creates == [escalate.PRIORITY_LABEL]
-    # The token goes on every call, the gist read included: anonymous reads
-    # from the shared runner IP were rate-limited (HTTP 403, 2027-01-01).
-    assert api.gist_auth == ["Bearer test-token"]
+    # The gist read stays anonymous even with a token in the environment:
+    # the Actions GITHUB_TOKEN is an installation token and the gists API
+    # answers it with 403 (run of 2027-01-01T04:15Z).
+    assert api.gist_auth == [None]
     assert api.repo_auth
     assert all(header == "Bearer test-token" for header in api.repo_auth)
 
