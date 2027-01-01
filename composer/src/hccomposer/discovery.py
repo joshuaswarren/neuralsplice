@@ -32,7 +32,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-from hccomposer import augur, native_draft, tensorfold, yasakani
+from hccomposer import augur, lemonade, native_draft, tensorfold, yasakani
 from hccomposer.engine import OpenAICompletions, bench, cost_from_bench, kv_handoff, post_json
 from hccomposer.hardware import Accelerator, HostInventory, probe_host
 from hccomposer.linkprobe import (
@@ -110,6 +110,12 @@ ENGINE_PORTS: dict[str, tuple[int, ...]] = {
     # Per-URL identity comes from GET /ready, x-augur-* response headers,
     # or augur_telemetry, never the port alone.
     "augur": (augur.DEFAULT_PORT,),
+    # Lemonade Server (lemonaide-ai/lemonade, Apache-2.0): OpenAI-compatible
+    # local server for AMD Ryzen AI (ONNX Runtime GenAI on the NPU plus
+    # iGPU/dGPU, optional hybrid NPU+iGPU execution). Default 127.0.0.1:8000
+    # — shared with vllm; per-URL identity comes from the /api/v1/info
+    # schema (or the /api/v1/hw inventory), never the port.
+    "lemonade": (lemonade.DEFAULT_PORT,),
 }
 
 
@@ -385,6 +391,20 @@ def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _
         for family in ("solospec", "fusespec"):
             if family in m.lower():
                 return family
+    # Lemonade Server: the /api/v1/info schema (version + llm_config /
+    # stable_diffusion_config) is the fingerprint and the /api/v1/hw
+    # typed-devices inventory the secondary check; the port is only where
+    # it usually listens (it shares :8000 with vllm).
+    try:
+        if lemonade.is_lemonade_info_reply(get(f"{root}{lemonade.INFO_PATH}", timeout_s)):
+            return "lemonade"
+    except (OSError, ValueError, urllib.error.URLError):
+        pass
+    try:
+        if lemonade.is_lemonade_hw_reply(get(f"{root}{lemonade.HW_PATH}", timeout_s)):
+            return "lemonade"
+    except (OSError, ValueError, urllib.error.URLError):
+        pass
     if _probe_oecp_l0(root, get=get, timeout_s=timeout_s) is not None:
         return "sandrune"
     return "openai"
@@ -576,6 +596,15 @@ def probe_endpoint(url: str, *, get: GetJson = _get_json,
                 timeout_s=min(timeout_s, HEALTH_TIMEOUT_S), models_reply=reply,
             )
             capabilities = ag_caps.as_dict()
+        elif family == "lemonade":
+            # Discovery metadata only: GPU/NPU inventory + supported_features
+            # as the endpoint declares them; the delegation policy keeps
+            # speculation with the composer (claim law — no receipt, no claim).
+            lm_caps = lemonade.probe_capabilities(
+                base, get_json=get, timeout_s=min(timeout_s, HEALTH_TIMEOUT_S)
+            )
+            lm_deleg = lemonade.delegation_policy(lm_caps)
+            capabilities = {**lm_caps.as_dict(), "delegation": lm_deleg.as_dict()}
         elif family in native_draft.NATIVE_DRAFT_FAMILIES or family == "openai":
             # omarchy-mlx / mlx-serve: an advertisement (never an assumption)
             # decides delegation; a plain OpenAI-shaped engine probes to

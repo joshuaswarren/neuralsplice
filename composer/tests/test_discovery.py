@@ -33,7 +33,8 @@ HOST = HostInventory(
 
 def _server(models=("test-model",), props: dict | None = None, down: bool = False,
             owned_by: str | None = None, telemetry: dict | None = None,
-            health: dict | None = None, alias_of: dict | None = None):
+            health: dict | None = None, alias_of: dict | None = None,
+            info: dict | None = None, hw: dict | None = None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             reply: Any = None
@@ -57,6 +58,10 @@ def _server(models=("test-model",), props: dict | None = None, down: bool = Fals
                 reply = telemetry
             elif self.path == "/health" and health is not None:
                 reply = health
+            elif self.path == "/api/v1/info" and info is not None:
+                reply = info
+            elif self.path == "/api/v1/hw" and hw is not None:
+                reply = hw
             else:
                 self.send_error(404)
                 return
@@ -302,6 +307,45 @@ def test_detect_family_yasakani(yasakani):
 def test_yasakani_port_watched():
     assert discovery.ENGINE_PORTS["yasakani"] == (8765,)
     assert "http://127.0.0.1:8765" in discovery.default_endpoint_urls()
+
+
+@pytest.fixture
+def lemonade():
+    yield from _server(
+        models=("Llama-3.2-1B-Instruct-Hybrid",),
+        info={"version": "8.1.2",
+              "llm_config": {"main_gpu": "hybrid", "default_context_length": 4096},
+              "stable_diffusion_config": {}},
+        hw={"devices": [
+                {"id": "0", "type": "CPU", "hardware_ids": "AuthenticAMD",
+                 "recommended_usage": "llm"},
+                {"id": "1", "type": "iGPU", "hardware_ids": "VEN_1002, DEV_1506",
+                 "recommended_usage": "llm"},
+                {"id": "2", "type": "NPU", "hardware_ids": "MSFT\\GenericAdapter\\NOHYPV",
+                 "recommended_usage": "llm"}],
+            "supported_features": {"hybrid": True, "prompt_lookup": False,
+                                   "mcts": False}},
+    )
+
+
+def test_detect_family_lemonade(lemonade):
+    """Lemonade's /api/v1/info schema (version + llm_config) is the
+    fingerprint and the typed /api/v1/hw inventory the secondary check;
+    :8000 is only where it usually listens."""
+    engine = discovery.probe_endpoint(lemonade, clock=__import__("time").perf_counter, now=NOW)
+    assert engine.family == "lemonade"
+    assert engine.healthy and engine.models == ("Llama-3.2-1B-Instruct-Hybrid",)
+    # the probe stores the declared GPU/NPU metadata + the conservative policy
+    assert engine.capabilities["version"] == "8.1.2"
+    assert engine.capabilities["gpu"]["present"] is True
+    assert engine.capabilities["npu"]["present"] is True
+    assert engine.capabilities["npu"]["devices"][0]["type"] == "npu"
+    assert engine.capabilities["delegation"]["delegate_speculation"] is False
+
+
+def test_lemonade_port_watched():
+    assert discovery.ENGINE_PORTS["lemonade"] == (8000,)
+    assert "http://127.0.0.1:8000" in discovery.default_endpoint_urls()
 
 
 def test_default_endpoints_cover_bus():
