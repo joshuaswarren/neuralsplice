@@ -144,10 +144,14 @@ def collect_history_tool_names(messages: Any) -> set[str]:
 
 
 def is_tool_mentioned_in_text(name: str, text: str) -> bool:
-    """Case-insensitive identifier-boundary match, ignoring names shorter than 3 chars."""
-    if len(name) < _MIN_MENTION_NAME_LEN or not text:
+    """Case-insensitive identifier-boundary match; short (<3-char) names match only call/backtick syntax."""
+    if not name or not text:
         return False
-    pattern = rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])"
+    escaped = re.escape(name)
+    if len(name) < _MIN_MENTION_NAME_LEN:
+        pattern = rf"(?<![A-Za-z0-9_]){escaped}\s*\(|`{escaped}`"
+        return re.search(pattern, text, re.IGNORECASE) is not None
+    pattern = rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])"
     return re.search(pattern, text, re.IGNORECASE) is not None
 
 
@@ -206,7 +210,7 @@ def _parse_rerank_scores(raw_bytes: bytes, doc_count: int) -> list[tuple[int, fl
     if not isinstance(doc, Mapping):
         return None
     results = doc.get("results")
-    if not isinstance(results, list) or not results:
+    if not isinstance(results, list) or len(results) != doc_count:
         return None
 
     seen: set[int] = set()
@@ -507,7 +511,7 @@ class NpuToolSetPruner:
             return body, self._record_fail_open(tool_count, pinned_count, elapsed_ms, "hub_error")
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-        if scored is None or len(scored) < budget:
+        if scored is None or len(scored) != len(unpinned_indices):
             return body, self._record_fail_open(tool_count, pinned_count, elapsed_ms, "invalid_response")
 
         scored.sort(key=lambda pair: (-pair[1], pair[0]))

@@ -1872,6 +1872,7 @@ class FleetMeshRouter:
         self._ondemand_kv: Any = None
         self._ondemand_pruner: Any = None
         self._ondemand_tool_pruner: Any = None
+        self._npu_env: dict[str, str] | None = None
         self._lock = threading.RLock()
         # Bounded LRU: (prefix_hash, model_key) -> (endpoint_id, expires_at)
         self._prefix_affinity: OrderedDict[tuple[str, str], tuple[str, float]] = OrderedDict()
@@ -2000,7 +2001,14 @@ class FleetMeshRouter:
             tool_pruner = NpuToolSetPruner.from_env(source)
             if tool_pruner is not None:
                 init_kwargs["npu_tool_pruner"] = tool_pruner
-        return cls(config, **init_kwargs)
+        router = cls(config, **init_kwargs)
+        if env is not None:
+            router._npu_env = {
+                str(k): str(v)
+                for k, v in env.items()
+                if str(k).startswith(("SPLICE_NPU_", "SPLICE_HAILO_"))
+            }
+        return router
 
     @classmethod
     def from_file(cls, path: Path, **kwargs: Any) -> FleetMeshRouter:
@@ -2534,7 +2542,7 @@ class FleetMeshRouter:
             if self._ondemand_tool_pruner is None:
                 from hccomposer.npu_tool_pruner import NpuToolSetPruner
 
-                self._ondemand_tool_pruner = NpuToolSetPruner.from_env_ondemand()
+                self._ondemand_tool_pruner = NpuToolSetPruner.from_env_ondemand(self._npu_env)
             return self._ondemand_tool_pruner
 
     def _prepare_npu_pre_cache(
@@ -2832,19 +2840,24 @@ class FleetMeshRouter:
                 if callable(note_bypass):
                     note_bypass()
             else:
-                extra_part = (
-                    {
-                        "thinking_effort": str(tb_decision.effort),
-                        "enable_thinking": bool(tb_decision.enable_thinking),
-                    }
-                    if tb_decision is not None
-                    else None
-                )
+                extra_part: dict[str, Any] = {}
+                if tb_decision is not None:
+                    extra_part["thinking_effort"] = str(tb_decision.effort)
+                    extra_part["enable_thinking"] = bool(tb_decision.enable_thinking)
+                kv_flag = _header_flag(headers, "X-Splice-Sparse-KV")
+                if kv_flag is True:
+                    extra_part["sparse_kv"] = "force"
+                elif (
+                    kv_flag is None
+                    and self.npu_kv_compactor is not None
+                    and getattr(self.npu_kv_compactor, "enabled", True)
+                ):
+                    extra_part["sparse_kv"] = "auto"
                 cache_res = (
                     self.npu_cache.lookup(
                         effective_body, endpoint_path=endpoint_path, extra_partition=extra_part
                     )
-                    if extra_part is not None
+                    if extra_part
                     else self.npu_cache.lookup(effective_body, endpoint_path=endpoint_path)
                 )
                 if cache_res.hit and cache_res.response is not None:
@@ -3303,7 +3316,7 @@ class FleetMeshRouter:
             "thinking_budget": _tele(self.npu_thinking_budget),
             "prompt_shield": _tele(self.npu_shield),
             "semantic_cache": _tele(self.npu_cache),
-            "tool_pruner": _tele(self.npu_tool_pruner),
+            "tool_pruner": _tele(self.npu_tool_pruner or self._ondemand_tool_pruner),
         }
 
     def prune_tree(self, body: Mapping[str, Any]) -> dict[str, Any]:

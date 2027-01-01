@@ -435,21 +435,36 @@ def test_explicit_mention_pinning_boundaries_and_short_names():
     assert is_tool_mentioned_in_text("read", "use read() here")
     assert not is_tool_mentioned_in_text("read", "I am reading a book")
     assert not is_tool_mentioned_in_text("read", "use fs_read instead")
-    assert not is_tool_mentioned_in_text("go", "let's go right now")  # <3 chars ignored
+    # Short (<3-char) names: ignored in plain prose, pinned on call() or `backtick` syntax.
+    assert not is_tool_mentioned_in_text("go", "go to the store")
+    assert not is_tool_mentioned_in_text("to", "go to the store")
+    assert not is_tool_mentioned_in_text("ls", "Check tools() output")
+    assert is_tool_mentioned_in_text("ls", "Call ls()")
+    assert is_tool_mentioned_in_text("ls", "Call LS (/tmp)")
+    assert is_tool_mentioned_in_text("ls", "Run `ls` on /tmp")
+    assert is_tool_mentioned_in_text("cd", "Run `CD` now")
 
     tools = [
         _fn_tool("go", "Short two-char tool", ["x"]),
+        _fn_tool("to", "Short preposition tool", ["x"]),
+        _fn_tool("ls", "List directory entries", ["path"]),
+        _fn_tool("cd", "Change working directory", ["path"]),
         _fn_tool("read", "Read a generic stream", ["x"]),
         *_mcp_catalog_40()[0:22],
     ]
-    # Mentions github_merge_pr explicitly, contains "reading" (must NOT match "read"), contains "go" (ignored <3 chars).
+    # Explicitly invokes ls() and `cd` and mentions GITHUB_MERGE_PR; plain "go", "to", "reading" must NOT pin.
     body = {
         "model": "test-model",
         "messages": [
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "Let's go reading the SQL table and call GITHUB_MERGE_PR(42)."},
+                    {
+                        "type": "text",
+                        "text": (
+                            "Call ls() and run `cd` then go to the store while reading SQL and GITHUB_MERGE_PR(42)."
+                        ),
+                    },
                 ],
             }
         ],
@@ -457,14 +472,17 @@ def test_explicit_mention_pinning_boundaries_and_short_names():
     }
 
     with _mock_rerank_hub(score_fn=lambda q, d: 1.0 if "sql_" in d else 0.01) as (hub_url, reqs):
-        pruner = NpuToolSetPruner(hub_url=hub_url, top_k=5, min_tools=10)
+        pruner = NpuToolSetPruner(hub_url=hub_url, top_k=7, min_tools=10)
         out_body, res = pruner.prune_request(body)
 
-    assert res.pinned_tools == 1  # only github_merge_pr
-    assert len(reqs[0]["documents"]) == 23  # go and read were NOT pinned
+    assert res.pinned_tools == 3  # ls, cd, github_merge_pr
+    assert len(reqs[0]["documents"]) == len(tools) - 3  # go, to, read were NOT pinned
     kept_names = [t["function"]["name"] for t in out_body["tools"]]
+    assert "ls" in kept_names
+    assert "cd" in kept_names
     assert "github_merge_pr" in kept_names
     assert "go" not in kept_names
+    assert "to" not in kept_names
     assert "read" not in kept_names
 
 
@@ -590,6 +608,15 @@ def test_bypass_invariants_never_call_hub(case: str, body_patch: dict[str, Any])
             (200, b'{"results":[{"index":0,"relevance_score":0.9},{"index":0,"relevance_score":0.8}]}'),
         ),
         ("truncated_below_budget", (200, b'{"results":[{"index":0,"relevance_score":0.9}]}')),
+        (
+            "partial_coverage_equal_to_top_k",
+            (
+                200,
+                json.dumps(
+                    {"results": [{"index": i, "relevance_score": 0.9 - i * 0.01} for i in range(8)]}
+                ).encode("utf-8"),
+            ),
+        ),
     ],
 )
 def test_fail_open_on_bad_hub_responses(label: str, override: tuple[int, bytes]):
@@ -959,3 +986,137 @@ def test_thread_safety_and_all_pinned_bypass():
         assert st["total_tools_kept"] == 24 * 8
         assert st["total_tools_dropped"] == 24 * 32
         assert st["avg_ms"] >= 0.0
+
+
+def test_from_env_defaults_env_preserved_for_ondemand_tool_pruner_and_status(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    seen_upstream: list[dict[str, Any]] = []
+    # Poison process os.environ to prove from_env_defaults(..., env=...) is honored instead.
+    monkeypatch.setenv("SPLICE_NPU_HUB_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("SPLICE_NPU_TOOL_KEEP_NAMES", "wrong_tool")
+
+    with (
+        _mock_rerank_hub(score_fn=lambda q, d: 1.0 if "github_" in d else 0.01) as (hub_url, reqs),
+        _serve_http(_make_capture_backend(seen_upstream)) as (_, backend_port),
+    ):
+        cfg = _single_node_cfg(backend_port)
+        router = fleet_mesh.FleetMeshRouter.from_env_defaults(
+            cfg,
+            env={
+                "SPLICE_NPU_HUB_URL": hub_url,
+                "SPLICE_NPU_TOOL_KEEP_NAMES": "dns_lookup_record",
+                "SPLICE_NPU_TOOL_PRUNE_TOP_K": "6",
+            },
+        )
+        assert router.npu_tool_pruner is None
+        assert router.npu_status()["tool_pruner"] == {"enabled": False}
+
+        _, hdrs = router.complete_chat(
+            {
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "List GitHub pull requests"}],
+                "tools": _mcp_catalog_40(),
+            },
+            headers={"X-NeuralSplice-NPU-Tool-Prune": "1"},
+        )
+        assert len(reqs) == 1
+        assert len(seen_upstream) == 1
+        kept_names = [t["function"]["name"] for t in seen_upstream[0]["tools"]]
+        assert len(kept_names) == 6
+        assert "dns_lookup_record" in kept_names
+        assert hdrs["X-NeuralSplice-NPU-Tools-Pinned"] == "1"
+        assert hdrs["X-NeuralSplice-NPU-Tools-Kept"] == "6"
+
+        status = router.npu_status()
+        assert status["tool_pruner"]["enabled"] is True
+        assert status["tool_pruner"]["pruned_requests"] == 1
+        assert status["tool_pruner"]["top_k"] == 6
+
+
+def test_semantic_cache_isolated_across_sparse_kv_modes():
+    import numpy as np
+
+    from hccomposer.npu_cache import NpuSemanticResponseCache
+
+    seen_upstream: list[dict[str, Any]] = []
+
+    class _ModeAwareBackend(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+            seen_upstream.append(req)
+            user_txt = req["messages"][-1]["content"]
+            content = "compacted-answer" if "[COMPACTED]" in user_txt else "full-answer"
+            reply = {
+                "id": f"chatcmpl-{len(seen_upstream)}",
+                "object": "chat.completion",
+                "model": req.get("model", "test-model"),
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+                ],
+            }
+            raw = json.dumps(reply).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    class _FakeCompactor:
+        enabled = True
+
+        def compact_request(self, body: dict[str, Any], *, force=None):
+            if force is False:
+                return body, {"evicted": False}
+            out = dict(body)
+            msgs = [dict(m) for m in body["messages"]]
+            msgs[-1]["content"] = "[COMPACTED] " + msgs[-1]["content"]
+            out["messages"] = msgs
+            return out, {"evicted": True, "pages_evicted": 4, "pages_total": 8}
+
+        def telemetry(self) -> dict[str, Any]:
+            return {"enabled": True}
+
+    cache = NpuSemanticResponseCache(
+        hub_http_url="http://127.0.0.1:8895",
+        embed_fn=lambda _text, _model: (np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float32), 1.0),
+    )
+    req_body = {
+        "model": "test-model",
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "Explain the KV cache eviction policy"}],
+    }
+
+    with _serve_http(_ModeAwareBackend) as (_, backend_port):
+        router = fleet_mesh.FleetMeshRouter(
+            _single_node_cfg(backend_port),
+            npu_cache=cache,
+            npu_kv_compactor=_FakeCompactor(),
+        )
+        # 1. Forced sparse-KV request stores compacted answer under sparse_kv="force" partition.
+        r1, h1 = router.complete_chat(req_body, headers={"X-Splice-Sparse-KV": "1"})
+        assert r1["choices"][0]["message"]["content"] == "compacted-answer"
+        assert h1["X-Splice-NPU-Cache"] == "MISS"
+        assert len(seen_upstream) == 1
+
+        # 2. Opt-out X-Splice-Sparse-KV: 0 MUST NOT hit the compacted cache entry!
+        r2, h2 = router.complete_chat(req_body, headers={"X-Splice-Sparse-KV": "0"})
+        assert r2["choices"][0]["message"]["content"] == "full-answer"
+        assert h2["X-Splice-NPU-Cache"] == "MISS"
+        assert len(seen_upstream) == 2
+
+        # 3. Repeat X-Splice-Sparse-KV: 1 hits compacted partition cleanly (no new upstream call).
+        r3, h3 = router.complete_chat(req_body, headers={"X-Splice-Sparse-KV": "1"})
+        assert r3["choices"][0]["message"]["content"] == "compacted-answer"
+        assert h3["X-Splice-NPU-Cache"] == "HIT"
+        assert len(seen_upstream) == 2
+
+        # 4. Repeat X-Splice-Sparse-KV: 0 hits uncompacted partition cleanly (no new upstream call).
+        r4, h4 = router.complete_chat(req_body, headers={"X-Splice-Sparse-KV": "0"})
+        assert r4["choices"][0]["message"]["content"] == "full-answer"
+        assert h4["X-Splice-NPU-Cache"] == "HIT"
+        assert len(seen_upstream) == 2
