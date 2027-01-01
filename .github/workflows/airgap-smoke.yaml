@@ -3,6 +3,8 @@ name: airgap-smoke
 # Runs `splice init`, the router door and the native door with no network and
 # fails if any process tries to leave the machine. tools/airgap_smoke.py exits
 # 3 on an outbound attempt, and 2 (also red) when it cannot count them.
+# On a pass, the g16_egress_receipt step records the egress receipt (zero
+# outbound cloud network calls and the run SHA) and attaches it to this run.
 on:
   push:
     branches: [main]
@@ -46,7 +48,17 @@ jobs:
       - name: airgap_audit_neuralsplice
         run: python tools/airgap_smoke.py --require-native-door --json airgap-report.json
       - name: Outbound counter tests
-        run: python -m pytest -q tools/test_airgap_smoke.py
+        run: python -m pytest -q tools/test_airgap_smoke.py tools/test_ci_g16_egress_receipt.py
+      - name: g16_egress_receipt
+        # GITHUB_SHA/RUN_ID/RUN_NUMBER come from the Actions env. tools/
+        # ci_g16_egress_receipt.py refuses to write a receipt unless every
+        # step passed and the counter counted zero outbound attempts.
+        run: python tools/ci_g16_egress_receipt.py --report airgap-report.json --out g16-egress-receipt.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: g16-egress-receipt
+          path: g16-egress-receipt.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
