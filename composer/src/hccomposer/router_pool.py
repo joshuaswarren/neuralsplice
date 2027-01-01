@@ -684,6 +684,92 @@ class EgpuThermalError(RuntimeError):
     """A pool device is above the configured limit. No slot was granted."""
 
 
+GOVERNOR_STATES = frozenset({"nominal", "throttled", "critical"})
+
+
+class ThermalGovernorCeiling(NamedTuple):
+    """Parsed upstream thermal governor state and optional slot ceiling."""
+
+    state: str | None = None
+    max_agent_slots: int | None = None
+
+
+def parse_governor_ceiling(doc: Any) -> ThermalGovernorCeiling | None:
+    """Parse omarchy-mlx /health or /v1/models admission payload; ignore malformed fields."""
+    if not isinstance(doc, Mapping):
+        return None
+    raw_state = doc.get("state")
+    state = raw_state if isinstance(raw_state, str) and raw_state in GOVERNOR_STATES else None
+    raw_slots = doc.get("max_agent_slots")
+    slots = raw_slots if type(raw_slots) is int and raw_slots >= 1 else None
+    if state is None and slots is None:
+        return None
+    return ThermalGovernorCeiling(state=state, max_agent_slots=slots)
+
+
+def parse_models_governor_ceiling(doc: Any, model: str = "") -> ThermalGovernorCeiling | None:
+    """Extract the optional `admission` block from an OpenAI `/v1/models` payload."""
+    if not isinstance(doc, Mapping):
+        return None
+    data = doc.get("data")
+    if not isinstance(data, list):
+        return None
+    fallback: ThermalGovernorCeiling | None = None
+    for entry in data:
+        if not isinstance(entry, Mapping):
+            continue
+        ceiling = parse_governor_ceiling(entry.get("admission"))
+        if ceiling is None:
+            continue
+        if model and entry.get("id") == model:
+            return ceiling
+        if fallback is None:
+            fallback = ceiling
+    return fallback
+
+
+def effective_slot_ceiling(
+    max_inflight: int,
+    *,
+    host_state: host_profile.ThermalState,
+    governor: ThermalGovernorCeiling | None = None,
+) -> tuple[int, int]:
+    """Combine configured width, host OS thermal state and upstream governor ceiling.
+
+    Returns ``(effective_slots, thermal_throttle_level)`` where level is ``0`` when
+    unadjusted, ``1`` when reduced/throttled, and ``2`` when critical.
+    """
+    cap = max(1, int(max_inflight))
+    host_slots = max(1, cap // 2) if host_state == host_profile.ThermalState.throttled else cap
+    gov_slots = cap
+    critical = False
+    if governor is not None:
+        if governor.state == "critical":
+            gov_slots = 1
+            critical = True
+        elif governor.max_agent_slots is not None:
+            gov_slots = min(cap, max(1, governor.max_agent_slots))
+        elif governor.state == "throttled":
+            gov_slots = max(1, cap // 2)
+    slots = min(host_slots, gov_slots)
+    if slots >= cap:
+        return cap, 0
+    return slots, 2 if critical else 1
+
+
+def _probe_governor_health(url: str, timeout_s: float) -> ThermalGovernorCeiling | None:
+    try:
+        with DEFAULT_HTTP_POOL.request(
+            "GET", f"{url}/health", timeout_s=timeout_s, raise_for_status=False
+        ) as response:
+            raw = response.read(65537)
+            if response.status == 200 and len(raw) <= 65536:
+                return parse_governor_ceiling(json.loads(raw))
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        pass
+    return None
+
+
 def _worker_health(url: str) -> DeviceHealth:
     try:
         with DEFAULT_HTTP_POOL.request("GET", f"{url}/health", timeout_s=0.25) as response:
@@ -842,9 +928,15 @@ class ChatAdmissionGate:
         age_boost_s: float = 5.0,
         engine: str = "",
         egpu_workers: EgpuWorkers | None = None,
+        governor_url: str | None = None,
+        poll_governor: bool | None = None,
     ) -> None:
         self._engine = engine
         self._egpu_workers = egpu_workers if egpu_workers is not None else EgpuWorkers({})
+        self._governor_url = governor_url.rstrip("/") if governor_url else None
+        self._poll_governor = (
+            bool(self._governor_url) if poll_governor is None else bool(poll_governor and self._governor_url)
+        )
         self.max_inflight = max(1, int(max_inflight))
         self.max_inflight_tokens = max(0, int(max_inflight_tokens))
         self.effective_token_budget = self.max_inflight_tokens
@@ -857,7 +949,10 @@ class ChatAdmissionGate:
         self._lock = threading.Lock()
         self._thermal_lock = threading.Lock()
         self._thermal_until = 0.0
+        self._host_state = host_profile.ThermalState.unknown
+        self._governor_ceiling: ThermalGovernorCeiling | None = None
         self._slot_limit = self.max_inflight
+        self._throttle_level = 0
         self._ticker: threading.Thread | None = None
         self._ticker_wake = threading.Event()
         self._active_inflight = 0
@@ -878,6 +973,28 @@ class ChatAdmissionGate:
         self.aimd_clamps_total = 0
         self.retries_total = 0
 
+    def _apply_ceiling_locked(self) -> tuple[int, int]:
+        prev = self._slot_limit
+        slots, level = effective_slot_ceiling(
+            self.max_inflight, host_state=self._host_state, governor=self._governor_ceiling
+        )
+        self._slot_limit = slots
+        self._throttle_level = level
+        if slots > prev:
+            self._dispatch_waiters_locked()
+        return prev, slots
+
+    def observe_governor(self, ceiling: ThermalGovernorCeiling | None) -> None:
+        """Apply an observed upstream governor ceiling (e.g. from /v1/models admission)."""
+        with self._lock:
+            self._governor_ceiling = ceiling
+            if ceiling is not None and self._governor_url:
+                self._poll_governor = True
+            prev, slots = self._apply_ceiling_locked()
+        if slots < prev:
+            logging.getLogger(__name__).warning("Thermal throttling: reducing chat slots from %d to %d",
+                                                prev, slots)
+
     def _refresh_thermal_limit(self, *, force: bool = False) -> None:
         self._egpu_workers.refresh_health(force=force)
         # A pool veto is independent of the host's softer half-cap, including on single-slot gates.
@@ -885,7 +1002,7 @@ class ChatAdmissionGate:
             with self._lock:
                 self._dispatch_waiters_locked()
             return
-        # Share a bounded OS probe across a burst, outside the admission lock.
+        # Share a bounded OS + governor probe across a burst, outside the admission lock.
         with self._thermal_lock:
             if self.max_inflight == 1 or (not force and time.monotonic() < self._thermal_until):
                 return
@@ -895,18 +1012,22 @@ class ChatAdmissionGate:
                 remaining = deadline - time.monotonic()
                 return run_command(argv, timeout=remaining) if remaining > 0 else ""
 
+            poll_url = self._governor_url if self._poll_governor else None
+            gov: ThermalGovernorCeiling | None = None
+            if poll_url:
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    gov = _probe_governor_health(poll_url, min(0.1, remaining))
             state = host_profile.thermal_state(run=run, cpu_limit_c=90, gpu_limit_c=egpu_health.GPU_LIMIT_C)
             self._thermal_until = time.monotonic() + THERMAL_TICK_S
-            slots = self.max_inflight // 2 if state == host_profile.ThermalState.throttled else self.max_inflight
             with self._lock:
-                if slots == self._slot_limit:
-                    return
-                self._slot_limit = slots
-                if slots == self.max_inflight:
-                    self._dispatch_waiters_locked()
-                    return
-        logging.getLogger(__name__).warning("Thermal throttling: reducing chat slots from %d to %d",
-                                            self.max_inflight, slots)
+                self._host_state = state
+                if poll_url and gov is not None:
+                    self._governor_ceiling = gov
+                prev, slots = self._apply_ceiling_locked()
+        if slots < prev:
+            logging.getLogger(__name__).warning("Thermal throttling: reducing chat slots from %d to %d",
+                                                prev, slots)
 
     def tick(self) -> None:
         """One thermal tick: recheck live signals even when an admission just read them, so a
@@ -960,7 +1081,7 @@ class ChatAdmissionGate:
         self._active_tokens += tokens
         self.peak_active = max(self.peak_active, self._active_inflight)
         self.admitted_total += 1
-        return SlotAdmission(self._egpu_workers.acquire(self._engine), int(self._slot_limit < self.max_inflight))
+        return SlotAdmission(self._egpu_workers.acquire(self._engine), self._throttle_level)
 
     def _dispatch_waiters_locked(self) -> None:
         if not self._waiters:
@@ -1108,7 +1229,7 @@ class ChatAdmissionGate:
                 "max_inflight": self.max_inflight,
                 "effective_max_inflight": self._slot_limit,
                 "active_egpu_workers": self._egpu_workers.active,
-                "thermal_throttle_level": int(self._slot_limit < self.max_inflight),
+                "thermal_throttle_level": self._throttle_level,
                 "max_inflight_tokens": self.max_inflight_tokens,
                 "effective_token_budget": self.effective_token_budget,
                 "active_inflight": self._active_inflight,

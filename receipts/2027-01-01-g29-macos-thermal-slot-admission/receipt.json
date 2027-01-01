@@ -1,0 +1,77 @@
+{
+  "schema": "g29-macos-thermal-slot-admission/v1",
+  "recorded_at_utc": "2027-01-01T19:19:20.799422+00:00",
+  "host": {
+    "os": "Darwin",
+    "machine": "arm64",
+    "macos_version": "26.6.2",
+    "cpu_brand": "Apple M1 Ultra",
+    "python_version": "3.15.3",
+    "live_thermal_state": "nominal",
+    "live_foundation_thermal_state": "0",
+    "live_pmset_therm": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded"
+  },
+  "gate_config": {
+    "max_inflight": 4,
+    "thermal_tick_s": 2.0,
+    "host_probe_mocked": false,
+    "governor_wire_contract": "omarchy-mlx /v1/models admission + /health"
+  },
+  "transitions": [
+    {
+      "step": "nominal_4",
+      "latency_ms": 0.6,
+      "effective_max_inflight": 4,
+      "active_inflight": 4,
+      "queued": 0,
+      "thermal_throttle_level": 0
+    },
+    {
+      "step": "throttled_2",
+      "latency_ms": 2093.0,
+      "effective_max_inflight": 2,
+      "active_inflight": 4,
+      "queued": 0,
+      "thermal_throttle_level": 1
+    },
+    {
+      "step": "critical_1",
+      "latency_ms": 2102.4,
+      "effective_max_inflight": 1,
+      "active_inflight": 1,
+      "queued": 3,
+      "thermal_throttle_level": 2
+    },
+    {
+      "step": "recover_throttled_2",
+      "latency_ms": 2071.7,
+      "effective_max_inflight": 2,
+      "active_inflight": 2,
+      "queued": 2,
+      "thermal_throttle_level": 1
+    },
+    {
+      "step": "recover_nominal_4",
+      "latency_ms": 2110.0,
+      "effective_max_inflight": 4,
+      "active_inflight": 4,
+      "queued": 0,
+      "thermal_throttle_level": 0
+    }
+  ],
+  "summary": {
+    "chats_completed": 7,
+    "all_http_200_and_done": true,
+    "models_polls": 2,
+    "health_polls": 5,
+    "final_active_inflight": 0,
+    "peak_active": 4,
+    "admitted_total": 7
+  },
+  "pytest_on_host": {
+    "command": "PYTHONPATH=composer/src /opt/homebrew/bin/pytest -q composer/tests/test_host_profile.py composer/tests/test_router_batch_door.py composer/tests/test_egpu_health.py",
+    "passed": 98,
+    "failed": 0,
+    "duration_s": 13.47
+  }
+}
