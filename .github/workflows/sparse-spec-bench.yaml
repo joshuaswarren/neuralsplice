@@ -358,7 +358,9 @@ jobs:
           # sampler chain while the worker is a raw-argmax engine - the ABBA would then
           # compare a penalized engine against an unpenalized one and flip greedy tokens
           # wherever a high-logit token repeats inside the penalty window (reproduced
-          # locally: LFM3's second greedy token was 5974 raw, 3121 penalized).
+          # locally: LFM3's second greedy token was 5974 raw, 3121 penalized). Context
+          # checkpoints stay on: disabling them changes llama-server's prompt chunk
+          # boundaries, which the worker's prefill cuts mirror, and regressed gemma4.
           LD_LIBRARY_PATH="$PWD/llama-stock/build-ls/bin" \
             llama-stock/build-ls/bin/llama-server --model "$TARGET" --alias "$TARGET" --host 127.0.0.1 --port 8080 \
             --ctx-size "$N_CTX" --parallel 1 --threads 4 --samplers temperature "${stock_opts[@]}" > bench/stock-server.log 2>&1 &
