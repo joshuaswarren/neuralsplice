@@ -17,7 +17,9 @@ import json
 import os
 import re
 import sys
+import time
 from http.client import HTTPException
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 REPO = "joshuaswarren/neuralsplice"
@@ -25,14 +27,18 @@ AUTHOR = "wjarka"
 GIST = "2b59912554fb0513dc6a6a2a01677413"
 REPORT = "neuralsplice-256k-report.md"
 GIST_URL = f"https://gist.github.com/{AUTHOR}/{GIST}"
+GIST_RETRY_SECONDS = 8.0  # backoff before the one rate-limit retry
 
 
 def get(path):
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "neuralsplice-retest"}
-    # The gist is public, but the self-hosted runners share one egress IP and
-    # anonymous api.github.com reads from it are rate-limited (HTTP 403 on
-    # the escalation run of 2027-01-01). Send the token whenever there is one.
-    if token := os.getenv("GITHUB_TOKEN"):
+    # The token goes on /repos/ calls only. The gist is public and anonymous-
+    # readable, and the Actions GITHUB_TOKEN is an installation token, which
+    # the gists API answers with 403 (observed 2027-01-01T04:15Z); sending it
+    # would turn every scheduled poll red. Anonymous reads from the shared
+    # runner IP are instead burst-rate-limited (403, 2027-01-01T03:22Z),
+    # which latest_report() retries once after a backoff.
+    if path.startswith("/repos/") and (token := os.getenv("GITHUB_TOKEN")):
         headers["Authorization"] = f"Bearer {token}"
     request = Request("https://api.github.com" + path, headers=headers)
     with urlopen(request, timeout=20) as response:
@@ -40,7 +46,13 @@ def get(path):
 
 
 def latest_report():
-    gist = get(f"/gists/{GIST}")
+    try:
+        gist = get(f"/gists/{GIST}")
+    except HTTPError as exc:
+        if exc.code not in (403, 429):
+            raise
+        time.sleep(GIST_RETRY_SECONDS)
+        gist = get(f"/gists/{GIST}")
     if gist["id"] != GIST or gist["owner"]["login"].lower() != AUTHOR:
         raise ValueError("unexpected gist or owner")
     version = gist["history"][0]["version"]
