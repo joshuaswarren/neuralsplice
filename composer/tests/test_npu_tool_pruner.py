@@ -910,7 +910,7 @@ def test_fleet_mesh_end_to_end_pruning_headers_health_override_and_shield_order(
                 assert b"data: [DONE]" in sse_body
                 assert len(seen_upstream[-1]["tools"]) == 8
                 assert sse_hdrs["X-NeuralSplice-NPU-Tools-Pruned"] == "32"
-                assert sse_hdrs["X-NeuralSplice-NPU-Tools-Sticky"] == "hit"
+                assert sse_hdrs["X-NeuralSplice-NPU-Tools-Sticky"] == "seed"
 
                 # 4. npu_shield blocks injection BEFORE tool pruning runs (zero new rerank calls!).
                 before_reranks = len(rerank_reqs)
@@ -1481,6 +1481,219 @@ def test_sticky_tight_budget_single_unpinned_slot_still_hits():
     assert r1.sticky == "seed"
     assert r2.sticky == "hit"
     assert json.dumps(out1["tools"]) == json.dumps(out2["tools"])
+
+
+def test_sticky_size_parity_refreshes_on_pin_drop_and_top_k_changes():
+    tools = _mcp_catalog_40()
+    keep_6 = [tools[i]["function"]["name"] for i in range(6)]
+    # 1. Temporary pins disappear: Turn 1 explicitly mentions 3 extra tools (6 + 3 = 9 >= top_k=8 -> 11 kept).
+    # Turn 2 drops those temporary mentions (only 6 pinned -> fresh budget is 8 != 11 -> must refresh to 8!).
+    turn1_mentions = {
+        "model": "test-model",
+        "messages": [
+            {
+                "role": "user",
+                "content": "Check billing_get_invoice, weather_get_forecast, and dns_lookup_record with SQL.",
+            }
+        ],
+        "tools": tools,
+    }
+    turn2_no_mentions = {
+        "model": "test-model",
+        "messages": [
+            *turn1_mentions["messages"],
+            {"role": "assistant", "content": "Checked all three."},
+            {"role": "user", "content": "Now run SQL select query."},
+        ],
+        "tools": tools,
+    }
+
+    def _sql_scorer(_q: str, d: str) -> float:
+        if d.startswith("sql_query_select:"):
+            return 0.99
+        if d.startswith("sql_list_tables:"):
+            return 0.95
+        if d.startswith("sql_"):
+            return 0.80
+        return 0.05
+
+    with _mock_rerank_hub(score_fn=_sql_scorer) as (hub_url, _reqs):
+        pruner = NpuToolSetPruner(hub_url=hub_url, top_k=8, min_tools=12, always_keep_names=keep_6)
+        out1, r1 = pruner.prune_request(turn1_mentions)
+        out2, r2 = pruner.prune_request(turn2_no_mentions)
+    assert r1.sticky == "seed" and r1.kept_tools == 11 and len(out1["tools"]) == 11
+    assert r2.sticky == "refresh" and r2.kept_tools == 8 and len(out2["tools"]) == 8
+
+    # 2 & 3. top_k grows (4 -> 8) and shrinks (8 -> 4): sticky hit must enforce exact size parity.
+    t1 = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "Inspect SQL tables"}],
+        "tools": tools,
+    }
+    t2 = {
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "Inspect SQL tables"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "Run SQL query again"},
+        ],
+        "tools": tools,
+    }
+    t3 = {
+        "model": "test-model",
+        "messages": [
+            *t2["messages"],
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "Check SQL query once more"},
+        ],
+        "tools": tools,
+    }
+
+    with _mock_rerank_hub(score_fn=_sql_scorer) as (hub_url, _reqs):
+        pruner_k = NpuToolSetPruner(hub_url=hub_url, top_k=4, min_tools=12)
+        out_k1, rk1 = pruner_k.prune_request(t1)
+        assert rk1.sticky == "seed" and len(out_k1["tools"]) == 4
+
+        pruner_k.top_k = 8
+        out_k2, rk2 = pruner_k.prune_request(t2)
+        assert rk2.sticky == "refresh" and len(out_k2["tools"]) == 8
+
+        pruner_k.top_k = 4
+        out_k3, rk3 = pruner_k.prune_request(t3)
+        assert rk3.sticky == "refresh" and len(out_k3["tools"]) == 4
+        assert pruner_k.stats()["sticky_hits"] == 0
+        assert pruner_k.stats()["sticky_refreshes"] == 2
+
+
+def test_sticky_catalog_fingerprint_hashes_full_tool_definitions():
+    tools_v1 = _mcp_catalog_40()
+    tools_desc_changed = copy.deepcopy(tools_v1)
+    tools_desc_changed[0]["function"]["description"] = "CHANGED description for same tool name and index"
+
+    tools_params_changed = copy.deepcopy(tools_v1)
+    tools_params_changed[0]["function"]["parameters"]["properties"]["extra_arg"] = {"type": "boolean"}
+
+    turn1 = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "List GitHub PRs"}],
+        "tools": tools_v1,
+    }
+    turn2_desc = {
+        "model": "test-model",
+        "messages": [
+            {"role": "user", "content": "List GitHub PRs"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "Check GitHub PR diff"},
+        ],
+        "tools": tools_desc_changed,
+    }
+    turn2_params = {
+        "model": "test-model",
+        "messages": turn2_desc["messages"],
+        "tools": tools_params_changed,
+    }
+
+    with _mock_rerank_hub(score_fn=lambda _q, d: 0.95 if d.startswith("github_") else 0.05) as (hub_url, _reqs):
+        pruner = NpuToolSetPruner(hub_url=hub_url, top_k=8, min_tools=12)
+        _, r1 = pruner.prune_request(turn1)
+        _, r_desc = pruner.prune_request(turn2_desc)
+        _, r_params = pruner.prune_request(turn2_params)
+
+    assert r1.sticky == "seed"
+    assert r_desc.sticky == "seed"
+    assert r_params.sticky == "seed"
+    assert pruner.stats()["sticky_hits"] == 0
+    assert pruner.stats()["sticky_sessions"] == 3
+
+
+def test_sticky_single_turn_never_hits_and_caller_scope_isolates_sessions():
+    tools = _mcp_catalog_40()
+    call_num = [0]
+
+    def _shifting_scorer(_q: str, d: str) -> float:
+        # On call 1 rank github_ highest; on call 2 keep github_list_prs/diff top-2 while shifting #3..#8 to fs_.
+        name = d.split(":", 1)[0]
+        if call_num[0] == 1:
+            return 0.95 if name.startswith("github_") else 0.05
+        if name in ("github_list_prs", "github_get_pr_diff"):
+            return 0.99
+        if name.startswith("fs_"):
+            return 0.80
+        return 0.05
+
+    single_turn = {
+        "model": "test-model",
+        "messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Inspect GitHub PRs"},
+        ],
+        "tools": tools,
+    }
+
+    with _mock_rerank_hub(score_fn=_shifting_scorer) as (hub_url, _reqs):
+        pruner = NpuToolSetPruner(hub_url=hub_url, top_k=8, min_tools=12)
+        # (a) Two identical single-turn Turn-1 requests NEVER sticky-hit each other.
+        call_num[0] = 1
+        out_s1, r_s1 = pruner.prune_request(single_turn)
+        call_num[0] = 2
+        out_s2, r_s2 = pruner.prune_request(single_turn)
+
+    assert r_s1.sticky == "seed"
+    assert r_s2.sticky == "seed"
+    assert pruner.stats()["sticky_hits"] == 0
+    assert pruner.stats()["sticky_refreshes"] == 0
+    assert any(t["function"]["name"].startswith("fs_") for t in out_s2["tools"])
+    assert not any(t["function"]["name"].startswith("fs_") for t in out_s1["tools"])
+
+    # (b) Distinct caller-scoped identity fields (user, session_id, conversation_id, metadata.*) never share state.
+    # (c) Same caller scope cleanly hits across Turn 1 (seed) -> Turn 2 (hit) -> Turn 3 (hit).
+    def _mk_turn(turn: int, **extra: Any) -> dict[str, Any]:
+        msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": "Shared sys"},
+            {"role": "user", "content": "Check GitHub PRs"},
+        ]
+        if turn >= 2:
+            msgs.extend(
+                [
+                    {"role": "assistant", "content": "Found PR #1"},
+                    {"role": "user", "content": "Check GitHub workflows"},
+                ]
+            )
+        if turn >= 3:
+            msgs.extend(
+                [
+                    {"role": "assistant", "content": "CI green"},
+                    {"role": "user", "content": "Add GitHub review comment"},
+                ]
+            )
+        return {"model": "test-model", "messages": msgs, "tools": tools, **extra}
+
+    with _mock_rerank_hub(score_fn=lambda _q, d: 0.95 if d.startswith("github_") else 0.05) as (hub_url, _reqs):
+        pruner_scope = NpuToolSetPruner(hub_url=hub_url, top_k=8, min_tools=12)
+        out_u1_t1, r_u1_t1 = pruner_scope.prune_request(_mk_turn(1, user="alice", session_id="s1"))
+        out_u1_t2, r_u1_t2 = pruner_scope.prune_request(_mk_turn(2, user="alice", session_id="s1"))
+        out_u1_t3, r_u1_t3 = pruner_scope.prune_request(_mk_turn(3, user="alice", session_id="s1"))
+
+        # Different user / session_id / conversation_id / metadata.session_id with identical Turn-2 messages -> seed!
+        _, r_other_user = pruner_scope.prune_request(_mk_turn(2, user="bob", session_id="s1"))
+        _, r_other_sess = pruner_scope.prune_request(_mk_turn(2, user="alice", session_id="s2"))
+        _, r_other_conv = pruner_scope.prune_request(_mk_turn(2, user="alice", session_id="s1", conversation_id="c9"))
+        _, r_other_meta = pruner_scope.prune_request(
+            _mk_turn(2, user="alice", session_id="s1", metadata={"session_id": "m1", "user_id": "u9"})
+        )
+
+    assert r_u1_t1.sticky == "seed"
+    assert r_u1_t2.sticky == "hit"
+    assert r_u1_t3.sticky == "hit"
+    assert json.dumps(out_u1_t1["tools"]) == json.dumps(out_u1_t2["tools"]) == json.dumps(out_u1_t3["tools"])
+
+    assert r_other_user.sticky == "seed"
+    assert r_other_sess.sticky == "seed"
+    assert r_other_conv.sticky == "seed"
+    assert r_other_meta.sticky == "seed"
+    assert pruner_scope.stats()["sticky_hits"] == 2
+    assert pruner_scope.stats()["sticky_refreshes"] == 0
+    assert pruner_scope.stats()["sticky_sessions"] == 5
 
 
 def test_sticky_ttl_expiration_and_lru_eviction_deterministic_clock():

@@ -218,44 +218,63 @@ def format_tool_document(tool: Mapping[str, Any], *, max_chars: int = _MAX_DOC_C
     return f"{prefix}{desc}{params_suffix}"[:max_chars].strip()
 
 
-def _tool_catalog_entry(idx: int, tool: Any) -> list[Any]:
-    name = _function_tool_name(tool)
-    if name is not None:
-        return [idx, name]
-    return [idx, None, json.dumps(tool, sort_keys=True, separators=(",", ":"), default=str)]
+_BODY_SCOPE_KEYS = ("user", "session_id", "conversation_id")
+_META_SCOPE_KEYS = ("session_id", "conversation_id", "user_id")
 
 
-def _compute_session_key(body: Mapping[str, Any], tools: Sequence[Any]) -> str | None:
-    """Compute a deterministic SHA-256 session key from catalog + conversation root."""
+def _extract_caller_scope(body: Mapping[str, Any]) -> dict[str, str]:
+    scope: dict[str, str] = {}
+    for key in _BODY_SCOPE_KEYS:
+        val = body.get(key)
+        if isinstance(val, str) and val.strip():
+            scope[key] = val.strip()
+    meta = body.get("metadata")
+    if isinstance(meta, Mapping):
+        for key in _META_SCOPE_KEYS:
+            val = meta.get(key)
+            if isinstance(val, str) and val.strip():
+                scope[f"metadata.{key}"] = val.strip()
+    return scope
+
+
+def _extract_session_info(body: Mapping[str, Any], tools: Sequence[Any]) -> tuple[str, int] | None:
+    """Return ``(session_key, non_system_msg_count)`` from full catalog + caller scope + root."""
     messages = body.get("messages")
     if not isinstance(messages, list):
         return None
     leading_system: list[list[str]] = []
     first_user: str | None = None
-    seen_non_system = False
+    non_system_count = 0
     for msg in messages:
         if not isinstance(msg, Mapping):
             continue
         role = str(msg.get("role") or "").strip().lower()
         if role in ("system", "developer"):
-            if not seen_non_system:
+            if non_system_count == 0:
                 leading_system.append([role, _normalize_ws(_extract_message_text(msg))])
             continue
-        seen_non_system = True
-        if role == "user":
+        non_system_count += 1
+        if role == "user" and first_user is None:
             text = _normalize_ws(_extract_message_text(msg))
             if text:
                 first_user = text
-                break
     if not first_user:
         return None
-    catalog = [_tool_catalog_entry(idx, tool) for idx, tool in enumerate(tools)]
+    catalog_digest = hashlib.sha256(
+        json.dumps(list(tools), sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
     payload = json.dumps(
-        {"catalog": catalog, "system": leading_system, "first_user": first_user},
+        {
+            "catalog": catalog_digest,
+            "scope": _extract_caller_scope(body),
+            "system": leading_system,
+            "first_user": first_user,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
         separators=(",", ":"),
-        ensure_ascii=True,
     )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest(), non_system_count
 
 
 def _should_bypass_tool_choice(tool_choice: Any) -> bool:
@@ -588,20 +607,28 @@ class NpuToolSetPruner:
         must_have: set[int],
         fresh_kept: tuple[int, ...],
         now: float,
+        *,
+        allow_hit: bool,
     ) -> tuple[tuple[int, ...], str]:
         self._evict_expired_locked(now)
-        prev = self._sticky_cache.get(session_key)
-        if prev is not None:
-            prev_kept, _ = prev
-            if prev_kept and all(0 <= idx < tool_count for idx in prev_kept) and must_have.issubset(prev_kept):
-                self._sticky_cache[session_key] = (prev_kept, now)
+        if allow_hit:
+            prev = self._sticky_cache.get(session_key)
+            if prev is not None:
+                prev_kept, _ = prev
+                if (
+                    prev_kept
+                    and len(prev_kept) == len(fresh_kept)
+                    and all(0 <= idx < tool_count for idx in prev_kept)
+                    and must_have.issubset(prev_kept)
+                ):
+                    self._sticky_cache[session_key] = (prev_kept, now)
+                    self._sticky_cache.move_to_end(session_key)
+                    self._sticky_hits += 1
+                    return prev_kept, "hit"
+                self._sticky_cache[session_key] = (fresh_kept, now)
                 self._sticky_cache.move_to_end(session_key)
-                self._sticky_hits += 1
-                return prev_kept, "hit"
-            self._sticky_cache[session_key] = (fresh_kept, now)
-            self._sticky_cache.move_to_end(session_key)
-            self._sticky_refreshes += 1
-            return fresh_kept, "refresh"
+                self._sticky_refreshes += 1
+                return fresh_kept, "refresh"
 
         self._sticky_cache[session_key] = (fresh_kept, now)
         self._sticky_cache.move_to_end(session_key)
@@ -637,7 +664,7 @@ class NpuToolSetPruner:
         if budget >= len(unpinned_indices):
             return body, self._record_bypass(tool_count, pinned_count, "all_within_budget")
 
-        session_key = _compute_session_key(body, tools) if self.sticky else None
+        session_info = _extract_session_info(body, tools) if self.sticky else None
         rerank_query = _normalize_ws(latest_user_text)[:_MAX_QUERY_CHARS]
         docs = [format_tool_document(tools[idx]) for idx in unpinned_indices]
 
@@ -659,9 +686,15 @@ class NpuToolSetPruner:
         must_have = pinned_indices | {unpinned_indices[doc_idx] for doc_idx, _ in scored[:check_count]}
 
         with self._lock:
-            if self.sticky and session_key is not None:
+            if self.sticky and session_info is not None:
+                session_key, non_system_count = session_info
                 final_kept, sticky_status = self._resolve_sticky_locked(
-                    session_key, tool_count, must_have, fresh_kept, self._clock()
+                    session_key,
+                    tool_count,
+                    must_have,
+                    fresh_kept,
+                    self._clock(),
+                    allow_hit=non_system_count >= 2,
                 )
             else:
                 final_kept, sticky_status = fresh_kept, ""
