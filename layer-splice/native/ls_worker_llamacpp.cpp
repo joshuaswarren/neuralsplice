@@ -1008,15 +1008,28 @@ int main(int argc, char ** argv) {
        live at a time. On unified-memory hosts the device path can LOSE —
        each snap reallocs + copies the full seq state on-GPU — so the flag
        is gated on LS_SNAP_ON_DEVICE (default on). */
+#ifdef LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV
+    /* Exact-layout snapshots: KEEP_MASKED is now the EXACT_KV flag's contract
+       (all cells, their indices, and the ring head replayed on restore). The
+       env var is the deployment switch; the flag is the wire contract. */
+    const bool snap_exact = getenv("LS_STATE_KEEP_MASKED") != nullptr &&
+        atoi(getenv("LS_STATE_KEEP_MASKED")) != 0;
+#define LS_SNAP_FLAGS (snap_exact ? LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV : 0)
+#else
+    /* Pre-flag llama builds: the patched library reads LS_STATE_KEEP_MASKED
+       directly in llama_kv_cache::state_write. */
+    const bool snap_exact = false;
+#define LS_SNAP_FLAGS 0
+#endif
 #ifdef LLAMA_STATE_SEQ_FLAGS_ON_DEVICE
     const bool snap_on_device = !getenv("LS_SNAP_ON_DEVICE") ||
         atoi(getenv("LS_SNAP_ON_DEVICE")) != 0;
 #define LS_SNAP_GET_SIZE(c)          (snap_on_device ? \
-    llama_state_seq_get_size_ext((c), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) : \
-    llama_state_seq_get_size((c), 0))
+    llama_state_seq_get_size_ext((c), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE | LS_SNAP_FLAGS) : \
+    llama_state_seq_get_size_ext((c), 0, LS_SNAP_FLAGS))
 #define LS_SNAP_GET_DATA(c, d, n)    (snap_on_device ? \
-    llama_state_seq_get_data_ext((c), (d), (n), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) : \
-    llama_state_seq_get_data((c), (d), (n), 0))
+    llama_state_seq_get_data_ext((c), (d), (n), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE | LS_SNAP_FLAGS) : \
+    llama_state_seq_get_data_ext((c), (d), (n), 0, LS_SNAP_FLAGS))
 /* A state image serializes cells without their pool indices: restoring onto a
    cache whose ring head has drifted lands the cells at different physical
    indices than a fresh prefill would place them, and the padded KV lengths
@@ -1026,8 +1039,8 @@ int main(int argc, char ** argv) {
    a fresh prefill's would. */
 #define LS_SNAP_SET_DATA(c, d, n)    (llama_memory_clear(llama_get_memory(c), true), \
     (snap_on_device ? \
-    llama_state_seq_set_data_ext((c), (d), (n), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) : \
-    llama_state_seq_set_data((c), (d), (n), 0)))
+    llama_state_seq_set_data_ext((c), (d), (n), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE | LS_SNAP_FLAGS) : \
+    llama_state_seq_set_data_ext((c), (d), (n), 0, LS_SNAP_FLAGS)))
 #ifdef LLAMA_LS_SEQ_STAGING_STATUS
     // True when the last ON_DEVICE get_data returned 0 because the
     // device-side staging allocation failed (VRAM OOM) rather than because
@@ -1040,6 +1053,8 @@ int main(int argc, char ** argv) {
     auto snap_staging_failed = []() { return false; };
 #endif
 #else
+    /* No ON_DEVICE in this llama build: plain HOST images (no staging, no
+       invalidation), and LS_SNAP_FLAGS is 0 — pre-change behavior. */
 #define LS_SNAP_GET_SIZE(c)          llama_state_seq_get_size((c), 0)
 #define LS_SNAP_GET_DATA(c, d, n)    llama_state_seq_get_data((c), (d), (n), 0)
 #define LS_SNAP_SET_DATA(c, d, n)    (llama_memory_clear(llama_get_memory(c), true), \
@@ -1079,13 +1094,14 @@ int main(int argc, char ** argv) {
                correctly. A HOST image needs no staging alloc — retry the
                snapshot through the plain path once. */
             snap_host = true;
-            const size_t hneed = llama_state_seq_get_size(ctx, 0);
+            /* A HOST image (no ON_DEVICE): it survives later snapshots. */
+            const size_t hneed = llama_state_seq_get_size_ext(ctx, 0, LS_SNAP_FLAGS);
             if (hneed > snap_buf.size())
                 snap_buf.resize(hneed);
-            wr = llama_state_seq_get_data(ctx, snap_buf.data(), snap_buf.size(), 0);
+            wr = llama_state_seq_get_data_ext(ctx, snap_buf.data(), snap_buf.size(), 0, LS_SNAP_FLAGS);
             while (wr == 0 && snap_buf.size() < (size_t) 1 << 30) {
                 snap_buf.resize(snap_buf.size() * 2 + 4096);
-                wr = llama_state_seq_get_data(ctx, snap_buf.data(), snap_buf.size(), 0);
+                wr = llama_state_seq_get_data_ext(ctx, snap_buf.data(), snap_buf.size(), 0, LS_SNAP_FLAGS);
             }
         }
 #endif
@@ -1139,6 +1155,10 @@ int main(int argc, char ** argv) {
         /* Only recurrent/hybrid state needs host checkpoints: dense KV
            position-trims with seq_rm and never touches the ring. */
         if (!lcp_ok || !snap_state || at <= 0) return;
+        /* HOST images only: a later snapshot invalidates an ON_DEVICE one,
+           and ring entries must keep restoring their own state. The plain
+           calls also keep the fake-llama unit contract (full-image host
+           snapshots); CI runs the lease with LS_LCP=0 anyway. */
         size_t need = llama_state_seq_get_size(ctx, 0);
         if (!need) return;
         lcp_ring.erase(std::remove_if(lcp_ring.begin(), lcp_ring.end(),
@@ -1301,10 +1321,7 @@ int main(int argc, char ** argv) {
             const bool restore = n_trim && snap_pos >= 0 && goal >= snap_pos;
             if (restore) {
                 /* fresh cell placement, see LS_SNAP_SET_DATA (the macro clears too) */
-                const size_t restored = snap_host
-                    ? (llama_memory_clear(llama_get_memory(ctx), true),
-                       llama_state_seq_set_data(ctx, snap_buf.data(), snap_len, 0))
-                    : (size_t) LS_SNAP_SET_DATA(ctx, snap_buf.data(), snap_len);
+                const size_t restored = (size_t) LS_SNAP_SET_DATA(ctx, snap_buf.data(), snap_len);
                 if (restored == 0)
                     die("commit state restore failed");
                 pos = snap_pos;
@@ -1442,9 +1459,10 @@ int main(int argc, char ** argv) {
                 root_live = false;
                 root_stats.on_drop();
             } else if (flags & LSP1_ROOT_SNAP) {
-                /* Host image: flags=NONE keeps the bytes in owned host RAM, so a
-                   later ON_DEVICE COMMIT snapshot can never invalidate it. */
-                size_t need = llama_state_seq_get_size(ctx, 0);
+                /* Host image: no ON_DEVICE — a later COMMIT snapshot would
+                   invalidate it. EXACT_KV keeps cells at their live indices +
+                   head (the lease's exactness contract). */
+                size_t need = llama_state_seq_get_size_ext(ctx, 0, LS_SNAP_FLAGS);
                 const size_t grow_cap = ls_llama_snap_growth_cap(need, root_max_bytes);
                 if (!ls_llama_root_can_admit(need, root_max_bytes) || grow_cap == 0) {
                     status = 2;
@@ -1456,7 +1474,7 @@ int main(int argc, char ** argv) {
                     size_t wr = 0;
                     bool room = root_img.reserve(need);
                     while (room) {
-                        wr = llama_state_seq_get_data(ctx, root_img.data.get(), root_img.cap, 0);
+                        wr = llama_state_seq_get_data_ext(ctx, root_img.data.get(), root_img.cap, 0, LS_SNAP_FLAGS);
                         if (wr || root_img.cap >= grow_cap) break;
                         room = root_img.reserve(std::min(grow_cap, root_img.cap * 2 + 4096));
                     }
@@ -1486,11 +1504,9 @@ int main(int argc, char ** argv) {
                     /* Proven still parked on the image: free no-op. */
                     root_stats.on_restore(true);
                 } else {
-                    /* Clear first: cells restored onto a drifted ring head land at other
-                       physical indices than a fresh prefill's, and the differing padded KV
-                       lengths flip greedy tokens on SWA layers. See LS_SNAP_SET_DATA. */
-                    llama_memory_clear(llama_get_memory(ctx), true);
-                    if (llama_state_seq_set_data(ctx, root_img.data.get(), root_img.len, 0) == 0)
+                    /* EXACT_KV restore replays the saved indices + head, so the
+                       seq resumes exactly where the live one sat. */
+                    if (llama_state_seq_set_data_ext(ctx, root_img.data.get(), root_img.len, 0, LS_SNAP_FLAGS) == 0)
                         status = 4;
                     else {
                         pos = root_pos;
