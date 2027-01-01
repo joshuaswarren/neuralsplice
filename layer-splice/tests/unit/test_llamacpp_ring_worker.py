@@ -141,33 +141,61 @@ def test_a_target_that_fails_the_check_keeps_one_row_per_pass(start, extra, env,
 
 
 def test_the_startup_check_reads_each_deep_prompt_once(start):
-    """Reading it again for every width would cost 8 x 20,000 rows of startup."""
     with start(*DRAFT, n_ctx=32768) as worker:
         worker.start([0])  # answered once the startup check is over
         assert limit(worker) == 8
         long_reads = [sum(batch) for batch in worker.batches() if sum(batch) > 255]
-        assert long_reads == [4095, 16383]
+        assert long_reads == [4088, 8184, 16376]
 
 
-@pytest.mark.parametrize("fault, n_ctx, prefixes", [
-    ("deep", 4200, [4095]),
-    ("deeper", 8400, [4095, 8191]),
-], ids=["just past 4096", "just past 8192"])
-def test_a_just_past_context_fails_in_the_probed_band(start, fault, n_ctx, prefixes):
-    """A context that ends just past a kernel change probes exactly that band: the fault trips there on the padded
-    boundary itself (>=), the same probes pass a clean target, and only that fault is caught."""
+@pytest.mark.parametrize("fault, n_ctx, prefixes, caught, width", [
+    pytest.param("deep", 4096, [4087], 4087, 2, id="inclusive-4096"),
+    pytest.param("deeper", 8192, [4088, 8183], 8183, 2, id="inclusive-8192"),
+    pytest.param("deep", 3842, [3840], 3840, 2, id="short-terminal"),
+    pytest.param("first8", 3848, [3840], 3840, 8, id="first-band-eight-terminal"),
+    pytest.param("second8", 7944, [4088, 7936], 7936, 8, id="second-band-eight-terminal"),
+    pytest.param("deep", 4200, [4088, 4191], 4088, 2, id="past-4096"),
+    pytest.param("deeper", 8400, [4088, 8184, 8391], 8184, 2, id="past-8192"),
+    pytest.param("deep8", 8200, [4088, 8184, 8192], 8192, 8, id="deep-eight-terminal"),
+    pytest.param("deep8", 8400, [4088, 8184, 8391], 8391, 8, id="deep-eight-with-continuation"),
+])
+def test_hybrid_startup_checks_whole_batches_in_the_changed_kernel_band(start, fault, n_ctx, prefixes, caught, width):
+    """Catch faults at the inclusive padded lengths, and faults that require all eight rows in one submit."""
     want = plain(start, PROMPT[:300], 60, n_ctx=n_ctx)
-    for env, caught in (({}, None), ({"FAKE_LLAMA_FAULT": fault}, prefixes[-1])):
+    for inject in (False, True):
+        env = {"FAKE_LLAMA_FAULT": fault} if inject else {}
         with start(*DRAFT, n_ctx=n_ctx, **env) as worker:
             worker.start([0])  # answered once the startup check is over
-            before = len(worker.batches())
-            assert [sum(batch) for batch in worker.batches()[:before] if sum(batch) > 255] == prefixes
-            assert worker.plain(PROMPT[:300], 60) == want
+            expected = prefixes[:prefixes.index(caught) + 1] if inject else prefixes
+            assert [sum(batch) for batch in worker.batches() if sum(batch) > 255] == expected
+            out, _, _ = worker.managed(PROMPT[:300], 60, 7)
+            assert out == want
             rows, rolls = (int(n) for n in re.search(r"calibration rows=(\d+) rollbacks=(\d+)", worker.text()).groups())
-            assert rows > 0 if caught else rows == rolls == 0
-            assert limit(worker) == (1 if caught else 8)
-            assert ("-> off, snapshot path" in worker.text()) == bool(caught)
-            assert (f"FAIL prefix={caught} " in worker.text()) == bool(caught)
+            assert rolls == 0
+            assert (rows > 0) if inject else rows == 0
+            assert limit(worker) == (1 if inject else 8)
+            assert ("-> off, snapshot path" in worker.text()) == inject
+            assert (f"FAIL prefix={caught} width={width} " in worker.text()) == inject
+
+
+@pytest.mark.parametrize("fault, reads, admitted", [
+    ("image_half", 1, True),
+    ("image_quarter", 8, True),
+    ("image_huge", 8, True),
+    ("image_alloc", 8, True),
+    ("image_restore", 1, False),
+    ("image_partial", 1, False),
+])
+def test_prefix_image_failures_preserve_calibration_or_refuse_admission(start, fault, reads, admitted):
+    want = plain(start, PROMPT[:300], 60)
+    with start(*DRAFT, n_ctx=1024, FAKE_LLAMA_FAULT=fault) as worker:
+        worker.start([0])
+        assert [sum(batch) for batch in worker.batches() if sum(batch) > 255] == [1015] * reads
+        assert limit(worker) == (8 if admitted else 1)
+        assert ("calibration rows=0 rollbacks=0 (0 = exact) -> on" in worker.text()) == admitted
+        assert ("calibration rows=-1 rollbacks=0 (0 = exact) -> off, snapshot path" in worker.text()) == (not admitted)
+        out, _, _ = worker.managed(PROMPT[:300], 60, 7)
+        assert out == want
 
 
 def test_a_refused_trim_replays_the_request(start):

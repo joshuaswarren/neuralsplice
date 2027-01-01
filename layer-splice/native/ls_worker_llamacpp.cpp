@@ -662,12 +662,14 @@ int main(int argc, char ** argv) {
                     rolls = ls_check_q4_rollback_widths(CUDA_VERIFY_ROWS, blocks, [&](int width, int prefix) {
                         return cuda_rollback_failures(c, b, vocab, {48, prefix}, width);
                     });
-                // Last, as they are the slow ones: pad boundaries deep in the cache, where the CUDA kernel choice
-                // depends on the KV length: before the first change, at 4096 cells, and as deep as this context goes.
-                const int last_prefix = gdn_ring ? verify_last_prefix(n_ctx) : -1;
-                for (int deep : {std::min(last_prefix, 4095), last_prefix > 4095 ? last_prefix : -1})
-                    if (rows == 0 && rolls == 0 && deep > 0)
-                        rows = cuda_verify_failures(c, b, vocab, {deep}, CUDA_VERIFY_ROWS, blocks, true, true);
+                // Last, as they are the slow ones: cover full physical VERIFY submits in
+                // the blocks where the CUDA kernel changes, not only splits across a pad.
+                if (gdn_ring && rolls == 0)
+                    for (int deep : verify_hybrid_prefixes(n_ctx, CUDA_VERIFY_ROWS)) {
+                        if (rows != 0) break;
+                        if (deep > 0)
+                            rows = cuda_verify_failures(c, b, vocab, {deep}, CUDA_VERIFY_ROWS, blocks, true, true, n_ctx);
+                    }
                 llama_batch_ext_free(b);
             }
             llama_free(c);

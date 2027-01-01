@@ -78,14 +78,31 @@ int main() {
         const int p = verify_deep_prefix(n_ctx);
         if (p > 0) assert(p % 256 == 255);
     }
-    assert(verify_last_prefix(519) == -1 && verify_last_prefix(520) == 511);
-    assert(verify_last_prefix(8192) == 7935 && verify_last_prefix(1 << 20) == 16383);
-    for (int n_ctx = 520; n_ctx < 40000; ++n_ctx) {
-        const int p = verify_last_prefix(n_ctx);
-        assert(p % 256 == 255 && p + 9 <= n_ctx);                  // the probe fits: eight rows and the one after
-        const int probed = p + 1 + 256, reached = (n_ctx + 255) / 256 * 256;   // padded KV lengths
-        const int last_block = n_ctx - (reached - 256);
-        for (int change : {4096, 8192}) assert(last_block <= 8 || (probed >= change) == (reached >= change));
+    using Prefixes = std::array<int, 3>;
+    assert((verify_hybrid_prefixes(257, 8) == Prefixes{-1, -1, -1}));
+    assert((verify_hybrid_prefixes(258, 8) == Prefixes{-1, -1, 256}));
+    assert((verify_hybrid_prefixes(264, 8) == Prefixes{-1, -1, 256}));
+    assert((verify_hybrid_prefixes(265, 8) == Prefixes{-1, -1, 256}));
+    assert((verify_hybrid_prefixes(3849, 8) == Prefixes{-1, -1, 3840}));
+    assert((verify_hybrid_prefixes(4096, 8) == Prefixes{-1, -1, 4087}));
+    assert((verify_hybrid_prefixes(8200, 8) == Prefixes{4088, 8184, 8192}));
+    assert((verify_hybrid_prefixes(8400, 8) == Prefixes{4088, 8184, 8391}));
+    assert((verify_hybrid_prefixes(1 << 20, 8) == Prefixes{4088, 8184, 16376}));
+    for (int n_ctx = 258; n_ctx < 40000; ++n_ctx) {
+        const auto probes = verify_hybrid_prefixes(n_ctx, 8);
+        int previous = 255;
+        for (int p : probes) {
+            if (p < 0) continue;
+            const int width = std::min(8, n_ctx - p);
+            assert(p > previous && width >= 2 && kv_block_rows(p, width) == width);
+            previous = p;
+        }
+        for (int change : {4096, 8192}) {
+            bool checked = false;
+            for (int p : probes)
+                checked |= p >= change - 256 && p + std::min(8, n_ctx - p) <= change;
+            assert(checked == (n_ctx >= change - 256 + 2));
+        }
     }
     // A recurrent state can be poisoned by a batch while all that batch's
     // logits remain exact. Starting at 255 makes a width-3 VERIFY submit 1+2.

@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -30,28 +31,48 @@ inline int verify_deep_prefix(int n_ctx) {
     return prefix > 255 ? prefix : -1;
 }
 
-// The deepest such prefix that leaves room for the probe's nine rows. verify_deep_prefix stops at half the context, so
-// the kernels that only the second half reaches go unchecked: CUDA attention changes at 4096 KV cells, and on Ada or
-// newer with 128-wide heads and more than four of them per KV head again at 8192 (ggml-cuda/fattn.cu, fb8774a7).
-// Only a last pad block of eight cells or fewer stays unchecked, as in a 3841 to 3848-token context.
-inline int verify_last_prefix(int n_ctx) {
-    const int prefix = std::min(16384, n_ctx - 8) / 256 * 256 - 1;
-    return prefix > 255 ? prefix : -1;
+// End VERIFY at or before the requested pad boundary. Starting one cell before the
+// boundary leads to a 1+(width-1) submit: it checks neither a batch in the first
+// block nor a full-width submit in the second. Keep every VERIFY width in one
+// block, with a separate scalar continuation whenever the context has room.
+inline int verify_block_prefix(int n_ctx, int block_end, int width) {
+    int end = std::min(n_ctx, block_end);
+    if (end <= 256) return -1;
+    if (end % 256 == 1) --end;  // a one-cell final block can only decode serially
+    const int start = (end - 1) / 256 * 256;
+    if (end == n_ctx && end - start > width) --end; // keep the continuation if it costs no coverage
+    return start >= 256 ? std::max(start, end - width) : -1;
+}
+
+// Probe the first padded KV block of each new CUDA attention kernel and the deepest
+// block up to 16K. The kernel switches at padded lengths of 4096 and (on some Ada+
+// heads) 8192, inclusive. Omit duplicates and single-row terminal blocks.
+inline std::array<int, 3> verify_hybrid_prefixes(int n_ctx, int width) {
+    const int deepest = verify_block_prefix(n_ctx, 16384, width);
+    const auto at_switch = [&](int block_end) {
+        const int p = verify_block_prefix(n_ctx, block_end, width);
+        return p >= block_end - 256 && p < deepest ? p : -1;
+    };
+    return {at_switch(4096), at_switch(8192), deepest};
 }
 
 // A recurrent batch can match every current row but leave a different state for the next token.
 template<class Reset, class Submit, class Logits>
 static int verify_rows(int vocab, std::initializer_list<int> prefixes, int max_rows, bool kv_blocks,
-                       bool continuation, Reset reset, Submit submit, Logits logits) {
+                       bool continuation, Reset reset, Submit submit, Logits logits, int n_ctx = 0) {
     if (max_rows < 2 || max_rows > 9 || vocab <= 0) return -1;
     std::vector<float> ref(size_t(max_rows + continuation) * vocab);
     int failures = 0;
     for (int prefix : prefixes) {
-        for (int width = 1; width <= max_rows; ++width) {
+        const int available = n_ctx > 0 ? n_ctx - prefix : max_rows + continuation;
+        const int limit = std::min(max_rows, available);
+        if (limit < 2) return -1;
+        for (int width = 1; width <= limit; ++width) {
             reset();
             if (!submit(0, prefix, false)) return -1;
-            const int verify = width == 1 ? max_rows : width;
-            for (int base = 0; base < verify + continuation;) {
+            const int verify = width == 1 ? limit : width;
+            const bool next = continuation && verify < available;
+            for (int base = 0; base < verify + next;) {
                 // The next token is a separate submit even if a KV boundary
                 // cut the tried VERIFY into smaller batches.
                 const int remaining = base < verify ? std::min(width, verify - base) : 1;

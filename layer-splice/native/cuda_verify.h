@@ -1,6 +1,7 @@
 #pragma once
 #include "llama.h"
 #include "verify_rows.h"
+#include <new>
 
 static constexpr int CUDA_VERIFY_ROWS = 8;
 // The dense whole-model calibration keeps its proven width; only the Qwen4
@@ -12,10 +13,18 @@ static constexpr int CUDA_VERIFY_DENSE_ROWS = 4;
 // copy_prefix: read a prefix once and start every width from a host copy of the state it left, serial rows included.
 static int cuda_verify_failures(llama_context * ctx, llama_batch_ext * batch, int vocab,
                                 std::initializer_list<int> prefixes, int max_rows = CUDA_VERIFY_ROWS,
-                                bool kv_blocks = false, bool continuation = false, bool copy_prefix = false) {
+                                bool kv_blocks = false, bool continuation = false, bool copy_prefix = false,
+                                int n_ctx = 0) {
 #ifdef HAVE_LLAMA_STATE_SEQ
     std::vector<uint8_t> image;
     int image_rows = 0;
+    const auto restore = [&] {
+        try {
+            return llama_state_seq_set_data(ctx, image.data(), image.size(), 0) == image.size();
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+    };
 #else
     (void) copy_prefix;
 #endif
@@ -24,7 +33,7 @@ static int cuda_verify_failures(llama_context * ctx, llama_batch_ext * batch, in
     auto submit = [&](int pos, int n, bool logits) {
 #ifdef HAVE_LLAMA_STATE_SEQ
         const bool copy = copy_prefix && !pos && !logits;
-        if (copy && image_rows == n) return llama_state_seq_set_data(ctx, image.data(), image.size(), 0) != 0;
+        if (copy && image_rows == n) return restore();
 #endif
         llama_batch_ext_clear(batch);
         for (int i = 0; i < n; ++i) {
@@ -37,26 +46,43 @@ static int cuda_verify_failures(llama_context * ctx, llama_batch_ext * batch, in
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) return false;
 #ifdef HAVE_LLAMA_STATE_SEQ
         if (copy) {
-            // Some memories report less than they write. One larger try, else every width reads the prefix itself.
+            // Some memories report less than they write. Allow one larger try,
+            // but don't let the host copy exceed 4 GiB or overflow on doubling.
+            const auto cap = std::min<uint64_t>(image.max_size(), 1ULL << 32);
             image_rows = 0;
-            size_t need = llama_state_seq_get_size(ctx, 0);
-            for (int i = 0; need && i < 2 && !image_rows; ++i, need *= 2) {
-                image.resize(need);
-                image.resize(llama_state_seq_get_data(ctx, image.data(), image.size(), 0));
-                if (!image.empty()) image_rows = n;
+            try {
+                size_t need = llama_state_seq_get_size(ctx, 0);
+                for (int attempt = 0; attempt < 2 && need && need <= cap; ++attempt) {
+                    image.resize(need);
+                    const size_t got = llama_state_seq_get_data(ctx, image.data(), image.size(), 0);
+                    if (got > 0 && got <= need) {
+                        image.resize(got);
+                        image_rows = n;
+                        break;
+                    }
+                    image = std::vector<uint8_t>();  // don't hold the failed buffer during the larger allocation
+                    if (need > cap / 2) break;
+                    need *= 2;
+                }
+            } catch (const std::bad_alloc &) {
+                // Capture is only an optimization. The prefix already decoded is still valid.
             }
-            // The first width starts from the copy too, so no width differs in how its prefix got there.
-            if (image_rows) {
-                llama_memory_clear(llama_get_memory(ctx), true);
-                return llama_state_seq_set_data(ctx, image.data(), image.size(), 0) != 0;
+            if (!image_rows) {
+                image = std::vector<uint8_t>();
+                copy_prefix = false;
+                return true;
             }
+            // The first width starts from the copy too. A failed or partial
+            // restore is not an optimization failure: fail admission.
+            llama_memory_clear(llama_get_memory(ctx), true);
+            return restore();
         }
 #endif
         return true;
     };
     return verify_rows(vocab, prefixes, max_rows, kv_blocks, continuation,
                        [&] { llama_memory_clear(llama_get_memory(ctx), true); }, submit,
-                       [&](int i) { return llama_get_logits_ith(ctx, i); });
+                       [&](int i) { return llama_get_logits_ith(ctx, i); }, n_ctx);
 }
 
 // A ring rollback (n_rs_seq) of t rows after a full-width VERIFY must leave the state a serial

@@ -44,16 +44,16 @@ PINS = {
     # Reporting progress during COMMIT replay affects the lease, not the committed rows.
     # The SandRunes ABI probe and width-one OECP server exit before the LSP1
     # submit loop. Neither changes Ring's pending rows, replay, or commit.
-    # Deep KV probes change startup admission, not VERIFY/COMMIT transitions.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "2c3d8a617c98b6d98aab817d31d6b502877d4173fe38e29c845af04f67a8fe06",
+    # Deep in-block probes and state-image fallback change startup admission, not VERIFY/COMMIT transitions.
+    "layer-splice/native/ls_worker_llamacpp.cpp": "19e2ed3c178afe21973672bb8151c4bee6886a585236ebe2ceaeecddacaf2e2f",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
-    "layer-splice/native/cuda_verify.h": "7d50d5208d447908368b55f3fdaa04a6d52a8741cc7afd581ac332b77a91b662",
+    "layer-splice/native/cuda_verify.h": "650d66c29bf573f330076de51fa896e5b07014473f54cf3d681b6f24507aec93",
     # The startup calibration's submit batching (scalar continuation row) is likewise below the
     # modeled abstraction — the models bind verdicts and commits, not submit-row shapes.
     # Compact retry publishes one settled submit to the drafter; the target's verdict and trim are unchanged.
     # The models reason about token-level verdicts (Accepts/stepCommit/dedup); row
     # splitting inside the admission probe's submits is below their abstraction.
-    "layer-splice/native/verify_rows.h": "a93d80c67917261dce4e7d84fa4ce847ea64454324181272953d7b5aa9d781b2",
+    "layer-splice/native/verify_rows.h": "fea5f51ecf72ae3db3cc7a7fb47665034e600ba11ce14d00bdf35ddf6c33cee5",
     "layer-splice/native/llama-cuda-verify.patch": "95ffcfd0deb89758f6dab21a357174c863ec085002bafefaaf049ece8c106a71",
 }
 

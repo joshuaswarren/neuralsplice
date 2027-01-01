@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -92,7 +93,9 @@ struct fake_memory {
         const int kv_len = ((int) kv.size() + n + 255) / 256 * 256;
         const int head = fault("wide") && exact && n >= 5;   // wrong logits over a right state
         // The kernels switch at a padded KV length of 4096 (8192 on Ada or newer), inclusive, as fattn.cu does.
-        if ((fault("deep") && kv_len >= 4096) || (fault("deeper") && kv_len >= 8192)) exact = false;
+        if ((fault("deep") && kv_len >= 4096) || (fault("deeper") && kv_len >= 8192) ||
+            (n == 8 && ((fault("first8") && kv_len == 4096) || (fault("second8") && kv_len == 8192) ||
+                        (fault("deep8") && kv_len > 8192)))) exact = false;
         const int shape = exact ? 1 : n;
         pending.clear();
         std::vector<uint64_t> out;
@@ -253,8 +256,17 @@ inline std::vector<uint8_t> fake_image(const fake_memory & m) {
     const auto * p = (const uint8_t *) w.data();
     return { p, p + w.size() * 8 };
 }
-inline size_t llama_state_seq_get_size(llama_context * c, llama_seq_id) { return fake_image(c->mem).size(); }
+inline size_t llama_state_seq_get_size(llama_context * c, llama_seq_id) {
+    const size_t n = fake_image(c->mem).size();
+    if (c->params.n_rs_seq && c->mem.kv.size() > 512) {
+        if (fault("image_huge")) return SIZE_MAX;
+        if (fault("image_half")) return n / 2;
+        if (fault("image_quarter")) return n / 4;
+    }
+    return n;
+}
 inline size_t llama_state_seq_get_data(llama_context * c, uint8_t * dst, size_t size, llama_seq_id) {
+    if (c->params.n_rs_seq && c->mem.kv.size() > 512 && fault("image_alloc")) throw std::bad_alloc{};
     const auto image = fake_image(c->mem);
     if (size < image.size()) return 0;
     memcpy(dst, image.data(), image.size());
@@ -264,6 +276,10 @@ inline size_t llama_state_seq_set_data(llama_context * c, const uint8_t * src, s
     std::vector<uint64_t> w(size / 8);
     memcpy(w.data(), src, w.size() * 8);
     if (w.size() < 4 || w.size() != 4 + w[2] + 2 * w[3]) return 0;
+    if (c->params.n_rs_seq && w[3] > 512) {
+        if (fault("image_restore")) return 0;
+        if (fault("image_partial")) return size - 8;
+    }
     const auto pending = w.begin() + 4, kv = pending + w[2], tokens = kv + w[3];
     fake_memory m;
     m.state = w[0];
