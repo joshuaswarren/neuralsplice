@@ -118,15 +118,16 @@ jobs:
             target_sha256: 8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52
             draft: oneiron-dev/gemma-4-E2B-it-DFlash2-GGUF/resolve/bf9c6de06dbc/gemma-4-e2b-it-dflash2-Q8_0.gguf
             draft_sha256: 6fee6aed5c650ee17289e63c30c79cdad8e7ac013eff64a5076d3f5110fd6e6b
-            # Every published gemma-4-E2B-it BF16 GGUF (ggml-org, unsloth, bartowski) carries per-block
-            # attention K/V for all 35 blocks; the served graph shares K/V across the last 20
-            # (config num_kv_shared_layers, CI run 52818355140: the wrong graph scored perplexity 217.7
-            # against the target's 84.8). Convert Google's own safetensors with the pinned tree instead:
-            # its converter writes shared_kv_layers and no K/V tensors for the shared blocks, the same
-            # graph the target has. No full-precision twin of this graph is published anywhere.
-            reference: gemma-4-E2B-it-BF16.gguf
-            reference_source: google/gemma-4-E2B-it/resolve/4adf15748de9e1a0097b6274cee9c15836c41c37/model.safetensors
-            reference_source_sha256: 2db5482b20d746879bb3ef79b5203e9075a2e2b98f54ec7c2f281c1477ddc550
+            # ggml-org/gemma-4-E2B-it-GGUF mixes two upstream checkpoints (see its .src_sha and
+            # convert.log): its BF16 and Q8_0 (601 tensors) come from google/gemma-4-E2B-it
+            # (PRIMARY, PPL 217.73 on heldout.txt in CI runs 52818355140 and 53173004513), while
+            # its Q4_0 target (541 tensors, PPL 84.80) was quantized from
+            # google/gemma-4-E2B-it-qat-q4_0-unquantized (QAT_Q4_0_UNQUANTIZED ->
+            # gemma-4-E2B-it-QAT-BF16.gguf). Convert that exact QAT unquantized BF16 checkpoint
+            # with the pinned tree so the reference is the target's true full-precision twin.
+            reference: gemma-4-E2B-it-QAT-BF16.gguf
+            reference_source: google/gemma-4-E2B-it-qat-q4_0-unquantized/resolve/6befbaca7398925921802abd1f277b495b78b738/model.safetensors
+            reference_source_sha256: 33fe0cece08fb527ffefbd1a3a9ce73bd71073727993a283506293e5c6bf0137
           - mode: lease-only
             family: gemma4
             prefix: "4096"
@@ -275,16 +276,16 @@ jobs:
           base="https://huggingface.co/${REFERENCE_SOURCE%/*}"
           for f in config.json generation_config.json tokenizer.json; do
             case "$f" in
-              config.json) sha=1b28f3d2c3100f6c594754b81107428bd7b822a7f48272ca681dae9d2ec38330 ;;
-              generation_config.json) sha=d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de ;;
-              tokenizer.json) sha=ab26b2add729e6f645bd869f228f14190a06615538f3be6f7786f33d13d78ad2 ;;
+              config.json) sha=bbeff1e2fd3fe282536e7ace02309d43e0dbd9b6ac4b6a149b97e3ab6942a878 ;;
+              generation_config.json) sha=b69207f9be617e982d13cc273cce6fd88c98dda99a4bdc5e2d52ffe0a0d9f0a9 ;;
+              tokenizer.json) sha=cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f ;;
             esac
             fetch "$base/$f" "$sha"
           done
           # tokenizer_config.json: verified by sha, then stripped of extra_special_tokens (a list
           # here) before the conversion - transformers 4.57.6 expects a mapping for it and the
           # GGUF tokenizer comes from tokenizer.json, not from this file.
-          fetch "$base/tokenizer_config.json" 9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633
+          fetch "$base/tokenizer_config.json" 3ab5c7b94dc97d65ca7064496fa69b88ff875378e1cb7ee3e43070c3a8170999
           python3 - "$src" <<'EOF'
           import json, sys
           from pathlib import Path
