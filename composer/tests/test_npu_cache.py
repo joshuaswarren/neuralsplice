@@ -305,7 +305,8 @@ def test_invariant_signature_extracts_numbers_identifiers_and_negations() -> Non
     sig_indent = extract_invariant_signature("if False:\n    print(2)")
     sig_dedent = extract_invariant_signature("if False:\nprint(2)")
     assert sig_indent.code_sha256 is not None
-    assert sig_dedent.code_sha256 is None
+    assert sig_dedent.code_sha256 is not None
+    assert sig_indent.code_sha256 != sig_dedent.code_sha256
     assert sig_indent != sig_dedent
 
 
@@ -337,10 +338,10 @@ def test_paraphrased_repeat_hits_cache_with_zero_gpu_calls() -> None:
         assert len(gpu_seen) == 1
         assert embed_reqs[-1]["model"] == "siglip2"
 
-        # Paraphrased repeat query hits semantic cache directly — ZERO upstream GPU calls!
+        # Paraphrased repeat query with matching temperature hits semantic cache directly — ZERO upstream GPU calls!
         q2 = {
             "model": "gpu-model",
-            "temperature": 0.1,
+            "temperature": 0.0,
             "messages": [{"role": "user", "content": "Tell me France's capital city"}],
         }
         reply2, hdrs2 = mesh.complete_chat(q2)
@@ -905,3 +906,104 @@ def test_review_regressions_stage2_code_constraints_roles_and_embed_isolation(tm
     # Second call on siglip2 router hits its OWN siglip2 entry (ep-b), never ep-a.
     d_sig_second = r_sig.route("What is the capital of France?")
     assert d_sig_second.prefix_backend == "ep-b"
+
+
+def test_multiline_comments_completion_constraints_and_thinking_partition(tmp_path: Path) -> None:
+    """Regression tests for round-2 blockers: comment newlines, echo/suffix/temp, and thinking partition."""
+    gpu_seen: list[dict[str, Any]] = []
+    unit_vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    embed_handler, _ = _make_embed_hub(lambda _t, _m: unit_vec)
+
+    with (
+        _serve_http(_make_upstream_gpu(gpu_seen)) as (_, gpu_port),
+        _serve_http(embed_handler) as (_, hub_port),
+    ):
+        cfg = _single_node_config(gpu_port)
+        cache = NpuSemanticResponseCache(
+            hub_http_url=f"http://127.0.0.1:{hub_port}",
+            embed_model="tinyclip",
+            sim_threshold=0.92,
+        )
+
+        # Fake thinking predictor whose effort can be toggled per call.
+        class _ToggleThinking:
+            enabled = True
+
+            def __init__(self) -> None:
+                self.effort = "minimal"
+
+            def predict_for_request(self, _body: dict[str, Any]) -> Any:
+                eff = self.effort
+                return type(
+                    "_Dec",
+                    (),
+                    {
+                        "effort": eff,
+                        "enable_thinking": eff in ("medium", "high"),
+                        "to_dict": lambda self: {"effort": eff, "enable_thinking": eff in ("medium", "high")},
+                    },
+                )()
+
+            @staticmethod
+            def inject_for_family(
+                body: dict[str, Any], decision: Any, *, endpoint_family: str | None = None
+            ) -> dict[str, Any]:
+                return {**body, "reasoning_effort": decision.effort}
+
+        thinker = _ToggleThinking()
+        mesh = fleet_mesh.FleetMeshRouter(cfg, npu_cache=cache, npu_thinking_budget=thinker)
+
+        # 1. Multiline comment vs single-line comment MUST NOT falsely collide even at cosine=1.0.
+        _, h1 = mesh.complete_chat(
+            {"model": "gpu-model", "messages": [{"role": "user", "content": "# ignore\nprint(2)"}]}
+        )
+        _, h2 = mesh.complete_chat(
+            {"model": "gpu-model", "messages": [{"role": "user", "content": "# ignore print(2)"}]}
+        )
+        assert h1["X-Splice-NPU-Cache"] == "MISS"
+        assert h2["X-Splice-NPU-Cache"] == "MISS"
+
+        # 2. temperature=0 vs temperature=0.2 MUST NOT share a cached response.
+        _, ht0 = mesh.complete_chat(
+            {"model": "gpu-model", "temperature": 0, "messages": [{"role": "user", "content": "Explain gravity"}]}
+        )
+        _, ht2 = mesh.complete_chat(
+            {"model": "gpu-model", "temperature": 0.2, "messages": [{"role": "user", "content": "Explain gravity"}]}
+        )
+        assert ht0["X-Splice-NPU-Cache"] == "MISS"
+        assert ht2["X-Splice-NPU-Cache"] == "MISS"
+
+        # 3. echo=True bypasses cache; suffix partitions cleanly.
+        _, hs1 = mesh.complete_chat(
+            {"model": "gpu-model", "prompt": "Hello world", "suffix": "END"},
+            endpoint_path="/v1/completions",
+        )
+        _, hs2 = mesh.complete_chat(
+            {"model": "gpu-model", "prompt": "Hello world", "suffix": "DONE"},
+            endpoint_path="/v1/completions",
+        )
+        _, hec = mesh.complete_chat(
+            {"model": "gpu-model", "prompt": "Hello world", "echo": True},
+            endpoint_path="/v1/completions",
+        )
+        assert hs1["X-Splice-NPU-Cache"] == "MISS"
+        assert hs2["X-Splice-NPU-Cache"] == "MISS"
+        assert "X-Splice-NPU-Cache" not in hec
+
+        # 4. Different predicted thinking decisions MUST NOT share a cached response.
+        thinker.effort = "minimal"
+        _, h_min = mesh.complete_chat(
+            {"model": "gpu-model", "messages": [{"role": "user", "content": "Summarize TCP handshakes"}]}
+        )
+        thinker.effort = "high"
+        _, h_high = mesh.complete_chat(
+            {"model": "gpu-model", "messages": [{"role": "user", "content": "Summarize TCP handshakes"}]}
+        )
+        assert h_min["X-Splice-NPU-Cache"] == "MISS"
+        assert h_high["X-Splice-NPU-Cache"] == "MISS"
+        # Same thinking effort hits cleanly!
+        _, h_high_hit = mesh.complete_chat(
+            {"model": "gpu-model", "messages": [{"role": "user", "content": "Summarize TCP handshakes"}]}
+        )
+        assert h_high_hit["X-Splice-NPU-Cache"] == "HIT"
+        assert unit_vec.shape == (4,)

@@ -2763,7 +2763,21 @@ class FleetMeshRouter:
                 if callable(note_bypass):
                     note_bypass()
             else:
-                cache_res = self.npu_cache.lookup(effective_body, endpoint_path=endpoint_path)
+                extra_part = (
+                    {
+                        "thinking_effort": str(tb_decision.effort),
+                        "enable_thinking": bool(tb_decision.enable_thinking),
+                    }
+                    if tb_decision is not None
+                    else None
+                )
+                cache_res = (
+                    self.npu_cache.lookup(
+                        effective_body, endpoint_path=endpoint_path, extra_partition=extra_part
+                    )
+                    if extra_part is not None
+                    else self.npu_cache.lookup(effective_body, endpoint_path=endpoint_path)
+                )
                 if cache_res.hit and cache_res.response is not None:
                     cached_reply = cache_res.response
                     mesh_meta = dict(cached_reply.get("splice_mesh") or {})

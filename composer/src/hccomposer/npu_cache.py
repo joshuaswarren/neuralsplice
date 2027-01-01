@@ -57,10 +57,12 @@ _PARTITION_CONSTRAINT_KEYS: tuple[str, ...] = (
     "max_tokens",
     "max_completion_tokens",
     "stop",
+    "temperature",
     "top_p",
     "seed",
     "presence_penalty",
     "frequency_penalty",
+    "suffix",
     "reasoning_effort",
     "chat_template_kwargs",
     "response_format",
@@ -279,7 +281,7 @@ def extract_invariant_signature(text: str) -> InvariantSignature:
     negations = tuple(neg_pairs)
 
     code_sha256: str | None = None
-    if "```" in raw_norm or ("\n" in raw_norm and _INDENTED_LINE_RE.search(raw_norm) is not None):
+    if "```" in raw_norm or "\n" in raw_norm:
         code_sha256 = sha256(raw_norm.encode("utf-8", errors="surrogatepass")).hexdigest()
 
     return InvariantSignature(
@@ -319,6 +321,7 @@ def _extract_eligible_request(
     body: Mapping[str, Any],
     endpoint_path: str,
     embed_model: str,
+    extra_partition: Mapping[str, Any] | None = None,
 ) -> tuple[PartitionKey | None, str, str | None]:
     """Validate cache eligibility and return ``(partition_key, query_text, bypass_reason)``."""
     if endpoint_path not in _ELIGIBLE_ENDPOINTS:
@@ -331,6 +334,13 @@ def _extract_eligible_request(
         return None, "", "tools"
     if body.get("logit_bias"):
         return None, "", "logit_bias"
+    if body.get("echo"):
+        return None, "", "echo"
+    best_of = body.get("best_of")
+    if best_of is not None and (
+        isinstance(best_of, bool) or not isinstance(best_of, (int, float)) or float(best_of) != 1.0
+    ):
+        return None, "", "best_of"
     logprobs = body.get("logprobs")
     if (logprobs is not None and logprobs is not False) or body.get("top_logprobs") is not None:
         return None, "", "logprobs"
@@ -384,7 +394,13 @@ def _extract_eligible_request(
         if not user_text.strip():
             return None, "", "empty_query"
 
-    constraints = {k: body[k] for k in _PARTITION_CONSTRAINT_KEYS if body.get(k) is not None}
+    constraints: dict[str, Any] = {}
+    for k in _PARTITION_CONSTRAINT_KEYS:
+        val = body.get(k)
+        if val is not None:
+            constraints[k] = float(val) if k == "temperature" else val
+    if extra_partition:
+        constraints["_extra"] = dict(extra_partition)
     try:
         sys_json = json.dumps(sys_messages, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         constraints_json = json.dumps(
@@ -623,13 +639,16 @@ class NpuSemanticResponseCache:
         body: Mapping[str, Any],
         *,
         endpoint_path: str = "/v1/chat/completions",
+        extra_partition: Mapping[str, Any] | None = None,
     ) -> CacheLookupResult:
         """Run eligibility check, Stage-1 NPU semantic search, and Stage-2 invariant verification."""
         if not self.enabled:
             return CacheLookupResult(eligible=False, hit=False, reason="disabled")
 
         embed_model = normalize_embed_model(self.embed_model)
-        partition, user_text, bypass_reason = _extract_eligible_request(body, endpoint_path, embed_model)
+        partition, user_text, bypass_reason = _extract_eligible_request(
+            body, endpoint_path, embed_model, extra_partition=extra_partition
+        )
         if partition is None or bypass_reason is not None:
             with self._lock:
                 self._bypasses += 1
