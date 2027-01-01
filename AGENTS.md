@@ -163,3 +163,11 @@ anti-hang, GPU registers, ANE hardware) and, when it still holds, set `COREGLASS
 that digest. The digest is the SHA-256 of one `"<name> <sha256>"` line per `specs/*.json` file,
 sorted by name. The bounds are Coreglass's (`specs/README.md` there has the file format and the
 evidence schema); this repo pins them and copies none of them.
+omarchy-ane pins the same pack for its hardware claims (`COREGLASS_PIN` in
+`.github/workflows/coreglass-hw-spec.yml` there), and the two pins must not drift:
+`.github/workflows/coreglass-pin-parity.yaml` runs `tools/ci_coreglass_pin_parity.py` on every
+push, pull request and dispatch, which reads omarchy-ane's pin anonymously from its `main` and
+fails when the two repos pin different Coreglass commits (a fetch failure exits 2, so a flake is
+not a divergence). To move the pin, move it in both repos: run each repo's Coreglass gate at the
+new commit, change both workflows, and land the two changes back to back — until the second
+lands, the parity gate on the first is red on purpose.

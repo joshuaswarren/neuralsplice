@@ -26,8 +26,11 @@ permissions:
 
 env:
   # A full commit of joshuaswarren/coreglass. To move it: pick a commit, run the gate locally
-  # (python3 tools/ci_coreglass_specs.py --coreglass <checkout> --pin <commit>), then change it here.
-  COREGLASS_PIN_SHA: 945c2ea542bfe1e6d2eb7935bab711382cc64553
+  # (python3 tools/ci_coreglass_specs.py --coreglass <checkout> --pin <commit>), then change it
+  # here. omarchy-ane pins the same commit for its hardware claims; the parity gate
+  # (tools/ci_coreglass_pin_parity.py, .github/workflows/coreglass-pin-parity.yaml) fails when
+  # the two pins differ, so both move together.
+  COREGLASS_PIN_SHA: 4a2145e3316cf4b7d05d3e7576f43f13d27858f6
   # SHA-256 of the spec bundle specs/*.json at that commit: one "<name> <sha256>" line per file in
   # name order, hashed together. A pin whose bundle differs (an older numerics, anti-hang, GPU
   # register or ANE hardware pack, or another set of spec files) is stale and fails; refresh this
