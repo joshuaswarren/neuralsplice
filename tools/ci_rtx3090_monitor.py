@@ -22,26 +22,6 @@ from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-# P0 issue template for RTX 3090 retest failures
-P0_ISSUE_TEMPLATE = """P0: RTX 3090 retest regression detected
-
-**Regression Report:** {report_link}
-
-**Status:** FAIL
-
-**Description:** The RTX 3090 retest has detected a regression. This is a P0 issue requiring immediate attention.
-
-**Action Required:**
-- Investigate the regression in the linked report
-- Open a fix PR that includes `Addresses {report_link}` in the title or body
-- Reference this issue in the PR description
-
-**Tracking:** This issue was automatically created by the RTX 3090 retest monitor.
-
----
-*This is an automated P0 issue created by the CI monitoring system.*
-"""
-
 REPO = "joshuaswarren/neuralsplice"
 AUTHOR = "wjarka"
 GIST = "2b59912554fb0513dc6a6a2a01677413"
@@ -50,7 +30,7 @@ GIST_URL = f"https://gist.github.com/{AUTHOR}/{GIST}"
 GIST_RETRY_SECONDS = 8.0  # backoff before the one rate-limit retry
 
 
-def get(path, method="GET", data=None):
+def get(path):
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "neuralsplice-retest"}
     # The token goes on /repos/ calls only. The gist is public and anonymous-
     # readable, and the Actions GITHUB_TOKEN is an installation token, which
@@ -60,10 +40,7 @@ def get(path, method="GET", data=None):
     # which latest_report() retries once after a backoff.
     if path.startswith("/repos/") and (token := os.getenv("GITHUB_TOKEN")):
         headers["Authorization"] = f"Bearer {token}"
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-        data = data.encode()
-    request = Request("https://api.github.com" + path, method=method, headers=headers, data=data)
+    request = Request("https://api.github.com" + path, headers=headers)
     with urlopen(request, timeout=20) as response:
         return json.load(response)
 
@@ -157,35 +134,6 @@ def repository_report(text):
     return verdict(text) == "FAIL"
 
 
-def create_p0_issue(report_link, existing_items):
-    """Create a P0 issue for RTX 3090 retest regression."""
-    title = "P0: RTX 3090 retest regression detected"
-    body = P0_ISSUE_TEMPLATE.format(report_link=report_link)
-    
-    # Check if there's already an open P0 issue for this report
-    for item in existing_items:
-        if (item["title"].startswith("P0: RTX 3090 retest regression detected") and 
-            report_link in (item["body"] or "")):
-            print(f"P0 issue already exists for {report_link}")
-            return False
-    
-    # Create the issue
-    issue_data = {
-        "title": title,
-        "body": body,
-        "labels": ["P0", "rtx-3090-retest", "regression"]
-    }
-    
-    try:
-        response = get(f"/repos/{REPO}/issues", method="POST", data=json.dumps(issue_data))
-        issue_url = response.get("html_url", "")
-        print(f"Created P0 issue: {issue_url}")
-        return True
-    except (OSError, HTTPException, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
-        print(f"Failed to create P0 issue: {exc}", file=sys.stderr)
-        return False
-
-
 def check(link, status, items):
     # Each report needs a fix of its own. Never accept a generic mention of
     # the GPU, an unrelated open PR, or a reference to an earlier revision.
@@ -219,11 +167,6 @@ def check(link, status, items):
             missing = True
             print(f"Regression {report}: no open fix PR. Add this line to a fix PR: Addresses {report}",
                   file=sys.stderr)
-            # Auto-create P0 issue for the regression
-            if create_p0_issue(report, items):
-                print(f"Auto-created P0 issue for regression: {report}")
-            else:
-                print(f"Failed to auto-create P0 issue for regression: {report}", file=sys.stderr)
     return int(missing)
 
 
