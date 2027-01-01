@@ -3,9 +3,10 @@ name: RTX 3090 retest escalation
 # Filing step of the SLA in docs/rtx3090-retest.md. The open-work gate only
 # sees issues that already carry rtx-3090-retest. This job reads Wiktor's
 # external report and, when that revision is a FAIL with no open tracker,
-# opens one and assigns priority P0. A second run for the same revision
-# does not open another issue. It never closes anything, and it never
-# copies the external Markdown into the issue.
+# opens one and assigns priority P0, naming the failing case and the
+# commit the report tested. A second run for the same revision does not
+# open another issue. It never closes anything, and it never copies the
+# external Markdown into the issue.
 #
 # Schedule is the detector: the gist can change with no push here. The
 # six-hour cadence is inside the 24 h filing deadline when this job is up.
@@ -58,6 +59,7 @@ jobs:
           fi
           python3 tools/ci_rtx3090_escalate.py \
             --repo "$GITHUB_REPOSITORY" \
+            --detected-at "$GITHUB_SHA" \
             --report "$RUNNER_TEMP/rtx-3090-retest-escalation.json" \
             "${extra[@]}"
 
