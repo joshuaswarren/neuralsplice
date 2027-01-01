@@ -350,6 +350,92 @@ def _find_longest_text_block(body: Mapping[str, Any]) -> tuple[str | None, Any, 
     return best_kind, best_loc, best_text
 
 
+def _fence_marker(line: str) -> tuple[str, int] | None:
+    stripped = line.lstrip()
+    if stripped.startswith(("```", "~~~")):
+        ch = stripped[0]
+        count = len(stripped) - len(stripped.lstrip(ch))
+        return ch, count
+    return None
+
+
+def _split_tail_paragraphs(window: str) -> list[str]:
+    """Split a bounded tail window into paragraphs without breaking inside fenced code blocks."""
+    paragraphs: list[str] = []
+    buf: list[str] = []
+    in_fence: tuple[str, int] | None = None
+    for line in window.splitlines():
+        marker = _fence_marker(line)
+        if in_fence is None:
+            if not line.strip():
+                if buf:
+                    paragraphs.append("\n".join(buf).strip())
+                    buf.clear()
+                continue
+            if marker is not None:
+                ch, count = marker
+                rest = line.lstrip()[count:]
+                if ch == "~" or "`" not in rest:
+                    in_fence = marker
+            buf.append(line)
+        else:
+            buf.append(line)
+            if (
+                marker is not None
+                and marker[0] == in_fence[0]
+                and marker[1] >= in_fence[1]
+                and line.strip().strip(in_fence[0]) == ""
+            ):
+                in_fence = None
+    if buf:
+        paragraphs.append("\n".join(buf).strip())
+    return [p for p in paragraphs if p]
+
+
+def _is_code_fence_paragraph(paragraph: str) -> bool:
+    if paragraph.startswith(("```", "~~~")):
+        return True
+    last_line = paragraph.rsplit("\n", 1)[-1]
+    if _fence_marker(last_line) is not None:
+        fence_lines = sum(1 for ln in paragraph.splitlines() if _fence_marker(ln) is not None)
+        if fence_lines == 1:
+            return True
+    return False
+
+
+def _tail_query_from_text(text: str) -> str:
+    """Extract the trailing non-empty paragraph query from a long single-turn text block."""
+    stripped = text.rstrip()
+    if len(stripped) <= 1024:
+        return stripped[-512:]
+    window = stripped[-1536:]
+    paragraphs = _split_tail_paragraphs(window)
+    if len(paragraphs) < 2:
+        return stripped[-512:]
+
+    min_idx = 1 if len(stripped) > 1536 else 0
+    idx = len(paragraphs) - 1
+    candidate = paragraphs[idx]
+    used = 1
+    while idx > min_idx and used < 3 and (
+        _is_code_fence_paragraph(paragraphs[idx])
+        or (len(candidate) < 40 and "?" not in candidate and not candidate.lower().startswith("question:"))
+    ):
+        prev = paragraphs[idx - 1]
+        combined = f"{prev}\n\n{candidate}"
+        if len(combined) > 512:
+            break
+        candidate = combined
+        idx -= 1
+        used += 1
+        if not _is_code_fence_paragraph(prev):
+            break
+
+    if 12 <= len(candidate) <= 512:
+        return candidate
+    return stripped[-512:]
+
+
 def _extract_query_text(body: Mapping[str, Any], fallback_text: str) -> str:
     messages = body.get("messages")
     if isinstance(messages, list):
@@ -358,17 +444,17 @@ def _extract_query_text(body: Mapping[str, Any], fallback_text: str) -> str:
                 continue
             content = msg.get("content")
             if isinstance(content, str) and content.strip():
-                return content[-512:]
+                return _tail_query_from_text(content)
             if isinstance(content, list):
                 parts = [
                     p["text"]
                     for p in content
                     if isinstance(p, Mapping) and p.get("type") == "text" and isinstance(p.get("text"), str)
                 ]
-                joined = " ".join(parts).strip()
+                joined = ("\n\n" if len(parts) > 1 and sum(len(p) for p in parts) > 1024 else " ").join(parts).strip()
                 if joined:
-                    return joined[-512:]
-    return fallback_text[-512:]
+                    return _tail_query_from_text(joined)
+    return _tail_query_from_text(fallback_text)
 
 
 def _replace_text_block(body: Mapping[str, Any], kind: str, locator: Any, new_text: str) -> dict[str, Any]:

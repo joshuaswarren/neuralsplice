@@ -23,6 +23,8 @@ from hccomposer.npu_control import (
     CODA_KV_PAGES,
     CODA_KV_SLOT,
     NpuSparseKvCompactor,
+    _extract_query_text,
+    _tail_query_from_text,
     cpu_score_kv_features,
     split_text_pages,
 )
@@ -1323,3 +1325,131 @@ def test_from_env_rerank_configuration():
     assert c_custom.use_rerank is True
     assert c_custom.rerank_model == "siglip2-rerank"
     assert c_custom.hub_http_url == "http://127.0.0.1:9911"
+
+
+def test_single_message_tail_query_extraction_and_zero_overlap_needle_preservation(tmp_path: Path):
+    doc, _, _ = _make_long_doc_with_needles(n_pages=28)
+    question = "Question: What cooling paste identifier did the manifold assembly require?"
+    single_user_text = f"{doc}\n\n{question}"
+    assert len(single_user_text) > 1024
+
+    # Direct helper checks: clean trailing paragraph extraction + whitespace-only blank lines + code fence preservation.
+    assert _tail_query_from_text(single_user_text) == question
+    assert _tail_query_from_text(f"{doc}\n\n{question}\n\n   \n") == question
+    assert _tail_query_from_text(f"{doc}\r\n\r\n{question}") == question
+
+    # Whitespace-only blank line separator (\n   \n) still extracts the clean trailing question.
+    ws_doc = "Reference section: " + ("baseline system configuration notes " * 35)
+    assert len(ws_doc) > 1100
+    assert _tail_query_from_text(f"{ws_doc}\n   \nQuestion: What is the reset token?") == (
+        "Question: What is the reset token?"
+    )
+
+    # Trailing fenced code block must walk back to preserve the preceding question paragraph.
+    code_fence = "```py\nprint(value)\n```"
+    fenced_prompt = f"{ws_doc}\n\nWhy does this fail?\n\n{code_fence}"
+    assert _tail_query_from_text(fenced_prompt) == f"Why does this fail?\n\n{code_fence}"
+
+    # Multi-blank-line fenced code block stays atomic and keeps BOTH the preceding question and code body.
+    multi_blank_fence = (
+        "x" * 2000
+        + "\n \t\nWhy does this fail?\n\n```py\nx = 1\n\nprint(missing_variable_that_is_not_defined)\n```"
+    )
+    extracted_multi = _tail_query_from_text(multi_blank_fence)
+    assert "Why does this fail?" in extracted_multi
+    assert "print(missing_variable_that_is_not_defined)" in extracted_multi
+    assert extracted_multi == "Why does this fail?\n\n```py\nx = 1\n\nprint(missing_variable_that_is_not_defined)\n```"
+
+    # Nested four-backtick fence containing a three-backtick example stays atomic and keeps the question.
+    nested_fence_code = (
+        "````markdown\n```py\nx = 1\n```\n\nExpected output:\n\n"
+        "The program should print the number one.\n````"
+    )
+    nested_prompt = "doc " * 500 + "\n\nWhy does this fail?\n\n" + nested_fence_code
+    assert _tail_query_from_text(nested_prompt) == f"Why does this fail?\n\n{nested_fence_code}"
+
+    # Two consecutive fenced code blocks also walk back to keep the question.
+    fence2 = "```py\nprint(other)\n```"
+    two_fences = f"{ws_doc}\n\nWhy do these two snippets diverge?\n\n{code_fence}\n\n{fence2}"
+    assert _tail_query_from_text(two_fences) == f"Why do these two snippets diverge?\n\n{code_fence}\n\n{fence2}"
+
+    # Short non-question follow-up walks back to include the question; tiny tail after >512-char block falls back.
+    assert _tail_query_from_text(f"{doc}\n\nWhat is the reset token?\n\nAnswer briefly.") == (
+        "What is the reset token?\n\nAnswer briefly."
+    )
+    unbroken_doc = "word " * 300
+    tiny_tail = f"{unbroken_doc}\n\nThanks."
+    assert _tail_query_from_text(tiny_tail) == tiny_tail[-512:]
+
+    # Fallback cases: short message (<=1024) or trailing paragraph >512 chars.
+    short_msg = "Short doc.\n\nQuestion: What is the coolant?"
+    assert _tail_query_from_text(short_msg) == short_msg[-512:]
+    huge_tail = f"{doc}\n\n" + ("word " * 130)
+    assert _tail_query_from_text(huge_tail) == huge_tail.rstrip()[-512:]
+
+    single_user_body = {
+        "model": "compact-4b",
+        "messages": [{"role": "user", "content": single_user_text}],
+    }
+    assert _extract_query_text(single_user_body, single_user_text) == question
+    assert _extract_query_text({"prompt": single_user_text}, single_user_text) == question
+
+    # End-to-end single-user compaction under rerank mode AND z-score embedding mode:
+    # rerank/embed query must be ONLY `question` (zero trailing filler noise), keeping KRYO-9921!
+    def _strict_rerank_score(q: str, page: str) -> float:
+        # Penalize if trailing filler leaked into `q`!
+        if "RECENT_TAIL_FINAL" in q or "meteorological" in q:
+            return 0.05
+        if "cooling paste" in q.lower() and "KRYO-9921" in page:
+            return 0.96
+        return 0.05
+
+    def _strict_embed(text: str) -> np.ndarray:
+        # If trailing filler leaked into query, embed it as filler instead of cooling-paste!
+        if "RECENT_TAIL_FINAL" in text and "cooling paste" in text.lower():
+            return np.array([0.0, 0.0, 0.05, 0.05, 0.95, 0.25, 0.10, 0.05], dtype=np.float32)
+        return _topic_embed(text)
+
+    sock_path = tmp_path / "single_user.sock"
+    with (
+        _ConfigurableMockHub(sock_path),
+        _serve_hub_http(_strict_embed, rerank_fn=_strict_rerank_score) as (hub_url, rerank_reqs, embed_reqs),
+    ):
+        # 1. Rerank mode
+        comp_rerank = NpuSparseKvCompactor(
+            hub_sock=os.fspath(sock_path),
+            hub_http_url=hub_url,
+            use_rerank=True,
+            semantic_weight=0.75,
+            min_chars=4000,
+            keep_ratio=0.30,
+            sink_pages=2,
+            recent_pages=4,
+        )
+        out_r, stats_r = comp_rerank.compact_request(single_user_body)
+        assert stats_r["evicted"] is True
+        assert stats_r["rerank_used"] is True
+        assert len(rerank_reqs) == 1
+        assert rerank_reqs[0]["query"] == question
+        assert "KRYO-9921" in out_r["messages"][0]["content"]
+        assert question in out_r["messages"][0]["content"]
+
+        # 2. Z-score embedding mode
+        comp_embed = NpuSparseKvCompactor(
+            hub_sock=os.fspath(sock_path),
+            hub_http_url=hub_url,
+            use_rerank=False,
+            semantic_weight=0.75,
+            min_chars=4000,
+            keep_ratio=0.30,
+            sink_pages=2,
+            recent_pages=4,
+        )
+        out_e, stats_e = comp_embed.compact_request(single_user_body)
+        assert stats_e["evicted"] is True
+        assert stats_e["semantic_used"] is True
+        assert len(embed_reqs) == 1
+        first_inp = embed_reqs[0]["input"]
+        assert (first_inp[0] if isinstance(first_inp, list) else first_inp) == question
+        assert "KRYO-9921" in out_e["messages"][0]["content"]
+        assert question in out_e["messages"][0]["content"]
