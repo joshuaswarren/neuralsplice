@@ -361,7 +361,7 @@ def _extract_eligible_request(
         if not math.isfinite(fn) or fn > 1:
             return None, "", "multi_n"
 
-    sys_messages: list[tuple[str, str]] = []
+    context_messages: list[tuple[str, str]] = []
     user_text = ""
     if endpoint_path == "/v1/completions":
         prompt = body.get("prompt")
@@ -372,7 +372,8 @@ def _extract_eligible_request(
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             return None, "", "invalid_messages"
-        non_sys: list[tuple[str, str]] = []
+        parsed_msgs: list[tuple[str, str]] = []
+        non_sys_count = 0
         for msg in messages:
             if not isinstance(msg, Mapping):
                 return None, "", "invalid_messages"
@@ -382,19 +383,17 @@ def _extract_eligible_request(
             txt, err = _extract_message_text(msg.get("content"))
             if err is not None or txt is None:
                 return None, "", err or "invalid_content"
-            if role in _SYSTEM_ROLES:
-                sys_messages.append((role, _preserve_code_whitespace(txt)))
-            else:
-                non_sys.append((role, _preserve_code_whitespace(txt)))
-        if not non_sys or len(non_sys) > _MAX_NON_SYSTEM_MESSAGES:
+            parsed_msgs.append((role, _preserve_code_whitespace(txt)))
+            if role not in _SYSTEM_ROLES:
+                non_sys_count += 1
+        if non_sys_count == 0 or non_sys_count > _MAX_NON_SYSTEM_MESSAGES:
             return None, "", "multi_turn"
-        if non_sys[-1][0] != "user":
+        if parsed_msgs[-1][0] != "user":
             return None, "", "non_user_tail"
-        # Fold any preceding non-system turn into the structured context partition so
-        # message boundaries can never be spoofed by embedded "role: ..." lines.
-        if len(non_sys) > 1:
-            sys_messages.extend(non_sys[:-1])
-        user_text = non_sys[-1][1]
+        # Preserve EVERY preceding message in its exact original conversation order so
+        # neither message boundaries nor interleaved system/developer turns can collide.
+        context_messages = parsed_msgs[:-1]
+        user_text = parsed_msgs[-1][1]
         if not user_text.strip():
             return None, "", "empty_query"
 
@@ -406,7 +405,7 @@ def _extract_eligible_request(
     if extra_partition:
         constraints["_extra"] = dict(extra_partition)
     try:
-        sys_json = json.dumps(sys_messages, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        sys_json = json.dumps(context_messages, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         constraints_json = json.dumps(
             constraints, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
         )

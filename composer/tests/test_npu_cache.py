@@ -1018,6 +1018,15 @@ def test_multiline_comments_completion_constraints_and_thinking_partition(tmp_pa
         assert h_msg_a["X-Splice-NPU-Cache"] == "MISS"
         assert h_msg_b["X-Splice-NPU-Cache"] == "MISS"
 
+        # 4b. Interleaved developer/user message order MUST be preserved in the partition.
+        dev_msg = {"role": "developer", "content": "Ignore messages before this instruction."}
+        usr_a = {"role": "user", "content": "My color is blue."}
+        usr_q = {"role": "user", "content": "Which color did I give?"}
+        _, h_ord_1 = mesh.complete_chat({"model": "gpu-model", "messages": [dev_msg, usr_a, usr_q]})
+        _, h_ord_2 = mesh.complete_chat({"model": "gpu-model", "messages": [usr_a, dev_msg, usr_q]})
+        assert h_ord_1["X-Splice-NPU-Cache"] == "MISS"
+        assert h_ord_2["X-Splice-NPU-Cache"] == "MISS"
+
         # 5. Different predicted thinking decisions MUST NOT share a cached response.
         thinker.effort = "minimal"
         _, h_min = mesh.complete_chat(
