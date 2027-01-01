@@ -61,6 +61,9 @@ CODA_KV_FEAT_DIM = 32
 _CODA_MAX_CONTEXT = 262144.0
 _EMBED_BATCH_SIZE = 32
 _MAX_EMBED_HTTP_BYTES = 16 * 1024 * 1024
+DEFAULT_RERANK_MODEL = "tinyclip-rerank"
+_RERANK_CHUNK_SIZE = 256
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
 
 # Invention #2 (draft_tree_pruner.hef): [1, 64, 1, 64] -> [1, 64, 1, 1]
 TREE_PRUNER_SLOT = "draft_tree_pruner"
@@ -541,27 +544,70 @@ def _parse_embeddings_response(raw_bytes: bytes, expected_count: int) -> list[np
     return [v for v in ordered if v is not None]
 
 
+def _parse_rerank_response(raw_bytes: bytes, expected_count: int) -> np.ndarray | None:
+    """Parse and validate a Cohere/Jina/vLLM-compatible ``/v1/rerank`` JSON response."""
+    if expected_count <= 0:
+        return None
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(doc, Mapping):
+        return None
+    results = doc.get("results")
+    if not isinstance(results, list) or len(results) != expected_count:
+        return None
+
+    ordered: list[float | None] = [None] * expected_count
+    for entry in results:
+        if not isinstance(entry, Mapping):
+            return None
+        idx_raw = entry.get("index")
+        if isinstance(idx_raw, bool) or not isinstance(idx_raw, int) or not 0 <= idx_raw < expected_count:
+            return None
+        if ordered[idx_raw] is not None:
+            return None
+        score_raw = entry.get("relevance_score")
+        if isinstance(score_raw, bool) or not isinstance(score_raw, (int, float)):
+            return None
+        try:
+            score = float(score_raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(score) or abs(score) > _FLOAT32_MAX:
+            return None
+        ordered[idx_raw] = score
+
+    if any(v is None for v in ordered):
+        return None
+    arr = np.asarray(ordered, dtype=np.float32)
+    if not np.isfinite(arr).all():
+        return None
+    return arr
+
+
+def _zscore_clamp(values: np.ndarray, *, clamp: float = 4.0) -> np.ndarray:
+    """Z-score normalize a 1-D vector across candidate pages, clamped to ``[-clamp, +clamp]``."""
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    mean = float(arr.mean())
+    std = float(arr.std())
+    if not math.isfinite(std) or std <= 1e-6:
+        return np.zeros(arr.shape, dtype=np.float32)
+    return np.clip((arr - mean) / std, -clamp, clamp).astype(np.float32)
+
+
 def _blend_hybrid_middle_scores(
     mid_coda: np.ndarray,
-    mid_feats: np.ndarray,
     mid_sem: np.ndarray,
     semantic_weight: float,
 ) -> np.ndarray:
-    """Blend ``coda_kv_scorer`` structural score, lexical TF-IDF, and TinyCLIP cosine similarity."""
-    coda_min = float(mid_coda.min())
-    coda_span = max(float(mid_coda.max()) - coda_min, 0.5)
-    coda_norm = (mid_coda - coda_min) / coda_span
-
-    lex_sim = np.clip(0.65 * mid_feats[:, 19] + 0.35 * mid_feats[:, 29], 0.0, 1.0)
-    struct_lex = 0.70 * coda_norm + 0.30 * lex_sim
-
-    sem_pos = np.clip(mid_sem, 0.0, 1.0)
-    sem_min = float(sem_pos.min())
-    sem_span = max(float(sem_pos.max()) - sem_min, 0.25)
-    sem_norm = (sem_pos - sem_min) / sem_span
-
+    """Blend z-score normalized ``coda_kv_scorer`` and semantic/rerank scores."""
+    z_coda = _zscore_clamp(mid_coda)
+    z_sem = _zscore_clamp(mid_sem)
     w = float(semantic_weight)
-    return ((1.0 - w) * struct_lex + w * sem_norm).astype(np.float32)
+    return ((1.0 - w) * z_coda + w * z_sem).astype(np.float32)
 
 
 class NpuSparseKvCompactor:
@@ -573,6 +619,8 @@ class NpuSparseKvCompactor:
         hub_sock: str = DEFAULT_HAILO_HUB_SOCK,
         hub_http_url: str | None = None,
         embed_model: str = DEFAULT_EMBED_MODEL,
+        use_rerank: bool = False,
+        rerank_model: str = DEFAULT_RERANK_MODEL,
         slot: str = CODA_KV_SLOT,
         enabled: bool = True,
         min_chars: int = 16000,
@@ -602,6 +650,8 @@ class NpuSparseKvCompactor:
         self.hub_sock = hub_sock
         self.hub_http_url = clean_url
         self.embed_model = normalize_embed_model(embed_model)
+        self.use_rerank = bool(use_rerank)
+        self.rerank_model = str(rerank_model or "").strip() or DEFAULT_RERANK_MODEL
         self.slot = slot
         self.enabled = bool(enabled)
         self.min_chars = int(min_chars)
@@ -627,6 +677,9 @@ class NpuSparseKvCompactor:
         self._embed_cache_hits = 0
         self._embed_cache_misses = 0
         self._semantic_ms_total = 0.0
+        self._rerank_calls = 0
+        self._rerank_ms_total = 0.0
+        self._rerank_fallbacks = 0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> NpuSparseKvCompactor | None:
@@ -635,8 +688,12 @@ class NpuSparseKvCompactor:
             return None
         sem_flag = str(source.get("SPLICE_NPU_KV_SEMANTIC", "") or "").strip().lower()
         raw_url = str(source.get("SPLICE_NPU_HUB_URL", "") or "").strip()
-        if sem_flag in _FALSY_ENV:
-            hub_url: str | None = None
+        use_rerank = _env_truthy(source, "SPLICE_NPU_KV_RERANK")
+        rerank_model = str(source.get("SPLICE_NPU_KV_RERANK_MODEL", "") or "").strip() or DEFAULT_RERANK_MODEL
+        if use_rerank:
+            hub_url: str | None = raw_url or DEFAULT_HAILO_HUB_URL
+        elif sem_flag in _FALSY_ENV:
+            hub_url = None
         elif sem_flag in _TRUTHY_ENV:
             hub_url = raw_url or DEFAULT_HAILO_HUB_URL
         else:
@@ -645,12 +702,66 @@ class NpuSparseKvCompactor:
             hub_sock=str(source.get("SPLICE_HAILO_HUB_SOCK", "") or "").strip() or DEFAULT_HAILO_HUB_SOCK,
             hub_http_url=hub_url,
             embed_model=normalize_embed_model(source.get("SPLICE_NPU_EMBED_MODEL")),
+            use_rerank=use_rerank,
+            rerank_model=rerank_model,
             min_chars=_env_int(source, "SPLICE_NPU_KV_EVICT_MIN_CHARS", 16000, min_val=0),
             keep_ratio=_env_float(source, "SPLICE_NPU_KV_EVICT_KEEP_RATIO", 0.35, min_val=0.01, max_val=1.0),
             sink_pages=_env_int(source, "SPLICE_NPU_KV_EVICT_SINK_PAGES", 2, min_val=0),
             recent_pages=_env_int(source, "SPLICE_NPU_KV_EVICT_RECENT_PAGES", 4, min_val=0),
             semantic_weight=_env_float(source, "SPLICE_NPU_KV_SEMANTIC_WEIGHT", 0.55, min_val=0.0, max_val=1.0),
         )
+
+    def _post_rerank_request(self, query: str, documents: Sequence[str]) -> np.ndarray | None:
+        assert self.hub_http_url is not None
+        payload = {
+            "model": self.rerank_model,
+            "query": query,
+            "documents": list(documents),
+            "return_documents": False,
+        }
+        req = urllib.request.Request(
+            f"{self.hub_http_url}/v1/rerank",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            raw = resp.read(_MAX_EMBED_HTTP_BYTES + 1)
+        if len(raw) > _MAX_EMBED_HTTP_BYTES:
+            return None
+        return _parse_rerank_response(raw, len(documents))
+
+    def _compute_rerank_scores(
+        self,
+        query: str,
+        pages: Sequence[str],
+        middle_indices: Sequence[int],
+    ) -> tuple[np.ndarray | None, float]:
+        if not self.use_rerank or not self.hub_http_url or self.semantic_weight <= 0.0 or not middle_indices:
+            return None, 0.0
+        if not query or not query.strip():
+            return None, 0.0
+        t0 = time.perf_counter()
+        evictable_texts = [pages[i] for i in middle_indices]
+        chunk_scores: list[np.ndarray] = []
+        for start in range(0, len(evictable_texts), _RERANK_CHUNK_SIZE):
+            chunk = evictable_texts[start : start + _RERANK_CHUNK_SIZE]
+            try:
+                scores = self._post_rerank_request(query, chunk)
+            except (OSError, ValueError, TypeError, urllib.error.URLError, http.client.HTTPException):
+                return None, 0.0
+            if scores is None:
+                return None, 0.0
+            chunk_scores.append(scores)
+        merged = np.concatenate(chunk_scores, axis=0) if len(chunk_scores) > 1 else chunk_scores[0]
+        rerank_scores = np.zeros(len(pages), dtype=np.float32)
+        for page_idx, score in zip(middle_indices, merged, strict=True):
+            rerank_scores[page_idx] = float(score)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with self._lock:
+            self._rerank_calls += 1
+            self._rerank_ms_total += elapsed_ms
+        return rerank_scores, elapsed_ms
 
     def _post_embedding_request(self, payload_input: str | list[str], expected_count: int) -> list[np.ndarray] | None:
         assert self.hub_http_url is not None
@@ -852,7 +963,7 @@ class NpuSparseKvCompactor:
         elif middle_k > 0:
             if sem_arr is not None and self.semantic_weight > 0.0:
                 rank_scores = _blend_hybrid_middle_scores(
-                    scores[middle_idx], feats[middle_idx], sem_arr[middle_idx], self.semantic_weight
+                    scores[middle_idx], sem_arr[middle_idx], self.semantic_weight
                 )
             else:
                 rank_scores = scores[middle_idx]
@@ -923,8 +1034,18 @@ class NpuSparseKvCompactor:
         remaining_budget = target_keep - protected_count
         sem_scores: np.ndarray | None = None
         sem_ms = 0.0
+        rerank_used = False
+        rerank_ms = 0.0
         if 0 < remaining_budget < len(middle_indices):
-            sem_scores, sem_ms = self._compute_semantic_scores(query, pages, middle_indices)
+            if self.use_rerank and self.hub_http_url and self.semantic_weight > 0.0:
+                sem_scores, rerank_ms = self._compute_rerank_scores(query, pages, middle_indices)
+                if sem_scores is not None:
+                    rerank_used = True
+                else:
+                    with self._lock:
+                        self._rerank_fallbacks += 1
+            if sem_scores is None:
+                sem_scores, sem_ms = self._compute_semantic_scores(query, pages, middle_indices)
 
         res = self.evict_pages(feats, recent_pages=eff_recent, semantic_scores=sem_scores)
         keep_mask = list(res["keep_mask"])
@@ -962,6 +1083,8 @@ class NpuSparseKvCompactor:
             "total_ms": res["total_ms"],
             "semantic_used": sem_scores is not None,
             "semantic_ms": round(sem_ms, 3),
+            "rerank_used": rerank_used,
+            "rerank_ms": round(rerank_ms, 3),
         }
 
     def telemetry(self) -> dict[str, Any]:
@@ -971,6 +1094,8 @@ class NpuSparseKvCompactor:
                 "hub_sock": self.hub_sock,
                 "hub_http_url": self.hub_http_url,
                 "embed_model": self.embed_model,
+                "use_rerank": self.use_rerank,
+                "rerank_model": self.rerank_model,
                 "slot": self.slot,
                 "min_chars": self.min_chars,
                 "keep_ratio": self.keep_ratio,
@@ -990,6 +1115,9 @@ class NpuSparseKvCompactor:
                 "embed_cache_misses": self._embed_cache_misses,
                 "semantic_ms_total": round(self._semantic_ms_total, 3),
                 "embed_cache_entries": len(self._embed_cache),
+                "rerank_calls": self._rerank_calls,
+                "rerank_ms_total": round(self._rerank_ms_total, 3),
+                "rerank_fallbacks": self._rerank_fallbacks,
             }
 
 
