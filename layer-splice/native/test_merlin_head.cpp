@@ -366,6 +366,110 @@ int main() {
                 V, ev, 100.0 * ev / V);
     }
 
+    // 13. A finite hq component can round to zero in FP32 while its
+    //     contribution to the dot is significant. Exercise full SIMD
+    //     blocks as well as a vocabulary smaller than a single block.
+    for (uint32_t V : {2u, 9u}) {
+        constexpr int32_t r = 16, d = 4 * r;
+        std::vector<float> Q(r * d), h(d), W((size_t) V * d);
+        for (int32_t j = 0; j < r; j++) {
+            h[4 * j] = 0x1p-149f;
+            for (int32_t k = 0; k < 4; k++) Q[j * d + 4 * j + k] = 0.5f;
+        }
+        std::fill_n(W.data(), d, 0x1.8p121f);
+        std::fill_n(W.data() + d, d, 0x1p122f);
+        auto ix = merlin_index_build(W.data(), V, d, r, Q.data());
+        assert(brute(W, V, d, h) == 1);
+        assert(merlin_argmax(ix, h.data(),
+            [&](uint32_t v, const float * hh) { return dot_f64(v, hh, W, d); }) == 1);
+    }
+
+    // 14. The strongest approximate row need not have an ordered score.
+    //     A positive infinity, unlike a NaN, can win and tie.
+    {
+        const float Q[] = {1.0f, 0.0f}, h[] = {1.0f, 1.0f};
+        const float W[] = {1.0f, 0.0f, 2.0f, 0.0f};
+        auto ix = merlin_index_build(W, 2, 2, 1, Q);
+        const double nan = NAN, inf = HUGE_VAL;
+        const auto argmax = [&](double a, double b) {
+            const double scores[] = {a, b};
+            return merlin_argmax(ix, h, [&](uint32_t v, const float *) { return scores[v]; });
+        };
+        assert(argmax(1.0, nan) == 0);
+        assert(argmax(nan, nan) == 0);
+        assert(argmax(-inf, -inf) == 0);
+        ix.res_norm[0] = ix.res_norm[1] = inf;
+        assert(argmax(1.0, inf) == 1);
+        assert(argmax(inf, inf) == 0);
+    }
+
+    // 15. An unordered upper bound must never hide a winner, including
+    //     when there are enough other candidates to trigger bucketing.
+    for (uint32_t V : {9u, 4100u}) {
+        const float Q[] = {1.0f, 0.0f};
+        const std::vector<float> h = {1.0f, 1.0f};
+        std::vector<float> W(V * 2);
+        W[1] = 64.0f;
+        for (uint32_t v = 1; v < V; v++) {
+            W[v * 2] = 1.0f + (float) (v % 2);
+            W[v * 2 + 1] = 10.0f + (float) (v % 3);
+        }
+        auto ix = merlin_index_build(W.data(), V, 2, 1, Q);
+        ix.res_norm[0] = NAN;
+        assert(merlin_argmax(ix, h.data(),
+            [&](uint32_t v, const float * hh) { return dot_f64(v, hh, W, 2); }) ==
+            brute(W, V, 2, h));
+    }
+
+    // 16. Same-size projection edits can reuse the index after explicit
+    //     invalidation; the next query must see norms for the new rows.
+    {
+        const float Q[] = {1.0f}, h[] = {1.0f}, W[] = {1.0f, 2.0f};
+        auto ix = merlin_index_build(W, 2, 1, 1, Q);
+        const auto fdot = [&](uint32_t v, const float *) { return (double) ix.proj[v]; };
+        assert(merlin_argmax(ix, h, fdot) == 1);
+        ix.proj[0] = 100.0f;
+        ix.invalidate_proj_norms();
+        assert(merlin_argmax(ix, h, fdot) == 0);
+        assert(ix.proj_norm_f[0] == 100.0f);
+    }
+
+    // 17. Cancellation can hide a real score in the rounded sketch.
+    //     Exercise both the FP32 screen with refinement and the FP64 fallback.
+    {
+        constexpr int32_t d = 8, r = 2;
+        const float Q[] = {0.5f, 0.5f, 0.5f, 0.5f, 0, 0, 0, 0,
+                           0, 0, 0, 0, 0.5f, 0.5f, 0.5f, 0.5f};
+        for (float scale : {1.0f, 0x1p60f}) {
+            const std::vector<float> h = {scale / 2, scale / 2, scale / 2, scale / 2,
+                                         -scale / 2, -scale / 2, -scale / 2, -scale / 2};
+            for (bool tie : {false, true}) {
+                std::vector<float> W(2 * d);
+                float * cancelling = W.data() + (tie ? 0 : d);
+                std::fill_n(cancelling, d, 1.0f);
+                cancelling[0] = 1.0f + 0x1p-23f;
+                W[tie ? d : 0] = tie ? 0x1p-23f : 0x1p-25f;
+                auto ix = merlin_index_build(W.data(), 2, d, r, Q);
+                assert(brute(W, 2, d, h) == (tie ? 0 : 1));
+                assert(merlin_argmax(ix, h.data(),
+                    [&](uint32_t v, const float * hh) { return dot_f64(v, hh, W, d); }) ==
+                    brute(W, 2, d, h));
+            }
+        }
+    }
+
+    // 18. A real FP32 overflow can tie despite finite FP64 sketch bounds.
+    {
+        const float Q[] = {1.0f}, h[] = {1e20f}, W[] = {1e30f, 2e30f};
+        auto ix = merlin_index_build(W, 2, 1, 1, Q);
+        const auto fp32_dot = [&](uint32_t v, const float * hh) {
+            const float score = W[v] * hh[0];
+            return (double) score;
+        };
+        assert(fp32_dot(0, h) == HUGE_VAL && fp32_dot(1, h) == HUGE_VAL);
+        assert(merlin_argmax(ix, h, fp32_dot) == 0);
+    }
+
     fprintf(stderr, "merlin_head: all tests passed\n");
     return 0;
 }

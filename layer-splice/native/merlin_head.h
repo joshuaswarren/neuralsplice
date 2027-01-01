@@ -27,12 +27,11 @@
 //     rows that can still win — reading ~30 MB + survivors instead of
 //     ~350 MB per step.
 //
-// Correctness contract: the returned argmax is identical to brute-force
-// argmax over all V rows PROVIDED pdot()/fdot() reproduce the reference
-// engine's per-row arithmetic bit-for-bit (the ggml op plugs in the same
-// quantized dot kernel llama.cpp uses — that is what makes parity 0-ULP,
-// not approximate). Ties resolve to the lowest row index, matching
-// argmax_f32. temperature > 0 callers bypass this path entirely.
+// Correctness contract: argmax matches brute force when the sketch basis is
+// orthonormal and the padded bounds cover the reference kernel's scores.
+// fdot() must be deterministic and reproduce the engine's per-row arithmetic
+// bit-for-bit (e.g. the same quantized dot kernel). Ties resolve to the lowest
+// row index, matching argmax_f32. temperature > 0 callers bypass this path.
 //
 // Pruning power depends on spectral decay: low-rank-plus-noise weights
 // prune to tens of rows; isotropic full-rank weights degrade gracefully
@@ -66,7 +65,9 @@ struct MerlinHead {
     int32_t  d = 0;
     int32_t  r = 0;   // sketch rank
     uint32_t V = 0;
-    std::vector<float>  proj;      // V*r row-major: w_v . Q
+    // V*r row-major: w_v . Q. After editing or replacing this vector on an
+    // existing index, call invalidate_proj_norms() before the next query.
+    std::vector<float>  proj;
     std::vector<float>  q;         // d*r row-major sketch basis (columns orthonormal)
     std::vector<double> res_norm;  // ||w_v - proj_v Q^T|| per row
     // Per-query scratch (single-threaded worker): UB per row, rows grouped
@@ -76,13 +77,16 @@ struct MerlinHead {
     std::vector<uint32_t> start;
     // Internal acceleration metadata & reused per-query scratch (lazily synced
     // if the caller populated proj/res_norm directly, e.g. merlin_build::read_index).
-    std::vector<float>    proj_norm_f; // upper-rounded ||proj_v||_2 for fp32 CS error slack
+    std::vector<float>    proj_norm_f; // upper-rounded, floored ||proj_v||_2 for error slack
     std::vector<float>    ub_f;        // upper-rounded fp32 UB per row for SIMD filtering
     std::vector<double>   hq_buf;      // reused length-r scratch
     std::vector<float>    hq_f_buf;    // reused length-r fp32 scratch
     std::vector<uint32_t> cand_buf;    // reused survivor indices
     std::vector<uint32_t> pos_buf;     // reused 4096-entry bucket cursor scratch
     int32_t               proj_norm_r = 0;
+
+    // res_norm is read afresh each query and does not need invalidation.
+    void invalidate_proj_norms() { proj_norm_r = 0; }
 };
 
 namespace merlin_detail {
@@ -119,12 +123,19 @@ inline float floor_f32(double x) {
     return f;
 }
 
+// Floor the norm at the norm of r minimum-normal floats, so relative
+// norm-based padding also covers absolute error when projection casts underflow.
+inline float proj_norm_floor(int32_t r) {
+    return ceil_f32(std::sqrt((double) r) * FLT_MIN);
+}
+
 inline double exact_row_ub(const float * p, int32_t r, const double * hq,
-                           double res_norm_v, double hperp, double slack) {
+                           double res_norm_v, double hperp, double slack,
+                           double projection_error) {
     double approx = 0.0;
     for (int32_t j = 0; j < r; j++) approx += (double) p[j] * hq[j];
     const double rb = res_norm_v * hperp;
-    return approx + rb + (std::fabs(approx) + rb) * slack;
+    return approx + rb + (std::fabs(approx) + rb) * slack + projection_error;
 }
 
 #if defined(MERLIN_X86_AVX2_DISPATCH) || defined(MERLIN_X86_AVX2_STATIC)
@@ -279,6 +290,7 @@ MERLIN_AVX2_ATTR inline double project_vec_avx2(const float * w, const float * Q
 
 MERLIN_AVX2_ATTR inline void compute_proj_norms_avx2(const float * proj, uint32_t V,
                                                      int32_t r, float * out) {
+    const float min_norm = proj_norm_floor(r);
     for (uint32_t v = 0; v < V; v++) {
         const float * p = proj + (size_t) v * r;
         __m256d acc = _mm256_setzero_pd();
@@ -289,7 +301,7 @@ MERLIN_AVX2_ATTR inline void compute_proj_norms_avx2(const float * proj, uint32_
         }
         double p2 = hsum256_pd(acc);
         for (; j < r; j++) p2 += (double) p[j] * (double) p[j];
-        out[v] = ceil_f32(std::sqrt(p2));
+        out[v] = std::max(ceil_f32(std::sqrt(p2)), min_norm);
     }
 }
 
@@ -873,11 +885,12 @@ inline void ensure_proj_norms(MerlinHead & ix) {
         return;
     }
 #endif
+    const float min_norm = proj_norm_floor(ix.r);
     for (uint32_t v = 0; v < ix.V; v++) {
         const float * p = ix.proj.data() + (size_t) v * ix.r;
         double p2 = 0.0;
         for (int32_t j = 0; j < ix.r; j++) p2 += (double) p[j] * (double) p[j];
-        ix.proj_norm_f[v] = ceil_f32(std::sqrt(p2));
+        ix.proj_norm_f[v] = std::max(ceil_f32(std::sqrt(p2)), min_norm);
     }
 }
 
@@ -906,19 +919,22 @@ inline MerlinHead merlin_index_build(uint32_t V, int32_t d, int32_t r,
 
     double * acc = ix.hq_buf.data();
     const float * q_ptr = ix.q.data();
+    const float min_norm = merlin_detail::proj_norm_floor(r);
     for (uint32_t v = 0; v < V; v++) {
         const float * w = row_at(v);
         const double w2 = merlin_detail::project_vec(w, q_ptr, d, r, acc);
         float * proj_row = ix.proj.data() + (size_t) v * r;
-        double p2 = 0.0;
+        double p2 = 0.0, stored_p2 = 0.0;
         for (int32_t j = 0; j < r; j++) {
             const double aj = acc[j];
             proj_row[j] = (float) aj;
+            const double stored = proj_row[j];
             p2 += aj * aj;
+            stored_p2 += stored * stored;
         }
         // For orthonormal Q: ||resid||^2 = ||w||^2 - ||proj||^2 exactly.
         ix.res_norm[v] = std::sqrt(std::max(0.0, w2 - p2));
-        ix.proj_norm_f[v] = merlin_detail::ceil_f32(std::sqrt(p2));
+        ix.proj_norm_f[v] = std::max(merlin_detail::ceil_f32(std::sqrt(stored_p2)), min_norm);
     }
     ix.ub.resize(V);
     ix.rows.resize(V);
@@ -969,11 +985,13 @@ inline int32_t merlin_argmax(MerlinHead & ix, const float * h,
     // hq_j = <h, q_j>; for orthonormal Q, ||h||^2 = ||hq||^2 + ||h_perp||^2.
     const double h2 = merlin_detail::project_vec(h, Q, d, r, hq);
     double hq2 = 0.0;
-    double max_abs_hq = 0.0;
+    bool hq_fits_fp32_screen = true;
     for (int32_t j = 0; j < r; j++) {
         hq2 += hq[j] * hq[j];
-        hq_f[j] = (float) hq[j];
-        max_abs_hq = std::max(max_abs_hq, std::fabs(hq[j]));
+        const double a = std::fabs(hq[j]);
+        // The FP32 dot-error bound assumes a relative error on casting hq.
+        // A nonzero subnormal can lose significant bits or round to zero.
+        if (!(a <= 1e15) || (a != 0.0 && a < FLT_MIN)) hq_fits_fp32_screen = false;
     }
     const double hperp = std::sqrt(std::max(0.0, h2 - hq2));
 
@@ -983,19 +1001,27 @@ inline int32_t merlin_argmax(MerlinHead & ix, const float * h,
 
     // Fast FP32 SIMD Stage-1 when scales fit safely in normal float32 range.
     const bool use_fp32_stage1 =
-        (r > 0 && r <= 4096 && max_abs_hq <= 1e15 && hperp <= 1e15 && slack <= 1e-1);
+        r > 0 && r <= 4096 && hq_fits_fp32_screen && hperp <= 1e15 && slack <= 1e-1;
+
+    // Residuals are computed from the unrounded projection, but the sketch
+    // stores float32. Keep a norm-based allowance even in the FP64 bound:
+    // slack on |approx| alone vanishes when the stored dot cancels.
+    merlin_detail::ensure_proj_norms(ix);
+    const double hq_norm = std::sqrt(hq2);
+    const double projection_coeff = 4.0 * FLT_EPSILON * hq_norm * (1.0 + slack);
+    const auto projection_error = [&](uint32_t v) {
+        return (double) ix.proj_norm_f[v] * projection_coeff;
+    };
 
     uint32_t v_seed = 0;
     if (use_fp32_stage1) {
-        merlin_detail::ensure_proj_norms(ix);
+        for (int32_t j = 0; j < r; j++) hq_f[j] = (float) hq[j];
         // Upward-padded hperp_f and slack_f cover both fp64->fp32 res_norm rounding
         // and fp32 UB arithmetic even under complete cancellation of approx + rb.
         const float hperp_f = merlin_detail::ceil_f32(hperp * (1.0 + 2.0e-6));
         const float slack_f = merlin_detail::ceil_f32(slack + 4.0e-6);
-        // Rigorous Cauchy-Schwarz bound covering fp32 cast of hq, fp32 FMA dot error,
-        // and its (1 + slack) amplification:
-        // |<p, hq>_f64 - <p, fl32(hq)>_f32| * (1 + slack) <= (2*r + 8) * eps_f32 * ||p||_2 * ||hq||_2 * (1 + slack).
-        const double hq_norm = std::sqrt(hq2);
+        // Norm-based allowance for the FP32 dot and query cast (2r + 4
+        // epsilons) plus the stored projection cast (4 epsilons).
         const float dot_err_coeff =
             merlin_detail::ceil_f32((double) (2 * r + 8) * 1.1920929e-7 * hq_norm * (1.0 + slack));
 
@@ -1041,7 +1067,8 @@ inline int32_t merlin_argmax(MerlinHead & ix, const float * h,
             double approx = 0.0;
             for (int32_t j = 0; j < r; j++) approx += (double) p[j] * hq[j];
             const double rb = ix.res_norm[v] * hperp;
-            const double ub = approx + rb + (std::fabs(approx) + rb) * slack;
+            const double ub = approx + rb + (std::fabs(approx) + rb) * slack
+                            + projection_error(v);
             ix.ub[v] = ub;
             ix.ub_f[v] = merlin_detail::ceil_f32(ub);
             if (approx > best_approx) { best_approx = approx; v_seed = v; }
@@ -1049,11 +1076,31 @@ inline int32_t merlin_argmax(MerlinHead & ix, const float * h,
     }
 
     // Seed best with one exact fdot() on the strongest Stage-1 candidate.
-    // Because best is an exact caller score, any row with UB_v < best cannot
-    // beat or tie it — pruning stays 100% mathematically sound with zero assumptions.
+    // A valid upper bound below that score cannot beat or tie it.
     double best = fdot(v_seed, h);
     uint32_t best_v = v_seed;
-    uint32_t evals = 1;
+    // Match an ascending brute-force scan: ignore NaN and keep row 0 if
+    // every score is NaN or -infinity. Positive infinity can win or tie.
+    if (std::isnan(best) || best == -HUGE_VAL) {
+        best = -HUGE_VAL;
+        best_v = 0;
+    }
+    uint64_t evals = 1;
+    const auto finish = [&](uint32_t v) -> int32_t {
+        if (n_stage1) *n_stage1 = (double) V;
+        if (n_evals) *n_evals = (double) evals;
+        return (int32_t) v;
+    };
+    // Once a reference dot overflows to +inf, finite mathematical bounds
+    // cannot exclude an overflow tie. Check lower IDs in reference order.
+    const auto finish_pos_inf = [&](uint32_t v) -> int32_t {
+        for (uint32_t i = 0; i < v; i++) {
+            evals++;
+            if (fdot(i, h) == HUGE_VAL) return finish(i);
+        }
+        return finish(v);
+    };
+    if (best == HUGE_VAL) return finish_pos_inf(v_seed);
 
     // Collect only rows whose conservative fp32 UB can reach best.
     const float thresh = merlin_detail::floor_f32(best);
@@ -1084,10 +1131,13 @@ inline int32_t merlin_argmax(MerlinHead & ix, const float * h,
     for (uint32_t i = 0; i < n_cand; i++) {
         const uint32_t v = cand[i];
         if (v == v_seed) continue;
-        const double ub = use_fp32_stage1
+        double ub = use_fp32_stage1
             ? merlin_detail::exact_row_ub(ix.proj.data() + (size_t) v * r, r, hq,
-                                          ix.res_norm[v], hperp, slack)
+                                          ix.res_norm[v], hperp, slack, projection_error(v))
             : ix.ub[v];
+        // An unordered bound proves nothing. Score the row as unbounded,
+        // and keep NaN out of the sort comparator and bucket arithmetic.
+        if (std::isnan(ub)) ub = HUGE_VAL;
         if (ub < best) continue;
         ix.ub[v] = ub;
         cand[kept++] = v;
@@ -1105,6 +1155,7 @@ inline int32_t merlin_argmax(MerlinHead & ix, const float * h,
             if (ix.ub[v] < best) break; // all remaining survivors have UB <= ix.ub[v] < best
             const double s = fdot(v, h);
             evals++;
+            if (s == HUGE_VAL) return finish_pos_inf(v);
             if (s > best || (s == best && v < best_v)) {
                 best = s;
                 best_v = v;
@@ -1116,6 +1167,7 @@ inline int32_t merlin_argmax(MerlinHead & ix, const float * h,
             if (ix.ub[v] < best) continue;
             const double s = fdot(v, h);
             evals++;
+            if (s == HUGE_VAL) return finish_pos_inf(v);
             if (s > best || (s == best && v < best_v)) {
                 best = s;
                 best_v = v;
@@ -1142,13 +1194,14 @@ inline int32_t merlin_argmax(MerlinHead & ix, const float * h,
             ix.rows[ix.pos_buf[bucket_of(ix.ub[v])]++] = v;
         }
         for (int b = 4095; b >= 0; b--) {
-            const double edge = lo + (double) (b + 1) * width;
-            if (edge < best) break;
+            // Buckets give an approximate ordering only. A reconstructed
+            // edge can round below a bound in the bucket, so prune by row.
             for (uint32_t i = ix.start[b]; i < ix.start[b + 1]; i++) {
                 const uint32_t v = ix.rows[i];
                 if (ix.ub[v] < best) continue;
                 const double s = fdot(v, h);
                 evals++;
+                if (s == HUGE_VAL) return finish_pos_inf(v);
                 if (s > best || (s == best && v < best_v)) {
                     best = s;
                     best_v = v;
@@ -1157,7 +1210,5 @@ inline int32_t merlin_argmax(MerlinHead & ix, const float * h,
         }
     }
 
-    if (n_stage1) *n_stage1 = (double) V;
-    if (n_evals) *n_evals = (double) evals;
-    return (int32_t) best_v;
+    return finish(best_v);
 }
