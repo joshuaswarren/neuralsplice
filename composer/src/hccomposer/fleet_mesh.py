@@ -1853,6 +1853,7 @@ class FleetMeshRouter:
         npu_watchdog: Any = None,
         npu_thinking_budget: Any = None,
         npu_shield: Any = None,
+        npu_egress_shield: Any = None,
         npu_cache: Any = None,
         npu_tool_pruner: Any = None,
         npu_turn_compactor: Any = None,
@@ -1868,6 +1869,7 @@ class FleetMeshRouter:
         self.npu_watchdog = npu_watchdog
         self.npu_thinking_budget = npu_thinking_budget
         self.npu_shield = npu_shield
+        self.npu_egress_shield = npu_egress_shield
         self.npu_cache = npu_cache
         self.npu_tool_pruner = npu_tool_pruner
         self.npu_turn_compactor = npu_turn_compactor
@@ -1875,6 +1877,7 @@ class FleetMeshRouter:
         self._ondemand_pruner: Any = None
         self._ondemand_tool_pruner: Any = None
         self._ondemand_turn_compactor: Any = None
+        self._ondemand_egress_shield: Any = None
         self._npu_env: dict[str, str] | None = None
         self._lock = threading.RLock()
         # Bounded LRU: (prefix_hash, model_key) -> (endpoint_id, expires_at)
@@ -1986,6 +1989,15 @@ class FleetMeshRouter:
             shield = NpuPromptShield.from_env(source)
             if shield is not None:
                 init_kwargs["npu_shield"] = shield
+        if (
+            "npu_egress_shield" not in init_kwargs
+            and str(source.get("SPLICE_NPU_EGRESS_SHIELD", "") or "").strip().lower() in _HEADER_TRUE
+        ):
+            from hccomposer.npu_egress_shield import NpuEgressShield
+
+            egress_shield = NpuEgressShield.from_env(source)
+            if egress_shield is not None:
+                init_kwargs["npu_egress_shield"] = egress_shield
         if (
             "npu_cache" not in init_kwargs
             and str(source.get("SPLICE_NPU_CACHE", "") or "").strip().lower() in _HEADER_TRUE
@@ -2567,6 +2579,59 @@ class FleetMeshRouter:
                 self._ondemand_turn_compactor = NpuTurnCompactor.from_env_ondemand(self._npu_env)
             return self._ondemand_turn_compactor
 
+    def _get_egress_shield(self) -> Any:
+        if self.npu_egress_shield is not None:
+            return self.npu_egress_shield
+        with self._lock:
+            if self._ondemand_egress_shield is None:
+                from hccomposer.npu_egress_shield import NpuEgressShield
+
+                env_src = dict(self._npu_env) if self._npu_env is not None else dict(os.environ)
+                if "SPLICE_HAILO_HUB_SOCK" not in env_src and self.npu_shield is not None:
+                    sock = getattr(self.npu_shield, "hub_sock", None)
+                    if isinstance(sock, str) and sock:
+                        env_src["SPLICE_HAILO_HUB_SOCK"] = sock
+                self._ondemand_egress_shield = NpuEgressShield.from_env_ondemand(env_src)
+            return self._ondemand_egress_shield
+
+    def _resolve_egress_shield(self, headers: Mapping[str, str] | None) -> tuple[Any | None, str | None]:
+        hdr = _header_value(headers, "X-Splice-NPU-Egress-Shield")
+        if hdr in _HEADER_FALSE:
+            active = self.npu_egress_shield or self._ondemand_egress_shield
+            if active is not None:
+                note_bypass = getattr(active, "note_bypass", None)
+                if callable(note_bypass):
+                    note_bypass()
+            return None, None
+        if hdr in ("audit", "redact", "block"):
+            shield = self._get_egress_shield()
+            return shield, hdr
+        if hdr in _HEADER_TRUE:
+            shield = self._get_egress_shield()
+            mode = str(getattr(shield, "mode", "redact") or "redact").strip().lower()
+            return shield, mode
+        if self.npu_egress_shield is not None and getattr(self.npu_egress_shield, "enabled", True):
+            mode = str(getattr(self.npu_egress_shield, "mode", "redact") or "redact").strip().lower()
+            return self.npu_egress_shield, mode
+        return None, None
+
+    @staticmethod
+    def _apply_egress_shield(
+        response: Mapping[str, Any],
+        *,
+        egress_shield: Any,
+        egress_mode: str | None,
+    ) -> tuple[dict[str, Any], Any]:
+        out_resp, decision = egress_shield.inspect_response(response, mode=egress_mode)
+        if decision.blocked:
+            reason = (
+                f"label={decision.npu_label}, confidence={decision.npu_confidence:.2f}"
+                if decision.npu_flagged
+                else "secret_span_detected"
+            )
+            raise MeshError(403, f"egress_secret_blocked: blocked by NPU egress shield ({reason})")
+        return dict(out_resp), decision
+
     def _prepare_npu_pre_cache(
         self,
         body: Mapping[str, Any],
@@ -2692,7 +2757,7 @@ class FleetMeshRouter:
         *,
         endpoint_path: str = "/v1/chat/completions",
     ) -> tuple[Mapping[str, Any], dict[str, str], dict[str, Any], Any | None]:
-        """Run pre-cache (#8 shield, #3 multimodal, #6 thinking) and post-cache (#10 tools, #11 turns, #1 KV) hooks."""
+        """Run pre-cache (#8 shield, #3 multimodal, #6 thinking) and post-cache (#11 turns, #10 tools, #1 KV) hooks."""
         eff_body, extra_headers, meta, tb_decision = self._prepare_npu_pre_cache(body, headers)
         eff_body, post_headers, post_meta = self._prepare_npu_post_cache(
             eff_body, headers, endpoint_path=endpoint_path
@@ -2872,6 +2937,7 @@ class FleetMeshRouter:
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Execute a buffered chat or completion request with pre-first-byte failover."""
         effective_body, npu_headers, npu_meta, tb_decision = self._prepare_npu_pre_cache(body, headers)
+        egress_shield, egress_mode = self._resolve_egress_shield(headers)
         cache_res: Any = None
         if self.npu_cache is not None and getattr(self.npu_cache, "enabled", True):
             if _header_flag(headers, "X-Splice-NPU-Cache") is False:
@@ -2910,7 +2976,14 @@ class FleetMeshRouter:
                     else self.npu_cache.lookup(effective_body, endpoint_path=endpoint_path)
                 )
                 if cache_res.hit and cache_res.response is not None:
-                    cached_reply = cache_res.response
+                    cached_reply = dict(cache_res.response)
+                    hit_egress_headers: dict[str, str] = {}
+                    if egress_shield is not None:
+                        cached_reply, egress_dec = self._apply_egress_shield(
+                            cached_reply, egress_shield=egress_shield, egress_mode=egress_mode
+                        )
+                        hit_egress_headers.update(egress_dec.response_headers())
+                        npu_meta["npu_egress_shield"] = egress_dec.to_dict()
                     mesh_meta = dict(cached_reply.get("splice_mesh") or {})
                     mesh_meta.update(npu_meta)
                     cached_reply["splice_mesh"] = mesh_meta
@@ -2920,6 +2993,7 @@ class FleetMeshRouter:
                         "X-Splice-NPU-Cache": "HIT",
                         "X-Splice-NPU-Cache-Sim": f"{cache_res.similarity:.4f}",
                         **npu_headers,
+                        **hit_egress_headers,
                     }
                     return cached_reply, hit_headers
                 if cache_res.eligible:
@@ -3024,6 +3098,15 @@ class FleetMeshRouter:
                     if endpoint_path == "/v1/chat/completions":
                         parsed = chat_stream.checked_answer(parsed)
 
+                egress_flagged = False
+                if egress_shield is not None:
+                    parsed, egress_dec = self._apply_egress_shield(
+                        parsed, egress_shield=egress_shield, egress_mode=egress_mode
+                    )
+                    egress_flagged = bool(egress_dec.flagged)
+                    npu_headers.update(egress_dec.response_headers())
+                    npu_meta["npu_egress_shield"] = egress_dec.to_dict()
+
                 for bad_link, bad_err, _was_refused in pending_link_fails.get(served_cand.endpoint.id, ()):
                     self.health.record_link_failure(served_cand.node.id, bad_link.name, bad_err)
                 self._record_routed(
@@ -3036,6 +3119,7 @@ class FleetMeshRouter:
                     and cache_res.eligible
                     and cache_res.pending is not None
                     and wd_trigger is None
+                    and not egress_flagged
                 ):
                     with suppress(Exception):
                         self.npu_cache.store(cache_res.pending, parsed)
@@ -3120,6 +3204,9 @@ class FleetMeshRouter:
         effective_body, npu_headers, _npu_meta, tb_decision = self._prepare_npu_body(
             body, headers, endpoint_path=endpoint_path
         )
+        egress_shield, egress_mode = self._resolve_egress_shield(headers)
+        if egress_shield is not None and egress_mode is not None:
+            npu_headers["X-Splice-NPU-Egress-Shield"] = f"stream-{egress_mode}"
         plan, npu_emb, npu_decision = self._plan_route_for_execution(effective_body, headers=headers)
         if npu_decision is not None:
             npu_headers["X-Splice-NPU-Tier"] = str(npu_decision.tier)
@@ -3171,6 +3258,8 @@ class FleetMeshRouter:
                     **npu_headers,
                 }
 
+                egress_stream = egress_shield.start_stream(mode=egress_mode) if egress_shield is not None else None
+
                 def _gen(
                     first: chat_stream.StreamPart = first_event,
                     it: Iterator[chat_stream.StreamPart] = relay_iter,
@@ -3178,17 +3267,42 @@ class FleetMeshRouter:
                     routed: MeshCandidate = cand,
                     emb: Any = npu_emb,
                     monitor: Any = wd_monitor,
+                    egress_session: Any = egress_stream,
                 ) -> Generator[bytes, None, None]:
                     cached = 0
                     failed = False
                     emitted_content = False
                     active_resp: http.client.HTTPResponse | None = r
                     active_cand = routed
+
+                    def _egress_abort(model_name: str) -> list[bytes]:
+                        stop_choice = (
+                            {"index": 0, "text": "", "finish_reason": "content_filter"}
+                            if endpoint_path == "/v1/completions"
+                            else {"index": 0, "delta": {}, "finish_reason": "content_filter"}
+                        )
+                        stop_obj = {
+                            "id": "chatcmpl-egress-blocked",
+                            "object": (
+                                "text_completion"
+                                if endpoint_path == "/v1/completions"
+                                else "chat.completion.chunk"
+                            ),
+                            "model": model_name,
+                            "choices": [stop_choice],
+                        }
+                        return [
+                            b": splice-egress-shield-blocked\n\n",
+                            b"data: " + json.dumps(stop_obj).encode("utf-8") + b"\n\n",
+                            b"data: [DONE]\n\n",
+                        ]
+
                     try:
                         for event in chain((first,), it):
                             chunk = bytes(event)
                             chunk_has_output = False
-                            if monitor is not None and not (b"[DONE]" in chunk and chat_stream._is_done(chunk)):
+                            is_done = b"[DONE]" in chunk and chat_stream._is_done(chunk)
+                            if monitor is not None and not is_done:
                                 frame = _sse_json_frame(chunk)
                                 if frame is not None:
                                     chunk_has_output = _frame_has_output_payload(frame)
@@ -3244,22 +3358,86 @@ class FleetMeshRouter:
                                             yield f": splice-watchdog-recovered reason={chk.reason}\n\n".encode()
                                             for rec_ev in chain((rec_first,), rec_it):
                                                 rec_chunk = bytes(rec_ev)
-                                                if b"[DONE]" in rec_chunk and chat_stream._is_done(rec_chunk):
+                                                rec_done = b"[DONE]" in rec_chunk and chat_stream._is_done(rec_chunk)
+                                                if rec_done:
+                                                    if egress_session is not None:
+                                                        flushed, blk = egress_session.flush(
+                                                            endpoint_path=endpoint_path,
+                                                            fallback_model=active_cand.wire_model,
+                                                        )
+                                                        if blk:
+                                                            egress_session.finish(blocked=True)
+                                                            yield from _egress_abort(active_cand.wire_model)
+                                                            return
+                                                        yield from flushed
+                                                        egress_session.finish()
                                                     self._record_prefix(plan, active_cand, cached)
                                                     self._record_npu_prefix(plan, active_cand, emb)
-                                                yield rec_chunk
+                                                    yield rec_chunk
+                                                    continue
+                                                if egress_session is not None:
+                                                    out_chunks, blk = egress_session.process_sse_chunk(
+                                                        rec_chunk,
+                                                        endpoint_path=endpoint_path,
+                                                        fallback_model=active_cand.wire_model,
+                                                    )
+                                                    if blk:
+                                                        self._close_upstream(active_resp)
+                                                        active_resp = None
+                                                        self.health.release_slot(
+                                                            active_cand.endpoint.id, plan.prompt_tokens
+                                                        )
+                                                        egress_session.finish(blocked=True)
+                                                        yield from _egress_abort(active_cand.wire_model)
+                                                        return
+                                                    yield from out_chunks
+                                                else:
+                                                    yield rec_chunk
                                             return
-                            if b"[DONE]" in chunk and chat_stream._is_done(chunk) and not failed:
-                                self._record_prefix(plan, active_cand, cached)
-                                self._record_npu_prefix(plan, active_cand, emb)
-                            elif frame := _cache_frame(chunk):
+                            if is_done:
+                                if egress_session is not None:
+                                    flushed, blk = egress_session.flush(
+                                        endpoint_path=endpoint_path,
+                                        fallback_model=active_cand.wire_model,
+                                    )
+                                    if blk:
+                                        egress_session.finish(blocked=True)
+                                        yield from _egress_abort(active_cand.wire_model)
+                                        return
+                                    yield from flushed
+                                    egress_session.finish()
+                                if not failed:
+                                    self._record_prefix(plan, active_cand, cached)
+                                    self._record_npu_prefix(plan, active_cand, emb)
+                                yield chunk
+                                continue
+                            if frame := _cache_frame(chunk):
                                 failed |= frame.get("error") is not None
                                 if (count := _cached_tokens(frame)) is not None:
                                     cached = count
-                            if chunk_has_output:
-                                emitted_content = True
-                            yield chunk
+                            if egress_session is not None:
+                                out_chunks, blk = egress_session.process_sse_chunk(
+                                    chunk,
+                                    endpoint_path=endpoint_path,
+                                    fallback_model=active_cand.wire_model,
+                                )
+                                if blk:
+                                    self._close_upstream(active_resp)
+                                    active_resp = None
+                                    self.health.release_slot(active_cand.endpoint.id, plan.prompt_tokens)
+                                    egress_session.finish(blocked=True)
+                                    yield from _egress_abort(active_cand.wire_model)
+                                    return
+                                if chunk_has_output and out_chunks:
+                                    emitted_content = True
+                                yield from out_chunks
+                            else:
+                                if chunk_has_output:
+                                    emitted_content = True
+                                yield chunk
                     finally:
+                        if egress_session is not None:
+                            egress_session.finish()
                         if active_resp is not None:
                             self._close_upstream(active_resp)
                             self.health.release_slot(active_cand.endpoint.id, plan.prompt_tokens)
@@ -3364,6 +3542,7 @@ class FleetMeshRouter:
             "watchdog": _tele(self.npu_watchdog),
             "thinking_budget": _tele(self.npu_thinking_budget),
             "prompt_shield": _tele(self.npu_shield),
+            "egress_shield": _tele(self.npu_egress_shield or self._ondemand_egress_shield),
             "semantic_cache": _tele(self.npu_cache),
             "tool_pruner": _tele(self.npu_tool_pruner or self._ondemand_tool_pruner),
             "turn_compactor": _tele(self.npu_turn_compactor or self._ondemand_turn_compactor),
@@ -3639,6 +3818,13 @@ def make_mesh_server(router: FleetMeshRouter, bind: str = "127.0.0.1", port: int
                     )
                     if callable(tc_stats_fn):
                         health_payload["npu_turn_compactor"] = tc_stats_fn()
+                egress_shield = router.npu_egress_shield or router._ondemand_egress_shield
+                if egress_shield is not None:
+                    es_stats_fn = getattr(egress_shield, "stats", None) or getattr(
+                        egress_shield, "telemetry", None
+                    )
+                    if callable(es_stats_fn):
+                        health_payload["npu_egress_shield"] = es_stats_fn()
                 self._reply(200, health_payload)
             elif path == "/v1/models":
                 self._reply(
