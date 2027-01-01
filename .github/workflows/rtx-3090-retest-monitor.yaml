@@ -59,7 +59,7 @@ jobs:
           cp layer-splice/native/bench_merlin_head.cpp /tmp/abba/head/bench.cpp
           # quoted include resolves to the first -I dir (base header) for stock.
           $CXX -O2 -Wall -Wextra -Werror -std=c++17 -I /tmp/abba/stockinc /tmp/abba/stock/bench.cpp -o /tmp/abba/stock/bench
-          $CXX -O2 -Wall -Wextra -Werror -std=c++17 /tmp/abba/head/bench.cpp -o /tmp/abba/head/bench
+          $CXX -O2 -Wall -Wextra -Werror -std=c++17 -I layer-splice/native /tmp/abba/head/bench.cpp -o /tmp/abba/head/bench
           # PR's parity tests must pass before any timing is trusted.
           $CXX -O2 -Wall -Wextra -Werror -std=c++17 layer-splice/native/test_merlin_head.cpp -o /tmp/abba/test_head
           /tmp/abba/test_head
