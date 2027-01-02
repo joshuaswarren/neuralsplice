@@ -96,6 +96,25 @@ def _load(model_path):
         return model
 
 
+
+def apply_attn_block(layer, h, mask, cache):
+    """Apply one attention sub-block, honoring Gemma-3's 4-norm post_attention_layernorm."""
+    out = layer.self_attn(layer.input_layernorm(h), mask, cache)
+    if hasattr(layer, "pre_feedforward_layernorm"):
+        out = layer.post_attention_layernorm(out)
+    return h + out
+
+
+def apply_mlp_block(layer, h):
+    """Apply one MLP sub-block, honoring Gemma-3's pre/post_feedforward_layernorm."""
+    if hasattr(layer, "pre_feedforward_layernorm"):
+        out = layer.mlp(layer.pre_feedforward_layernorm(h))
+        if hasattr(layer, "post_feedforward_layernorm"):
+            out = layer.post_feedforward_layernorm(out)
+        return h + out
+    return h + layer.mlp(layer.post_attention_layernorm(h))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -174,10 +193,9 @@ def main():
         # passes h through (its real work is the norm+head tail below).
         for layer, c in zip(owned, cache_list):
             if args.parts in ("all", "attn"):
-                h = h + layer.self_attn(
-                    layer.input_layernorm(h), mask, c)
+                h = apply_attn_block(layer, h, mask, c)
             if args.parts in ("all", "mlp"):
-                h = h + layer.mlp(layer.post_attention_layernorm(h))
+                h = apply_mlp_block(layer, h)
         return h
 
     def emit_tail(h, flags):
@@ -284,8 +302,7 @@ def main():
                     h = mx.array(arr).astype(h_dtype)
                 for i, (layer, c) in enumerate(zip(owned, caches)):
                     mask = create_attention_mask(h, c)
-                    h = h + layer.self_attn(
-                        layer.input_layernorm(h), mask, c)
+                    h = apply_attn_block(layer, h, mask, c)
                     mx.eval(h)
                     _produce(out_ch, np.asarray(h.astype(mx.float32)),
                              flags=flags)
@@ -318,7 +335,7 @@ def main():
                         break
                     h = mx.array(h2).astype(h_dtype)
                     if args.parts == "mlp":
-                        h = h + layer.mlp(layer.post_attention_layernorm(h))
+                        h = apply_mlp_block(layer, h)
                     mx.eval(h)
                     if i < n - 1:
                         _produce(hop_out, np.asarray(h.astype(mx.float32)),
@@ -388,10 +405,9 @@ def main():
         else:
             for layer, c in zip(owned, caches):
                 if args.parts in ("all", "attn"):
-                    h = h + layer.self_attn(
-                        layer.input_layernorm(h), mask, c)
+                    h = apply_attn_block(layer, h, mask, c)
                 if args.parts in ("all", "mlp"):
-                    h = h + layer.mlp(layer.post_attention_layernorm(h))
+                    h = apply_mlp_block(layer, h)
                 if args.parts in ("all", "attn"):
                     mx.eval(c.keys, c.values)  # schedule rows before export reads them
                     export_q.put(c)

@@ -116,7 +116,7 @@ class _Stage:
 
     # ---- ScheduleBatch / ForwardBatch plumbing (from one_batch) ----------
 
-    def _new_batch(self, n_tok, extend_start=0):
+    def _new_batch(self, n_tok, extend_start=0, prefix_indices=None):
         from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
         from sglang.srt.runtime_context import get_schedule
         from sglang.srt.sampling.sampling_params import SamplingParams
@@ -131,6 +131,8 @@ class _Stage:
         req.logprob_start_len = -1
         req.extend_start_loc = extend_start
         req.extend_end = len(req.origin_input_ids)
+        if prefix_indices is not None:
+            req.prefix_indices = prefix_indices
 
         tree_cache = SimpleNamespace(
             page_size=get_schedule().page_size,
@@ -167,11 +169,22 @@ class _Stage:
         else:
             if n_tok != 1:
                 # Post-prefill batched record (VERIFY chunk / multi-token
-                # step): re-issue the request as an extend covering the
-                # whole sequence so positions and KV slots land at
-                # [pos, pos+n_tok) rather than 0-based.
+                # step): carry the existing KV slots in [0, pos) into the new
+                # Req via prefix_indices so attention reads the cached prefix
+                # rather than uninitialized slots, then free only the old row.
+                old_req = self._req
+                prefix_indices = None
+                old_row = None
+                if old_req is not None and self.pos > 0:
+                    old_row = int(old_req.req_pool_idx)
+                    prefix_indices = self.runner.req_to_token_pool.req_to_token[
+                        old_row, :self.pos].clone()
                 self._batch = self._new_batch(
-                    self.pos + n_tok, extend_start=self.pos)
+                    self.pos + n_tok,
+                    extend_start=self.pos,
+                    prefix_indices=prefix_indices)
+                if old_row is not None:
+                    self.runner.req_to_token_pool.free(old_row)
             else:
                 self._batch.input_ids = torch.zeros(
                     n_tok, dtype=torch.int64, device=self.device)
