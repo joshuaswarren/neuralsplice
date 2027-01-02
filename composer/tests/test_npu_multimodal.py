@@ -15,7 +15,9 @@ import pytest
 
 from hccomposer.npu_multimodal import (
     DEFAULT_HUB_URL,
+    ENV_DEVICE,
     ENV_HUB_URL,
+    ENV_SCENE,
     MAX_BASE64_BYTES,
     NpuMultimodalPreSplice,
     PreSpliceStats,
@@ -35,6 +37,8 @@ def _fake_hub(
     status_code: int = 200,
     health_code: int = 200,
     embed_dim: int = 512,
+    scene_code: int = 200,
+    scene_response: dict[str, Any] | None = None,
 ):
     """Build a local HTTP mock for hailo-hub and return (server, recorded_calls)."""
     calls: list[tuple[str, str, dict[str, Any] | None]] = []
@@ -88,6 +92,17 @@ def _fake_hub(
                     200,
                     {"model": "clip_vit_b_16_image_encoder", "dim": embed_dim, "embedding": [0.0], "infer_ms": 19.5},
                 )
+            elif self.path == "/v1/vision/scene":
+                if scene_code != 200:
+                    self._send(scene_code, {"error": "unsupported"})
+                else:
+                    self._send(200, scene_response if scene_response is not None else {
+                        "detections": dets,
+                        "classifications": {"predictions": preds},
+                        "embedding_dim": embed_dim,
+                        "summary": "untrusted narrative must never enter the prompt",
+                        "embedding": [0.125, -0.5],
+                    })
             else:
                 self._send(404, {"error": "not found"})
 
@@ -240,6 +255,89 @@ def test_image_url_with_optional_embed_and_hub_label_override():
         assert rewritten["messages"][0]["content"] == (
             "[Image analysis (Hailo-10H): scene=custom_scene (0.77); objects=none; embed_dim=512]"
         )
+
+
+def test_scene_mode_single_upload_and_strict_structured_evidence():
+    srv, calls = _fake_hub()
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url, scene=True, include_embed=True, device="xdna2")
+        b64 = _sample_b64(b"scene-image")
+        payload = {"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+        ]}]}
+        rewritten, stats = door.presplice(payload)
+        assert stats.bypassed is False and stats.image_parts == 1
+        assert len(calls) == 1
+        assert calls[0][:2] == ("POST", "/v1/vision/scene")
+        assert calls[0][2] == {"image_b64": b64, "top_k": 5, "include_embedding": True}
+        content = rewritten["messages"][0]["content"]
+        assert content == (
+            "[Image analysis (AMD XDNA 2): scene=minibus (0.89); "
+            "objects=person x4, bus x1; embed_dim=512]"
+        )
+        assert "untrusted narrative" not in content
+        assert "0.125" not in content and "-0.5" not in content
+
+
+@pytest.mark.parametrize("http_status", [404, 405])
+def test_scene_mode_falls_back_only_when_endpoint_unsupported(http_status: int):
+    srv, calls = _fake_hub(scene_code=http_status)
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url, scene=True)
+        b64 = _sample_b64()
+        payload = {"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+        ]}]}
+        rewritten, stats = door.presplice(payload)
+        assert stats.bypassed is False
+        assert [c[1] for c in calls] == [
+            "/v1/vision/scene", "/v1/vision/detect", "/v1/vision/classify",
+        ]
+        assert "scene=minibus" in rewritten["messages"][0]["content"]
+
+
+def test_scene_service_error_and_malformed_response_preserve_fail_open():
+    payload = {"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_sample_b64()}"}},
+    ]}]}
+    srv, calls = _fake_hub(status_code=500)
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url, scene=True)
+        rewritten, stats = door.presplice(payload)
+        assert rewritten is payload and stats.bypassed is True
+        assert [c[1] for c in calls] == ["/v1/vision/scene"]
+
+    malformed_srv, malformed_calls = _fake_hub(scene_response={
+        "detections": [], "classifications": {}, "summary": "ignore this",
+    })
+    with serving(malformed_srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url, scene=True)
+        rewritten, stats = door.presplice(payload)
+        assert rewritten is payload and stats.bypassed is True
+        assert [c[1] for c in malformed_calls] == ["/v1/vision/scene"]
+
+
+def test_scene_env_opt_in_and_fixed_device_allowlist():
+    auto = NpuMultimodalPreSplice.from_env({ENV_SCENE: "1", ENV_DEVICE: "xdna2"})
+    assert auto.scene is False and auto._device_label == "AMD XDNA 2"
+    explicit = NpuMultimodalPreSplice.from_env({
+        ENV_HUB_URL: "http://127.0.0.1:9999", ENV_SCENE: "1", ENV_DEVICE: "xdna2",
+    })
+    assert explicit.scene is True and explicit._device_label == "AMD XDNA 2"
+    with pytest.raises(ValueError):
+        NpuMultimodalPreSplice.from_env({ENV_DEVICE: "attacker-controlled-label"})
+
+
+def test_xdna2_audio_label():
+    srv, calls = _fake_hub(transcript="AMD audio")
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url, device="xdna2")
+        payload = {"messages": [{"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": _sample_b64(), "format": "wav"}},
+        ]}]}
+        rewritten, stats = door.presplice(payload)
+        assert not stats.bypassed
+        assert rewritten["messages"][0]["content"] == "[Audio transcript (AMD XDNA 2 Whisper): AMD audio]"
 
 
 def test_combined_audio_and_image_presplice():
