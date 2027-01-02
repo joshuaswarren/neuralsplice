@@ -490,6 +490,14 @@ int main(int argc, char ** argv) {
     }
     llama_backend_init();
     auto mparams = llama_model_default_params();
+#if defined(__linux__) && defined(HAVE_LLAMA_LOAD_MODE)
+    // Vulkan AUTO may reject mmap on integrated GPUs; opt in for managed GGUF admission.
+    if (const char * mmap = getenv("LS_LLAMA_MMAP"); mmap && !strcmp(mmap, "1"))
+        mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+#else
+    if (const char * mmap = getenv("LS_LLAMA_MMAP"); mmap && !strcmp(mmap, "1"))
+        fprintf(stderr, "ls-worker-llamacpp: LS_LLAMA_MMAP=1 is unsupported on this platform/llama.cpp build; keeping the default load mode\n");
+#endif
 #if defined(HAVE_LLAMA_CHONK) && defined(HAVE_LLAMA_COMMON)
     ggml_backend_dev_t devices[2] = {};
     llama_model_tensor_buft_override overrides[2] = {};

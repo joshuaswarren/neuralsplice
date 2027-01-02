@@ -10,6 +10,13 @@ Runnable adapters use the frozen C99 `lsp1.h` SHM ABI
 - **PLANNED** — assigned, not started
 - **OPEN** — not yet runnable
 
+On Linux, `LS_LLAMA_MMAP=1` makes `ls-worker-llamacpp` request mmap when the
+llama.cpp headers expose load modes, so managed startup need not follow Vulkan
+AUTO when it declines GGUF mappings on an integrated GPU; unsupported builds warn
+and keep their default, as do other platforms. Overriding AUTO may add page-cache
+pressure. Verify the registered holder's GGUF in `/proc/PID/maps`; xkv admission
+and its missing-map rejection are unchanged.
+
 The current llama.cpp patch declares 17 architectures with range and
 sub-layer cuts plus two range-only (QWEN4EXP, INKLING2). This is not 19
 live parity results: [the multiarch receipt](receipts/f4-qwen35-multiarch-parity.json)
