@@ -1,0 +1,40 @@
+name: Coreglass pin parity
+
+# NeuralSplice and omarchy-ane each pin one commit of joshuaswarren/coreglass and judge the ANE
+# against the pack at it: this repo's spec v1 bundle (.github/workflows/coreglass-specs.yaml,
+# COREGLASS_PIN_SHA) and omarchy-ane's hardware claims (coreglass-hw-spec.yml there,
+# COREGLASS_PIN). Pins that differ mean the two repos enforce different numerics, anti-hang and
+# ANE hardware contracts, so a driver and a kernel can each pass their own repo's gate while
+# contradicting the other's. tools/ci_coreglass_pin_parity.py reads omarchy-ane's pin
+# anonymously off its main (no token, like the coreglass fetch) and fails until one pin is moved
+# to the other in a reviewed change. No path filter: a workflow edit is exactly the change that
+# moves a pin, so even a docs-only PR gets this check. A network failure exits 2 ("could not
+# determine"), not 1, so a flake never reads as a divergence.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  coreglass-pin-parity:
+    runs-on: [self-hosted]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Coreglass pin parity (divergent pins fail)
+        run: python3 tools/ci_coreglass_pin_parity.py
