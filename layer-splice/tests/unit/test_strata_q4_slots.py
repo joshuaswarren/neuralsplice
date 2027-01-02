@@ -384,10 +384,10 @@ def test_slot_batch_limit_respects_max_tokens(build):
     assert "std::min(slots(), batch_limit())" in adapter
 
 
-def test_bench_mismatches_exercises_batch_at_small_gen_and_rejects_gen_1():
-    """gen=1 is refused; gen=2 still runs a full-batch step and catches a worker that
-    corrupts multi-row decode steps."""
-    lone_2 = [_reference_tokens(p, 2) for p in PROMPTS]
+def test_bench_mismatches_exercises_batch_at_small_gen_and_rejects_under_3(build):
+    """gen < 3 is refused; small accepted gen values exercise full-batch steps and catch
+    both a broken multi-row worker and the real LS_Q4_PLANT_SLOT_MIXUP build."""
+    lone_3 = [_reference_tokens(p, 3) for p in PROMPTS]
 
     class BrokenBatchWorker:
         slots = 4
@@ -417,18 +417,27 @@ def test_bench_mismatches_exercises_batch_at_small_gen_and_rejects_gen_1():
             return out
 
     bw = BrokenBatchWorker()
-    with pytest.raises(ValueError, match="at least 2"):
-        q4.mismatches(bw, PROMPTS, lone_2, gen=1)
+    for bad_gen in (1, 2):
+        with pytest.raises(ValueError, match="at least 3"):
+            q4.mismatches(bw, PROMPTS, lone_3, gen=bad_gen)
+        res = subprocess.run(
+            [sys.executable, str(TESTS / "bench_strata_q4_slots.py"),
+             "--worker", "unused", "--tokenizer", "unused", "--text", "unused", "--gen", str(bad_gen)],
+            capture_output=True, text=True,
+        )
+        assert res.returncode == 2
+        assert "--gen must be at least 3" in res.stderr
 
-    bad = q4.mismatches(bw, PROMPTS, lone_2, gen=2)
-    assert bw.multi_row_steps >= 2
+    bad = q4.mismatches(bw, PROMPTS, lone_3, gen=3)
+    assert bw.multi_row_steps >= 4
     assert len(bad) == 8  # every slot in both passes failed the corrupted batched step
 
-    # CLI also refuses --gen 1 before launching any worker.
-    res = subprocess.run(
-        [sys.executable, str(TESTS / "bench_strata_q4_slots.py"),
-         "--worker", "unused", "--tokenizer", "unused", "--text", "unused", "--gen", "1"],
-        capture_output=True, text=True,
-    )
-    assert res.returncode == 2
-    assert "--gen must be at least 2" in res.stderr
+    # Real planted build must be caught at both small-gen boundaries: gen=3 across
+    # slots=2/4/8 and the slots=2 stagger boundary at gen=5 (unstaggered) and gen=6 (staggered).
+    for gen, slot_list in ((3, q4.SLOT_COUNTS[1:]), (5, (2,)), (6, (2,))):
+        ref = [_reference_tokens(p, gen) for p in PROMPTS]
+        for slots in slot_list:
+            with q4.Worker(build["worker"], slots, []) as w:
+                assert q4.mismatches(w, PROMPTS, ref, gen) == []
+            with q4.Worker(build["planted"], slots, []) as w:
+                assert q4.mismatches(w, PROMPTS, ref, gen)

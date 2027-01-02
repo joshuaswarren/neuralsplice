@@ -168,16 +168,18 @@ def lone_runs(binary: str, args: list[str], prompts: list[list[int]], gen: int) 
 
 def mismatches(worker: Worker, prompts: list[list[int]], lone: list[list[int]], gen: int) -> list[dict]:
     """Two passes over the slots; the second gives every slot another prompt."""
-    if gen < 2:
-        raise ValueError(f"gen must be at least 2 so decode steps run (got {gen})")
+    if gen < 3:
+        raise ValueError(f"gen must be at least 3 so batched decode and the planted fault run (got {gen})")
     n = worker.slots
-    stagger = 3 if (n == 1 or gen > (n - 1) * 3 + 1) else 0
+    # Require >= 2 full-batch steps per pass (>= 4 across both passes) so LS_Q4_PLANT_SLOT_MIXUP
+    # (which fires on the 3rd multi-row step) is reached at every accepted gen and slot count.
+    stagger = 3 if (n == 1 or gen >= (n - 1) * 3 + 3) else 0
     first = list(range(n))
     bad = []
     for name, pick in (("fresh", first), ("reused", [len(prompts) - 1 - i for i in first])):
         got, full = generate(worker, [prompts[i] for i in pick], gen, stagger=stagger)
-        if not full:
-            raise RuntimeError(f"pass {name!r} at slots={n} ran no full-batch decode step (gen={gen})")
+        if len(full) < 2:
+            raise RuntimeError(f"pass {name!r} at slots={n} ran {len(full)} full-batch decode step(s) (gen={gen})")
         for slot, i in enumerate(pick):
             if got[slot] != lone[i]:
                 at = next(t for t, (a, b) in enumerate(zip(got[slot], lone[i], strict=True)) if a != b)
@@ -212,8 +214,8 @@ def main() -> int:
     ap.add_argument("--out")
     ap.add_argument("args", nargs="*", help="worker arguments, after --")
     a = ap.parse_args()
-    if a.gen < 2:
-        ap.error("--gen must be at least 2 so batched decode steps are exercised")
+    if a.gen < 3:
+        ap.error("--gen must be at least 3 so batched decode and the planted fault are exercised")
     prompts = text_prompts(a.tokenizer, a.text)
     lone = lone_runs(a.worker, a.args, prompts, a.gen)
     report: dict = {"prompt_tokens": [len(p) for p in prompts], "generated": a.gen, "worker_args": a.args,
