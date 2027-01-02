@@ -18,6 +18,12 @@ static std::vector<int> cuts(int total, const std::vector<int> & records) {
 }
 
 int main() {
+    // G24 LFM3: a full 2048-token lease split the stateless server's 512-row tail.
+    assert(cuts(2304, {2048, 2304}) != cuts(2304, {2304}));
+    // Reuse 80% of 2560 shared tokens, then evaluate 512 shared + 256 private.
+    assert((cuts(2816, {2816}) == std::vector<int>{2048, 2300, 2812, 2816}));
+    assert(cuts(2816, {2048, 2816}) == cuts(2816, {2816}));
+
     // The RTX 3090 report's shapes: 8K with a 4096-row root, its follow-up, and 240K with a 241664-row root.
     assert((cuts(8192, {8192}) == std::vector<int>{2048, 4096, 6144, 7676, 8188, 8192}));
     assert(cuts(8192, {4096, 8192}) == cuts(8192, {8192}));

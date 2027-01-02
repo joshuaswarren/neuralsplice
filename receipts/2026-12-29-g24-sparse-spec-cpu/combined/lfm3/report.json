@@ -1,0 +1,251 @@
+{
+ "harness": "benchmarks.aba_sparse_spec",
+ "workload": {
+  "prefix_len": 2048,
+  "sparsity": 0.0,
+  "root_prefix": 2048,
+  "suffix_len": 256,
+  "gen": 64,
+  "requests": 4,
+  "superblocks": 2,
+  "seed": 0,
+  "corpus": {
+   "file": "BENCHMARKS.md",
+   "sha256": "6c8d1d52a7a90d4202269b50d71d6a6d9342a6e979a691df3f59348213e5e9e4"
+  },
+  "prompt_ids_sha256": "1f7ffcac926a7e7d20703c23eea6e7fbe3bee6b99c3043fd1aa089e2dd279130"
+ },
+ "target": "LFM3-1.7B-Q8_0.gguf",
+ "arms": {
+  "baseline": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=false, no drafter"
+  },
+  "splice": {
+   "url": "http://127.0.0.1:18092",
+   "request": "door /v1/completions, session root lease, managed rounds",
+   "mode": "managed-decode",
+   "engine": "",
+   "spec_decode_active": true
+  },
+  "stock_cache_control": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=true, one slot, no drafter; not timed"
+  }
+ },
+ "drafter": {
+  "file": "LFM3-1.7B-DFlash2-Q8_0.gguf",
+  "sha256": "0de5d36399e7d6a81f7c3329a211b6ff2164adb42638ec32d9c4f87947b505c0",
+  "bytes": 368525024,
+  "general.name": "LFM3 1.7B DFlash2 5L B16 Draft15 FullMix Scratch Ep13",
+  "architecture": "dflash",
+  "variant": "dflash2",
+  "block_size": 16,
+  "target_layers": [
+   3,
+   7,
+   11,
+   19,
+   23
+  ],
+  "base_model": {
+   "general.base_model.count": 1,
+   "general.base_model.0.name": "LFM3 1.7B",
+   "general.base_model.0.organization": "LiquidAI",
+   "general.base_model.0.repo_url": "https://huggingface.co/LiquidAI/LFM3-1.7B"
+  },
+  "tensors": 81
+ },
+ "baseline": {
+  "requests": 16,
+  "tok_s": 71.73656636462957,
+  "prompt_n": 36864,
+  "restored": 0,
+  "mean_wall_s": 33.01379309631249
+ },
+ "splice": {
+  "requests": 16,
+  "tok_s": 291.0909277534847,
+  "prompt_n": 4096,
+  "restored": 16,
+  "mean_wall_s": 8.148793663562515
+ },
+ "parity": {
+  "identical": 4,
+  "total": 16,
+  "differences": [
+   {
+    "request": 0,
+    "block": 0,
+    "half": 0,
+    "index": 34,
+    "baseline_id": 383,
+    "splice_id": 207,
+    "stock_cache_id": 56331,
+    "splice_offered": 46,
+    "splice_accepted": 39
+   },
+   {
+    "request": 2,
+    "block": 0,
+    "half": 0,
+    "index": 4,
+    "baseline_id": 2257,
+    "splice_id": 2251,
+    "stock_cache_id": 2257,
+    "splice_offered": 4,
+    "splice_accepted": 3
+   },
+   {
+    "request": 3,
+    "block": 0,
+    "half": 0,
+    "index": 1,
+    "baseline_id": 2735,
+    "splice_id": 229,
+    "stock_cache_id": 2735,
+    "splice_offered": 4,
+    "splice_accepted": 3
+   },
+   {
+    "request": 0,
+    "block": 0,
+    "half": 1,
+    "index": 34,
+    "baseline_id": 383,
+    "splice_id": 207,
+    "stock_cache_id": 56331,
+    "splice_offered": 4,
+    "splice_accepted": 4
+   },
+   {
+    "request": 2,
+    "block": 0,
+    "half": 1,
+    "index": 4,
+    "baseline_id": 2257,
+    "splice_id": 2251,
+    "stock_cache_id": 2257,
+    "splice_offered": 4,
+    "splice_accepted": 3
+   },
+   {
+    "request": 3,
+    "block": 0,
+    "half": 1,
+    "index": 1,
+    "baseline_id": 2735,
+    "splice_id": 229,
+    "stock_cache_id": 2735,
+    "splice_offered": 4,
+    "splice_accepted": 3
+   },
+   {
+    "request": 0,
+    "block": 1,
+    "half": 0,
+    "index": 34,
+    "baseline_id": 383,
+    "splice_id": 207,
+    "stock_cache_id": 56331,
+    "splice_offered": 4,
+    "splice_accepted": 4
+   },
+   {
+    "request": 2,
+    "block": 1,
+    "half": 0,
+    "index": 4,
+    "baseline_id": 2257,
+    "splice_id": 2251,
+    "stock_cache_id": 2257,
+    "splice_offered": 4,
+    "splice_accepted": 3
+   },
+   {
+    "request": 3,
+    "block": 1,
+    "half": 0,
+    "index": 1,
+    "baseline_id": 2735,
+    "splice_id": 229,
+    "stock_cache_id": 2735,
+    "splice_offered": 12,
+    "splice_accepted": 9
+   },
+   {
+    "request": 0,
+    "block": 1,
+    "half": 1,
+    "index": 34,
+    "baseline_id": 383,
+    "splice_id": 207,
+    "stock_cache_id": 56331,
+    "splice_offered": 6,
+    "splice_accepted": 4
+   },
+   {
+    "request": 2,
+    "block": 1,
+    "half": 1,
+    "index": 4,
+    "baseline_id": 2257,
+    "splice_id": 2251,
+    "stock_cache_id": 2257,
+    "splice_offered": 4,
+    "splice_accepted": 3
+   },
+   {
+    "request": 3,
+    "block": 1,
+    "half": 1,
+    "index": 1,
+    "baseline_id": 2735,
+    "splice_id": 229,
+    "stock_cache_id": 2735,
+    "splice_offered": 4,
+    "splice_accepted": 3
+   }
+  ],
+  "baseline_repeatable_requests": 4,
+  "baseline_requests": 4
+ },
+ "stock_cache_control": {
+  "requests": 4,
+  "errors": 0,
+  "identical_to_baseline": 8,
+  "splice_identical_to_it": 0,
+  "total": 16,
+  "mean_cache_n": 1788.0
+ },
+ "spec": {
+  "offered": 136,
+  "accepted": 105,
+  "accept_rate": 0.7720588235294118,
+  "rounds": 903,
+  "tokens_per_round": 1.1339977851605758
+ },
+ "decode": {
+  "baseline": {
+   "tokens": 1024,
+   "seconds": 56.677184,
+   "tok_s": 18.067234956486196
+  },
+  "splice": {
+   "tokens": 1024,
+   "seconds": 62.167656,
+   "tok_s": 16.471587733660087
+  },
+  "ratio": 0.911682821047652
+ },
+ "speedup": 4.05466927831162,
+ "ci95": [
+  3.9621957543899273,
+  4.126860447539184
+ ],
+ "parity_verdict": "FAIL",
+ "verdict": "FAIL",
+ "reasons": [
+  "outputs differ on 12/16 paired requests; first at request 0 index 34"
+ ]
+}

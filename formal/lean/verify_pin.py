@@ -44,7 +44,30 @@ PINS = {
     # Reporting progress during COMMIT replay affects the lease, not the committed rows.
     # The SandRunes ABI probe and width-one OECP server exit before the LSP1
     # submit loop. Neither changes Ring's pending rows, replay, or commit.
-    "layer-splice/native/ls_worker_llamacpp.cpp": "656bedcb07213a67297f65f364a6946948faebfdd1d8d26e3178a4b1af1a3aa0",
+    # LS_VERIFY_LIMIT caps the VERIFY width after every calibration: it changes how many rows one
+    # VERIFY submit carries (1 = the serial control, as plain greedy decode runs them), never the
+    # verdicts, trims or commits the models bind. The CPU start width of 3 is not exact on every
+    # target (receipts/2026-12-29-g24-sparse-spec-cpu, gemma-4-E2B-it Q4_0: one answer at index 10).
+    # CPU comparison flags select the attention implementation and which prefill
+    # logits are projected, and force the compact SWA cache a stock llama-server
+    # runs (the library default is a full-size one, whose untrimmed cells pad the
+    # SWA attention's KV length differently from stock's trimmed cache). The
+    # state restores (root, LCP, commit trim) clear the cache first so the
+    # restored cells land at the pool indices a fresh prefill would use. VERIFY
+    # still requests every row and uses the same COMMIT.
+    # Update (G24 lease-exact layouts): with the exact-KV state flag the root
+    # and COMMIT images carry their cell ranges + ring head and a restore
+    # replays them, so the restored seq sits at the same physical cells a
+    # continuous prefill held (lfm3 lease 12/16 -> 16/16, combined 8/16 ->
+    # 16/16 on CI run 53151290743). Root and LCP images stay HOST (an
+    # ON_DEVICE image is invalidated by the next snapshot, and a device
+    # restore re-reads the live state, not the image — that mismatch flipped
+    # 4/16 gemma4 pairs on the same run); only the COMMIT-window snapshot
+    # follows ON_DEVICE.
+    # Update again (G24, exact-KV is opt-in per worker process): LS_SNAP_EXACT_KV
+    # selects the host-only exact-layout path for every snapshot; unset (as in
+    # every other lane) keeps the byte-identical pre-G24 behavior.
+    "layer-splice/native/ls_worker_llamacpp.cpp": "88a74d1f1308a6847db475945b91b2ab6c19e8b7365311461d13a7a8974f0194",
     "layer-splice/native/econ_gate.h": "110368b4f8a1e77c75cfc7203e6e301395e52e8175727bf586d4d836a1b9d4a2",
     "layer-splice/native/cuda_verify.h": "65eedea495154a07c1f62859b17287eb62b3588c00b8a12ee10030fb196fabcc",
     # The startup calibration's submit batching (scalar continuation row) is likewise below the

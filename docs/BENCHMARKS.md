@@ -522,6 +522,92 @@ verifies a draft in one pass and changed 6 to 12 of 24 answers from a draft
 limit of 4 up. No drafted arm was faster than plain decode on this 4-thread
 CPU, and there is no GPU measurement yet. Harness: `tools/dspark_bench.py`.
 
+## Sparse KV reuse + DFlash2 in one decode path, CPU (G24)
+
+`python -m benchmarks.aba_sparse_spec` compares stock stateless llama-server
+(A) with a NeuralSplice door that restores a partial session root lease and
+uses DFlash2 for managed suffix decoding (B). The `sparse-spec-bench` workflow
+reports effective tok/s for both arms (prompt plus generated tokens per request
+second, including reused tokens), paired B/A speedup and decode-only ratio.
+The gate requires raw token parity, proof of restoration and drafting, at
+least 2x effective speedup and a bootstrap 95% lower bound above 1.8x.
+
+A quality parity gate sits next to token parity: `llama-perplexity` from the
+stock tree scores `benchmarks/eval/heldout.txt` (frozen from two docs the speed
+corpus never prompts) with the family's BF16 reference GGUF and with the
+target, four chunks of 512 tokens each, and the target must keep at least 95%
+of the reference's perplexity (`min(1, ppl_reference / ppl_target)`). The door
+returns no logits, so this is the perplexity of the model the path serves,
+which is the path's own while the path is token-exact. The harness reads both
+GGUF headers for the models' architecture and precision (the type most of a
+model's tensors have, the loader's rule; the tool prints no loader metadata on
+a hosted run): the reference must be F32/F16/BF16 and the target's
+architecture, and the eval set must share no 40-character line with
+`docs/BENCHMARKS.md`. A missing or cut log, a reference that is not a GGUF, or
+a quantized reference refuses the run before any request. `--no-require-speed`
+does not waive it. The report's `quality` block carries both models' tensor
+types, both perplexities with the seconds per pass, the eval set's sha256 and
+the overlap check; a manual `workflow_dispatch` run can raise the bar
+(`min_quality`) to watch the gate fail on a real measurement.
+
+CI re-evaluates 128 shared tokens on Qwen3 and Gemma4, and 512 on LFM3,
+plus 256 private tokens in each case. Three pins make a restored lease
+bit-identical to a continuous pass:
+
+- `--samplers temperature` on stock: some GGUFs ship `general.sampling.*`
+  metadata that llama-server folds into its sampler chain — LFM3 carries
+  `penalty_repeat = 1.1` — while the worker is a raw-argmax engine, and an
+  ABBA between a penalized engine and an unpenalized one flips greedy tokens
+  wherever a high-logit token repeats inside the penalty window (LFM3's
+  second greedy token: 5974 raw, 3121 penalized).
+- The CPU comparison flags force the worker's SWA cache to the compact layout
+  a stock llama-server runs (the llama.cpp library default is a full-size
+  one): llama.cpp pads every attention read to 256 cells from the cells in
+  use, so a full-size worker cache and a trimmed stock cache reduce over
+  different lengths and the noise flips greedy tokens (the worker's own seed
+  request diverged at generated index 1, no restore involved).
+- `LS_SNAP_ON_DEVICE=0` and `LS_SNAP_EXACT_KV=1` on the worker. The exact
+  flag makes every snapshot a HOST image (`llama-kv-cache.cpp` in
+  `llama-ls-partial.patch`) that keeps SWA-masked cells and serializes its
+  cell ranges and stream heads: a restore replays them, so the restored seq
+  sits at the same physical cells in the same order the live seq held —
+  without that, `find_slot` places cells by the ring's history, the padded
+  attention reductions round differently from a continuous prefill at the
+  same positions, and greedy tokens flip at near-ties (a 2564-row lfm3
+  snapshot/continuation probe went 16/64 to 64/64 greedy-exact when the
+  layout replay landed, and CI run 53151290743 moved lfm3 from 12/16 lease /
+  8/16 combined to 16/16 in both modes). HOST-only is not just the staging
+  abort on a compact member: an ON_DEVICE image is invalidated by the next
+  such snapshot and a device restore re-reads the live state, not the image
+  being passed — pointing the parked root at that path made the door serve
+  the latest COMMIT state and flipped 4/16 gemma4 pairs on the same run.
+  LFM3 leases at a recurrent prefill boundary and additionally runs
+  `--flash-attn off` on stock and `--cpu-no-fa` on the worker, so the
+  unfused attention reduction is identical too.
+
+The gate also names the reference's graph before any tensor is scored: the
+target's attention layout (which blocks carry their own K/V) must be the
+reference's. Every published gemma-4-E2B-it BF16 GGUF materializes per-block
+K/V for the 20 blocks the real graph shares (`num_kv_shared_layers`), so the
+workflow converts Google's own safetensors with the pinned tree instead.
+
+The stock arm also serves plain greedy (`--samplers temperature`): some GGUFs
+ship `general.sampling.*` metadata that llama-server folds into its sampler
+chain — LFM3 carries `penalty_repeat = 1.1` — while the worker is a raw-argmax
+engine, and an ABBA between a penalized engine and an unpenalized one flips
+greedy tokens wherever a high-logit token repeats inside the penalty window.
+
+[The earlier full-prefix control](../receipts/2026-12-29-g24-sparse-spec-cpu/README.md)
+on a 4-thread hosted CPU passed
+the whole gate on two of three families: Qwen3-1.7B 4.12x and gemma-4-E2B-it
+2.90x, 16/16 token IDs equal to the stateless pass and to the stock server's
+own prompt cache, drafts accepted 64% and 44%. The speed is the prefill not
+redone; decode-only ran at 0.92x to 0.95x with the drafter on the same cores.
+LFM3-1.7B failed with and without the drafter: the worker ran a full-size SWA
+cache against stock's compact one (`lease-only` 0/16), and stock's own cache
+also differed from its stateless pass (8/16). A 3-row VERIFY pass changed one
+gemma4 answer at the CPU start width, so the run sets `LS_VERIFY_LIMIT=1`.
+
 ## Concurrent agent slots at a cool thermal state
 
 The door admits several chats at once (`ChatAdmissionGate.max_inflight`, 4 by
@@ -724,6 +810,9 @@ the KV is F16. The worker first checks widths 2–8, the row after each batch, a
 1–7 rows. No receipt covers these models yet, so treat neither exactness nor speed as measured.
 A failed check, unsupported shape or stock CUDA keeps width 1. Set
 `LS_CUDA_VERIFY=0` before startup to disable the patch and force width 1.
+`LS_VERIFY_LIMIT=N` caps any worker's width at N after every other rule; 1 is the serial control.
+The CPU start width of 3 is not exact on every target: see the G24 sparse KV + DFlash2 receipt
+([combined run](../receipts/2026-12-29-g24-sparse-spec-cpu/README.md)).
 Rebuild older patched backends to pick up the new default.
 The RTX 5060 Ti passed all 36 rows per model on 1.7B, 4B and 14B. A DGX Spark GB10 passed all 36 on 14B and 32B
 ([receipt](../receipts/2026-12-16-gb10-dense-verify/README.md)); before that receipt's two changes its dense rows

@@ -386,6 +386,7 @@ int main(int argc, char ** argv) {
 #endif
     bool draft_chain = false;
     int n_ctx = 16384, n_threads = 0, n_gpu_layers = -1, main_gpu = 0;
+    bool cpu_last_logits = false, cpu_no_fa = false;
     LsLlamaKvType kv_type_k = LsLlamaKvType::F16;
     LsLlamaKvType kv_type_v = LsLlamaKvType::F16;
     bool expert_heat = false;
@@ -429,6 +430,8 @@ int main(int argc, char ** argv) {
 #endif
         else if (a == "--report")     report = need("--report");
         else if (a == "--n-ctx")      n_ctx = atoi(need("--n-ctx"));
+        else if (a == "--cpu-last-logits") cpu_last_logits = true;
+        else if (a == "--cpu-no-fa") cpu_no_fa = true;
         else if (a == "--n-rs-seq")   n_rs_seq = atoi(need("--n-rs-seq"));
         else if (a == "--threads")    n_threads = atoi(need("--threads"));
         else if (a == "--n-gpu-layers") n_gpu_layers = atoi(need("--n-gpu-layers"));
@@ -488,6 +491,13 @@ int main(int argc, char ** argv) {
         die("--chonk-cache-mib requires a Chonk build with llama-common and recurrent rollback");
 #endif
     }
+    // Opt-in CPU controls for a matched stock llama-server comparison. Never
+    // override a GPU calibration, a split worker's output rows or quantized KV.
+    if ((cpu_last_logits || cpu_no_fa) &&
+        (n_gpu_layers != 0 || !first || !last || hop_mode || parts || lo != 0 || hi != -1))
+        die("CPU comparison flags require --n-gpu-layers 0 --first --last --layers 0:-1");
+    if (cpu_no_fa && ls_llama_kv_needs_flash_attn(kv_type_k, kv_type_v))
+        die("--cpu-no-fa conflicts with the selected KV type");
     llama_backend_init();
     auto mparams = llama_model_default_params();
 #if defined(HAVE_LLAMA_CHONK) && defined(HAVE_LLAMA_COMMON)
@@ -555,6 +565,18 @@ int main(int argc, char ** argv) {
     cparams.type_v = ls_llama_kv_to_ggml(kv_type_v);
     if (ls_llama_kv_needs_flash_attn(kv_type_k, kv_type_v))
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    if (cpu_no_fa)
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    // A stock llama-server runs the compact SWA cache: its common swa_full defaults to
+    // false, while the library default here is true. The two layouts only agree while
+    // neither cache trims - and a compact cache trims as soon as a suffix outgrows
+    // n_swa + n_ubatch cells, which changes the padded KV length (n_kv) the SWA
+    // attention reduces over from there on. The SWA member of a restored seq holds
+    // only the window anyway, so a full-size worker cache diverges from stock's
+    // trimmed one mid-suffix (CI run 53001088521: lfm3's second greedy token). Match
+    // stock: compact, so both arms trim at the same cells and pad n_kv identically.
+    if (cpu_last_logits || cpu_no_fa)
+        cparams.swa_full = false;
 #ifdef HAVE_LLAMA_CHONK
     if (chonk_cache) {
         char family[64] = {}, experts[32] = {};
@@ -790,8 +812,13 @@ int main(int argc, char ** argv) {
     // take a Vulkan prompt's 4-row checkpoint tail for a Qwen4 VERIFY and run it in the split mode.
     // draft-mtp taps the final hidden row of EVERY prompt token, so llama refuses a prefill that
     // outputs only its last row ("pooled embedding requires all tokens output").
+    // A stock completion needs only the final prompt logit row. Keep all
+    // VERIFY rows and the existing MTP exception even in the CPU control.
     const bool prompt_all_rows = chonk_cache || mparams.load_mtp ||
-                                 (!cuda && !vulkan);
+                                 (!cuda && !vulkan && !cpu_last_logits);
+    if (cpu_last_logits || cpu_no_fa)
+        fprintf(stderr, "ls-worker-llamacpp: cpu_prefill_logits=%s no_fa=%d swa_full=%d\n",
+                prompt_all_rows ? "all" : "last", (int) cpu_no_fa, (int) cparams.swa_full);
     int verify_limit = ls_start_verify_limit(cpu_only, cuda, vulkan);
     // Recurrent multi-row VERIFY can change later greedy tokens even on CPU.
     if (snap_state || bonsai) verify_limit = 1;
@@ -837,6 +864,16 @@ int main(int argc, char ** argv) {
                 ggml_backend_dev_name(chonk_gpu), chonk_cache / CHONK_MIB, llama_n_rs_seq(ctx));
     }
 #endif
+    // LS_VERIFY_LIMIT=N caps the rows one VERIFY pass may decode, after every path above.
+    // 1 is the serial control: each row in its own pass, as plain greedy decode runs them.
+    // The CPU start value of 3 relies on repack staying in GEMV, and that does not hold
+    // everywhere: gemma-4-E2B-it Q4_0 on a 4-thread x86 returned another token at index 10
+    // of one of sixteen prompts under a 3-row pass, with its own prompt cache exact against
+    // the stateless server on every pair (receipts: G24 sparse KV + DFlash2, CI run 52664518945).
+    if (const char * cap = getenv("LS_VERIFY_LIMIT")) {
+        const int wanted = atoi(cap);
+        if (wanted >= 1) verify_limit = std::min(verify_limit, wanted);
+    }
     fprintf(stderr, "ls-worker-llamacpp: verify_limit=%d\n", verify_limit);
 
     std::unique_ptr<LsDrafter> drafter;
@@ -971,18 +1008,43 @@ int main(int argc, char ** argv) {
        live at a time. On unified-memory hosts the device path can LOSE —
        each snap reallocs + copies the full seq state on-GPU — so the flag
        is gated on LS_SNAP_ON_DEVICE (default on). */
+#ifdef LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV
+    const char * exact_kv = getenv("LS_SNAP_EXACT_KV");
+    const bool ls_exact_kv = exact_kv && atoi(exact_kv) != 0;
+    if (ls_exact_kv) fprintf(stderr, "ls-worker-llamacpp: exact_kv_snapshot=1\n");
+#endif
+    // Exact layout is opt-in for host-only snapshots. In particular, a root
+    // image has to outlive any subsequent device-side COMMIT snapshots.
+    const auto host_state_size = [&]() {
+#ifdef LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV
+        if (ls_exact_kv) return llama_state_seq_get_size_ext(ctx, 0, LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV);
+#endif
+        return llama_state_seq_get_size(ctx, 0);
+    };
+    const auto host_state_save = [&](uint8_t * dst, size_t size) {
+#ifdef LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV
+        if (ls_exact_kv) return llama_state_seq_get_data_ext(ctx, dst, size, 0, LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV);
+#endif
+        return llama_state_seq_get_data(ctx, dst, size, 0);
+    };
+    const auto host_state_restore = [&](const uint8_t * src, size_t size) {
+        llama_memory_clear(llama_get_memory(ctx), true);
+#ifdef LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV
+        if (ls_exact_kv) return llama_state_seq_set_data_ext(ctx, src, size, 0, LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV);
+#endif
+        return llama_state_seq_set_data(ctx, src, size, 0);
+    };
 #ifdef LLAMA_STATE_SEQ_FLAGS_ON_DEVICE
     const bool snap_on_device = !getenv("LS_SNAP_ON_DEVICE") ||
         atoi(getenv("LS_SNAP_ON_DEVICE")) != 0;
 #define LS_SNAP_GET_SIZE(c)          (snap_on_device ? \
-    llama_state_seq_get_size_ext((c), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) : \
-    llama_state_seq_get_size((c), 0))
+    llama_state_seq_get_size_ext((c), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) : host_state_size())
 #define LS_SNAP_GET_DATA(c, d, n)    (snap_on_device ? \
-    llama_state_seq_get_data_ext((c), (d), (n), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) : \
-    llama_state_seq_get_data((c), (d), (n), 0))
-#define LS_SNAP_SET_DATA(c, d, n)    (snap_on_device ? \
-    llama_state_seq_set_data_ext((c), (d), (n), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) : \
-    llama_state_seq_set_data((c), (d), (n), 0))
+    llama_state_seq_get_data_ext((c), (d), (n), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) : host_state_save((d), (n)))
+#define LS_SNAP_SET_DATA(c, d, n)    ((snap_on_device && !snap_host) ? \
+    (llama_memory_clear(llama_get_memory(c), true), \
+     llama_state_seq_set_data_ext((c), (d), (n), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) : \
+    host_state_restore((d), (n)))
 #ifdef LLAMA_LS_SEQ_STAGING_STATUS
     // True when the last ON_DEVICE get_data returned 0 because the
     // device-side staging allocation failed (VRAM OOM) rather than because
@@ -997,7 +1059,8 @@ int main(int argc, char ** argv) {
 #else
 #define LS_SNAP_GET_SIZE(c)          llama_state_seq_get_size((c), 0)
 #define LS_SNAP_GET_DATA(c, d, n)    llama_state_seq_get_data((c), (d), (n), 0)
-#define LS_SNAP_SET_DATA(c, d, n)    llama_state_seq_set_data((c), (d), (n), 0)
+#define LS_SNAP_SET_DATA(c, d, n)    (llama_memory_clear(llama_get_memory(c), true), \
+    llama_state_seq_set_data((c), (d), (n), 0))
     auto snap_staging_failed = []() { return false; };
 #endif
     auto take_snap = [&]() {
@@ -1033,13 +1096,13 @@ int main(int argc, char ** argv) {
                correctly. A HOST image needs no staging alloc — retry the
                snapshot through the plain path once. */
             snap_host = true;
-            const size_t hneed = llama_state_seq_get_size(ctx, 0);
+            const size_t hneed = host_state_size();
             if (hneed > snap_buf.size())
                 snap_buf.resize(hneed);
-            wr = llama_state_seq_get_data(ctx, snap_buf.data(), snap_buf.size(), 0);
+            wr = host_state_save(snap_buf.data(), snap_buf.size());
             while (wr == 0 && snap_buf.size() < (size_t) 1 << 30) {
                 snap_buf.resize(snap_buf.size() * 2 + 4096);
-                wr = llama_state_seq_get_data(ctx, snap_buf.data(), snap_buf.size(), 0);
+                wr = host_state_save(snap_buf.data(), snap_buf.size());
             }
         }
 #endif
@@ -1254,9 +1317,8 @@ int main(int argc, char ** argv) {
             const size_t keep = history.size() - n_trim;
             const bool restore = n_trim && snap_pos >= 0 && goal >= snap_pos;
             if (restore) {
-                const size_t restored = snap_host
-                    ? llama_state_seq_set_data(ctx, snap_buf.data(), snap_len, 0)
-                    : (size_t) LS_SNAP_SET_DATA(ctx, snap_buf.data(), snap_len);
+                /* fresh cell placement, see LS_SNAP_SET_DATA (the macro clears too) */
+                const size_t restored = (size_t) LS_SNAP_SET_DATA(ctx, snap_buf.data(), snap_len);
                 if (restored == 0)
                     die("commit state restore failed");
                 pos = snap_pos;
@@ -1394,9 +1456,8 @@ int main(int argc, char ** argv) {
                 root_live = false;
                 root_stats.on_drop();
             } else if (flags & LSP1_ROOT_SNAP) {
-                /* Host image: flags=NONE keeps the bytes in owned host RAM, so a
-                   later ON_DEVICE COMMIT snapshot can never invalidate it. */
-                size_t need = llama_state_seq_get_size(ctx, 0);
+                /* The parked root must survive subsequent COMMIT snapshots. */
+                size_t need = host_state_size();
                 const size_t grow_cap = ls_llama_snap_growth_cap(need, root_max_bytes);
                 if (!ls_llama_root_can_admit(need, root_max_bytes) || grow_cap == 0) {
                     status = 2;
@@ -1408,7 +1469,7 @@ int main(int argc, char ** argv) {
                     size_t wr = 0;
                     bool room = root_img.reserve(need);
                     while (room) {
-                        wr = llama_state_seq_get_data(ctx, root_img.data.get(), root_img.cap, 0);
+                        wr = host_state_save(root_img.data.get(), root_img.cap);
                         if (wr || root_img.cap >= grow_cap) break;
                         room = root_img.reserve(std::min(grow_cap, root_img.cap * 2 + 4096));
                     }
@@ -1438,7 +1499,7 @@ int main(int argc, char ** argv) {
                     /* Proven still parked on the image: free no-op. */
                     root_stats.on_restore(true);
                 } else {
-                    if (llama_state_seq_set_data(ctx, root_img.data.get(), root_img.len, 0) == 0)
+                    if (host_state_restore(root_img.data.get(), root_img.len) == 0)
                         status = 4;
                     else {
                         pos = root_pos;
@@ -1809,6 +1870,7 @@ int main(int argc, char ** argv) {
                     lcp_wipe();
                 } else {
                     const llama_pos c = best->pos;
+                    llama_memory_clear(llama_get_memory(ctx), true); /* fresh cell placement, see LS_SNAP_SET_DATA */
                     if (llama_state_seq_set_data(ctx, best->buf.data(), best->len, 0) == 0) {
                         lcp_wipe(); /* restore failed: cold path */
                     } else {

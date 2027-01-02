@@ -1,0 +1,50 @@
+{
+ "harness": "benchmarks.aba_kv_reuse",
+ "workload": {
+  "prefix_len": 2048,
+  "sparsity": 0.0,
+  "root_prefix": 2048,
+  "suffix_len": 256,
+  "gen": 64,
+  "requests": 4,
+  "superblocks": 2,
+  "seed": 0,
+  "prompt_ids_sha256": "3c66803c445604469845a17cdaf3ddcefcc3f2c123d6218594b37e9f4db05901"
+ },
+ "arms": {
+  "baseline": {
+   "url": "http://127.0.0.1:8080",
+   "request": "stock /completion, cache_prompt=false"
+  },
+  "splice": {
+   "url": "http://127.0.0.1:18092",
+   "model": "local",
+   "request": "door /v1/completions, session root lease, cache_prompt=true"
+  }
+ },
+ "baseline": {
+  "requests": 16,
+  "tok_s": 48.4776404070901,
+  "cache_n": 0,
+  "prompt_n": 36864
+ },
+ "splice": {
+  "requests": 16,
+  "tok_s": 215.58938645029485,
+  "cache_n": 0,
+  "prompt_n": 4096
+ },
+ "parity": {
+  "identical": 0,
+  "total": 16
+ },
+ "speedup": 4.447113536099588,
+ "ci95": [
+  4.426315570973449,
+  4.469150392515145
+ ],
+ "verdict": "FAIL",
+ "reasons": [
+  "outputs differ on 16/16 paired requests"
+ ]
+}

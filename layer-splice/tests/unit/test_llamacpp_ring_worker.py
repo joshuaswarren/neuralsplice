@@ -85,6 +85,35 @@ def plain(start, prompt, n, **kwargs):
         return worker.plain(prompt, n)
 
 
+@pytest.mark.parametrize("opts, expected", [
+    # rows, projected rows, FA disabled, SWA cache: the CPU comparison flags force
+    # swa_full=false (a stock llama-server's default) over the library's true
+    ((), "100 100 0 1"),
+    (("--cpu-last-logits",), "100 1 0 0"),
+    (("--cpu-last-logits", "--cpu-no-fa"), "100 1 1 0"),
+])
+def test_cpu_comparison_controls_apply_to_prefill_not_verify(start, tmp_path, opts, expected):
+    trace = tmp_path / "outputs"
+    with start("--n-gpu-layers", "0", *opts, arch="qwen3", FAKE_LLAMA_OUTPUT_TRACE=trace) as worker:
+        worker.start(PROMPT[:100])
+        worker.send(PROMPT[100:103], mb.FLAG_VERIFY)
+        worker.recv()
+        rows = trace.read_text().splitlines()
+        assert rows[0] == expected  # prompt length, projected rows, FA disabled
+        assert sum(int(line.split()[1]) for line in rows[1:]) == 3
+
+
+@pytest.mark.parametrize("opts, message", [
+    (("--cpu-last-logits",), "CPU comparison flags require"),
+    (("--n-gpu-layers", "0", "--kv-int8", "--cpu-no-fa"), "conflicts with the selected KV type"),
+])
+def test_cpu_comparison_rejects_incompatible_worker(binary, opts, message):
+    run = subprocess.run([binary, "--model", "fake", "--layers", "0:-1", "--first", "--last",
+                          "--session", "refuse", "--n-gpu-layers", "99", *opts],
+                         capture_output=True, text=True, timeout=5)
+    assert run.returncode != 0 and message in run.stderr
+
+
 @pytest.mark.parametrize("miss", [0, 1, 2, 5])
 @pytest.mark.parametrize("arch", ["qwen35", "qwen35moe"])
 def test_batched_rounds_give_the_tokens_of_plain_decode(start, arch, miss):
@@ -217,6 +246,32 @@ def test_recurrent_cache_reuses_only_matching_prefill_cuts(start):
                 out += emitted
             assert out == tokens
         assert limit(worker) == 8
+
+
+@pytest.mark.parametrize("exact", ["0", "1"])
+def test_a_root_image_survives_later_device_snapshots(start, exact):
+    prompt = PROMPT[:700]
+    # Match the worker's 184+512+4 prefill cuts for the unsplit prompt.
+    root, tail = prompt[:184], prompt[184:]
+    want = plain(start, prompt, 1)
+    with start(LS_LCP="0", LS_SNAP_ON_DEVICE="1", LS_SNAP_EXACT_KV=exact,
+               FAKE_LLAMA_FAULT="stock", LS_DEBUG="1") as worker:
+        worker.send([*RESET, len(prompt)], mb.FLAG_COMMIT | mb.FLAG_RESET)
+        worker.send(root)
+        worker.recv()
+        worker.send([0], 0x20000)  # LSP1_ROOT_SNAP
+        assert worker.recv()[0] == [0, len(root)]
+        worker.send(tail)
+        assert worker.recv()[0][:1] == want
+
+        worker.send(want, mb.FLAG_VERIFY)
+        worker.recv()
+        assert re.search(r"SNAP .* bytes=8\b", worker.text()), worker.text()
+
+        worker.send([0], 0x40000)  # LSP1_ROOT_RESTORE
+        assert worker.recv()[0] == [0, len(root)]
+        worker.send(tail)
+        assert worker.recv()[0][:1] == want
 
 
 def test_draft_chain_stops_at_a_pad_block(start):

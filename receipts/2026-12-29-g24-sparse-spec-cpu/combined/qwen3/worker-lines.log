@@ -1,0 +1,3 @@
+ls-worker-llamacpp: in-worker drafter admitted, 3 target logit rows bitwise unchanged
+ls-worker-llamacpp: model=Qwen3-1.7B-Q8_0.gguf layers=0:-1 n_layers=28 n_embd=2048 n_vocab=151936 kv_k=f16 kv_v=f16
+ls-worker-llamacpp: verify_limit=1

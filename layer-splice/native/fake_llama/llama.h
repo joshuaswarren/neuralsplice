@@ -37,9 +37,10 @@ typedef const char * ggml_backend_reg_t;
 
 enum llama_ftype { LLAMA_FTYPE_MOSTLY_Q4_K_M = 15, LLAMA_FTYPE_GUESSED = 1024 };
 enum llama_split_mode { LLAMA_SPLIT_MODE_NONE };
-enum llama_flash_attn_type { LLAMA_FLASH_ATTN_TYPE_AUTO, LLAMA_FLASH_ATTN_TYPE_ENABLED };
+enum llama_flash_attn_type { LLAMA_FLASH_ATTN_TYPE_AUTO, LLAMA_FLASH_ATTN_TYPE_ENABLED, LLAMA_FLASH_ATTN_TYPE_DISABLED };
 enum llama_process_type { LLAMA_PROCESS_TYPE_DECODE };
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
+#define LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV (1u << 16)
 #define GGML_API   // ls_llama_kv.h looks for it
 
 static constexpr int FAKE_VOCAB = 512;
@@ -70,6 +71,7 @@ struct llama_context_params {
     uint32_t n_ctx, n_batch, n_ubatch, n_outputs_max_per_seq, n_rs_seq;
     int n_threads, n_threads_batch;
     llama_flash_attn_type flash_attn_type;
+    bool swa_full; // the real library default is true; llama-server's is false
     ggml_type type_k, type_v;
     bool embeddings;
     bool (*cb_eval)(ggml_tensor *, bool, void *);
@@ -146,7 +148,11 @@ struct llama_embd { const float * data; size_t n, width; };
 inline void llama_backend_init() {}
 inline bool llama_supports_gpu_offload() { return true; }
 inline llama_model_params llama_model_default_params() { return {}; }
-inline llama_context_params llama_context_default_params() { return {}; }
+inline llama_context_params llama_context_default_params() {
+    llama_context_params p{};
+    p.swa_full = true; // mirror the real library default the worker must override
+    return p;
+}
 inline llama_model * llama_model_load_from_file(const char * path, llama_model_params) {
     std::string arch = path;
     arch = arch.substr(arch.find_last_of('/') + 1);
@@ -215,6 +221,13 @@ inline int32_t llama_process(llama_context * c, llama_process_type, llama_batch_
                         std::count(b->out.begin(), b->out.end(), 1) == n && c->params.n_rs_seq < 8;
     const int ubatch = verify ? std::min(8, (int) c->params.n_ubatch) : (int) c->params.n_ubatch;
     static FILE * trace = getenv("FAKE_LLAMA_TRACE") ? fopen(getenv("FAKE_LLAMA_TRACE"), "a") : nullptr;
+    if (const char * path = getenv("FAKE_LLAMA_OUTPUT_TRACE")) {
+        if (FILE * log = fopen(path, "a")) {
+            fprintf(log, "%d %d %d %d\n", n, (int) std::count(b->out.begin(), b->out.end(), 1),
+                    c->params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED, c->params.swa_full);
+            fclose(log);
+        }
+    }
     c->logits.clear();
     for (int base = 0; base < n;) {
         const int left = n - base;
@@ -271,14 +284,30 @@ inline size_t llama_state_seq_set_data(llama_context * c, const uint8_t * src, s
     c->mem = m;
     return size;
 }
-inline size_t llama_state_seq_get_size_ext(llama_context *, llama_seq_id, uint32_t) { return 8; }
-inline size_t llama_state_seq_get_data_ext(llama_context * c, uint8_t * dst, size_t size, llama_seq_id, uint32_t) {
+inline size_t llama_state_seq_get_size_ext(llama_context * c, llama_seq_id seq, uint32_t flags) {
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) return 8;
+    return llama_state_seq_get_size(c, seq) + (flags & LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV ? 1 : 0);
+}
+inline size_t llama_state_seq_get_data_ext(llama_context * c, uint8_t * dst, size_t size, llama_seq_id seq, uint32_t flags) {
+    if (!(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+        if (!(flags & LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV)) return llama_state_seq_get_data(c, dst, size, seq);
+        if (!size) return 0;
+        size_t n = llama_state_seq_get_data(c, dst, size - 1, seq);
+        if (!n) return 0;
+        dst[n] = 0x58;
+        return n + 1;
+    }
     if (size < 8) return 0;
     c->device_copy = c->mem;
     memcpy(dst, &++c->device_id, 8);
     return 8;
 }
-inline size_t llama_state_seq_set_data_ext(llama_context * c, const uint8_t * src, size_t size, llama_seq_id, uint32_t) {
+inline size_t llama_state_seq_set_data_ext(llama_context * c, const uint8_t * src, size_t size, llama_seq_id seq, uint32_t flags) {
+    if (!(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+        if (!(flags & LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV)) return llama_state_seq_set_data(c, src, size, seq);
+        if (!size || src[size - 1] != 0x58) return 0;
+        return llama_state_seq_set_data(c, src, size - 1, seq) ? size : 0;
+    }
     if (size != 8 || memcmp(src, &c->device_id, 8)) return 0;
     c->mem = c->device_copy;
     c->mem.budget = 0;

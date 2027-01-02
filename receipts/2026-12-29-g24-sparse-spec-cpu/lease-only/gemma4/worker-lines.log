@@ -1,0 +1,2 @@
+ls-worker-llamacpp: model=gemma-4-E2B-it-Q4_0.gguf layers=0:-1 n_layers=35 n_embd=1536 n_vocab=262144 kv_k=f16 kv_v=f16
+ls-worker-llamacpp: verify_limit=3

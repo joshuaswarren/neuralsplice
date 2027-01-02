@@ -54,6 +54,10 @@ def test_worker_skips_growth_and_takes_host_image_on_staging_failure():
     assert "wr == 0 && !snap_staging_failed()" in text
     # retry count is bounded
     assert "snap_grows++ < 32" in text
-    # the existing host-image fallback stays intact
+    # the existing host-image fallback stays intact: host_state_save is the
+    # plain get_data when LS_SNAP_EXACT_KV is unset, and the ext form with
+    # the exact flag when set
     assert "snap_host = true" in text
-    assert "llama_state_seq_get_data(ctx, snap_buf.data(), snap_buf.size(), 0)" in text
+    assert "llama_state_seq_get_data(ctx, dst, size, 0)" in text
+    assert "llama_state_seq_get_data_ext(ctx, dst, size, 0, LLAMA_LS_STATE_SEQ_FLAGS_EXACT_KV)" in text
+    assert "wr = host_state_save(snap_buf.data(), snap_buf.size())" in text
