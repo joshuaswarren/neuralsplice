@@ -348,6 +348,7 @@ def test_from_env_defaults_validation_and_lazy_import(monkeypatch: pytest.Monkey
     assert c_default.sink_turns == DEFAULT_SINK_TURNS
     assert c_default.recent_turns == DEFAULT_RECENT_TURNS
     assert c_default.model == DEFAULT_MODEL
+    assert DEFAULT_TIMEOUT_S == 2.0
     assert c_default.timeout_s == pytest.approx(DEFAULT_TIMEOUT_S)
 
     c_custom = NpuTurnCompactor.from_env(

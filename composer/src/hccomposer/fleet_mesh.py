@@ -34,6 +34,7 @@ import math
 import os
 import platform
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -89,6 +90,21 @@ def _header_flag(headers: Mapping[str, str] | None, name: str) -> bool | None:
     if val in _HEADER_FALSE:
         return False
     return None
+
+
+def _emit_npu_event(event: str, **fields: Any) -> None:
+    """Emit one secret-free compact JSON telemetry line to stderr."""
+    payload: dict[str, Any] = {"event": str(event)}
+    for k, v in fields.items():
+        if v is None or isinstance(v, (bool, int, str)):
+            payload[str(k)] = v
+        elif isinstance(v, float) and math.isfinite(v):
+            payload[str(k)] = round(v, 4)
+    try:
+        if sys.stderr is not None:
+            sys.stderr.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    except (OSError, ValueError):
+        pass
 
 
 def _sse_json_frame(chunk: bytes) -> dict[str, Any] | None:
@@ -1857,6 +1873,7 @@ class FleetMeshRouter:
         npu_cache: Any = None,
         npu_tool_pruner: Any = None,
         npu_turn_compactor: Any = None,
+        npu_anti_spiral: Any = None,
     ) -> None:
         self.config = config
         self._clock = clock
@@ -1873,11 +1890,13 @@ class FleetMeshRouter:
         self.npu_cache = npu_cache
         self.npu_tool_pruner = npu_tool_pruner
         self.npu_turn_compactor = npu_turn_compactor
+        self.npu_anti_spiral = npu_anti_spiral
         self._ondemand_kv: Any = None
         self._ondemand_pruner: Any = None
         self._ondemand_tool_pruner: Any = None
         self._ondemand_turn_compactor: Any = None
         self._ondemand_egress_shield: Any = None
+        self._ondemand_anti_spiral: Any = None
         self._npu_env: dict[str, str] | None = None
         self._lock = threading.RLock()
         # Bounded LRU: (prefix_hash, model_key) -> (endpoint_id, expires_at)
@@ -2025,6 +2044,15 @@ class FleetMeshRouter:
             turn_compactor = NpuTurnCompactor.from_env(source)
             if turn_compactor is not None:
                 init_kwargs["npu_turn_compactor"] = turn_compactor
+        if (
+            "npu_anti_spiral" not in init_kwargs
+            and str(source.get("SPLICE_NPU_ANTI_SPIRAL", "") or "").strip().lower() in _HEADER_TRUE
+        ):
+            from hccomposer.npu_anti_spiral import NpuAntiSpiralSampler
+
+            anti_spiral = NpuAntiSpiralSampler.from_env(source)
+            if anti_spiral is not None:
+                init_kwargs["npu_anti_spiral"] = anti_spiral
         router = cls(config, **init_kwargs)
         if env is not None:
             router._npu_env = {
@@ -2594,6 +2622,43 @@ class FleetMeshRouter:
                 self._ondemand_egress_shield = NpuEgressShield.from_env_ondemand(env_src)
             return self._ondemand_egress_shield
 
+    def _get_anti_spiral(self) -> Any:
+        if self.npu_anti_spiral is not None:
+            return self.npu_anti_spiral
+        with self._lock:
+            if self._ondemand_anti_spiral is None:
+                from hccomposer.npu_anti_spiral import NpuAntiSpiralSampler
+
+                self._ondemand_anti_spiral = NpuAntiSpiralSampler.from_env_ondemand(self._npu_env)
+            return self._ondemand_anti_spiral
+
+    def _anti_spiral_active_for(self, headers: Mapping[str, str] | None) -> tuple[bool, bool | None]:
+        """Return ``(active_for_request, header_flag)`` for NpuAntiSpiralSampler."""
+        flag = _header_flag(headers, "X-Splice-NPU-Anti-Spiral")
+        if flag is False:
+            return False, False
+        if flag is True:
+            return True, True
+        enabled_default = self.npu_anti_spiral is not None and getattr(self.npu_anti_spiral, "enabled", True)
+        return enabled_default, None
+
+    def _record_anti_spiral_feedback(
+        self,
+        body: Mapping[str, Any],
+        *,
+        headers: Mapping[str, str] | None = None,
+        active: bool = True,
+    ) -> None:
+        if not active:
+            return
+        sampler = self.npu_anti_spiral or self._ondemand_anti_spiral
+        if sampler is None:
+            return
+        record_fn = getattr(sampler, "record_spiral", None)
+        if callable(record_fn):
+            with suppress(Exception):
+                record_fn(body, headers=headers)
+
     def _resolve_egress_shield(self, headers: Mapping[str, str] | None) -> tuple[Any | None, str | None]:
         hdr = _header_value(headers, "X-Splice-NPU-Egress-Shield")
         if hdr in _HEADER_FALSE:
@@ -2623,6 +2688,14 @@ class FleetMeshRouter:
         egress_mode: str | None,
     ) -> tuple[dict[str, Any], Any]:
         out_resp, decision = egress_shield.inspect_response(response, mode=egress_mode)
+        if decision.blocked or decision.flagged or decision.redacted:
+            _emit_npu_event(
+                "npu_egress_shield_flagged",
+                mode=str(decision.mode),
+                redactions=int(decision.redaction_count),
+                blocked=bool(decision.blocked),
+                stream=False,
+            )
         if decision.blocked:
             reason = (
                 f"label={decision.npu_label}, confidence={decision.npu_confidence:.2f}"
@@ -2657,6 +2730,14 @@ class FleetMeshRouter:
                 shield_decision = self.npu_shield.inspect_request(eff_body, mode=shield_mode)
                 if shield_decision is not None:
                     if shield_mode == "enforce" and shield_decision.blocked:
+                        _emit_npu_event(
+                            "npu_prompt_shield_flagged",
+                            mode=shield_mode,
+                            label=str(shield_decision.label),
+                            confidence=round(float(shield_decision.confidence), 4),
+                            blocked=True,
+                            secret_match=bool(getattr(shield_decision, "secret_match", False)),
+                        )
                         raise MeshError(
                             403,
                             f"blocked by NPU prompt shield ({shield_decision.label}, "
@@ -2664,6 +2745,15 @@ class FleetMeshRouter:
                         )
                     threshold = float(getattr(self.npu_shield, "threshold", 0.75))
                     flagged = shield_decision.label != "clean" and shield_decision.confidence >= threshold
+                    if flagged:
+                        _emit_npu_event(
+                            "npu_prompt_shield_flagged",
+                            mode=shield_mode,
+                            label=str(shield_decision.label),
+                            confidence=round(float(shield_decision.confidence), 4),
+                            blocked=False,
+                            secret_match=bool(getattr(shield_decision, "secret_match", False)),
+                        )
                     extra_headers["X-Splice-NPU-Shield"] = f"warn:{shield_decision.label}" if flagged else "clean"
                     meta["npu_shield"] = shield_decision.to_dict()
 
@@ -2691,6 +2781,31 @@ class FleetMeshRouter:
             if recorded_decision is not None:
                 extra_headers["X-Splice-NPU-Thinking-Budget"] = str(recorded_decision.effort)
                 meta["npu_thinking_budget"] = recorded_decision.to_dict()
+
+        # Run Invention #13 (anti-spiral sampler) ONCE before semantic cache lookup so
+        # cache partition keys and upstream penalties are computed atomically without
+        # double-scoring races when concurrent watchdog feedback arrives mid-request.
+        anti_spiral_active, anti_spiral_flag = self._anti_spiral_active_for(headers)
+        if anti_spiral_flag is False:
+            active_as = self.npu_anti_spiral or self._ondemand_anti_spiral
+            if active_as is not None:
+                note_bypass = getattr(active_as, "note_bypass", None)
+                if callable(note_bypass):
+                    note_bypass()
+        elif anti_spiral_active:
+            anti_spiral = self._get_anti_spiral()
+            eff_body, as_dec = anti_spiral.apply_to_request(eff_body, force=anti_spiral_flag, headers=headers)
+            if as_dec.applied:
+                extra_headers.update(as_dec.response_headers())
+                meta["npu_anti_spiral"] = as_dec.to_dict()
+                _emit_npu_event(
+                    "npu_anti_spiral_nudged",
+                    tier=as_dec.risk_tier,
+                    reason=as_dec.reason,
+                    session_spirals=as_dec.session_spirals,
+                    presence_penalty=as_dec.presence_penalty,
+                    frequency_penalty=as_dec.frequency_penalty,
+                )
 
         return eff_body, extra_headers, meta, tb_decision
 
@@ -2720,6 +2835,13 @@ class FleetMeshRouter:
             ):
                 turn_compactor = self._get_turn_compactor()
                 eff_body, compact_res = turn_compactor.compact_request(eff_body, force=turn_compact_flag)
+                if compact_res.fail_open:
+                    _emit_npu_event(
+                        "npu_turn_compactor_fail_open",
+                        reason=str(compact_res.reason),
+                        elapsed_ms=round(float(compact_res.elapsed_ms), 3),
+                        total_turns=int(compact_res.total_turns),
+                    )
                 if not compact_res.bypassed:
                     extra_headers.update(compact_res.response_headers())
                     meta["npu_turn_compactor"] = compact_res.to_dict()
@@ -2937,6 +3059,7 @@ class FleetMeshRouter:
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Execute a buffered chat or completion request with pre-first-byte failover."""
         effective_body, npu_headers, npu_meta, tb_decision = self._prepare_npu_pre_cache(body, headers)
+        anti_spiral_active, anti_spiral_flag = self._anti_spiral_active_for(headers)
         egress_shield, egress_mode = self._resolve_egress_shield(headers)
         cache_res: Any = None
         if self.npu_cache is not None and getattr(self.npu_cache, "enabled", True):
@@ -2968,6 +3091,24 @@ class FleetMeshRouter:
                         and getattr(self.npu_turn_compactor, "enabled", True)
                     ):
                         extra_part["turn_compact"] = "auto"
+                if anti_spiral_active:
+                    as_info = npu_meta.get("npu_anti_spiral")
+                    if isinstance(as_info, Mapping) and as_info.get("applied"):
+                        extra_part["anti_spiral"] = [
+                            "force" if anti_spiral_flag is True else "auto",
+                            True,
+                            str(as_info.get("risk_tier", "none")),
+                            as_info.get("presence_penalty"),
+                            as_info.get("frequency_penalty"),
+                        ]
+                    else:
+                        extra_part["anti_spiral"] = [
+                            "force" if anti_spiral_flag is True else "auto",
+                            False,
+                            "none",
+                            None,
+                            None,
+                        ]
                 cache_res = (
                     self.npu_cache.lookup(
                         effective_body, endpoint_path=endpoint_path, extra_partition=extra_part
@@ -3080,11 +3221,29 @@ class FleetMeshRouter:
 
                 served_cand, served_link = cand, link
                 if wd_trigger is not None:
+                    self._record_anti_spiral_feedback(effective_body, headers=headers, active=anti_spiral_active)
                     self.health.release_slot(cand.endpoint.id, plan.prompt_tokens)
                     slot_released = True
                     # Bounded recovery runs once outside the candidate-failover loop.
-                    parsed, served_cand, served_link = self._complete_watchdog_recovery(
-                        plan, cand, effective_body, headers, endpoint_path, timeout_s, tb_decision=tb_decision
+                    try:
+                        parsed, served_cand, served_link = self._complete_watchdog_recovery(
+                            plan, cand, effective_body, headers, endpoint_path, timeout_s, tb_decision=tb_decision
+                        )
+                    except Exception:
+                        _emit_npu_event(
+                            "npu_watchdog_spiral",
+                            model=cand.wire_model,
+                            recovered=False,
+                            aborted=True,
+                            streak=int(getattr(wd_trigger, "streak", 0)),
+                        )
+                        raise
+                    _emit_npu_event(
+                        "npu_watchdog_spiral",
+                        model=cand.wire_model,
+                        recovered=True,
+                        aborted=False,
+                        streak=int(getattr(wd_trigger, "streak", 0)),
                     )
                     npu_headers["X-Splice-NPU-Watchdog-Recovered"] = "1"
                     npu_meta["watchdog"] = {
@@ -3201,6 +3360,7 @@ class FleetMeshRouter:
         strictly before the first SSE event is yielded so a client never sees
         spliced half-streams from two engines.
         """
+        anti_spiral_active, _anti_spiral_flag = self._anti_spiral_active_for(headers)
         effective_body, npu_headers, _npu_meta, tb_decision = self._prepare_npu_body(
             body, headers, endpoint_path=endpoint_path
         )
@@ -3272,10 +3432,34 @@ class FleetMeshRouter:
                     cached = 0
                     failed = False
                     emitted_content = False
+                    egress_logged = False
                     active_resp: http.client.HTTPResponse | None = r
                     active_cand = routed
 
+                    def _emit_egress_stream(blocked: bool = False) -> None:
+                        nonlocal egress_logged
+                        if egress_logged or egress_session is None:
+                            return
+                        redactions = int(getattr(egress_session, "_redaction_count", 0))
+                        was_blocked = bool(blocked or getattr(egress_session, "_blocked", False))
+                        was_flagged = bool(
+                            getattr(egress_session, "flagged", False)
+                            or getattr(egress_session, "npu_flagged", False)
+                        )
+                        if was_blocked or redactions > 0 or was_flagged:
+                            egress_logged = True
+                            _emit_npu_event(
+                                "npu_egress_shield_flagged",
+                                mode=str(getattr(egress_session, "mode", "redact")),
+                                redactions=redactions,
+                                blocked=was_blocked,
+                                stream=True,
+                            )
+
                     def _egress_abort(model_name: str) -> list[bytes]:
+                        if egress_session is not None:
+                            egress_session.finish(blocked=True)
+                        _emit_egress_stream(blocked=True)
                         stop_choice = (
                             {"index": 0, "text": "", "finish_reason": "content_filter"}
                             if endpoint_path == "/v1/completions"
@@ -3310,7 +3494,10 @@ class FleetMeshRouter:
                                     if delta_txt:
                                         chk = monitor.feed(delta_txt)
                                         if chk.triggered:
-                                            # Close spiraling upstream immediately.
+                                            # Close spiraling upstream immediately and feed back into anti-spiral.
+                                            self._record_anti_spiral_feedback(
+                                                effective_body, headers=headers, active=anti_spiral_active
+                                            )
                                             self._close_upstream(active_resp)
                                             active_resp = None
                                             self.health.release_slot(active_cand.endpoint.id, plan.prompt_tokens)
@@ -3318,6 +3505,13 @@ class FleetMeshRouter:
                                                 # Never splice a second answer after any output already streamed;
                                                 # cleanly terminate the spiraling stream.
                                                 self.npu_watchdog.note_stream_abort()
+                                                _emit_npu_event(
+                                                    "npu_watchdog_spiral",
+                                                    model=active_cand.wire_model,
+                                                    recovered=False,
+                                                    aborted=True,
+                                                    streak=int(getattr(chk, "streak", 0)),
+                                                )
                                                 stop_choice = (
                                                     {"index": 0, "text": "", "finish_reason": "stop"}
                                                     if endpoint_path == "/v1/completions"
@@ -3348,10 +3542,24 @@ class FleetMeshRouter:
                                                 tb_decision=tb_decision,
                                             )
                                             if rec is None:
+                                                _emit_npu_event(
+                                                    "npu_watchdog_spiral",
+                                                    model=active_cand.wire_model,
+                                                    recovered=False,
+                                                    aborted=True,
+                                                    streak=int(getattr(chk, "streak", 0)),
+                                                )
                                                 err_msg = f"watchdog abort ({chk.reason}); recovery failed"
                                                 err_frame = json.dumps({"error": {"code": 502, "message": err_msg}})
                                                 yield b"data: " + err_frame.encode() + b"\n\n"
                                                 return
+                                            _emit_npu_event(
+                                                "npu_watchdog_spiral",
+                                                model=active_cand.wire_model,
+                                                recovered=True,
+                                                aborted=False,
+                                                streak=int(getattr(chk, "streak", 0)),
+                                            )
                                             rec_cand, rec_resp, rec_first, rec_it = rec
                                             active_cand = rec_cand
                                             active_resp = rec_resp
@@ -3438,6 +3646,7 @@ class FleetMeshRouter:
                     finally:
                         if egress_session is not None:
                             egress_session.finish()
+                            _emit_egress_stream(blocked=False)
                         if active_resp is not None:
                             self._close_upstream(active_resp)
                             self.health.release_slot(active_cand.endpoint.id, plan.prompt_tokens)
@@ -3546,6 +3755,7 @@ class FleetMeshRouter:
             "semantic_cache": _tele(self.npu_cache),
             "tool_pruner": _tele(self.npu_tool_pruner or self._ondemand_tool_pruner),
             "turn_compactor": _tele(self.npu_turn_compactor or self._ondemand_turn_compactor),
+            "anti_spiral": _tele(self.npu_anti_spiral or self._ondemand_anti_spiral),
         }
 
     def prune_tree(self, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -3825,7 +4035,23 @@ def make_mesh_server(router: FleetMeshRouter, bind: str = "127.0.0.1", port: int
                     )
                     if callable(es_stats_fn):
                         health_payload["npu_egress_shield"] = es_stats_fn()
+                anti_spiral = router.npu_anti_spiral or router._ondemand_anti_spiral
+                if anti_spiral is not None:
+                    as_stats_fn = getattr(anti_spiral, "stats", None) or getattr(
+                        anti_spiral, "telemetry", None
+                    )
+                    if callable(as_stats_fn):
+                        health_payload["npu_anti_spiral"] = as_stats_fn()
                 self._reply(200, health_payload)
+            elif path == "/metrics":
+                from hccomposer.npu_metrics import PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics
+
+                payload_bytes = render_prometheus_metrics(router.npu_status()).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", PROMETHEUS_CONTENT_TYPE)
+                self.send_header("Content-Length", str(len(payload_bytes)))
+                self.end_headers()
+                self.wfile.write(payload_bytes)
             elif path == "/v1/models":
                 self._reply(
                     200,

@@ -666,6 +666,9 @@ class EgressStreamSession:
         self._redaction_count = 0
         self._blocked = False
         self._finished = False
+        self.flagged = False
+        self.npu_flagged = False
+        self.npu_label = "clean"
         self._last_id = "chatcmpl-egress"
         self._last_model = ""
 
@@ -964,13 +967,16 @@ class EgressStreamSession:
         self._finished = True
         was_blocked = bool(blocked or self._blocked)
         transcript = "".join(self._audit_parts)
-        self._shield._record_stream_finish(
+        flagged, npu_flagged, npu_label = self._shield._record_stream_finish(
             mode=self.mode,
             transcript=transcript,
             redacted_kind_counts=self._redacted_kind_counts,
             redaction_count=self._redaction_count,
             blocked=was_blocked,
         )
+        self.flagged = flagged
+        self.npu_flagged = npu_flagged
+        self.npu_label = npu_label
 
 
 class NpuEgressShield:
@@ -1169,8 +1175,8 @@ class NpuEgressShield:
         redacted_kind_counts: Mapping[str, int],
         redaction_count: int,
         blocked: bool,
-    ) -> None:
-        _label, _conf, _prob, npu_flagged, source, infer_us = self._classify_text(transcript)
+    ) -> tuple[bool, bool, str]:
+        label, _conf, _prob, npu_flagged, source, infer_us = self._classify_text(transcript)
         span_count = int(redaction_count)
         flagged = bool(span_count > 0 or npu_flagged or blocked)
         redacted = bool(mode == "redact" and span_count > 0 and not blocked)
@@ -1194,6 +1200,7 @@ class NpuEgressShield:
                 self._warned += 1
             else:
                 self._clean += 1
+        return flagged, npu_flagged, label
 
     def note_bypass(self) -> None:
         """Record an explicit per-request bypass via ``X-Splice-NPU-Egress-Shield: 0``."""
