@@ -489,8 +489,7 @@ static bool parse_opts_and_run(int argc, char ** argv) {
         else if (a == "--max-ctx" || a == "--max-context" || a == "--n-ctx") max_ctx = std::atoi(need(a.c_str()));
         else if (a == "--max-tokens") max_tokens = std::atoi(need("--max-tokens"));
         else if (a == "--slots") {
-            slots = std::atoi(need("--slots"));
-            if (slots < 1 || slots > LS_Q4_MAX_SLOTS) die("--slots must be 1..16");
+            if (!ls_q4_parse_slots(need("--slots"), slots)) die("--slots must be 1..16");
         }
         else if (a == "--tree") tree_n = std::max(2, std::min(16, std::atoi(need("--tree"))));
         else if (a == "--draft-conf") draft_conf = static_cast<float>(std::atof(need("--draft-conf")));

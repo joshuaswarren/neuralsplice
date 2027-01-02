@@ -74,15 +74,21 @@ struct FakeEngine {
 int main(int argc, char ** argv) {
     std::string session, chan_in, chan_out, ready;
     int slots = 1;
-    for (int i = 1; i + 1 < argc; ++i) {
+    for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--session") session = argv[++i];
-        else if (a == "--chan-in") chan_in = argv[++i];
-        else if (a == "--chan-out") chan_out = argv[++i];
-        else if (a == "--ready-file") ready = argv[++i];
-        else if (a == "--slots") slots = std::atoi(argv[++i]);
+        auto need = [&]() -> const char * {
+            if (i + 1 >= argc) std::exit(2);
+            return argv[++i];
+        };
+        if (a == "--session") session = need();
+        else if (a == "--chan-in") chan_in = need();
+        else if (a == "--chan-out") chan_out = need();
+        else if (a == "--ready-file") ready = need();
+        else if (a == "--slots") {
+            if (!ls_q4_parse_slots(need(), slots)) return 2;
+        }
     }
-    if (session.empty() || slots < 1 || slots > LS_Q4_MAX_SLOTS) return 2;
+    if (session.empty()) return 2;
     char path[LSP1_PATH_MAX];
     lsp1_channel * in = lsp1_channel_open(lsp1_channel_path(path, session.c_str(), chan_in.c_str()), false, 10.0);
     lsp1_channel * out = lsp1_channel_open(lsp1_channel_path(path, session.c_str(), chan_out.c_str()), false, 10.0);

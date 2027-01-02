@@ -16,8 +16,21 @@
 
 #include "ls_strata_q4_loop.h"
 
+#include <cerrno>
+#include <limits>
+
 // The engine's logits buffer holds 16 rows, one per slot of a batched step.
 #define LS_Q4_MAX_SLOTS 16
+
+static inline bool ls_q4_parse_slots(const char * s, int & out) {
+    if (!s || s[0] < '0' || s[0] > '9') return false;
+    errno = 0;
+    char * end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < 1 || v > LS_Q4_MAX_SLOTS) return false;
+    out = static_cast<int>(v);
+    return true;
+}
 
 static inline const char * ls_q4_slots_cap(bool has_engine, bool has_batch_exact) {
     if (!has_engine) return "stub";
@@ -91,6 +104,8 @@ static LsStrataQ4Stats ls_strata_q4_serve_slots(Eng & eng, lsp1_channel * in, ls
                                                 const std::vector<int32_t> & eog_ids,
                                                 const std::atomic_bool * stop = nullptr) {
     using Clock = std::chrono::steady_clock;
+    if (lsp1_channel_dtype(in) != LSP1_DTYPE_U32 || lsp1_channel_dtype(out) != LSP1_DTYPE_U32)
+        LS_STRATA_Q4_DIE("slot channels must be u32");
     LsQ4SlotTable table(eng.slots());
     LsStrataQ4Stats st;
     std::string err;
@@ -113,8 +128,11 @@ static LsStrataQ4Stats ls_strata_q4_serve_slots(Eng & eng, lsp1_channel * in, ls
         const bool end = (flags & LSP1_END_OF_SESSION) != 0;
         const uint32_t op = flags & ~LSP1_END_OF_SESSION;
 
+        if (end && op == 0) return st;
+
         if (op == (LSP1_SLOTS | LSP1_COMMIT | LSP1_RESET)) {
-            if (shape[0] != 1 || shape[1] != 2 || shape[2] != 0 || words[0] != UINT32_MAX || !table.valid(words[1]))
+            if (shape[0] != 1 || shape[1] != 2 || shape[2] != 0 || words.size() < 2 ||
+                words[0] != UINT32_MAX || !table.valid(words[1]))
                 LS_STRATA_Q4_DIE("invalid slot reset");
             if (!table.reset(eng, static_cast<int>(words[1]), err))
                 LS_STRATA_Q4_DIE(("slot reset failed: " + err).c_str());
@@ -126,7 +144,8 @@ static LsStrataQ4Stats ls_strata_q4_serve_slots(Eng & eng, lsp1_channel * in, ls
 
         const uint32_t B = shape[0], W = shape[1];
         if (B < 1 || B > table.slots.size() || W < 2 || shape[2] != 0 || (B > 1 && W != 2) ||
-            static_cast<uint64_t>(B) * W > words.size())
+            static_cast<uint64_t>(B) * W > words.size() ||
+            W - 1 > static_cast<uint32_t>(std::numeric_limits<int>::max()))
             LS_STRATA_Q4_DIE("invalid slot record shape");
         rows.clear();
         ids.clear();

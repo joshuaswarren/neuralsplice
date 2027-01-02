@@ -232,3 +232,122 @@ def test_capabilities_slots_gates_on_batch_exact_patch(build):
     cap_fn = worker_src.split("static void print_capabilities()", 1)[1].split("\n}\n", 1)[0]
     assert "#ifdef Q4LITE_BATCH_EXACT_ROWS" in cap_fn
     assert "ls_q4_slots_cap(eng, batch_exact)" in cap_fn
+
+
+def test_bare_eos_finish_exits_cleanly(build):
+    """mailbox.ChannelWriter.finish() publishes bare END_OF_SESSION without touching shape;
+    a --slots > 1 worker must treat it as clean shutdown both when idle and after a prefill."""
+    for prefill_first in (False, True):
+        with q4.Worker(build["worker"], 2, []) as w:
+            if prefill_first:
+                w.prefill(0, [1, 2, 3])
+            w.tx.finish()
+            rc = w.proc.wait(timeout=10)
+            assert rc == 0, w.tail()
+
+
+def test_undersized_channel_reset_and_wrong_dtype_are_refused(build, tmp_path):
+    """A 1-word u32 channel declaring a 2-word slot RESET must fail closed without OOB read,
+    and non-u32 channels must be refused at loop entry."""
+    import struct
+    import time
+    import uuid
+
+    # 1. 1-word u32 input channel: a 2-word RESET header must be rejected cleanly.
+    sess = f"q4tiny-{uuid.uuid4().hex[:12]}"
+    tx = q4.mb.ChannelWriter.create(sess, "in", (1, 1), "u32")
+    out = q4.mb.ChannelWriter.create(sess, "out", (1, 16), "u32")
+    ready = tmp_path / "ready_tiny"
+    log = tmp_path / "log_tiny"
+    try:
+        with log.open("w+") as lf:
+            proc = subprocess.Popen(
+                [build["worker"], "--session", sess, "--chan-in", "in", "--chan-out", "out",
+                 "--ready-file", str(ready), "--slots", "2"],
+                stdout=lf, stderr=subprocess.STDOUT,
+            )
+            deadline = time.monotonic() + 10.0
+            while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready.exists(), log.read_text()
+            # Stamp a 2-word RESET shape onto the 1-word channel directly.
+            tx._v.payload[:4] = struct.pack("=I", q4.NO_SLOT)
+            struct.pack_into("<III", tx._v.mv, q4.mb._OFF_SHAPE, 1, 2, 0)
+            tx._v.put_u32(q4.mb._OFF_NDIM, 2)
+            tx._v.put_u32(q4.mb._OFF_FLAGS, q4.RESET | q4.mb.FLAG_SLOTS)
+            tx._seq = (tx._v.load_acq(q4.mb._OFF_WRITE_SEQ) + 1) & 0xFFFFFFFF
+            tx._v.publish_and_wake(q4.mb._OFF_WRITE_SEQ, tx._seq)
+            rc = proc.wait(timeout=10)
+            assert rc != 0
+            assert "invalid slot reset" in log.read_text()
+    finally:
+        tx.close()
+        out.close()
+        q4.mb.destroy(sess)
+
+    # 2. Non-u32 channel dtype on either in or out must fail closed at loop entry.
+    for in_dt, out_dt in (("fp16", "u32"), ("u32", "fp16")):
+        sess = f"q4dt-{uuid.uuid4().hex[:12]}"
+        tx = q4.mb.ChannelWriter.create(sess, "in", (1, 16), in_dt)
+        out = q4.mb.ChannelWriter.create(sess, "out", (1, 16), out_dt)
+        ready = tmp_path / f"ready_{in_dt}_{out_dt}"
+        log = tmp_path / f"log_{in_dt}_{out_dt}"
+        try:
+            with log.open("w+") as lf:
+                proc = subprocess.Popen(
+                    [build["worker"], "--session", sess, "--chan-in", "in", "--chan-out", "out",
+                     "--ready-file", str(ready), "--slots", "2"],
+                    stdout=lf, stderr=subprocess.STDOUT,
+                )
+                rc = proc.wait(timeout=10)
+                assert rc != 0
+                assert "slot channels must be u32" in log.read_text()
+        finally:
+            tx.close()
+            out.close()
+            q4.mb.destroy(sess)
+
+
+@pytest.mark.parametrize("raw,ok,val", [
+    ("1", True, 1),
+    ("2", True, 2),
+    ("16", True, 16),
+    ("0", False, -1),
+    ("17", False, -1),
+    ("-1", False, -1),
+    ("+2", False, -1),
+    (" 2", False, -1),
+    ("2 ", False, -1),
+    ("2junk", False, -1),
+    ("", False, -1),
+    ("99999999999999999999999999", False, -1),
+])
+def test_parse_slots_rejects_malformed_counts(build, raw, ok, val):
+    probe_bin = build["dir"] / "probe_parse_slots"
+    if not probe_bin.exists():
+        probe_src = build["dir"] / "probe_parse_slots.cpp"
+        probe_src.write_text(
+            '#include "ls_q4_slots.h"\n'
+            '#include <cstdio>\n'
+            'int main(int argc, char ** argv) {\n'
+            '    int v = -1;\n'
+            '    bool ok = ls_q4_parse_slots(argc > 1 ? argv[1] : nullptr, v);\n'
+            '    printf("%d %d\\n", ok ? 1 : 0, v);\n'
+            '    return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [build["cxx"], "-O2", "-Wall", "-Wextra", "-Werror", "-std=c++17", "-I", NATIVE,
+             probe_src, build["lsp1_o"], "-lpthread", "-o", probe_bin],
+            check=True,
+        )
+    out = subprocess.run([str(probe_bin), raw], capture_output=True, text=True, check=True).stdout.strip()
+    got_ok, got_val = (int(x) for x in out.split())
+    assert bool(got_ok) is ok
+    if ok:
+        assert got_val == val
+    else:
+        # Also verify the CLI rejects malformed --slots with nonzero exit.
+        res = subprocess.run([build["worker"], "--session", "dummy", "--slots", raw], capture_output=True)
+        assert res.returncode == 2
