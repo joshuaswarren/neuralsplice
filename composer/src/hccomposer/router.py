@@ -78,6 +78,7 @@ from hccomposer.router_pool import (
     estimate_body_bytes,
     estimate_prompt_tokens,
     is_overload_error,
+    parse_models_governor_ceiling,
     parse_priority,
     peek_first_sse_event,
     prefix_fingerprint,
@@ -441,7 +442,9 @@ def _read_health_json(response) -> Any:
     return json.loads(response.read())
 
 
-def _healthy(endpoint: Endpoint, timeout_s: float) -> bool:
+def _probe_models_health(
+    endpoint: Endpoint, timeout_s: float, gate: ChatAdmissionGate | None = None,
+) -> bool:
     if "://" not in endpoint.url:
         # an in-process engine (e.g. an mlx verify model directory): healthy iff the model exists
         return Path(endpoint.url).exists()
@@ -453,9 +456,22 @@ def _healthy(endpoint: Endpoint, timeout_s: float) -> bool:
         # the same health contract discovery uses — /v1/models answering a data list —
         # because not every OpenAI surface serves /health (Ollama 404s it)
         with DEFAULT_HTTP_POOL.request("GET", f"{endpoint.url}/v1/models", timeout_s=timeout_s) as response:
-            return response.status == 200 and isinstance(_read_health_json(response).get("data"), list)
+            doc = _read_health_json(response)
+            ok = response.status == 200 and isinstance(doc.get("data"), list)
+            if ok and gate is not None:
+                ceiling = parse_models_governor_ceiling(doc, endpoint.model)
+                if ceiling is not None:
+                    gate.observe_governor(ceiling)
+            return ok
     except (OSError, ValueError, http.client.HTTPException):
         return False
+
+
+def _healthy(endpoint: Endpoint, timeout_s: float) -> bool:
+    return _probe_models_health(endpoint, timeout_s)
+
+
+_DEFAULT_HEALTHY = _healthy
 
 
 def _answer_timeout(body: Mapping[str, Any] | bytes) -> float:
@@ -505,6 +521,8 @@ class Router:
                 max_inflight=ep.max_inflight,
                 max_inflight_tokens=ep.max_inflight_tokens,
                 prefix_warmup=ep.prefix_warmup,
+                governor_url=ep.url if "://" in ep.url else None,
+                poll_governor=False,
             )
             for name, ep in self.endpoints.items()
             if ep.max_inflight > 1
@@ -621,12 +639,19 @@ class Router:
             raise RouteError(503, reason)
 
     def _endpoint_healthy(self, name: str, endpoint: Endpoint) -> bool:
+        gate = self._chat_gates.get(name)
+
+        def check() -> bool:
+            if _healthy is not _DEFAULT_HEALTHY:
+                return _healthy(endpoint, HEALTH_TIMEOUT_S)
+            return _probe_models_health(endpoint, HEALTH_TIMEOUT_S, gate)
+
         if name not in self._health_locks:
-            return _healthy(endpoint, HEALTH_TIMEOUT_S)
+            return check()
         with self._health_locks[name]:
             if self._health_cache.get(name, 0.0) > time.monotonic():
                 return True
-            if not _healthy(endpoint, HEALTH_TIMEOUT_S):
+            if not check():
                 return False
             self._health_cache[name] = time.monotonic() + endpoint.health_cache_s
             return True

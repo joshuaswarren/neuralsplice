@@ -1223,3 +1223,307 @@ def test_legacy_default_endpoint_keeps_exclusive_lock_defaults(tmp_path: Path):
     assert ep.health_cache_s == 0.0
     assert "apple" not in router._chat_gates
     assert "chat_admission" not in router.metrics()
+
+
+def test_parse_governor_ceiling_and_models_admission_contract():
+    gov = router_pool.ThermalGovernorCeiling
+    parse = router_pool.parse_governor_ceiling
+    parse_models = router_pool.parse_models_governor_ceiling
+
+    assert parse({"state": "nominal", "max_agent_slots": 8}) == gov("nominal", 8)
+    assert parse({"state": "throttled", "max_agent_slots": 4, "batch_size_multiplier": 0.5}) == gov("throttled", 4)
+    assert parse({"state": "critical", "max_agent_slots": 1}) == gov("critical", 1)
+    assert parse({"state": "throttled", "max_agent_slots": None}) == gov("throttled", None)
+    assert parse({"state": "unknown-band", "max_agent_slots": 3}) == gov(None, 3)
+    # Reject booleans, zero, negatives, non-ints, and non-governed payloads.
+    assert parse({"state": "nominal", "max_agent_slots": True}) == gov("nominal", None)
+    assert parse({"state": "nominal", "max_agent_slots": 0}) == gov("nominal", None)
+    assert parse({"state": "nominal", "max_agent_slots": -2}) == gov("nominal", None)
+    assert parse({"status": "ok"}) is None
+    assert parse({"state": "bad", "max_agent_slots": "4"}) is None
+
+    models_doc = {
+        "object": "list",
+        "data": [{"id": "/models/qwen4-35b-a3b", "admission": {"state": "throttled", "max_agent_slots": 2}}],
+    }
+    assert parse_models(models_doc, MODEL) == gov("throttled", 2)
+    assert parse_models({"object": "list", "data": [{"id": MODEL}]}, MODEL) is None
+
+
+def test_effective_slot_ceiling_combines_governor_and_host_state():
+    gov = router_pool.ThermalGovernorCeiling
+    calc = router_pool.effective_slot_ceiling
+    nominal = host_profile.ThermalState.nominal
+    throttled = host_profile.ThermalState.throttled
+
+    assert calc(4, host_state=nominal, governor=None) == (4, 0)
+    assert calc(4, host_state=throttled, governor=None) == (2, 1)
+    assert calc(4, host_state=nominal, governor=gov("nominal", 4)) == (4, 0)
+    assert calc(4, host_state=nominal, governor=gov("throttled", 2)) == (2, 1)
+    assert calc(4, host_state=nominal, governor=gov("critical", 1)) == (1, 2)
+    # Critical always floors to 1 even if a payload sends a higher number.
+    assert calc(8, host_state=nominal, governor=gov("critical", 4)) == (1, 2)
+    # Dynamic non-half ceilings clamp to [1, max_inflight].
+    assert calc(8, host_state=nominal, governor=gov("throttled", 6)) == (6, 1)
+    assert calc(8, host_state=nominal, governor=gov("throttled", 3)) == (3, 1)
+    assert calc(8, host_state=nominal, governor=gov("nominal", 16)) == (8, 0)
+    # Pre-admission null max_agent_slots falls back to governor state.
+    assert calc(8, host_state=nominal, governor=gov("nominal", None)) == (8, 0)
+    assert calc(8, host_state=nominal, governor=gov("throttled", None)) == (4, 1)
+    assert calc(8, host_state=nominal, governor=gov("critical", None)) == (1, 2)
+    # Stricter of host OS and upstream governor always wins.
+    assert calc(8, host_state=throttled, governor=gov("nominal", 8)) == (4, 1)
+    assert calc(8, host_state=throttled, governor=gov("throttled", 6)) == (4, 1)
+    assert calc(8, host_state=throttled, governor=gov("critical", 1)) == (1, 2)
+
+
+def test_gate_dynamic_governor_ceilings_reduce_and_increase_active_slots(monkeypatch):
+    """Gate polls governor /health, steps down 4 -> 2 -> 1 without dropping live leases,
+    keeps the cap across transient /health errors, and dispatches queued waiters on every
+    step up (1 -> 2 -> 4)."""
+    gov_doc: dict[str, Any] = {"state": "nominal", "max_agent_slots": 4}
+    fail_health = False
+
+    class GovernorServer(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if fail_health:
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            raw = json.dumps(gov_doc).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    with ExitStack() as stack:
+        url = _start_server(stack, GovernorServer)
+        gate = ChatAdmissionGate(max_inflight=4, governor_url=url)
+        with ThreadPoolExecutor(3) as pool:
+            l1 = gate.acquire(1, timeout_s=0)
+            l2 = gate.acquire(1, timeout_s=0)
+            assert (gate.stats()["effective_max_inflight"], gate.stats()["thermal_throttle_level"]) == (4, 0)
+
+            # Drop 4 -> 2 (throttled): 2 live leases stay active, 3rd cannot enter.
+            gov_doc.update(state="throttled", max_agent_slots=2)
+            gate.tick()
+            assert (gate.stats()["effective_max_inflight"], gate.stats()["thermal_throttle_level"]) == (2, 1)
+            with pytest.raises(TimeoutError):
+                gate.acquire(1, timeout_s=0)
+
+            # Drop 2 -> 1 (critical): release 1 lease -> 1 active, 2nd still blocked.
+            gov_doc.update(state="critical", max_agent_slots=1)
+            gate.tick()
+            assert (gate.stats()["effective_max_inflight"], gate.stats()["thermal_throttle_level"]) == (1, 2)
+            l2.release()
+            with pytest.raises(TimeoutError):
+                gate.acquire(1, timeout_s=0)
+
+            # Transient /health error must keep the critical ceiling (fail-safe).
+            fail_health = True
+            gate.tick()
+            assert (gate.stats()["effective_max_inflight"], gate.stats()["thermal_throttle_level"]) == (1, 2)
+            fail_health = False
+
+            # Queue 3 waiters while at critical (1 active, 3 queued).
+            waiters = [pool.submit(gate.acquire, 1, timeout_s=5) for _ in range(3)]
+            deadline = time.monotonic() + 2
+            while gate.stats()["queued"] < 3 and time.monotonic() < deadline:
+                time.sleep(0.002)
+            assert gate.stats()["queued"] == 3
+
+            # Partial recovery 1 -> 2 (throttled): immediately dispatches 1 waiter without waiting for nominal.
+            gov_doc.update(state="throttled", max_agent_slots=2)
+            gate.tick()
+            deadline = time.monotonic() + 2
+            while gate.stats()["active_inflight"] != 2 and time.monotonic() < deadline:
+                time.sleep(0.002)
+            assert (gate.stats()["effective_max_inflight"], gate.stats()["thermal_throttle_level"]) == (2, 1)
+            assert (gate.stats()["active_inflight"], gate.stats()["queued"]) == (2, 2)
+
+            # Full recovery 2 -> 4 (nominal): immediately dispatches the remaining 2 waiters.
+            gov_doc.update(state="nominal", max_agent_slots=4)
+            gate.tick()
+            leases = [w.result(timeout=2) for w in waiters]
+            assert (gate.stats()["effective_max_inflight"], gate.stats()["thermal_throttle_level"]) == (4, 0)
+            assert (gate.stats()["active_inflight"], gate.stats()["queued"]) == (4, 0)
+
+            l1.release()
+            for lease in leases:
+                lease.release()
+            assert gate.stats()["active_inflight"] == 0
+
+
+def test_door_wires_dynamic_thermal_governor_ceilings_end_to_end(tmp_path: Path, monkeypatch, capsys):
+    """End-to-end through make_server: /v1/models advertises the omarchy-mlx admission block,
+    enabling /health governor ticks. Transitions nominal(4) -> throttled(2) -> critical(1) ->
+    throttled(2) -> nominal(4) reduce and increase active slots without dropping live chats."""
+    tick = 0.08
+    monkeypatch.setattr(router_pool, "THERMAL_TICK_S", tick)
+    lock = threading.Lock()
+    governor = {"state": "nominal", "max_agent_slots": 4}
+    holds = [threading.Event() for _ in range(7)]
+    health_polls = 0
+
+    class GovernedEngine(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            nonlocal health_polls
+            with lock:
+                snap = dict(governor)
+                if self.path == "/health":
+                    health_polls += 1
+            if self.path == "/v1/models":
+                payload = json.dumps({
+                    "object": "list",
+                    "data": [{"id": MODEL, "admission": snap}],
+                }).encode()
+            elif self.path == "/health":
+                payload = json.dumps({**snap, "batch_size_multiplier": snap["max_agent_slots"] / 4.0}).encode()
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            i = int(json.loads(self.rfile.read(n))["messages"][0]["content"].removeprefix("agent-"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            _write_chunked(self, _sse_chunk({"content": f"agent-{i} open"}))
+            _write_chunked(self, _sse_chunk({"content": f"agent-{i} ready"}))
+            holds[i].wait(timeout=10)
+            _write_chunked(self, _sse_chunk({"content": f"agent-{i} done"}))
+            _write_chunked(self, _sse_chunk({}, "stop") + b"data: [DONE]\n\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+    with ExitStack() as stack:
+        upstream = _start_server(stack, GovernedEngine)
+        route = _make_route(tmp_path, upstream, engine_extra={
+            "family": "omarchy-mlx", "max_inflight": 4, "prefix_warmup": False,
+        })
+        router = load_router(route)
+        server = make_server(router, "127.0.0.1", 0)
+        server.daemon_threads = True
+        served = threading.Thread(target=server.serve_forever, daemon=True)
+        served.start()
+        stack.callback(served.join, 2.0)
+        stack.callback(server.server_close)
+        stack.callback(server.shutdown)
+        door = f"http://127.0.0.1:{server.server_address[1]}"
+
+        def admission() -> dict[str, int]:
+            with urllib.request.urlopen(f"{door}/metrics.json", timeout=5) as resp:
+                return json.load(resp)["chat_admission"]["apple"]
+
+        def wait_state(pred, what: str, timeout: float = 2.0) -> dict[str, int]:
+            deadline = time.monotonic() + timeout
+            seen: dict[str, int] = {}
+            while time.monotonic() < deadline:
+                seen = admission()
+                if pred(seen):
+                    return seen
+                time.sleep(0.005)
+            pytest.fail(f"{what}: {seen}")
+
+        results: dict[int, tuple[int, bytes]] = {}
+        opened = [threading.Event() for _ in range(7)]
+        done = [threading.Event() for _ in range(7)]
+
+        def launch(i: int) -> None:
+            def run() -> None:
+                req = urllib.request.Request(
+                    f"{door}/v1/chat/completions",
+                    data=json.dumps({
+                        "model": MODEL,
+                        "messages": [{"role": "user", "content": f"agent-{i}"}],
+                        "stream": True,
+                    }).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    first = resp.readline()
+                    opened[i].set()
+                    rest = resp.read()
+                    results[i] = (resp.status, first + rest)
+                done[i].set()
+
+            threading.Thread(target=run, daemon=True).start()
+
+        # 1. Nominal (4 slots): 4 concurrent agents run in parallel.
+        for i in range(4):
+            launch(i)
+        assert all(opened[i].wait(5) for i in range(4))
+        s = wait_state(lambda m: m["active_inflight"] == 4, "4 active slots")
+        assert (s["effective_max_inflight"], s["thermal_throttle_level"]) == (4, 0)
+
+        # 2. Governor drops to throttled (2), then critical (1) with no arrivals.
+        with lock:
+            governor.update(state="throttled", max_agent_slots=2)
+        s = wait_state(lambda m: m["effective_max_inflight"] == 2 and m["thermal_throttle_level"] == 1,
+                       "ceiling did not drop to throttled (2)")
+        assert s["active_inflight"] == 4  # live leases untouched
+
+        with lock:
+            governor.update(state="critical", max_agent_slots=1)
+        wait_state(lambda m: m["effective_max_inflight"] == 1 and m["thermal_throttle_level"] == 2,
+                   "ceiling did not drop to critical (1)")
+
+        # Drain 3 of the 4 agents -> 1 active; enqueue agents 4, 5, 6 while critical.
+        for i in (0, 1, 2):
+            holds[i].set()
+        assert all(done[i].wait(5) for i in (0, 1, 2))
+        for i in (4, 5, 6):
+            launch(i)
+        s = wait_state(lambda m: m["active_inflight"] == 1 and m["queued"] == 3,
+                       "critical ceiling did not hold 3 queued agents")
+        assert not any(opened[i].is_set() for i in (4, 5, 6))
+
+        # 3. Governor steps up critical (1) -> throttled (2): 1 queued agent admitted.
+        with lock:
+            governor.update(state="throttled", max_agent_slots=2)
+        wait_state(lambda m: m["effective_max_inflight"] == 2 and m["active_inflight"] == 2 and m["queued"] == 2,
+                   "step-up to throttled (2) did not admit one queued agent")
+        deadline = time.monotonic() + 5
+        while not any(opened[i].is_set() for i in (4, 5, 6)) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert sum(opened[i].is_set() for i in (4, 5, 6)) == 1
+
+        # 4. Governor steps up throttled (2) -> nominal (4): remaining 2 queued agents admitted.
+        with lock:
+            governor.update(state="nominal", max_agent_slots=4)
+        wait_state(lambda m: m["effective_max_inflight"] == 4 and m["active_inflight"] == 4 and m["queued"] == 0,
+                   "recovery to nominal (4) did not admit remaining queued agents")
+        assert all(opened[i].wait(5) for i in (4, 5, 6))
+
+        # Complete all remaining agents and verify every stream finished cleanly.
+        for i in (3, 4, 5, 6):
+            holds[i].set()
+        assert all(done[i].wait(5) for i in range(7))
+        assert all(results[i][0] == 200 and b"[DONE]" in results[i][1] for i in range(7))
+        assert health_polls >= 1
+
+        events = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+        levels = [e["thermal_throttle_level"] for e in events]
+        assert levels == [0, 0, 0, 0, 1, 0, 0]
