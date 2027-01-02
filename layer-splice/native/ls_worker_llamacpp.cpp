@@ -662,11 +662,14 @@ int main(int argc, char ** argv) {
                     rolls = ls_check_q4_rollback_widths(CUDA_VERIFY_ROWS, blocks, [&](int width, int prefix) {
                         return cuda_rollback_failures(c, b, vocab, {48, prefix}, width);
                     });
-                // Last, as it is the slow one: a pad boundary deep in the cache. From 4096 cells the KV length takes
-                // part in the CUDA kernel choice; deeper prefixes would only lengthen startup.
-                const int deep = gdn_ring ? std::min(verify_deep_prefix(n_ctx), 4095) : -1;
-                if (rows == 0 && rolls == 0 && deep > 0)
-                    rows = cuda_verify_failures(c, b, vocab, {deep}, CUDA_VERIFY_ROWS, blocks, true);
+                // Last, as they are the slow ones: cover full physical VERIFY submits in
+                // the blocks where the CUDA kernel changes, not only splits across a pad.
+                if (gdn_ring && rolls == 0)
+                    for (int deep : verify_hybrid_prefixes(n_ctx, CUDA_VERIFY_ROWS)) {
+                        if (rows != 0) break;
+                        if (deep > 0)
+                            rows = cuda_verify_failures(c, b, vocab, {deep}, CUDA_VERIFY_ROWS, blocks, true, true, n_ctx);
+                    }
                 llama_batch_ext_free(b);
             }
             llama_free(c);
@@ -1132,8 +1135,9 @@ int main(int argc, char ** argv) {
     // Match llama-server's recurrent checkpoint cuts: changing batch shape changes greedy IDs.
     const auto prefill_rows = [&](int frame, int prompt) {
         if (!snap_state || !first || !last) return frame;
-        const int rows = prompt_batch_rows(frame, prompt, (int) llama_n_batch(ctx), (int) llama_n_ubatch(ctx));
-        return q4_ring ? ring_prefill_rows(rows, (int) llama_n_ubatch(ctx), CUDA_VERIFY_ROWS) : rows;
+        const int n_ubatch = (int) llama_n_ubatch(ctx);
+        const int rows = prompt_batch_rows(frame, prompt, (int) llama_n_batch(ctx), n_ubatch);
+        return q4_ring ? ring_prefill_rows(rows, n_ubatch, CUDA_VERIFY_ROWS) : rows;
     };
 
     // component split: parts != all + multi-layer range -> each inbound
@@ -1331,6 +1335,7 @@ int main(int argc, char ** argv) {
 #ifdef HAVE_LLAMA_TOP2
     // The top-2 tie fallback rewinds a whole 4-row submit, one row deeper than the ring keeps.
     bool compact = verify_limit == CUDA_VERIFY_DENSE_ROWS && !q4_ring && !snap_state;
+
     llama_sampler * sampler = nullptr;
     auto detach = [&] {
         llama_synchronize(ctx);

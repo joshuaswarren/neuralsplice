@@ -78,6 +78,32 @@ int main() {
         const int p = verify_deep_prefix(n_ctx);
         if (p > 0) assert(p % 256 == 255);
     }
+    using Prefixes = std::array<int, 3>;
+    assert((verify_hybrid_prefixes(257, 8) == Prefixes{-1, -1, -1}));
+    assert((verify_hybrid_prefixes(258, 8) == Prefixes{-1, -1, 256}));
+    assert((verify_hybrid_prefixes(264, 8) == Prefixes{-1, -1, 256}));
+    assert((verify_hybrid_prefixes(265, 8) == Prefixes{-1, -1, 256}));
+    assert((verify_hybrid_prefixes(3849, 8) == Prefixes{-1, -1, 3840}));
+    assert((verify_hybrid_prefixes(4096, 8) == Prefixes{-1, -1, 4087}));
+    assert((verify_hybrid_prefixes(8200, 8) == Prefixes{4088, 8184, 8192}));
+    assert((verify_hybrid_prefixes(8400, 8) == Prefixes{4088, 8184, 8391}));
+    assert((verify_hybrid_prefixes(1 << 20, 8) == Prefixes{4088, 8184, 16376}));
+    for (int n_ctx = 258; n_ctx < 40000; ++n_ctx) {
+        const auto probes = verify_hybrid_prefixes(n_ctx, 8);
+        int previous = 255;
+        for (int p : probes) {
+            if (p < 0) continue;
+            const int width = std::min(8, n_ctx - p);
+            assert(p > previous && width >= 2 && kv_block_rows(p, width) == width);
+            previous = p;
+        }
+        for (int change : {4096, 8192}) {
+            bool checked = false;
+            for (int p : probes)
+                checked |= p >= change - 256 && p + std::min(8, n_ctx - p) <= change;
+            assert(checked == (n_ctx >= change - 256 + 2));
+        }
+    }
     // A recurrent state can be poisoned by a batch while all that batch's
     // logits remain exact. Starting at 255 makes a width-3 VERIFY submit 1+2.
     // Its next scalar row must read that state, not join the two-row tail.

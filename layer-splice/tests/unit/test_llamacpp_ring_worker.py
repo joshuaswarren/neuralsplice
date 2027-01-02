@@ -117,13 +117,19 @@ def test_batched_rounds_give_the_tokens_of_plain_decode(start, arch, miss):
     (("--kv-int8",), {}, False),
     ((), {"LS_Q4_SPLIT_VERIFY": "0"}, False),
     ((), {"FAKE_LLAMA_FAULT": "wide"}, True),
-    ((), {"FAKE_LLAMA_FAULT": "wide", "n_ctx": 900}, True),
+    ((), {"FAKE_LLAMA_FAULT": "wide", "n_ctx": 500}, True),
     ((), {"FAKE_LLAMA_FAULT": "deep"}, True),
+    ((), {"FAKE_LLAMA_FAULT": "deep", "n_ctx": 4200}, True),
+    ((), {"FAKE_LLAMA_FAULT": "deeper", "n_ctx": 32768}, True),
+    ((), {"FAKE_LLAMA_FAULT": "deeper", "n_ctx": 8400}, True),
+    ((), {"FAKE_LLAMA_FAULT": "wide", "n_ctx": 900}, True),
     ((), {"FAKE_LLAMA_FAULT": "after"}, True),
     ((), {"FAKE_LLAMA_FAULT": "replay"}, True),
     ((), {"FAKE_LLAMA_FAULT": "refuse"}, True),
 ], ids=["unpatched llama.cpp", "int8 KV", "opted out", "5 rows round differently",
         "the same in a context too short for the deep check", "rows differ past 4096 cells",
+        "the same in a context that ends just past them", "rows differ past 8192 cells",
+        "the same in a context that ends just past those", "a wide batch still under the deep checks",
         "a batch leaves another state", "a trim replays wrong rows", "trims refused"])
 def test_a_target_that_fails_the_check_keeps_one_row_per_pass(start, extra, env, tried):
     want = plain(start, PROMPT[:300], 60)
@@ -132,6 +138,81 @@ def test_a_target_that_fails_the_check_keeps_one_row_per_pass(start, extra, env,
         assert out == want and stats[1] > 0
         assert limit(worker) == 1
         assert ("-> off, snapshot path" in worker.text()) == tried
+
+
+def test_the_startup_check_reads_each_deep_prompt_once(start):
+    with start(*DRAFT, n_ctx=32768) as worker:
+        worker.start([0])  # answered once the startup check is over
+        assert limit(worker) == 8
+        long_reads = [sum(batch) for batch in worker.batches() if sum(batch) > 255]
+        assert long_reads == [4088, 8184, 16376]
+
+
+@pytest.mark.parametrize("fault, n_ctx, prefixes, caught, width", [
+    pytest.param("deep", 4096, [4087], 4087, 2, id="inclusive-4096"),
+    pytest.param("deeper", 8192, [4088, 8183], 8183, 2, id="inclusive-8192"),
+    pytest.param("deep", 3842, [3840], 3840, 2, id="short-terminal"),
+    pytest.param("first8", 3848, [3840], 3840, 8, id="first-band-eight-terminal"),
+    pytest.param("second8", 7944, [4088, 7936], 7936, 8, id="second-band-eight-terminal"),
+    pytest.param("deep", 4200, [4088, 4191], 4088, 2, id="past-4096"),
+    pytest.param("deeper", 8400, [4088, 8184, 8391], 8184, 2, id="past-8192"),
+    pytest.param("deep8", 8200, [4088, 8184, 8192], 8192, 8, id="deep-eight-terminal"),
+    pytest.param("deep8", 8400, [4088, 8184, 8391], 8391, 8, id="deep-eight-with-continuation"),
+])
+def test_hybrid_startup_checks_whole_batches_in_the_changed_kernel_band(start, fault, n_ctx, prefixes, caught, width):
+    """Catch faults at the inclusive padded lengths, and faults that require all eight rows in one submit."""
+    want = plain(start, PROMPT[:300], 60, n_ctx=n_ctx)
+    for inject in (False, True):
+        env = {"FAKE_LLAMA_FAULT": fault} if inject else {}
+        with start(*DRAFT, n_ctx=n_ctx, **env) as worker:
+            worker.start([0])  # answered once the startup check is over
+            expected = prefixes[:prefixes.index(caught) + 1] if inject else prefixes
+            assert [sum(batch) for batch in worker.batches() if sum(batch) > 255] == expected
+            out, _, _ = worker.managed(PROMPT[:300], 60, 7)
+            assert out == want
+            rows, rolls = (int(n) for n in re.search(r"calibration rows=(\d+) rollbacks=(\d+)", worker.text()).groups())
+            assert rolls == 0
+            assert (rows > 0) if inject else rows == 0
+            assert limit(worker) == (1 if inject else 8)
+            assert ("-> off, snapshot path" in worker.text()) == inject
+            assert (f"FAIL prefix={caught} width={width} " in worker.text()) == inject
+
+
+@pytest.mark.parametrize("fault, reads, admitted", [
+    ("image_half", 1, True),
+    ("image_quarter", 8, True),
+    ("image_huge", 8, True),
+    ("image_alloc", 8, True),
+    ("image_restore", 1, False),
+    ("image_partial", 1, False),
+])
+def test_prefix_image_failures_preserve_calibration_or_refuse_admission(start, fault, reads, admitted):
+    want = plain(start, PROMPT[:300], 60)
+    with start(*DRAFT, n_ctx=1024, FAKE_LLAMA_FAULT=fault) as worker:
+        worker.start([0])
+        assert [sum(batch) for batch in worker.batches() if sum(batch) > 255] == [1015] * reads
+        assert limit(worker) == (8 if admitted else 1)
+        assert ("calibration rows=0 rollbacks=0 (0 = exact) -> on" in worker.text()) == admitted
+        assert ("calibration rows=-1 rollbacks=0 (0 = exact) -> off, snapshot path" in worker.text()) == (not admitted)
+        out, _, _ = worker.managed(PROMPT[:300], 60, 7)
+        assert out == want
+
+
+def test_a_refused_trim_replays_the_request(start):
+    """The startup check passes, then llama.cpp refuses every trim. A managed round keeps no snapshot to go back to."""
+    want = plain(start, PROMPT[:600], 60)
+    with start(*DRAFT, FAKE_DRAFT_MISS=3, FAKE_LLAMA_FAULT="refuse_late") as worker:
+        worker.start([0])  # answered once the startup check is over
+        before = len(worker.batches())
+        out, stats, _ = worker.managed(PROMPT[:600], 60, 7)
+        assert out == want and stats[1] < stats[0]
+        assert limit(worker) == 8 and "refused at pos" in worker.text()
+        # Every replay reads the prompt in the batches it was first read in.
+        reads = [sum(batch) for batch in worker.batches()[before:]]
+        cuts = reads[:reads.index(4) + 1]
+        assert sum(cuts) == 600
+        starts = [i for i, rows in enumerate(reads) if rows == cuts[0]]
+        assert len(starts) > 1 and all(reads[i:i + len(cuts)] == cuts for i in starts)
 
 
 @pytest.mark.parametrize("arch", ["qwen35", "qwen4exp"])
@@ -178,13 +259,18 @@ def test_a_wire_verify_over_two_submits_can_be_trimmed_without_reading_the_promp
 REQUESTS = [PROMPT[:700], [*PROMPT[:700], 9, 8, 7], PROMPT[:300], PROMPT[:700]]
 
 
-def test_a_rewind_after_a_round_keeps_the_tokens(start):
-    """The ring allows one trim per batch. A second one, from the wire, has to rebuild the state.
-
-    Prompt reuse is off: a rebuild reads the prompt from row 0, in other batches than a resumed prompt had."""
-    want = [plain(start, prompt, 80) for prompt in REQUESTS]
-    with start(*DRAFT, FAKE_DRAFT_MISS=3, LS_LCP="0") as worker:
+@pytest.mark.parametrize("reuse", ["0", "1"], ids=["prompts read afresh", "prompts resumed from the cache"])
+def test_a_rewind_after_a_round_keeps_the_tokens(start, reuse):
+    """The ring allows one trim per batch. A second one, from the wire, has to rebuild the state."""
+    want = []
+    with start(LS_LCP=reuse) as worker:
+        for prompt in REQUESTS:
+            worker.start(prompt)
+            want.append(worker.plain(prompt, 80))
+    with start(*DRAFT, FAKE_DRAFT_MISS=3, LS_LCP=reuse) as worker:
+        worker.start(REQUESTS[0])
         for prompt, tokens in zip(REQUESTS, want, strict=True):
+            worker.start(prompt)
             assert worker.managed(prompt, 80, 7, rollback=True)[0] == tokens
         assert limit(worker) == 8 and "replaying history" in worker.text()
 
@@ -251,6 +337,9 @@ def test_the_patch_batches_every_architecture_the_worker_tries():
     """The worker asks for batches; llama-cuda-verify.patch has to run them row by row for the same models."""
     patch = (NATIVE / "llama-cuda-verify.patch").read_text(encoding="utf-8")
     gate = next(line for line in patch.splitlines() if line.startswith("+") and "n_tokens_all <= 9" in line)
+    # Nine rows were only ever measured on Qwen4. The startup check covers CUDA_VERIFY_ROWS.
+    checked = re.search(r"CUDA_VERIFY_ROWS = (\d+);", (NATIVE / "cuda_verify.h").read_text(encoding="utf-8"))[1]
+    assert f"(n_tokens_all <= {checked} || model.arch == LLM_ARCH_QWEN4EXP)" in patch
     tried = set(re.findall(r'!strcmp\(arch, "(\w+)"\)', (NATIVE / "verify_limit.h").read_text(encoding="utf-8")))
     assert tried == {"qwen4exp", "qwen35", "qwen35moe"}
     assert {name.lower() for name in re.findall(r"LLM_ARCH_(\w+)", gate)} == tried
