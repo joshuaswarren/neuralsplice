@@ -90,7 +90,7 @@ static void print_capabilities() {
     printf("cap=commit_trim %s\n",        eng ? "commit boundary + RESET only (mid-sequence trims refused)" : "stub");
     printf("cap=root %s\n",               eng ? "supported (worker-local prefix LRU)" : "stub");
     printf("cap=kv_precision %s\n",       eng ? "supported (fp16, int8)" : "stub");
-    printf("cap=slots %s\n",              eng ? "supported (--slots / --parallel N, 1..64; batched decode when N>1)" : "stub");
+    printf("cap=slots %s\n",              eng ? "absent (LSP1 serve requires --slots 1; batched multi-slot is benchmark-only via --slots-parity-test)" : "stub");
     printf("cap=pieces %s\n",             "supported (inline LSP1_HAS_PIECES with --tokenizer)");
     printf("wire=tokens [1,S] u32; argmax [1,1] u32 (+[1,1,V] fp16 on SEND_LOGITS); managed [1,emit,1] u32 + stats [1,6,1] u32\n");
 }
@@ -157,6 +157,7 @@ struct Q4LiteWorkerAdapter {
     strata::q4lite::Q4Dflash2Runner & df2_runner;
     const std::vector<const strata::q4lite::KvElastic *> & kv_els;
     int device = 0;
+    bool integrated_mem = false;
     bool use_df2;
     int tree_n;
     float eff_draft_conf;
@@ -174,8 +175,9 @@ struct Q4LiteWorkerAdapter {
     Q4LiteWorkerAdapter(strata::q4lite::Q4Engine& e, strata::q4lite::Q4Dflash2& d,
                         strata::q4lite::Q4Dflash2Runner& r,
                         const std::vector<const strata::q4lite::KvElastic *>& kvs,
-                        bool use, int tree, float conf, int dev = 0)
-        : eng(e), df2(d), df2_runner(r), kv_els(kvs), device(dev), use_df2(use), tree_n(tree), eff_draft_conf(conf) {
+                        bool use, int tree, float conf, int dev = 0, bool integrated = false)
+        : eng(e), df2(d), df2_runner(r), kv_els(kvs), device(dev), integrated_mem(integrated),
+          use_df2(use), tree_n(tree), eff_draft_conf(conf) {
         refresh_device_snap_budget();
         refresh_host_snap_budget();
     }
@@ -208,10 +210,7 @@ struct Q4LiteWorkerAdapter {
         m.free_bytes = static_cast<uint64_t>(free_b);
         m.total_bytes = static_cast<uint64_t>(total_b);
         m.used_bytes = m.total_bytes > m.free_bytes ? (m.total_bytes - m.free_bytes) : 0;
-        uint64_t ignored_total = 0;
-        bool unified = false;
-        (void)q4_free_device_bytes(device, &ignored_total, &unified);
-        m.integrated = unified;
+        m.integrated = integrated_mem;
         return m;
     }
 
@@ -521,8 +520,10 @@ static int parse_opts_and_run(int argc, char ** argv) {
         for (int c : active_concurrencies) {
             if (c > slots) slots = c;
         }
+    } else if (slots > 1) {
+        die("--slots > 1 is only supported with --slots-parity-test (LSP1 serve loop is single-slot)");
     } else if (model_path.empty() || session.empty() || chan_in.empty() || chan_out.empty()) {
-        die("usage: ls-worker-strata-q4 --model PACK.strata --session S --chan-in IN --chan-out OUT [--slots N|--parallel N] [--ple-gguf PLE] [--draft-model DF2] [--tokenizer TOK.json] [--no-draft] [--ready-file F]");
+        die("usage: ls-worker-strata-q4 --model PACK.strata --session S --chan-in IN --chan-out OUT [--ple-gguf PLE] [--draft-model DF2] [--tokenizer TOK.json] [--no-draft] [--ready-file F]");
     }
 
     max_ctx = ls_q4_effective_max_ctx(max_ctx, slots, kv_format);
@@ -569,16 +570,18 @@ static int parse_opts_and_run(int argc, char ** argv) {
 
     uint64_t total0 = 0;
     bool integrated = false;
-    const uint64_t baseline_free_bytes = q4_free_device_bytes(device, &total0, &integrated);
-    const uint64_t baseline_used_bytes =
-        (total0 > baseline_free_bytes) ? (total0 - baseline_free_bytes) : 0;
+    (void)strata::q4lite::q4_free_device_bytes(device, &total0, &integrated);
+    // Use cudaMemGetInfo for both baseline and peak samples so the delta uses one
+    // consistent memory accounting basis on discrete and unified-memory GPUs.
+    size_t base_cuda_free = 0, base_cuda_total = 0;
+    uint64_t baseline_used_bytes = 0;
+    if (cudaMemGetInfo(&base_cuda_free, &base_cuda_total) == cudaSuccess &&
+        base_cuda_total > base_cuda_free) {
+        baseline_used_bytes = static_cast<uint64_t>(base_cuda_total - base_cuda_free);
+    }
 
     const bool want_df2 = !no_draft && !draft_path.empty() && (slots == 1) &&
                           (!slots_parity_test || (allow_draft && active_concurrencies.size() == 1 && active_concurrencies[0] == 1));
-    if (slots > 1 && !slots_parity_test) {
-        no_draft = true;
-        fprintf(stderr, "ls-worker-strata-q4: slots=%d using batched decode path (DFlash2 drafter disabled)\n", slots);
-    }
     if (!vram_reserve_set) {
         vram_reserve_mb = want_df2 ? 4000 : 2048;
     }
@@ -808,7 +811,7 @@ static int parse_opts_and_run(int argc, char ** argv) {
         st_opts.lockstep_ttft = lockstep_ttft;
         st_opts.baseline_used_bytes = baseline_used_bytes;
         st_opts.model_resident_bytes = model_resident;
-        Q4LiteWorkerAdapter parity_adapter{ eng, df2, df2_runner, kv_el_all, want_df2, tree_n, eff_draft_conf, device };
+        Q4LiteWorkerAdapter parity_adapter{ eng, df2, df2_runner, kv_el_all, want_df2, tree_n, eff_draft_conf, device, integrated };
         const int rc = ls_q4_run_slots_parity_selftest_ex(
             parity_adapter, prompts, gen_tokens, kv_format, st_opts, nullptr);
         cudaDeviceSynchronize();
@@ -829,7 +832,7 @@ static int parse_opts_and_run(int argc, char ** argv) {
     fprintf(stderr, "ls-worker-strata-q4: serving session=%s in=%s out=%s\n",
             session.c_str(), chan_in.c_str(), chan_out.c_str());
 
-    Q4LiteWorkerAdapter adapter{ eng, df2, df2_runner, kv_el_all, use_df2, tree_n, eff_draft_conf, device };
+    Q4LiteWorkerAdapter adapter{ eng, df2, df2_runner, kv_el_all, use_df2, tree_n, eff_draft_conf, device, integrated };
     const LsStrataQ4Stats st = ls_strata_q4_serve(adapter, in, out, pt, eog_ids, &g_stop);
 
     if (!report_path.empty()) {

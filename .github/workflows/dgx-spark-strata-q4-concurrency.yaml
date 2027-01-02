@@ -61,7 +61,7 @@ jobs:
           set -euo pipefail
           python3 -m pytest -q tools/test_dgx_spark_strata_q4_gate.py
 
-      - name: Exercise one-command receipt write and verify in CI
+      - name: Exercise synthetic CI receipt write and verify (must fail without --allow-synthetic)
         run: |
           set -euo pipefail
           python3 tools/dgx_spark_strata_q4_gate.py \
@@ -70,12 +70,18 @@ jobs:
             --prompts receipts/2026-12-17-gb10-strata-mtp-panel/strata-prompts.txt \
             --concurrencies 1,2,4,8 \
             --gen 32 \
-            --out "$RUNNER_TEMP/g67-strata-q4-gate-receipt.json"
+            --out "$RUNNER_TEMP/g67-strata-q4-synthetic-ci-receipt.json"
+          if python3 tools/dgx_spark_strata_q4_gate.py \
+            --verify "$RUNNER_TEMP/g67-strata-q4-synthetic-ci-receipt.json"; then
+            echo "ERROR: plain --verify must reject synthetic CI receipt" >&2
+            exit 1
+          fi
           python3 tools/dgx_spark_strata_q4_gate.py \
-            --verify "$RUNNER_TEMP/g67-strata-q4-gate-receipt.json"
+            --verify "$RUNNER_TEMP/g67-strata-q4-synthetic-ci-receipt.json" \
+            --allow-synthetic
 
       - uses: actions/upload-artifact@v4
         with:
-          name: g67-strata-q4-gate-receipt
-          path: ${{ runner.temp }}/g67-strata-q4-gate-receipt.json
+          name: g67-strata-q4-synthetic-ci-receipt
+          path: ${{ runner.temp }}/g67-strata-q4-synthetic-ci-receipt.json
           if-no-files-found: error

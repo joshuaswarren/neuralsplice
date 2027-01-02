@@ -68,6 +68,14 @@ DEFAULT_MIN_C1_AGG_TPS = 60.0
 DEFAULT_MIN_C8_AGG_TPS = 115.0
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_SYNTHETIC_WORKERS = frozenset({"test_strata_q4_worker"})
+_SYNTHETIC_MODELS = frozenset({"fake-multislot-q4", "synthetic-fake-multislot-q4"})
+_RATE_REL_TOL = 0.005
+_RATE_ABS_TOL = 0.05
+
+
+def _rates_consistent(reported: float, derived: float) -> bool:
+    return abs(reported - derived) <= max(_RATE_ABS_TOL, _RATE_REL_TOL * abs(derived))
 
 
 class GateInputError(ValueError):
@@ -184,7 +192,12 @@ class GpuMemorySampler:
         return round(self.peak_mib / 1024.0, 3)
 
 
-def _parse_worker_group(raw: Mapping[str, Any], expected_c: int) -> dict[str, Any]:
+def _parse_worker_group(
+    raw: Mapping[str, Any],
+    expected_c: int,
+    *,
+    worker_failed: bool = False,
+) -> dict[str, Any]:
     """Convert one worker parity/selftest group record into the canonical receipt level schema."""
     c = raw.get("concurrency", raw.get("slots"))
     if isinstance(c, bool) or not isinstance(c, int) or c != expected_c:
@@ -203,41 +216,50 @@ def _parse_worker_group(raw: Mapping[str, Any], expected_c: int) -> dict[str, An
 
     decode_s = raw.get("decode_s")
     prefill_s = raw.get("prefill_s")
-    if not _is_finite_number(decode_s) or float(decode_s) < 0.0:
-        raise GateInputError(f"c={expected_c}: decode_s must be finite and >= 0, got {decode_s!r}")
+    if not _is_finite_number(decode_s) or float(decode_s) <= 0.0:
+        raise GateInputError(f"c={expected_c}: decode_s must be finite and > 0, got {decode_s!r}")
     if not _is_finite_number(prefill_s) or float(prefill_s) < 0.0:
         raise GateInputError(f"c={expected_c}: prefill_s must be finite and >= 0, got {prefill_s!r}")
     decode_sf = float(decode_s)
     prefill_sf = float(prefill_s)
     tokens_per_req_raw = raw.get("tokens_per_request", 0)
-    tokens_per_req = (
-        int(tokens_per_req_raw)
-        if isinstance(tokens_per_req_raw, int) and not isinstance(tokens_per_req_raw, bool) and tokens_per_req_raw > 0
-        else None
-    )
+    if (
+        isinstance(tokens_per_req_raw, bool)
+        or not isinstance(tokens_per_req_raw, int)
+        or tokens_per_req_raw < 2
+    ):
+        raise GateInputError(
+            f"c={expected_c}: tokens_per_request must be integer >= 2, got {tokens_per_req_raw!r}"
+        )
+    tokens_per_req = int(tokens_per_req_raw)
 
-    # Aggregate & per-request decode throughput.
+    # Derive canonical decode rates directly from raw measurements (gen - 1) / decode_s
+    # so rounding in native text serialization can never push a sub-threshold run across a floor.
+    decoded_tokens = tokens_per_req - 1
+    derived_per_req = float(decoded_tokens) / decode_sf
+    derived_agg = float(expected_c) * derived_per_req
+
     agg_raw = raw.get("aggregate_tok_s", raw.get("agg_wall_tps"))
-    if agg_raw is None:
-        if decode_sf <= 0.0:
-            raise GateInputError(f"c={expected_c}: decode_s must be > 0 when aggregate_tok_s is absent")
-        if tokens_per_req is None or tokens_per_req < 2:
+    if agg_raw is not None:
+        if not _is_finite_number(agg_raw) or float(agg_raw) <= 0.0:
+            raise GateInputError(f"c={expected_c}: invalid aggregate_tok_s {agg_raw!r}")
+        if not _rates_consistent(float(agg_raw), derived_agg):
             raise GateInputError(
-                f"c={expected_c}: tokens_per_request >= 2 required when aggregate_tok_s is absent"
+                f"c={expected_c}: reported aggregate_tok_s {float(agg_raw):.6f} disagrees with "
+                f"derived {derived_agg:.6f} ({expected_c}*{decoded_tokens}/{decode_sf:.9f})"
             )
-        aggregate_tok_s = (expected_c * (tokens_per_req - 1)) / decode_sf
-    elif _is_finite_number(agg_raw) and float(agg_raw) > 0.0:
-        aggregate_tok_s = float(agg_raw)
-    else:
-        raise GateInputError(f"c={expected_c}: invalid aggregate_tok_s {agg_raw!r}")
+    aggregate_tok_s = derived_agg
 
     per_req_raw = raw.get("per_request_tok_s", raw.get("c1_wall_tps"))
-    if per_req_raw is None:
-        per_request_tok_s = aggregate_tok_s / float(expected_c)
-    elif _is_finite_number(per_req_raw) and float(per_req_raw) > 0.0:
-        per_request_tok_s = float(per_req_raw)
-    else:
-        raise GateInputError(f"c={expected_c}: invalid per_request_tok_s {per_req_raw!r}")
+    if per_req_raw is not None:
+        if not _is_finite_number(per_req_raw) or float(per_req_raw) <= 0.0:
+            raise GateInputError(f"c={expected_c}: invalid per_request_tok_s {per_req_raw!r}")
+        if not _rates_consistent(float(per_req_raw), derived_per_req):
+            raise GateInputError(
+                f"c={expected_c}: reported per_request_tok_s {float(per_req_raw):.6f} disagrees with "
+                f"derived {derived_per_req:.6f} ({decoded_tokens}/{decode_sf:.9f})"
+            )
+    per_request_tok_s = derived_per_req
 
     # TTFT: prefer explicit ttft_s object with per_request array (or legacy ttft_ms);
     # fall back to prefill_s with a minimum positive floor for sub-microsecond stub clocks.
@@ -290,35 +312,47 @@ def _parse_worker_group(raw: Mapping[str, Any], expected_c: int) -> dict[str, An
     else:
         gpu_gib_val = None
 
+    first_diff_prompt = raw.get("first_diff_prompt", -1)
+    first_diff_obj = (
+        {
+            "prompt": first_diff_prompt,
+            "token_index": raw.get("first_diff_tok"),
+            "solo_token": raw.get("first_diff_solo"),
+            "batch_token": raw.get("first_diff_batch"),
+        }
+        if first_diff_prompt is not None
+        and not isinstance(first_diff_prompt, bool)
+        and int(first_diff_prompt) >= 0
+        else None
+    )
+    parity_pass = (
+        not worker_failed
+        and first_diff_obj is None
+        and identical == total
+        and total == expected_c
+    )
+
     return {
         "concurrency": expected_c,
         "eo.slots": eo_slots,
         "requests": total,
         "tokens_per_request": tokens_per_req,
-        "aggregate_tok_s": round(aggregate_tok_s, 3),
-        "per_request_tok_s": round(per_request_tok_s, 3),
-        "aggregate_gpu_tok_s": round(float(raw["agg_gpu_tps"]), 3) if _is_finite_number(raw.get("agg_gpu_tps")) else None,
-        "per_request_gpu_tok_s": round(float(raw["c1_gpu_tps"]), 3) if _is_finite_number(raw.get("c1_gpu_tps")) else None,
+        "aggregate_tok_s": round(aggregate_tok_s, 6),
+        "per_request_tok_s": round(per_request_tok_s, 6),
+        "aggregate_gpu_tok_s": round(float(raw["agg_gpu_tps"]), 6) if _is_finite_number(raw.get("agg_gpu_tps")) else None,
+        "per_request_gpu_tok_s": round(float(raw["c1_gpu_tps"]), 6) if _is_finite_number(raw.get("c1_gpu_tps")) else None,
         "ttft_ms": ttft_ms_block,
         "gpu_gib": gpu_gib_val,
+        "gpu_mem_source": raw.get("gpu_mem_source"),
         "state_mib": round(float(raw["state_mib"]), 3) if _is_finite_number(raw.get("state_mib")) else None,
-        "prefill_s": round(prefill_sf, 6),
-        "decode_s": round(decode_sf, 6),
+        "prefill_s": round(prefill_sf, 9),
+        "decode_s": round(decode_sf, 9),
         "parity": {
             "identical": identical,
             "total": total,
             "ratio": round(identical / total, 6) if total > 0 else 0.0,
-            "pass": (identical == total and total > 0),
-            "first_diff": (
-                {
-                    "prompt": raw.get("first_diff_prompt"),
-                    "token_index": raw.get("first_diff_tok"),
-                    "solo_token": raw.get("first_diff_solo"),
-                    "batch_token": raw.get("first_diff_batch"),
-                }
-                if raw.get("first_diff_prompt", -1) is not None and int(raw.get("first_diff_prompt", -1)) >= 0
-                else None
-            ),
+            "pass": parity_pass,
+            "first_diff": first_diff_obj,
         },
     }
 
@@ -333,6 +367,8 @@ def _combine_matched_levels(
     prompts_file: str,
     gen_tokens: int,
     mode: str,
+    measurement_kind: str = "hardware",
+    host_target: str = "dgx-spark",
     min_c1_agg_tps: float = DEFAULT_MIN_C1_AGG_TPS,
     min_c8_agg_tps: float = DEFAULT_MIN_C8_AGG_TPS,
     notes: Sequence[str] = (),
@@ -340,17 +376,20 @@ def _combine_matched_levels(
     levels: dict[str, dict[str, Any]] = {}
     for row in level_rows:
         c = int(row["concurrency"])
+        if str(c) in levels:
+            raise GateInputError(f"duplicate concurrency level c={c}")
         levels[str(c)] = dict(row)
 
     receipt: dict[str, Any] = {
         "schema": SCHEMA,
         "goal": GOAL,
+        "measurement_kind": measurement_kind,
         "created_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "commit": commit,
         "host": {
             "system": platform.system(),
             "machine": platform.machine(),
-            "target": "dgx-spark",
+            "target": host_target,
         },
         "engine": "strata-q4",
         "model": model,
@@ -372,7 +411,7 @@ def _combine_matched_levels(
     if notes:
         receipt["notes"] = list(notes)
 
-    checks = evaluate_receipt(receipt)
+    checks = evaluate_receipt(receipt, allow_synthetic=(measurement_kind == "synthetic"))
     receipt["checks"] = checks
     receipt["verdict"] = "pass" if checks["pass"] else "fail"
     return receipt
@@ -383,15 +422,72 @@ def evaluate_receipt(
     *,
     min_c1_agg_tps: float | None = None,
     min_c8_agg_tps: float | None = None,
+    allow_synthetic: bool = False,
 ) -> dict[str, Any]:
     """Strictly evaluate a G67 Strata Q4 concurrency gate receipt (fail-closed)."""
     failures: list[str] = []
 
     if not isinstance(receipt, Mapping):
-        return {"pass": False, "failures": ["receipt root must be a JSON object"]}
+        return {
+            "pass": False,
+            "c1_aggregate_tok_s": None,
+            "c1_min_aggregate_tok_s": DEFAULT_MIN_C1_AGG_TPS,
+            "c8_aggregate_tok_s": None,
+            "c8_min_aggregate_tok_s": DEFAULT_MIN_C8_AGG_TPS,
+            "parity_ratio": 0.0,
+            "missing_concurrencies": [str(c) for c in DEFAULT_CONCURRENCIES],
+            "failures": ["receipt root must be a JSON object"],
+        }
 
     if receipt.get("schema") != SCHEMA:
         failures.append(f"unexpected schema: {receipt.get('schema')!r} (expected {SCHEMA!r})")
+
+    if receipt.get("engine") != "strata-q4":
+        failures.append(f"unexpected engine: {receipt.get('engine')!r} (expected 'strata-q4')")
+
+    mode = receipt.get("mode")
+    if mode not in ("parity-test", "sweep"):
+        failures.append(f"unexpected mode: {mode!r} (expected 'parity-test' or 'sweep')")
+
+    measurement_kind = receipt.get("measurement_kind")
+    if measurement_kind not in ("hardware", "synthetic"):
+        failures.append(
+            f"invalid or missing measurement_kind: {measurement_kind!r} (expected 'hardware' or 'synthetic')"
+        )
+    elif measurement_kind == "synthetic" and not allow_synthetic:
+        failures.append(
+            "synthetic receipt rejected (pass --allow-synthetic only for offline CI verification)"
+        )
+
+    model = receipt.get("model")
+    if not _is_nonempty_str(model):
+        failures.append(f"missing or empty model: {model!r}")
+
+    worker = receipt.get("worker")
+    if not _is_nonempty_str(worker):
+        failures.append(f"missing or empty worker: {worker!r}")
+
+    host = receipt.get("host")
+    if not isinstance(host, Mapping):
+        failures.append("missing or invalid host object")
+        host = {}
+
+    if measurement_kind == "hardware":
+        if mode != "parity-test":
+            failures.append(f"hardware receipt must use mode='parity-test', got {mode!r}")
+        if host.get("target") != "dgx-spark":
+            failures.append(f"hardware receipt host.target must be 'dgx-spark', got {host.get('target')!r}")
+        if _is_nonempty_str(worker) and Path(str(worker)).name in _SYNTHETIC_WORKERS:
+            failures.append(f"hardware receipt cannot use synthetic worker {worker!r}")
+        if _is_nonempty_str(model) and str(model).strip() in _SYNTHETIC_MODELS:
+            failures.append(f"hardware receipt cannot use synthetic model {model!r}")
+
+    gen_tokens_raw = receipt.get("gen_tokens")
+    gen_tokens: int | None = None
+    if isinstance(gen_tokens_raw, bool) or not isinstance(gen_tokens_raw, int) or gen_tokens_raw < 2:
+        failures.append(f"invalid or missing gen_tokens: {gen_tokens_raw!r} (expected integer >= 2)")
+    else:
+        gen_tokens = int(gen_tokens_raw)
 
     commit = receipt.get("commit")
     if not _is_nonempty_str(commit) or commit.strip().lower() == "unknown" or any(ch not in _HEX_CHARS for ch in commit.strip()) or len(commit.strip()) < 7:
@@ -450,7 +546,9 @@ def evaluate_receipt(
 
     c1_agg: float | None = None
     c1_per_req: float | None = None
+    c1_derived: float | None = None
     c8_agg: float | None = None
+    c8_derived: float | None = None
     parity_ratios: list[float] = []
 
     for c in DEFAULT_CONCURRENCIES:
@@ -475,23 +573,56 @@ def evaluate_receipt(
                 failures.append(f"c={c}: top-level eo.slots mismatch (expected {c}, got {top_val!r})")
 
         reqs = entry.get("requests")
-        if isinstance(reqs, bool) or not isinstance(reqs, int) or reqs < c:
-            failures.append(f"c={c}: requests must be integer >= {c}, got {reqs!r}")
+        if isinstance(reqs, bool) or not isinstance(reqs, int) or reqs != c:
+            failures.append(f"c={c}: requests must equal concurrency {c}, got {reqs!r}")
+
+        toks_per_req = entry.get("tokens_per_request")
+        if isinstance(toks_per_req, bool) or not isinstance(toks_per_req, int) or toks_per_req < 2:
+            failures.append(f"c={c}: tokens_per_request must be integer >= 2, got {toks_per_req!r}")
+            toks_per_req = None
+        elif gen_tokens is not None and toks_per_req != gen_tokens:
+            failures.append(
+                f"c={c}: tokens_per_request {toks_per_req} does not match receipt gen_tokens {gen_tokens}"
+            )
+
+        decode_s = entry.get("decode_s")
+        derived_per_req: float | None = None
+        derived_agg: float | None = None
+        if not _is_finite_number(decode_s) or float(decode_s) <= 0.0:
+            failures.append(f"c={c}: decode_s must be finite > 0, got {decode_s!r}")
+        elif toks_per_req is not None:
+            derived_per_req = float(toks_per_req - 1) / float(decode_s)
+            derived_agg = float(c) * derived_per_req
+            if c == 1:
+                c1_derived = derived_agg
+            elif c == 8:
+                c8_derived = derived_agg
 
         agg = entry.get("aggregate_tok_s")
         per_req = entry.get("per_request_tok_s")
         if not _is_finite_number(agg) or float(agg) <= 0.0:
             failures.append(f"c={c}: aggregate_tok_s must be finite > 0, got {agg!r}")
         else:
+            agg_f = float(agg)
+            if derived_agg is not None and not _rates_consistent(agg_f, derived_agg):
+                failures.append(
+                    f"c={c}: aggregate_tok_s {agg_f:.6f} disagrees with derived {derived_agg:.6f} from decode_s={float(decode_s):.9f}"
+                )
             if c == 1:
-                c1_agg = float(agg)
+                c1_agg = agg_f
             elif c == 8:
-                c8_agg = float(agg)
+                c8_agg = agg_f
 
         if not _is_finite_number(per_req) or float(per_req) <= 0.0:
             failures.append(f"c={c}: per_request_tok_s must be finite > 0, got {per_req!r}")
-        elif c == 1:
-            c1_per_req = float(per_req)
+        else:
+            per_req_f = float(per_req)
+            if derived_per_req is not None and not _rates_consistent(per_req_f, derived_per_req):
+                failures.append(
+                    f"c={c}: per_request_tok_s {per_req_f:.6f} disagrees with derived {derived_per_req:.6f} from decode_s={float(decode_s):.9f}"
+                )
+            if c == 1:
+                c1_per_req = per_req_f
 
         ttft = entry.get("ttft_ms")
         if not isinstance(ttft, Mapping):
@@ -519,31 +650,46 @@ def evaluate_receipt(
             ident = parity.get("identical")
             total = parity.get("total")
             ratio = parity.get("ratio")
+            first_diff = parity.get("first_diff")
             if isinstance(ident, bool) or not isinstance(ident, int) or ident < 0:
                 failures.append(f"c={c}: invalid parity.identical {ident!r}")
-            if isinstance(total, bool) or not isinstance(total, int) or total < c:
-                failures.append(f"c={c}: invalid parity.total {total!r}")
-            computed_ratio = (float(ident) / float(total)) if isinstance(ident, int) and isinstance(total, int) and total > 0 and not isinstance(ident, bool) and not isinstance(total, bool) else 0.0
-            if not _is_finite_number(ratio) or abs(float(ratio) - computed_ratio) > 1e-4:
+            if isinstance(total, bool) or not isinstance(total, int) or total != c:
+                failures.append(f"c={c}: parity.total must equal concurrency {c}, got {total!r}")
+            if isinstance(reqs, int) and not isinstance(reqs, bool) and isinstance(total, int) and not isinstance(total, bool) and total != reqs:
+                failures.append(f"c={c}: parity.total {total} does not cover all requests ({reqs})")
+            computed_ratio = (
+                float(ident) / float(total)
+                if isinstance(ident, int) and isinstance(total, int) and total > 0
+                and not isinstance(ident, bool) and not isinstance(total, bool)
+                else 0.0
+            )
+            if not _is_finite_number(ratio) or abs(float(ratio) - computed_ratio) > 1e-6:
                 failures.append(f"c={c}: parity.ratio {ratio!r} disagrees with identical/total ({computed_ratio:.6f})")
-            parity_ratios.append(computed_ratio)
+            if _is_finite_number(ratio) and float(ratio) < 1.0:
+                failures.append(f"c={c}: parity.ratio {float(ratio):.6f} < 1.0")
+            if first_diff is not None:
+                failures.append(f"c={c}: token parity mismatch: explicit first_diff present ({first_diff!r})")
+            parity_ratios.append(min(computed_ratio, float(ratio)) if _is_finite_number(ratio) else computed_ratio)
             if computed_ratio < 1.0 or parity.get("pass") is not True or ident != total:
                 failures.append(
                     f"c={c}: token parity mismatch ({ident}/{total}, ratio={computed_ratio:.4f}, pass={parity.get('pass')!r})"
                 )
 
-    if c1_agg is not None and c1_agg < eff_c1_floor:
-        failures.append(f"c=1 aggregate tok/s {c1_agg:.2f} < {eff_c1_floor:.2f}")
+    c1_effective = min(v for v in (c1_agg, c1_derived) if v is not None) if (c1_agg is not None or c1_derived is not None) else None
+    c8_effective = min(v for v in (c8_agg, c8_derived) if v is not None) if (c8_agg is not None or c8_derived is not None) else None
+
+    if c1_effective is not None and c1_effective < eff_c1_floor:
+        failures.append(f"c=1 aggregate tok/s {c1_effective:.6f} < {eff_c1_floor:.2f}")
     if c1_per_req is not None and c1_per_req < eff_c1_floor:
-        failures.append(f"c=1 per-request decode tok/s {c1_per_req:.2f} < {eff_c1_floor:.2f}")
-    if c8_agg is not None and c8_agg < eff_c8_floor:
-        failures.append(f"c=8 aggregate tok/s {c8_agg:.2f} < {eff_c8_floor:.2f}")
+        failures.append(f"c=1 per-request decode tok/s {c1_per_req:.6f} < {eff_c1_floor:.2f}")
+    if c8_effective is not None and c8_effective < eff_c8_floor:
+        failures.append(f"c=8 aggregate tok/s {c8_effective:.6f} < {eff_c8_floor:.2f}")
 
     return {
         "pass": len(failures) == 0,
-        "c1_aggregate_tok_s": round(c1_agg, 3) if c1_agg is not None else None,
+        "c1_aggregate_tok_s": round(c1_effective, 6) if c1_effective is not None else None,
         "c1_min_aggregate_tok_s": eff_c1_floor,
-        "c8_aggregate_tok_s": round(c8_agg, 3) if c8_agg is not None else None,
+        "c8_aggregate_tok_s": round(c8_effective, 6) if c8_effective is not None else None,
         "c8_min_aggregate_tok_s": eff_c8_floor,
         "parity_ratio": round(min(parity_ratios), 6) if parity_ratios else 0.0,
         "missing_concurrencies": missing,
@@ -556,6 +702,7 @@ def verify_receipt_file(
     *,
     min_c1_agg_tps: float | None = None,
     min_c8_agg_tps: float | None = None,
+    allow_synthetic: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     if not path.is_file():
         raise GateInputError(f"receipt file not found: {path}")
@@ -563,7 +710,12 @@ def verify_receipt_file(
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise GateInputError(f"unreadable JSON receipt {path}: {exc}") from exc
-    checks = evaluate_receipt(doc, min_c1_agg_tps=min_c1_agg_tps, min_c8_agg_tps=min_c8_agg_tps)
+    checks = evaluate_receipt(
+        doc,
+        min_c1_agg_tps=min_c1_agg_tps,
+        min_c8_agg_tps=min_c8_agg_tps,
+        allow_synthetic=allow_synthetic,
+    )
     return bool(checks["pass"]), checks
 
 
@@ -642,13 +794,20 @@ def _run_worker_level_parity_test(
         raise GateInputError(f"invalid worker JSON at c={concurrency}: {exc}") from exc
 
     groups = worker_doc.get("groups")
-    if not isinstance(groups, list) or not groups:
-        raise GateInputError(f"worker report at c={concurrency} has no groups")
+    if not isinstance(groups, list) or len(groups) != 1:
+        raise GateInputError(
+            f"worker report at c={concurrency} must contain exactly 1 group, got {len(groups) if isinstance(groups, list) else type(groups).__name__}"
+        )
     raw_group = dict(groups[0])
     raw_group["tokens_per_request"] = int(worker_doc.get("gen", gen_tokens))
     if raw_group.get("gpu_gib") is None and smi_peak_gib is not None:
         raw_group["gpu_gib"] = smi_peak_gib
-    return _parse_worker_group(raw_group, concurrency)
+    worker_failed = (
+        done.returncode != 0
+        or worker_doc.get("pass") is not True
+        or worker_doc.get("identical") != worker_doc.get("total")
+    )
+    return _parse_worker_group(raw_group, concurrency, worker_failed=worker_failed)
 
 
 def _run_worker_sweep_parity_test(
@@ -688,12 +847,31 @@ def _run_worker_sweep_parity_test(
     groups = worker_doc.get("groups")
     if not isinstance(groups, list):
         raise GateInputError("worker sweep report missing groups")
+    expected_set = set(concurrencies)
+    seen: set[int] = set()
     parsed: list[dict[str, Any]] = []
+    any_group_failed = False
     for raw in groups:
-        c = int(raw.get("concurrency", raw.get("slots", 0)))
+        c = raw.get("concurrency", raw.get("slots"))
+        if isinstance(c, bool) or not isinstance(c, int) or c not in expected_set:
+            raise GateInputError(f"worker sweep returned unexpected concurrency {c!r}")
+        if c in seen:
+            raise GateInputError(f"worker sweep returned duplicate concurrency c={c}")
+        seen.add(c)
         row = dict(raw)
         row["tokens_per_request"] = int(worker_doc.get("gen", gen_tokens))
-        parsed.append(_parse_worker_group(row, c))
+        parsed_row = _parse_worker_group(row, c)
+        if not parsed_row["parity"]["pass"]:
+            any_group_failed = True
+        parsed.append(parsed_row)
+    top_failed = (
+        done.returncode != 0
+        or worker_doc.get("pass") is not True
+        or worker_doc.get("identical") != worker_doc.get("total")
+    )
+    if top_failed and not any_group_failed:
+        for row in parsed:
+            row["parity"]["pass"] = False
     return parsed
 
 
@@ -709,13 +887,32 @@ def run_gate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if not worker_path.is_file():
         raise GateInputError(f"worker binary not found: {worker_path}")
     if args.mode == "parity-test" and not args.model:
-        if worker_path.name == "test_strata_q4_worker":
+        if worker_path.name in _SYNTHETIC_WORKERS:
             args.mode = "sweep"
         else:
             raise GateInputError("--model is required in parity-test mode")
 
+    if args.mode == "sweep":
+        if args.model:
+            raise GateInputError(
+                "--mode sweep runs the synthetic offline worker and cannot be attributed to a real --model"
+            )
+        measurement_kind = "synthetic"
+        host_target = "synthetic-cpu"
+        model_label = "synthetic-fake-multislot-q4"
+    else:
+        if worker_path.name in _SYNTHETIC_WORKERS:
+            raise GateInputError(
+                f"synthetic worker {worker_path.name!r} cannot run in hardware parity-test mode"
+            )
+        model_path = Path(args.model)
+        if not model_path.is_file():
+            raise GateInputError(f"model file not found: {model_path}")
+        measurement_kind = "hardware"
+        host_target = "dgx-spark"
+        model_label = str(model_path)
+
     commit = args.commit.strip() if args.commit else _git_commit()
-    model_label = args.model or "fake-multislot-q4"
     kv_format = args.kv
 
     with tempfile.TemporaryDirectory(prefix="g67-strata-q4-") as tmp:
@@ -759,6 +956,8 @@ def run_gate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         prompts_file=str(prompts_path),
         gen_tokens=args.gen,
         mode=args.mode,
+        measurement_kind=measurement_kind,
+        host_target=host_target,
         min_c1_agg_tps=args.min_c1_tps,
         min_c8_agg_tps=args.min_c8_tps,
         notes=args.note,
@@ -792,75 +991,83 @@ def _parse_concurrencies_arg(raw: str) -> tuple[int, ...]:
 
 def valid_fixture(*, commit: str = "0123456789abcdef0123456789abcdef01234567") -> dict[str, Any]:
     """Canonical passing DGX Spark Strata Q4 c=1/2/4/8 fixture for tests & CI controls."""
+    # All rates satisfy the exact native decode convention: c * (gen_tokens - 1) / decode_s.
+    gen_tokens = 128
+    dec_toks = gen_tokens - 1
     levels = {
         "1": {
             "concurrency": 1,
             "eo.slots": 1,
             "requests": 1,
-            "tokens_per_request": 128,
+            "tokens_per_request": gen_tokens,
             "aggregate_tok_s": 64.5,
             "per_request_tok_s": 64.5,
             "aggregate_gpu_tok_s": 65.2,
             "per_request_gpu_tok_s": 65.2,
             "ttft_ms": {"mean": 142.0, "p50": 142.0, "p95": 142.0, "max": 142.0, "per_request": [142.0]},
             "gpu_gib": 21.45,
+            "gpu_mem_source": "cuda-delta",
             "state_mib": 128.0,
             "prefill_s": 0.142,
-            "decode_s": 1.984496,
+            "decode_s": round(1 * dec_toks / 64.5, 9),
             "parity": {"identical": 1, "total": 1, "ratio": 1.0, "pass": True, "first_diff": None},
         },
         "2": {
             "concurrency": 2,
             "eo.slots": 2,
             "requests": 2,
-            "tokens_per_request": 128,
+            "tokens_per_request": gen_tokens,
             "aggregate_tok_s": 102.4,
             "per_request_tok_s": 51.2,
             "aggregate_gpu_tok_s": 104.1,
             "per_request_gpu_tok_s": 52.05,
             "ttft_ms": {"mean": 218.5, "p50": 218.5, "p95": 221.0, "max": 221.0, "per_request": [216.0, 221.0]},
             "gpu_gib": 22.18,
+            "gpu_mem_source": "cuda-delta",
             "state_mib": 256.0,
             "prefill_s": 0.437,
-            "decode_s": 2.5,
+            "decode_s": round(2 * dec_toks / 102.4, 9),
             "parity": {"identical": 2, "total": 2, "ratio": 1.0, "pass": True, "first_diff": None},
         },
         "4": {
             "concurrency": 4,
             "eo.slots": 4,
             "requests": 4,
-            "tokens_per_request": 128,
+            "tokens_per_request": gen_tokens,
             "aggregate_tok_s": 138.8,
             "per_request_tok_s": 34.7,
             "aggregate_gpu_tok_s": 141.2,
             "per_request_gpu_tok_s": 35.3,
             "ttft_ms": {"mean": 342.0, "p50": 341.0, "p95": 358.0, "max": 358.0, "per_request": [330.0, 339.0, 341.0, 358.0]},
             "gpu_gib": 23.62,
+            "gpu_mem_source": "cuda-delta",
             "state_mib": 512.0,
             "prefill_s": 1.368,
-            "decode_s": 3.689049,
+            "decode_s": round(4 * dec_toks / 138.8, 9),
             "parity": {"identical": 4, "total": 4, "ratio": 1.0, "pass": True, "first_diff": None},
         },
         "8": {
             "concurrency": 8,
             "eo.slots": 8,
             "requests": 8,
-            "tokens_per_request": 128,
+            "tokens_per_request": gen_tokens,
             "aggregate_tok_s": 164.2,
             "per_request_tok_s": 20.525,
             "aggregate_gpu_tok_s": 168.4,
             "per_request_gpu_tok_s": 21.05,
             "ttft_ms": {"mean": 612.5, "p50": 610.0, "p95": 648.0, "max": 648.0, "per_request": [582.0, 598.0, 604.0, 608.0, 610.0, 615.0, 635.0, 648.0]},
             "gpu_gib": 26.84,
+            "gpu_mem_source": "cuda-delta",
             "state_mib": 1024.0,
             "prefill_s": 4.9,
-            "decode_s": 6.236297,
+            "decode_s": round(8 * dec_toks / 164.2, 9),
             "parity": {"identical": 8, "total": 8, "ratio": 1.0, "pass": True, "first_diff": None},
         },
     }
     return {
         "schema": SCHEMA,
         "goal": GOAL,
+        "measurement_kind": "hardware",
         "created_utc": "2027-01-02T00:00:00Z",
         "commit": commit,
         "host": {"system": "Linux", "machine": "aarch64", "target": "dgx-spark"},
@@ -870,7 +1077,7 @@ def valid_fixture(*, commit: str = "0123456789abcdef0123456789abcdef01234567") -
         "mode": "parity-test",
         "kv_format": "fp16",
         "prompts_file": "receipts/2026-12-17-gb10-strata-mtp-panel/strata-prompts.txt",
-        "gen_tokens": 128,
+        "gen_tokens": gen_tokens,
         "concurrencies": [1, 2, 4, 8],
         "eo.slots": {"1": 1, "2": 2, "4": 4, "8": 8},
         "thresholds": {
@@ -900,8 +1107,8 @@ def recorded_single_slot_c8_fixture(*, commit: str = "0123456789abcdef0123456789
     doc["levels"]["8"]["eo.slots"] = 1
     doc["eo.slots"]["8"] = 1
     doc["levels"]["8"]["aggregate_tok_s"] = RECORDED_SINGLE_SLOT_C8_TPS
-    doc["levels"]["8"]["per_request_tok_s"] = round(RECORDED_SINGLE_SLOT_C8_TPS / 8.0, 3)
-    doc["levels"]["8"]["decode_s"] = round((8 * 128) / RECORDED_SINGLE_SLOT_C8_TPS, 6)
+    doc["levels"]["8"]["per_request_tok_s"] = round(RECORDED_SINGLE_SLOT_C8_TPS / 8.0, 6)
+    doc["levels"]["8"]["decode_s"] = round((8 * 127) / RECORDED_SINGLE_SLOT_C8_TPS, 9)
     doc["verdict"] = "fail"
     return doc
 
@@ -938,8 +1145,8 @@ def c8_below_115_fixture(
     """Negative-control fixture with matched eo.slots=8 but c=8 aggregate below 115 tok/s."""
     doc = copy.deepcopy(valid_fixture(commit=commit))
     doc["levels"]["8"]["aggregate_tok_s"] = tps
-    doc["levels"]["8"]["per_request_tok_s"] = round(tps / 8.0, 3)
-    doc["levels"]["8"]["decode_s"] = round((8 * 128) / tps, 6)
+    doc["levels"]["8"]["per_request_tok_s"] = round(tps / 8.0, 6)
+    doc["levels"]["8"]["decode_s"] = round((8 * 127) / tps, 9)
     doc["verdict"] = "fail"
     return doc
 
@@ -951,7 +1158,7 @@ def c1_below_60_fixture(
     doc = copy.deepcopy(valid_fixture(commit=commit))
     doc["levels"]["1"]["aggregate_tok_s"] = tps
     doc["levels"]["1"]["per_request_tok_s"] = tps
-    doc["levels"]["1"]["decode_s"] = round(128.0 / tps, 6)
+    doc["levels"]["1"]["decode_s"] = round(127.0 / tps, 9)
     doc["verdict"] = "fail"
     return doc
 
@@ -1094,6 +1301,11 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--verify", type=Path, default=None, help="verify an existing JSON receipt and exit")
+    p.add_argument(
+        "--allow-synthetic",
+        action="store_true",
+        help="allow --verify to accept synthetic offline CI receipts (default: hardware receipts only)",
+    )
     p.add_argument("--self-test", action="store_true", help="run built-in CI negative & positive controls")
     p.add_argument("--worker", default="layer-splice/native/ls-worker-strata-q4", help="path to ls-worker-strata-q4 binary")
     p.add_argument("--mode", choices=("parity-test", "sweep"), default="parity-test", help="matched per-c worker runs (parity-test) or single-worker sweep")
@@ -1130,6 +1342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.verify,
                 min_c1_agg_tps=args.min_c1_tps if args.min_c1_tps != DEFAULT_MIN_C1_AGG_TPS else None,
                 min_c8_agg_tps=args.min_c8_tps if args.min_c8_tps != DEFAULT_MIN_C8_AGG_TPS else None,
+                allow_synthetic=args.allow_synthetic,
             )
         except GateInputError as exc:
             print(f"G67 gate error: {exc}", file=sys.stderr)

@@ -807,6 +807,22 @@ static void t_slots_helpers_and_multi_slot_parity() {
         CHECK(ls_q4_parse_slot_fault("alias-slot0", f) && f == LsQ4SlotFault::AliasKvSlots, "fault alias");
         CHECK(ls_q4_parse_slot_fault("corrupt-neighbor-pos", f) && f == LsQ4SlotFault::CorruptNeighborPos, "fault pos");
         CHECK(!ls_q4_parse_slot_fault("bogus", f), "reject bogus fault");
+
+        // Consistent GPU memory delta vs model-resident fallback accounting
+        LsQ4GpuMem sample;
+        sample.valid = true;
+        sample.total_bytes = 128ull << 30;
+        sample.used_bytes = 54ull << 30;
+        sample.free_bytes = 74ull << 30;
+        sample.integrated = true;
+        const LsQ4GpuMem delta = ls_q4_gpu_mem_delta(sample, 44ull << 30, 20ull << 30);
+        CHECK(delta.valid && !delta.estimated && delta.used_bytes == (10ull << 30),
+              "cuda-delta accounting uses same-source baseline");
+        CHECK(std::strcmp(ls_q4_gpu_mem_source(delta), "cuda-delta") == 0, "cuda-delta source");
+        const LsQ4GpuMem est = ls_q4_gpu_mem_delta(sample, 60ull << 30, 20ull << 30);
+        CHECK(est.valid && est.estimated && est.used_bytes == (20ull << 30),
+              "model-resident fallback marked estimated");
+        CHECK(std::strcmp(ls_q4_gpu_mem_source(est), "model-resident-estimate") == 0, "estimate source");
     }
 
     // 2. slots=1 path stays unchanged (single-slot prefill + decode_plain, zero forward_batch calls)

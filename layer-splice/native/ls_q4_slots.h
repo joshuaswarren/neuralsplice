@@ -68,10 +68,16 @@ struct LsQ4GpuMem {
     uint64_t total_bytes = 0;
     uint64_t free_bytes = 0;
     bool integrated = false;
+    bool estimated = false;
 };
 
 inline double ls_q4_bytes_to_gib(uint64_t bytes) {
     return static_cast<double>(bytes) / 1073741824.0;
+}
+
+inline const char * ls_q4_gpu_mem_source(const LsQ4GpuMem & m) {
+    if (!m.valid) return "unavailable";
+    return m.estimated ? "model-resident-estimate" : "cuda-delta";
 }
 
 inline LsQ4GpuMem ls_q4_gpu_mem_delta(const LsQ4GpuMem & mem, uint64_t baseline_used_bytes,
@@ -80,8 +86,10 @@ inline LsQ4GpuMem ls_q4_gpu_mem_delta(const LsQ4GpuMem & mem, uint64_t baseline_
     LsQ4GpuMem out = mem;
     if (baseline_used_bytes > 0 && mem.used_bytes > baseline_used_bytes) {
         out.used_bytes = mem.used_bytes - baseline_used_bytes;
+        out.estimated = false;
     } else if (model_resident_bytes > 0) {
         out.used_bytes = model_resident_bytes;
+        out.estimated = true;
     }
     return out;
 }
@@ -102,7 +110,10 @@ inline LsQ4GpuMem ls_q4_peak_gpu_mem(const LsQ4GpuMem & a, const LsQ4GpuMem & b)
     if (!a.valid) return b;
     if (!b.valid) return a;
     LsQ4GpuMem out = a;
-    if (b.used_bytes > out.used_bytes) out.used_bytes = b.used_bytes;
+    if (b.used_bytes > out.used_bytes) {
+        out.used_bytes = b.used_bytes;
+        out.estimated = b.estimated;
+    }
     if (b.total_bytes > out.total_bytes) out.total_bytes = b.total_bytes;
     if (out.total_bytes >= out.used_bytes) {
         out.free_bytes = out.total_bytes - out.used_bytes;
@@ -678,7 +689,7 @@ inline int ls_q4_run_slots_parity_selftest_ex(Eng & eng, const std::vector<std::
 
         if (!first_json) groups_os << ",";
         first_json = false;
-        groups_os << std::setprecision(6)
+        groups_os << std::setprecision(9)
                   << "{\"concurrency\":" << want
                   << ",\"slots\":" << B
                   << ",\"eo_slots\":" << max_s
@@ -687,7 +698,7 @@ inline int ls_q4_run_slots_parity_selftest_ex(Eng & eng, const std::vector<std::
                   << ",\"total\":" << B
                   << ",\"prefill_s\":" << m.prefill_s
                   << ",\"decode_s\":" << m.decode_s
-                  << ",\"c1_wall_tps\":" << std::setprecision(2) << per_slot_wall_tps
+                  << ",\"c1_wall_tps\":" << std::setprecision(6) << per_slot_wall_tps
                   << ",\"c1_gpu_tps\":" << per_slot_gpu_tps
                   << ",\"agg_wall_tps\":" << agg_wall_tps
                   << ",\"agg_gpu_tps\":" << agg_gpu_tps
@@ -702,6 +713,7 @@ inline int ls_q4_run_slots_parity_selftest_ex(Eng & eng, const std::vector<std::
         }
         groups_os << "]}"
                   << ",\"gpu_gib\":" << ls_q4_gpu_mem_json(m.peak_gpu_mem)
+                  << ",\"gpu_mem_source\":\"" << ls_q4_gpu_mem_source(m.peak_gpu_mem) << "\""
                   << ",\"state_mib\":" << std::setprecision(2) << peak_state_mib
                   << ",\"first_diff_prompt\":" << first_diff_prompt
                   << ",\"first_diff_tok\":" << first_diff_tok
