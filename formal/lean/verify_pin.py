@@ -25,7 +25,9 @@ PINS = {
     # tests). Which tokens a draft proposes is unchanged; borrow discipline (sendVerify copies,
     # draft_len snapshots before emitBatch) is a memory concern below the VERIFY/COMMIT model.
     "layer-splice/native/splice-core/src/driver.zig": "a407c1d21a2b05011409bb357b0741e15fa7779f8dfd40ff3acacda139f30ecd",
-    "layer-splice/native/ls_q4_rejection.h": "1526bc5ff1accede9b7be9154f4cd58c80172f6245aa97564779d2e19a4f00c0",
+    # half_logit decodes the same fp16 bit patterns with an exact power-of-two table; the
+    # distribution, top-p rejection and draw rules the model binds are unchanged.
+    "layer-splice/native/ls_q4_rejection.h": "266ea1aa67ce8a37f185b3e173fe37458f788840d6ab35872a6f9dffebe76950",
     # The fp16 record conversion now writes eight lanes at a time; the AVX2 path reproduces the
     # scalar integer round-to-even bit-for-bit (test_strata_q4_worker t_f16_rows sweeps every
     # exponent under both signs plus rounding, subnormal and NaN/Inf boundaries for row lengths
