@@ -1,496 +1,496 @@
 2027-01-02T15:04:09Z total=92 %
 2027-01-02T15:04:09Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:04:09Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:04:09Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:05:09Z total=91 %
 2027-01-02T15:05:09Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:05:09Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:05:09Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:06:09Z total=90 %
 2027-01-02T15:06:09Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:06:09Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:06:09Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:07:09Z total=89 %
 2027-01-02T15:07:09Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:07:09Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:07:09Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:08:09Z total=86 %
 2027-01-02T15:08:09Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:08:09Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:08:09Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:09:09Z total=89 %
 2027-01-02T15:09:09Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:09:09Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:09:09Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:09:09Z apps 40173, ./layer-splice/native/ls-worker-strata-q4, 29 MiB
 2027-01-02T15:10:10Z total=92 %
 2027-01-02T15:10:10Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:10:10Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:10:10Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:11:10Z total=88 %
 2027-01-02T15:11:10Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:11:10Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:11:10Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:12:10Z total=94 %
 2027-01-02T15:12:10Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:12:10Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:12:10Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:13:10Z total=77 %
 2027-01-02T15:13:10Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:13:10Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:13:10Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:14:10Z total=90 %
 2027-01-02T15:14:10Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:14:10Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:14:10Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:15:10Z total=88 %
 2027-01-02T15:15:10Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:15:10Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:15:10Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:16:10Z total=95 %
 2027-01-02T15:16:10Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:16:10Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:16:10Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:17:10Z total=88 %
 2027-01-02T15:17:10Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:17:10Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:17:10Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:18:11Z total=95 %
 2027-01-02T15:18:11Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:18:11Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:18:11Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:19:11Z total=95 %
 2027-01-02T15:19:11Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:19:11Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:19:11Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:20:11Z total=91 %
 2027-01-02T15:20:11Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:20:11Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:20:11Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:21:11Z total=91 %
 2027-01-02T15:21:11Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:21:11Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:21:11Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:22:11Z total=95 %
 2027-01-02T15:22:11Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:22:11Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:22:11Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:23:11Z total=0 %
 2027-01-02T15:23:11Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:23:11Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:23:11Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:24:11Z total=0 %
 2027-01-02T15:24:11Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:24:11Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:24:11Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:25:11Z total=90 %
 2027-01-02T15:25:11Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:25:11Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:25:11Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:26:11Z total=89 %
 2027-01-02T15:26:11Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:26:11Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:26:11Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:27:11Z total=95 %
 2027-01-02T15:27:11Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:27:11Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:27:11Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:28:12Z total=90 %
 2027-01-02T15:28:12Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:28:12Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:28:12Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:29:12Z total=89 %
 2027-01-02T15:29:12Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:29:12Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:29:12Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:30:12Z total=86 %
 2027-01-02T15:30:12Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:30:12Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:30:12Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:31:12Z total=83 %
 2027-01-02T15:31:12Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:31:12Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:31:12Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:32:12Z total=90 %
 2027-01-02T15:32:12Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:32:12Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:32:12Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:33:12Z total=89 %
 2027-01-02T15:33:12Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:33:12Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:33:12Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:34:12Z total=93 %
 2027-01-02T15:34:12Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:34:12Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:34:12Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:35:12Z total=87 %
 2027-01-02T15:35:12Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:35:12Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:35:12Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:36:13Z total=95 %
 2027-01-02T15:36:13Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:36:13Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:36:13Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:37:13Z total=89 %
 2027-01-02T15:37:13Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:37:13Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:37:13Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:38:13Z total=83 %
 2027-01-02T15:38:13Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:38:13Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:38:13Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:39:13Z total=89 %
 2027-01-02T15:39:13Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:39:13Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:39:13Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:40:13Z total=95 %
 2027-01-02T15:40:13Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:40:13Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:40:13Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:41:13Z total=86 %
 2027-01-02T15:41:13Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:41:13Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:41:13Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:42:13Z total=95 %
 2027-01-02T15:42:13Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:42:13Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:42:13Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:43:13Z total=91 %
 2027-01-02T15:43:13Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:43:13Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:43:13Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:44:13Z total=95 %
 2027-01-02T15:44:13Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:44:13Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:44:13Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:45:14Z total=91 %
 2027-01-02T15:45:14Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:45:14Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:45:14Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:46:14Z total=94 %
 2027-01-02T15:46:14Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:46:14Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:46:14Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:47:14Z total=94 %
 2027-01-02T15:47:14Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:47:14Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:47:14Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:48:14Z total=87 %
 2027-01-02T15:48:14Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:48:14Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:48:14Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:49:14Z total=79 %
 2027-01-02T15:49:14Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:49:14Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:49:14Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:50:14Z total=90 %
 2027-01-02T15:50:14Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:50:14Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:50:14Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:51:14Z total=95 %
 2027-01-02T15:51:14Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:51:14Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:51:14Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:52:14Z total=89 %
 2027-01-02T15:52:14Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:52:14Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:52:14Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:53:15Z total=90 %
 2027-01-02T15:53:15Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:53:15Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:53:15Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:54:15Z total=91 %
 2027-01-02T15:54:15Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:54:15Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:54:15Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:55:15Z total=87 %
 2027-01-02T15:55:15Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:55:15Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:55:15Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:56:15Z total=91 %
 2027-01-02T15:56:15Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:56:15Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:56:15Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:57:15Z total=87 %
 2027-01-02T15:57:15Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:57:15Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:57:15Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:58:15Z total=87 %
 2027-01-02T15:58:15Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:58:15Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:58:15Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T15:59:15Z total=85 %
 2027-01-02T15:59:15Z apps 3248, glitter, 25750 MiB
-2027-01-02T15:59:15Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T15:59:15Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:00:15Z total=90 %
 2027-01-02T16:00:15Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:00:15Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:00:15Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:01:16Z total=92 %
 2027-01-02T16:01:16Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:01:16Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:01:16Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:02:16Z total=88 %
 2027-01-02T16:02:16Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:02:16Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:02:16Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:03:16Z total=84 %
 2027-01-02T16:03:16Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:03:16Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:03:16Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:04:16Z total=91 %
 2027-01-02T16:04:16Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:04:16Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:04:16Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:05:16Z total=92 %
 2027-01-02T16:05:16Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:05:16Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:05:16Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:06:16Z total=77 %
 2027-01-02T16:06:16Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:06:16Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:06:16Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:07:16Z total=90 %
 2027-01-02T16:07:16Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:07:16Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:07:16Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:08:16Z total=88 %
 2027-01-02T16:08:16Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:08:16Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:08:16Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:09:16Z total=88 %
 2027-01-02T16:09:16Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:09:16Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:09:16Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:10:17Z total=90 %
 2027-01-02T16:10:17Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:10:17Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:10:17Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:11:17Z total=89 %
 2027-01-02T16:11:17Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:11:17Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:11:17Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:12:17Z total=89 %
 2027-01-02T16:12:17Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:12:17Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:12:17Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:13:17Z total=90 %
 2027-01-02T16:13:17Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:13:17Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:13:17Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:14:17Z total=90 %
 2027-01-02T16:14:17Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:14:17Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:14:17Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:15:17Z total=95 %
 2027-01-02T16:15:17Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:15:17Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:15:17Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:16:17Z total=95 %
 2027-01-02T16:16:17Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:16:17Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:16:17Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:17:17Z total=81 %
 2027-01-02T16:17:17Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:17:17Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:17:17Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:18:18Z total=87 %
 2027-01-02T16:18:18Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:18:18Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:18:18Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:19:21Z total=90 %
 2027-01-02T16:19:21Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:19:21Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:19:21Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:19:26Z total=90 %
 2027-01-02T16:19:26Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:19:26Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:19:26Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:21:43Z total=87 %
 2027-01-02T16:21:43Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:21:43Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:21:43Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:31:48Z total=88 %
 2027-01-02T16:31:48Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:31:48Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:31:48Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:31:53Z total=85 %
 2027-01-02T16:31:53Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:31:53Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
-2027-01-02T16:31:53Z apps 144509, /home/joshuawarren/scratch/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 15238 MiB
+2027-01-02T16:31:53Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:31:53Z apps 144509, <scratch>/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 15238 MiB
 2027-01-02T16:31:58Z total=96 %
 2027-01-02T16:31:58Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:31:58Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
-2027-01-02T16:31:58Z apps 144509, /home/joshuawarren/scratch/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 16945 MiB
+2027-01-02T16:31:58Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:31:58Z apps 144509, <scratch>/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 16945 MiB
 2027-01-02T16:32:03Z total=96 %
 2027-01-02T16:32:03Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:32:03Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
-2027-01-02T16:32:03Z apps 144509, /home/joshuawarren/scratch/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 16946 MiB
+2027-01-02T16:32:03Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:32:03Z apps 144509, <scratch>/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 16946 MiB
 2027-01-02T16:32:08Z total=96 %
 2027-01-02T16:32:08Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:32:08Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
-2027-01-02T16:32:08Z apps 144509, /home/joshuawarren/scratch/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 16946 MiB
+2027-01-02T16:32:08Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:32:08Z apps 144509, <scratch>/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 16946 MiB
 2027-01-02T16:32:13Z total=95 %
 2027-01-02T16:32:13Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:32:13Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
-2027-01-02T16:32:13Z apps 144509, /home/joshuawarren/scratch/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 16946 MiB
+2027-01-02T16:32:13Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:32:13Z apps 144509, <scratch>/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 16946 MiB
 2027-01-02T16:32:18Z total=95 %
 2027-01-02T16:32:18Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:32:18Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
-2027-01-02T16:32:18Z apps 144509, /home/joshuawarren/scratch/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 16946 MiB
+2027-01-02T16:32:18Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:32:18Z apps 144509, <scratch>/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 16946 MiB
 2027-01-02T16:32:23Z total=95 %
 2027-01-02T16:32:23Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:32:23Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
-2027-01-02T16:32:23Z apps 144509, /home/joshuawarren/scratch/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 16946 MiB
+2027-01-02T16:32:23Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:32:23Z apps 144509, <scratch>/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 16946 MiB
 2027-01-02T16:32:28Z total=89 %
 2027-01-02T16:32:28Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:32:28Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
-2027-01-02T16:32:28Z apps 144509, /home/joshuawarren/scratch/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 11 MiB
+2027-01-02T16:32:28Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:32:28Z apps 144509, <scratch>/g67-gate-run/./layer-splice/native/ls-worker-strata-q4, 11 MiB
 2027-01-02T16:32:33Z total=91 %
 2027-01-02T16:32:33Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:32:33Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:32:33Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:32:38Z total=89 %
 2027-01-02T16:32:38Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:32:38Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:32:38Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:32:38Z apps 146101, layer-splice/native/ls-worker-strata-q4, 9235 MiB
 2027-01-02T16:32:44Z total=96 %
 2027-01-02T16:32:44Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:32:44Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:32:44Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:32:44Z apps 146101, layer-splice/native/ls-worker-strata-q4, 19147 MiB
 2027-01-02T16:32:49Z total=96 %
 2027-01-02T16:32:49Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:32:49Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:32:49Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:32:49Z apps 146101, layer-splice/native/ls-worker-strata-q4, 19148 MiB
 2027-01-02T16:32:54Z total=96 %
 2027-01-02T16:32:54Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:32:54Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:32:54Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:32:54Z apps 146101, layer-splice/native/ls-worker-strata-q4, 19148 MiB
 2027-01-02T16:32:59Z total=96 %
 2027-01-02T16:32:59Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:32:59Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:32:59Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:32:59Z apps 146101, layer-splice/native/ls-worker-strata-q4, 19148 MiB
 2027-01-02T16:33:04Z total=96 %
 2027-01-02T16:33:04Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:33:04Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:33:04Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:33:04Z apps 146101, layer-splice/native/ls-worker-strata-q4, 19148 MiB
 2027-01-02T16:33:09Z total=96 %
 2027-01-02T16:33:09Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:33:09Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:33:09Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:33:09Z apps 146101, layer-splice/native/ls-worker-strata-q4, 19148 MiB
 2027-01-02T16:33:14Z total=95 %
 2027-01-02T16:33:14Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:33:14Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:33:14Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:33:14Z apps 146101, layer-splice/native/ls-worker-strata-q4, 19148 MiB
 2027-01-02T16:33:19Z total=96 %
 2027-01-02T16:33:19Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:33:19Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:33:19Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:33:19Z apps 146101, layer-splice/native/ls-worker-strata-q4, 19148 MiB
 2027-01-02T16:33:24Z total=96 %
 2027-01-02T16:33:24Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:33:24Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:33:24Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:33:24Z apps 146101, layer-splice/native/ls-worker-strata-q4, 19148 MiB
 2027-01-02T16:33:29Z total=95 %
 2027-01-02T16:33:29Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:33:29Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:33:29Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:33:29Z apps 146101, layer-splice/native/ls-worker-strata-q4, 19148 MiB
 2027-01-02T16:33:34Z total=96 %
 2027-01-02T16:33:34Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:33:34Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:33:34Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:33:34Z apps 146101, layer-splice/native/ls-worker-strata-q4, 19148 MiB
 2027-01-02T16:33:39Z total=96 %
 2027-01-02T16:33:39Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:33:39Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:33:39Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:33:39Z apps 146101, layer-splice/native/ls-worker-strata-q4, 19148 MiB
 2027-01-02T16:33:45Z total=87 %
 2027-01-02T16:33:45Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:33:45Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:33:45Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:33:45Z apps 147674, layer-splice/native/ls-worker-strata-q4, 12664 MiB
 2027-01-02T16:33:50Z total=96 %
 2027-01-02T16:33:50Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:33:50Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:33:50Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:33:50Z apps 147674, layer-splice/native/ls-worker-strata-q4, 14371 MiB
 2027-01-02T16:33:55Z total=96 %
 2027-01-02T16:33:55Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:33:55Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:33:55Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:33:55Z apps 147674, layer-splice/native/ls-worker-strata-q4, 14372 MiB
 2027-01-02T16:34:00Z total=96 %
 2027-01-02T16:34:00Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:34:00Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:34:00Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:34:00Z apps 147674, layer-splice/native/ls-worker-strata-q4, 14372 MiB
 2027-01-02T16:34:05Z total=96 %
 2027-01-02T16:34:05Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:34:05Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:34:05Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:34:05Z apps 147674, layer-splice/native/ls-worker-strata-q4, 14372 MiB
 2027-01-02T16:34:10Z total=96 %
 2027-01-02T16:34:10Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:34:10Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:34:10Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:34:10Z apps 147674, layer-splice/native/ls-worker-strata-q4, 14372 MiB
 2027-01-02T16:34:15Z total=96 %
 2027-01-02T16:34:15Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:34:15Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:34:15Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:34:15Z apps 147674, layer-splice/native/ls-worker-strata-q4, 14372 MiB
 2027-01-02T16:34:20Z total=96 %
 2027-01-02T16:34:20Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:34:20Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:34:20Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:34:20Z apps 147674, layer-splice/native/ls-worker-strata-q4, 14372 MiB
 2027-01-02T16:34:25Z total=96 %
 2027-01-02T16:34:25Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:34:25Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:34:25Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:34:25Z apps 147674, layer-splice/native/ls-worker-strata-q4, 14372 MiB
 2027-01-02T16:34:30Z total=96 %
 2027-01-02T16:34:30Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:34:30Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:34:30Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:34:30Z apps 147674, layer-splice/native/ls-worker-strata-q4, 14372 MiB
 2027-01-02T16:34:35Z total=96 %
 2027-01-02T16:34:35Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:34:35Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:34:35Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:34:35Z apps 147674, layer-splice/native/ls-worker-strata-q4, 14372 MiB
 2027-01-02T16:34:40Z total=94 %
 2027-01-02T16:34:40Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:34:40Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:34:40Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:34:40Z apps 147674, layer-splice/native/ls-worker-strata-q4, 14372 MiB
 2027-01-02T16:34:45Z total=88 %
 2027-01-02T16:34:45Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:34:45Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:34:45Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:34:45Z apps 147674, layer-splice/native/ls-worker-strata-q4, 12010 MiB
 2027-01-02T16:34:50Z total=90 %
 2027-01-02T16:34:50Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:34:50Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:34:50Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:34:50Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15204 MiB
 2027-01-02T16:34:55Z total=96 %
 2027-01-02T16:34:55Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:34:55Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:34:55Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:34:55Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15221 MiB
 2027-01-02T16:35:01Z total=96 %
 2027-01-02T16:35:01Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:35:01Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:35:01Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:35:01Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15222 MiB
 2027-01-02T16:35:06Z total=96 %
 2027-01-02T16:35:06Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:35:06Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:35:06Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:35:06Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15222 MiB
 2027-01-02T16:35:11Z total=94 %
 2027-01-02T16:35:11Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:35:11Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:35:11Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:35:11Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15222 MiB
 2027-01-02T16:35:16Z total=96 %
 2027-01-02T16:35:16Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:35:16Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:35:16Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:35:16Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15222 MiB
 2027-01-02T16:35:21Z total=96 %
 2027-01-02T16:35:21Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:35:21Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:35:21Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:35:21Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15222 MiB
 2027-01-02T16:35:26Z total=96 %
 2027-01-02T16:35:26Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:35:26Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:35:26Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:35:26Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15222 MiB
 2027-01-02T16:35:31Z total=96 %
 2027-01-02T16:35:31Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:35:31Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:35:31Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:35:31Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15222 MiB
 2027-01-02T16:35:36Z total=96 %
 2027-01-02T16:35:36Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:35:36Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:35:36Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:35:36Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15222 MiB
 2027-01-02T16:35:41Z total=96 %
 2027-01-02T16:35:41Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:35:41Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:35:41Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:35:41Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15222 MiB
 2027-01-02T16:35:46Z total=96 %
 2027-01-02T16:35:46Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:35:46Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:35:46Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:35:46Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15222 MiB
 2027-01-02T16:35:51Z total=94 %
 2027-01-02T16:35:51Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:35:51Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:35:51Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:35:51Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15222 MiB
 2027-01-02T16:35:56Z total=87 %
 2027-01-02T16:35:56Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:35:56Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:35:56Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:35:56Z apps 148918, layer-splice/native/ls-worker-strata-q4, 15222 MiB
 2027-01-02T16:36:01Z total=91 %
 2027-01-02T16:36:01Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:36:01Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:36:01Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:36:01Z apps 150879, layer-splice/native/ls-worker-strata-q4, 15213 MiB
 2027-01-02T16:36:06Z total=96 %
 2027-01-02T16:36:06Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:36:06Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:36:06Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:36:06Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16918 MiB
 2027-01-02T16:36:11Z total=96 %
 2027-01-02T16:36:11Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:36:11Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:36:11Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:36:11Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:36:17Z total=96 %
 2027-01-02T16:36:17Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:36:17Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:36:17Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:36:17Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:36:22Z total=94 %
 2027-01-02T16:36:22Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:36:22Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:36:22Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:36:22Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:36:27Z total=96 %
 2027-01-02T16:36:27Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:36:27Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:36:27Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:36:27Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:36:32Z total=96 %
 2027-01-02T16:36:32Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:36:32Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:36:32Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:36:32Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:36:37Z total=96 %
 2027-01-02T16:36:37Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:36:37Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:36:37Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:36:37Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:36:42Z total=95 %
 2027-01-02T16:36:42Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:36:42Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:36:42Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:36:42Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:36:47Z total=96 %
 2027-01-02T16:36:47Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:36:47Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:36:47Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:36:47Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:36:52Z total=96 %
 2027-01-02T16:36:52Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:36:52Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:36:52Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:36:52Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:36:57Z total=95 %
 2027-01-02T16:36:57Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:36:57Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:36:57Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:36:57Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:37:02Z total=95 %
 2027-01-02T16:37:02Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:37:02Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:37:02Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:37:02Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:37:07Z total=95 %
 2027-01-02T16:37:07Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:37:07Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:37:07Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:37:07Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:37:12Z total=95 %
 2027-01-02T16:37:12Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:37:12Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:37:12Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
 2027-01-02T16:37:12Z apps 150879, layer-splice/native/ls-worker-strata-q4, 16919 MiB
 2027-01-02T16:37:17Z total=88 %
 2027-01-02T16:37:17Z apps 3248, glitter, 25750 MiB
-2027-01-02T16:37:17Z apps 3950360, /home/joshuawarren/llama.cpp/build/bin/llama-server, 27042 MiB
+2027-01-02T16:37:17Z apps 3950360, ~/llama.cpp/build/bin/llama-server, 27042 MiB
