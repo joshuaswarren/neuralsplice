@@ -335,8 +335,10 @@ def test_up_forwards_the_door_request_budget(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_native_dflash2_running", lambda w: "")
     monkeypatch.setattr(cli.drafters, "discover", lambda *a, **k: [])
     assert cli.main(["up", str(gguf), "--draft-spec", "draft-dflash2", "--draft-model", str(draft),
-                     "--timeout", "3600"]) == 0
+                     "--timeout", "3600", "--ready-wait", "900"]) == 0
     assert execs[0][execs[0].index("--timeout") :][:2] == ["--timeout", "3600"]
+    # A cold 19 GB load outlives the 120 s worker-ready default and fails as "stage0 never became ready".
+    assert execs[0][execs[0].index("--ready-wait") :][:2] == ["--ready-wait", "900"]
     execs.clear()
     # Leaving it out keeps the door's own default rather than pinning one here.
     assert cli.main(["up", str(gguf), "--draft-spec", "draft-dflash2", "--draft-model", str(draft)]) == 0

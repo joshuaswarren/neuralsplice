@@ -143,7 +143,9 @@ def test_each_arm_is_started_the_way_it_is_served(out):
     # The door's own 300 s default is shorter than one 245,760-token prefill on this card.
     budget = f"--timeout {matrix.LONG_PREFILL_BUDGET_S:g}"
     assert budget in log["DFlash2-A1"]
+    assert f"--respawn-wait {matrix.READY_WAIT_S:g}" in log["DFlash2-A1"]
     assert "--draft-spec draft-dflash2" in log["DFlash2-B1"] and budget in log["DFlash2-B1"]
+    assert f"--ready-wait {matrix.READY_WAIT_S:g}" in log["DFlash2-B1"]
     rows = {name: json.loads((out / name / "result.json").read_text()) for name in matrix.ARMS}
     assert [name for name, row in rows.items() if row["direct"]] == ["Native-A1", "Native-B1"]
     # Without the drafter's share taken off, the plain arm would be planned with 24,576.

@@ -1120,6 +1120,12 @@ def _up_model(argv: Sequence[str]) -> int:
         "245,760-token prompt needs more than that to read",
     )
     parser.add_argument(
+        "--ready-wait",
+        type=float,
+        help="seconds a worker may take to report ready; the default 120 s is shorter than a cold 19 GB "
+        "IQ4_XS load, which then fails as 'stage0 never became ready'",
+    )
+    parser.add_argument(
         "--retune",
         action="store_true",
         help="measure every serving arm again instead of replaying the Neural Conductor's recorded decision",
@@ -1212,6 +1218,8 @@ def _up_model(argv: Sequence[str]) -> int:
         cmd.extend(["--n-ctx", str(args.n_ctx)])
     if args.timeout is not None:
         cmd.extend(["--timeout", f"{args.timeout:g}"])
+    if args.ready_wait is not None:
+        cmd.extend(["--ready-wait", f"{args.ready_wait:g}"])
     if args.no_persist_state:
         cmd.append("--no-persist-state")
     if args.retune:

@@ -49,6 +49,9 @@ from verify_strata_int8_kv import card_lock, smi
 N_CTX = 262_144
 # A 245,760-token prompt takes ~2,000 s to read on this card; the door's own default is 300 s.
 LONG_PREFILL_BUDGET_S = 3600.0
+# A cold 19 GB IQ4_XS load outlives the 120 s worker-ready default, and the arm then fails as
+# "stage0 never became ready" with the model still loading.
+READY_WAIT_S = 900.0
 LONG, SHORT, STREAMS = 9, 24, 3
 
 
@@ -159,10 +162,13 @@ def launch(a, name: str, out: Path):
         # the lease only renews on prefill progress reports, so a 300 s budget expires mid-prompt and the arm dies
         # with HTTP 504 "deadline" and no server-log warning. The Native arms answer the same prompts directly, which
         # is why they pass at the same default.
-        budget = ["--timeout", str(LONG_PREFILL_BUDGET_S)]
+        budget = ["--timeout", str(LONG_PREFILL_BUDGET_S), "--ready-wait", str(READY_WAIT_S)]
         if name == "DFlash2-A1":
             env["LS_GPU_VRAM_BYTES"] = str(a.vram - a.dflash2.stat().st_size)
-            argv = [a.door_bin, "serve", "--model", *fixed, "--metacontroller", "off", *budget]
+            # The door spawns stage0 itself and measures readiness with --respawn-wait, so a cold 19 GB load
+            # outlives its 120 s default here too.
+            argv = [a.door_bin, "serve", "--model", *fixed, "--metacontroller", "off", *budget,
+                    "--respawn-wait", str(READY_WAIT_S)]
         else:
             # --draft-model reaches ls-worker-llamacpp, which loads it through llama.cpp: GGUF only. The DF2P pack is
             # the strata-q4 worker's drafter and fails here with "invalid magic characters: 'DF2P'".

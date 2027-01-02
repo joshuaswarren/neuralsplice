@@ -43,6 +43,11 @@ through llama.cpp, so a pack fails at startup with `invalid magic characters:
 one-hour budget, and a hand-run `splice up` needs `--timeout 3600` for the same
 prompts.
 
+The same arms wait for a cold 19 GB IQ4_XS load, which outlives the 120 s worker-ready
+default and then fails as `stage0 never became ready` with the model still loading.
+`run` passes `--ready-wait 900` to `splice up`, and `--respawn-wait 900` to the door
+it starts directly, which spawns stage0 itself.
+
 The six arms:
 
 | Arm | What runs | Requirement |
