@@ -356,21 +356,28 @@ class NpuMultimodalPreSplice:
             except urllib.error.HTTPError as err:
                 if err.code not in (404, 405):
                     raise
+                err.close()
             else:
                 detections = scene_resp.get("detections")
                 classifications = scene_resp.get("classifications")
-                if not isinstance(detections, list) or not isinstance(classifications, Mapping):
+                if not isinstance(detections, list) or not isinstance(classifications, list):
                     raise ValueError("hailo-hub scene response missing detections or classifications")
-                if not isinstance(classifications.get("predictions"), list):
-                    raise ValueError("hailo-hub scene classifications missing predictions")
+                if not all(isinstance(entry, Mapping) for entry in detections + classifications):
+                    raise ValueError("hailo-hub scene response contains malformed evidence")
+                if scene_resp.get("slot_errors") is not None:
+                    raise ValueError("hailo-hub scene response contains slot errors")
                 embed_resp = None
                 if item.include_embed:
                     embed_dim = scene_resp.get("embedding_dim")
-                    if not isinstance(embed_dim, int) or isinstance(embed_dim, bool):
-                        raise ValueError("hailo-hub scene response missing embedding_dim")
+                    if (
+                        not isinstance(embed_dim, int)
+                        or isinstance(embed_dim, bool)
+                        or embed_dim <= 0
+                    ):
+                        raise ValueError("hailo-hub scene response missing valid embedding_dim")
                     embed_resp = {"dim": embed_dim}
                 return format_image_context(
-                    classifications,
+                    {"predictions": classifications},
                     {"detections": detections},
                     embed_resp,
                     device=self._device_label,

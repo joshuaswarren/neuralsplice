@@ -7,6 +7,7 @@ import http.server
 import json
 import socket
 import threading
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -98,7 +99,7 @@ def _fake_hub(
                 else:
                     self._send(200, scene_response if scene_response is not None else {
                         "detections": dets,
-                        "classifications": {"predictions": preds},
+                        "classifications": preds,
                         "embedding_dim": embed_dim,
                         "summary": "untrusted narrative must never enter the prompt",
                         "embedding": [0.125, -0.5],
@@ -296,6 +297,33 @@ def test_scene_mode_falls_back_only_when_endpoint_unsupported(http_status: int):
         assert "scene=minibus" in rewritten["messages"][0]["content"]
 
 
+def test_scene_unsupported_http_error_is_closed(monkeypatch: pytest.MonkeyPatch):
+    closed: list[bool] = []
+    calls: list[str] = []
+
+    def dispatch(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(path)
+        if path == "/v1/vision/scene":
+            err = urllib.error.HTTPError("http://hub/v1/vision/scene", 404, "not found", {}, None)
+
+            def close() -> None:
+                closed.append(True)
+
+            err.close = close
+            raise err
+        if path == "/v1/vision/detect":
+            return {"detections": []}
+        return {"predictions": [{"label": "scene", "score": 1.0}]}
+
+    door = NpuMultimodalPreSplice(hub_url="http://hub", scene=True)
+    monkeypatch.setattr(door, "_post_hub", dispatch)
+    item_type = __import__("hccomposer.npu_multimodal", fromlist=["_ParsedImage"])._ParsedImage
+    context = door._execute_item(item_type(0, 0, _sample_b64(), False))
+    assert "scene=scene (1.00)" in context
+    assert calls == ["/v1/vision/scene", "/v1/vision/detect", "/v1/vision/classify"]
+    assert closed == [True]
+
+
 def test_scene_service_error_and_malformed_response_preserve_fail_open():
     payload = {"messages": [{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_sample_b64()}"}},
@@ -315,6 +343,28 @@ def test_scene_service_error_and_malformed_response_preserve_fail_open():
         rewritten, stats = door.presplice(payload)
         assert rewritten is payload and stats.bypassed is True
         assert [c[1] for c in malformed_calls] == ["/v1/vision/scene"]
+
+
+@pytest.mark.parametrize(
+    "invalid_response",
+    [
+        {"detections": [], "classifications": [], "slot_errors": ["classify: timeout"]},
+        {"detections": [None], "classifications": []},
+        {"detections": [], "classifications": [{"class_id": 1}], "embedding_dim": 0},
+        {"detections": [], "classifications": [{"class_id": 1}], "embedding_dim": True},
+        {"detections": [], "classifications": [{"class_id": 1}], "embedding_dim": -1},
+    ],
+)
+def test_scene_rejects_partial_errors_and_invalid_embedding_dim(invalid_response: dict[str, Any]):
+    srv, calls = _fake_hub(scene_response=invalid_response)
+    with serving(srv) as hub_url:
+        door = NpuMultimodalPreSplice(hub_url=hub_url, scene=True, include_embed=True)
+        payload = {"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_sample_b64()}"}},
+        ]}]}
+        rewritten, stats = door.presplice(payload)
+        assert rewritten is payload and stats.bypassed is True
+        assert [c[1] for c in calls] == ["/v1/vision/scene"]
 
 
 def test_scene_env_opt_in_and_fixed_device_allowlist():
