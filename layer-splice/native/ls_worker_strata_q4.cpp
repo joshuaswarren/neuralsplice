@@ -646,10 +646,10 @@ static bool parse_opts_and_run(int argc, char ** argv) {
         eopt.path = model_path;
         eopt.swaps_per_round = 0;
         eopt.kv_reserve_bytes = ls_q4_kv_elastic_reserve_bytes(kv_full_total, kv_mapped_total);
-        fprintf(stderr, "ls-worker-strata-q4: kv_format=%s slots=%d elastic_kv_full=%.2f GiB reserve=%.2f GiB\n",
-                ls_q4_kv_format_name(kv_format), slots,
+        fprintf(stderr, "ls-worker-strata-q4: kv_format=%s elastic_kv_full=%.2f GiB reserve=%.2f GiB slots=%d\n",
+                ls_q4_kv_format_name(kv_format),
                 kv_full_total / 1073741824.0,
-                eopt.kv_reserve_bytes / 1073741824.0);
+                eopt.kv_reserve_bytes / 1073741824.0, slots);
         const uint64_t phys = strata::platform::total_physical_memory();
         eopt.ram_budget_bytes = phys > (10ull << 30) ? phys - (10ull << 30) : 0;
         if (!el_experts.init(f, model, eopt, err)) die(("elastic experts: " + err).c_str());
