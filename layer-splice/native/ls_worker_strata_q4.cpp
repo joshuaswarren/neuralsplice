@@ -156,6 +156,7 @@ struct Q4LiteWorkerAdapter {
     strata::q4lite::Q4Dflash2 & df2;
     strata::q4lite::Q4Dflash2Runner & df2_runner;
     const std::vector<const strata::q4lite::KvElastic *> & kv_els;
+    int device = 0;
     bool use_df2;
     int tree_n;
     float eff_draft_conf;
@@ -173,8 +174,8 @@ struct Q4LiteWorkerAdapter {
     Q4LiteWorkerAdapter(strata::q4lite::Q4Engine& e, strata::q4lite::Q4Dflash2& d,
                         strata::q4lite::Q4Dflash2Runner& r,
                         const std::vector<const strata::q4lite::KvElastic *>& kvs,
-                        bool use, int tree, float conf)
-        : eng(e), df2(d), df2_runner(r), kv_els(kvs), use_df2(use), tree_n(tree), eff_draft_conf(conf) {
+                        bool use, int tree, float conf, int dev = 0)
+        : device(dev), eng(e), df2(d), df2_runner(r), kv_els(kvs), use_df2(use), tree_n(tree), eff_draft_conf(conf) {
         refresh_device_snap_budget();
         refresh_host_snap_budget();
     }
@@ -196,6 +197,23 @@ struct Q4LiteWorkerAdapter {
     int slot_pos(int k) const { return eng.slot_pos(k); }
     size_t state_bytes() const { return eng.state_bytes(); }
     double step_ms() const { return eng.last_forward_ms; }
+
+    LsQ4GpuMem gpu_mem() const {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || total_b == 0) {
+            return LsQ4GpuMem{};
+        }
+        LsQ4GpuMem m;
+        m.valid = true;
+        m.free_bytes = static_cast<uint64_t>(free_b);
+        m.total_bytes = static_cast<uint64_t>(total_b);
+        m.used_bytes = m.total_bytes > m.free_bytes ? (m.total_bytes - m.free_bytes) : 0;
+        uint64_t ignored_total = 0;
+        bool unified = false;
+        (void)q4_free_device_bytes(device, &ignored_total, &unified);
+        m.integrated = unified;
+        return m;
+    }
 
     bool forward(const int32_t * ids, int N, int n_logits, std::vector<float> * logits,
                  std::string & err, int * argmax_out) {
@@ -416,7 +434,10 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     bool no_draft = false;
     bool no_warmup = false;
     bool slots_parity_test = false;
+    bool lockstep_ttft = false;
+    bool allow_draft = false;
     std::string prompts_path;
+    std::vector<int> active_concurrencies;
     int gen_tokens = 64;
     LsQ4SlotFault fault = LsQ4SlotFault::None;
 
@@ -447,6 +468,12 @@ static bool parse_opts_and_run(int argc, char ** argv) {
             if (!ls_q4_parse_slots(need(a.c_str()), slots)) die("--slots/--parallel must be 1..64");
         }
         else if (a == "--slots-parity-test") slots_parity_test = true;
+        else if (a == "--lockstep-ttft") lockstep_ttft = true;
+        else if (a == "--allow-draft") allow_draft = true;
+        else if (a == "--concurrency") {
+            if (!ls_q4_parse_concurrencies(need("--concurrency"), active_concurrencies))
+                die("--concurrency must be comma-separated integers in 1..64 (e.g. 1,2,4,8)");
+        }
         else if (a == "--prompts-file") prompts_path = need("--prompts-file");
         else if (a == "--gen") gen_tokens = std::atoi(need("--gen"));
         else if (a == "--fault-inject") {
@@ -482,11 +509,18 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     }
 
     if (slots_parity_test) {
-        no_draft = true;
+        if (!allow_draft || slots > 1) no_draft = true;
         if (model_path.empty())
-            die("usage: ls-worker-strata-q4 --slots-parity-test --slots N --model PACK.strata --prompts-file F [--ple-gguf PLE] [--gen G] [--max-ctx C] [--kv fp16|int8] [--fault-inject none|swap-slots|alias-slot0|corrupt-neighbor-pos] [--report R.json]");
+            die("usage: ls-worker-strata-q4 --slots-parity-test --slots N --model PACK.strata --prompts-file F [--concurrency 1,2,4,8] [--lockstep-ttft] [--allow-draft] [--ple-gguf PLE] [--gen G] [--max-ctx C] [--kv fp16|int8] [--fault-inject none|swap-slots|alias-slot0|corrupt-neighbor-pos] [--report R.json]");
         if (prompts_path.empty()) die("--slots-parity-test requires --prompts-file");
         if (gen_tokens < 2) die("--gen must be >= 2");
+        if (active_concurrencies.empty()) {
+            active_concurrencies = {1, 2, 4, 8};
+        }
+        if (slots <= 0) slots = 1;
+        for (int c : active_concurrencies) {
+            if (c > slots) slots = c;
+        }
     } else if (model_path.empty() || session.empty() || chan_in.empty() || chan_out.empty()) {
         die("usage: ls-worker-strata-q4 --model PACK.strata --session S --chan-in IN --chan-out OUT [--slots N|--parallel N] [--ple-gguf PLE] [--draft-model DF2] [--tokenizer TOK.json] [--no-draft] [--ready-file F]");
     }
@@ -533,18 +567,21 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     Q4File f;
     if (!f.open(model_path, err)) die(("open model: " + err).c_str());
 
-    const bool want_df2 = !no_draft && !draft_path.empty() && (slots == 1);
-    if (slots > 1) {
+    uint64_t total0 = 0;
+    bool integrated = false;
+    const uint64_t baseline_free_bytes = q4_free_device_bytes(device, &total0, &integrated);
+    const uint64_t baseline_used_bytes =
+        (total0 > baseline_free_bytes) ? (total0 - baseline_free_bytes) : 0;
+
+    const bool want_df2 = !no_draft && !draft_path.empty() && (slots == 1) &&
+                          (!slots_parity_test || (allow_draft && active_concurrencies.size() == 1 && active_concurrencies[0] == 1));
+    if (slots > 1 && !slots_parity_test) {
         no_draft = true;
         fprintf(stderr, "ls-worker-strata-q4: slots=%d using batched decode path (DFlash2 drafter disabled)\n", slots);
     }
     if (!vram_reserve_set) {
         vram_reserve_mb = want_df2 ? 4000 : 2048;
     }
-
-    uint64_t total0 = 0;
-    bool integrated = false;
-    (void)q4_free_device_bytes(device, &total0, &integrated);
     const int el_mode = (!integrated && strata::core::vmm_available()) ? 1 : 0;
 
     GpuModel model;
@@ -562,6 +599,9 @@ static bool parse_opts_and_run(int argc, char ** argv) {
         if (!ple.open(ple_path, err, pio)) die(("ple open: " + err).c_str());
     }
 
+    std::error_code fs_ec;
+    const auto raw_file_bytes = std::filesystem::file_size(model_path, fs_ec);
+    const uint64_t model_file_bytes = fs_ec ? 0 : static_cast<uint64_t>(raw_file_bytes);
     EngineOptions eo;
     eo.max_tokens = max_tokens;
     eo.max_ctx = max_ctx;
@@ -761,10 +801,19 @@ static bool parse_opts_and_run(int argc, char ** argv) {
             }
             if (!row.empty()) prompts.push_back(std::move(row));
         }
-        Q4LiteWorkerAdapter parity_adapter{ eng, df2, df2_runner, kv_el_all, false, tree_n, eff_draft_conf };
-        const int rc = ls_q4_run_slots_parity_selftest(
-            parity_adapter, prompts, gen_tokens, kv_format, fault,
-            report_path.empty() ? nullptr : report_path.c_str());
+        const uint64_t model_resident = model_file_bytes +
+                                        static_cast<uint64_t>(model.expert_vram_bytes) +
+                                        static_cast<uint64_t>(eng.state_bytes());
+        LsQ4SelftestOpts st_opts;
+        st_opts.fault = fault;
+        st_opts.report_json = report_path.empty() ? nullptr : report_path.c_str();
+        st_opts.active_concurrencies = active_concurrencies;
+        st_opts.lockstep_ttft = lockstep_ttft;
+        st_opts.baseline_used_bytes = baseline_used_bytes;
+        st_opts.model_resident_bytes = model_resident;
+        Q4LiteWorkerAdapter parity_adapter{ eng, df2, df2_runner, kv_el_all, want_df2, tree_n, eff_draft_conf, device };
+        const int rc = ls_q4_run_slots_parity_selftest_ex(
+            parity_adapter, prompts, gen_tokens, kv_format, st_opts, nullptr);
         cudaDeviceSynchronize();
         if (has_ple) ple.close();
         return rc == 0;
@@ -783,7 +832,7 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     fprintf(stderr, "ls-worker-strata-q4: serving session=%s in=%s out=%s\n",
             session.c_str(), chan_in.c_str(), chan_out.c_str());
 
-    Q4LiteWorkerAdapter adapter{ eng, df2, df2_runner, kv_el_all, use_df2, tree_n, eff_draft_conf };
+    Q4LiteWorkerAdapter adapter{ eng, df2, df2_runner, kv_el_all, use_df2, tree_n, eff_draft_conf, device };
     const LsStrataQ4Stats st = ls_strata_q4_serve(adapter, in, out, pt, eog_ids, &g_stop);
 
     if (!report_path.empty()) {
