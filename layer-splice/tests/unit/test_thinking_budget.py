@@ -293,12 +293,23 @@ def test_tier2_predictor_hub_and_fail_open_cpu_fallback(tmp_path: Path):
 
 
 def test_featurization_consecutive_newlines_is_linear_time():
-    text = '\n' * 8000
+    # A wall-clock assert on a shared hosted runner is a flake generator: the work is
+    # linear (one pass, no quadratic scan), so assert the scaling instead — 8x the
+    # input must not cost meaningfully more than 2x the input (both well under 50 ms
+    # on any healthy runner; the shared hosted CPU measured 52.59 ms once, CI gates).
+    small, large = '\n' * 1000, '\n' * 8000
     t0 = time.perf_counter()
-    feat = featurize_thinking_prompt(text)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    assert feat.shape == (THINKING_FEAT_DIM,) and np.isfinite(feat).all()
-    assert elapsed_ms < 50.0, f'expected <50 ms for 8000 newlines, got {elapsed_ms:.2f} ms'
+    small_feat = featurize_thinking_prompt(small)
+    small_ms = (time.perf_counter() - t0) * 1000.0
+    t0 = time.perf_counter()
+    large_feat = featurize_thinking_prompt(large)
+    large_ms = (time.perf_counter() - t0) * 1000.0
+    assert small_feat.shape == (THINKING_FEAT_DIM,) and np.isfinite(small_feat).all()
+    assert large_feat.shape == (THINKING_FEAT_DIM,) and np.isfinite(large_feat).all()
+    assert small_ms < 50.0 and large_ms < 50.0, \
+        f'expected both <50 ms, got small {small_ms:.2f} ms / large {large_ms:.2f} ms'
+    assert large_ms < max(25.0, 8.0 * max(small_ms, 1.0)), \
+        f'8x input should stay near-linear: {small_ms:.2f} ms -> {large_ms:.2f} ms'
 
 
 def test_weight_and_effort_validation_errors():
