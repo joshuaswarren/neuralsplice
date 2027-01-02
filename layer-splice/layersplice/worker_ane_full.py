@@ -155,9 +155,11 @@ class Chain:
         self.history: list[int] = []
         self.exec_counts: list[int] = []
         self._snap = None
+        self._window_inputs: list[int] = []
         self._window_ids: list[int] = []
         self._window_pos = 0
         self._draft_snap = None
+        self._draft_inputs: list[int] = []
         self._draft_ids: list[int] = []
         self._draft_window_pos = 0
         self.closed = False
@@ -186,6 +188,7 @@ class Chain:
 
     def begin_window(self) -> None:
         self._snap = snapshot_host_state(self.decoder)
+        self._window_inputs = []
         self._window_ids = []
         self._window_pos = self.pos
 
@@ -193,11 +196,10 @@ class Chain:
         """One step per id. Returns the argmax id of each step, in order."""
         self.begin_window()
         out = []
-        token = ids[0]
-        for i, given in enumerate(ids):
-            token = given if i == 0 else ids[i]
+        for token in ids:
             top1 = self.step_token(token, self.pos)
             out.append(top1)
+            self._window_inputs.append(token)
             self._window_ids.append(top1)
             self.history.append(top1)
             self.pos += 1
@@ -207,6 +209,7 @@ class Chain:
         if self.draft is None:
             raise Refuse("draft pack is not loaded")
         self._draft_snap = snapshot_host_state(self.draft)
+        self._draft_inputs = []
         self._draft_ids = []
         self._draft_window_pos = self.draft_pos
         out = []
@@ -214,6 +217,7 @@ class Chain:
         for _ in range(k):
             top1 = self.step_token(token, self.draft_pos, "draft")
             out.append(top1)
+            self._draft_inputs.append(token)
             self._draft_ids.append(top1)
             token = top1
             self.draft_pos += 1
@@ -224,15 +228,20 @@ class Chain:
             raise Refuse("trim has no window snapshot")
         if n_discard == 0:
             return
-        keep = self._window_ids[:-n_discard]
+        source = self._window_inputs if self._window_inputs else self._window_ids
+        if n_discard > len(source):
+            raise Refuse("target trim exceeds the window")
+        keep_in = source[:-n_discard]
         restore_host_state(self.decoder, self._snap)
         self.pos = self._window_pos
         self.history = self.history[:len(self.history) - len(self._window_ids)]
+        self._window_inputs = []
         self._window_ids = []
-        for tok in keep:
-            self.step_token(tok, self.pos)
-            self._window_ids.append(tok)
-            self.history.append(tok)
+        for in_tok in keep_in:
+            top1 = self.step_token(in_tok, self.pos)
+            self._window_inputs.append(in_tok)
+            self._window_ids.append(top1)
+            self.history.append(top1)
             self.pos += 1
 
     def trim_draft(self, n_discard: int) -> None:
@@ -242,15 +251,18 @@ class Chain:
             return
         if self._draft_snap is None:
             raise Refuse("draft trim refused")
-        if n_discard > len(self._draft_ids):
+        source = self._draft_inputs if self._draft_inputs else self._draft_ids
+        if n_discard > len(source):
             raise Refuse("draft trim exceeds the draft cursor")
-        keep = self._draft_ids[:-n_discard]
+        keep_in = source[:-n_discard]
         restore_host_state(self.draft, self._draft_snap)
         self.draft_pos = self._draft_window_pos
+        self._draft_inputs = []
         self._draft_ids = []
-        for tok in keep:
-            self.step_token(tok, self.draft_pos, "draft")
-            self._draft_ids.append(tok)
+        for in_tok in keep_in:
+            top1 = self.step_token(in_tok, self.draft_pos, "draft")
+            self._draft_inputs.append(in_tok)
+            self._draft_ids.append(top1)
             self.draft_pos += 1
 
     def feed_draft_once(self, token: int) -> None:
@@ -281,8 +293,10 @@ class Chain:
             self.draft_pos = 0
             self.history.clear()
             self._snap = None
+            self._window_inputs = []
             self._window_ids = []
             self._draft_snap = None
+            self._draft_inputs = []
             self._draft_ids = []
             return
         if n_trim == 0:

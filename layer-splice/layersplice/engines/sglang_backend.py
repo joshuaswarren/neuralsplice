@@ -116,21 +116,26 @@ class _Stage:
 
     # ---- ScheduleBatch / ForwardBatch plumbing (from one_batch) ----------
 
-    def _new_batch(self, n_tok, extend_start=0):
+    def _new_batch(self, n_tok, extend_start=0, req=None):
         from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
         from sglang.srt.runtime_context import get_schedule
         from sglang.srt.sampling.sampling_params import SamplingParams
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
         from types import SimpleNamespace
 
-        req = Req(rid=0, origin_input_text="",
-                  origin_input_ids=array("q", [0] * n_tok),
-                  sampling_params=SamplingParams(temperature=0,
-                                               max_new_tokens=self.n_ctx))
-        req.full_untruncated_fill_ids = req.origin_input_ids
+        ids = array("q", [0] * n_tok)
+        if req is None:
+            req = Req(rid=0, origin_input_text="",
+                      origin_input_ids=ids,
+                      sampling_params=SamplingParams(temperature=0,
+                                                   max_new_tokens=self.n_ctx))
+        else:
+            req.origin_input_ids = ids
+        req.full_untruncated_fill_ids = ids
         req.logprob_start_len = -1
+        req.prefix_len = extend_start
         req.extend_start_loc = extend_start
-        req.extend_end = len(req.origin_input_ids)
+        req.extend_end = len(ids)
 
         tree_cache = SimpleNamespace(
             page_size=get_schedule().page_size,
@@ -167,11 +172,24 @@ class _Stage:
         else:
             if n_tok != 1:
                 # Post-prefill batched record (VERIFY chunk / multi-token
-                # step): re-issue the request as an extend covering the
-                # whole sequence so positions and KV slots land at
-                # [pos, pos+n_tok) rather than 0-based.
+                # step): reuse the held Req in place with req.prefix_len = pos
+                # so SGLang's alloc_for_extend keeps req.kv.req_pool_idx and
+                # preserves its cached KV slots in [0, pos) in place while
+                # allocating only n_tok new slots for [pos, pos + n_tok).
+                old_req = self._req
+                held_req = (
+                    old_req
+                    if (
+                        old_req is not None
+                        and getattr(getattr(old_req, "kv", None), "holds_kv", False)
+                    )
+                    else None
+                )
                 self._batch = self._new_batch(
-                    self.pos + n_tok, extend_start=self.pos)
+                    self.pos + n_tok,
+                    extend_start=self.pos if held_req is not None else 0,
+                    req=held_req,
+                )
             else:
                 self._batch.input_ids = torch.zeros(
                     n_tok, dtype=torch.int64, device=self.device)
