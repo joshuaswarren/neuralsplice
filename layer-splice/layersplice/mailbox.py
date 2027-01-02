@@ -778,9 +778,11 @@ class ChannelWriter:
             view = _win_map_file(path, HEADER_SIZE + max(cap, 1), create=True)
         else:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
-            os.ftruncate(fd, HEADER_SIZE + cap)
-            view = _ShmView(mmap.mmap(fd, HEADER_SIZE + cap))
-            os.close(fd)
+            try:
+                os.ftruncate(fd, HEADER_SIZE + cap)
+                view = _ShmView(mmap.mmap(fd, HEADER_SIZE + cap))
+            finally:
+                os.close(fd)
         view.put_u32(_OFF_ABI, ABI_VERSION)
         view.put_u32(_OFF_DTYPE, dt)
         view.put_u32(_OFF_NDIM, len(shape))

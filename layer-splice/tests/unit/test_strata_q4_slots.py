@@ -456,11 +456,40 @@ def test_bench_mismatches_enforces_staggered_min_gen_and_catches_shared_prefix_s
         assert caught, f"planted swap not caught on parity.json replay at slots={slots}"
 
 
-def test_failed_worker_launch_leaves_no_shm_files(tmp_path, monkeypatch):
-    """If Popen fails in Worker.__init__, created LSP1 channels and session dir are cleaned up."""
-    shm_dir = tmp_path / "shm"
-    shm_dir.mkdir()
-    monkeypatch.setenv("LSP1_SHM_DIR", str(shm_dir))
+def test_failed_worker_launch_leaves_no_shm_files(private_shm, tmp_path, monkeypatch):
+    """Failed Popen or ChannelWriter.create mmap failure closes raw fds and removes session files."""
+    import errno
+
+    del private_shm
+    assert q4.mb._SHM_DIR == str(tmp_path)
+
+    # 1. Ordinary Popen failure removes created channels and session dir from the real SHM root.
     with pytest.raises(FileNotFoundError):
         q4.Worker(str(tmp_path / "no-such-worker"), 2, [])
-    assert list(shm_dir.iterdir()) == []
+    assert list(tmp_path.glob("layersplice-*")) == []
+
+    # 2. Failed mmap() inside ChannelWriter.create closes its raw fd so cleanup removes the partial session.
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open = q4.mb.os.open
+    real_close = q4.mb.os.close
+
+    def track_open(path, flags, mode=0o777):
+        fd = real_open(path, flags, mode)
+        opened.append(fd)
+        return fd
+
+    def track_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    def fail_mmap(*_a, **_kw):
+        raise OSError(errno.EMFILE, "too many open files")
+
+    monkeypatch.setattr(q4.mb.os, "open", track_open)
+    monkeypatch.setattr(q4.mb.os, "close", track_close)
+    monkeypatch.setattr(q4.mb.mmap, "mmap", fail_mmap)
+    with pytest.raises(OSError, match="too many open files"):
+        q4.Worker(str(tmp_path / "unused"), 2, [])
+    assert opened and set(opened).issubset(set(closed))
+    assert list(tmp_path.glob("layersplice-*")) == []
