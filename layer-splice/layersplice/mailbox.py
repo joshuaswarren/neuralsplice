@@ -63,6 +63,7 @@ FLAG_DRAFT = 32
 FLAG_DRAFT_PAIR = 1 << 15
 FLAG_MANAGED = 1 << 20  # request {anchor, K}: the worker drafts, verifies and commits
 FLAG_MANAGED_DONE = FLAG_DRAFT | FLAG_VERIFY | FLAG_COMMIT  # reply ack; a u32 stats record follows
+FLAG_SLOTS = 1 << 23  # strata-q4 --slots N: rows of {slot, token IDs}
 FLAG_VERIFY_PREFIX = 1 << 29
 FLAG_VERIFY_STABLE = 1 << 30
 FLAG_DRAFT_ADAPTIVE = 1 << 31
@@ -777,9 +778,11 @@ class ChannelWriter:
             view = _win_map_file(path, HEADER_SIZE + max(cap, 1), create=True)
         else:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
-            os.ftruncate(fd, HEADER_SIZE + cap)
-            view = _ShmView(mmap.mmap(fd, HEADER_SIZE + cap))
-            os.close(fd)
+            try:
+                os.ftruncate(fd, HEADER_SIZE + cap)
+                view = _ShmView(mmap.mmap(fd, HEADER_SIZE + cap))
+            finally:
+                os.close(fd)
         view.put_u32(_OFF_ABI, ABI_VERSION)
         view.put_u32(_OFF_DTYPE, dt)
         view.put_u32(_OFF_NDIM, len(shape))
@@ -982,8 +985,14 @@ def destroy(session: str, name: str | None = None) -> None:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(channel_path(session, name))
         return
-    if not os.path.isdir(d):
+    try:
+        os.rmdir(d)
         return
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
     for f in os.listdir(d):
         os.unlink(os.path.join(d, f))
     os.rmdir(d)

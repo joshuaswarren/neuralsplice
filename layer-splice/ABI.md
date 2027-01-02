@@ -331,6 +331,23 @@ produce(buf):                        consume():
   `0xffffffff`, the 32-byte session digest, and the u64 root epoch.
   Plain resets select the anonymous cache. A hit also requires exact token IDs.
 
+- `SLOTS` (bit 23) is the only record kind `ls-worker-strata-q4 --slots N`
+  (N = 2..16) takes, besides a bare payload-less `END_OF_SESSION` sentinel
+  (`finish()`) for clean shutdown; any other record stops it, and a `--slots 1`
+  worker never takes this one. Each slot is an independent greedy sequence with
+  its own KV.
+  - `SLOTS | COMMIT | RESET`, `[1,2,0]`: `0xffffffff`, slot. Empties the slot. No reply.
+  - `SLOTS`, `[1,1+S,0]`: slot, then S token IDs. Reads a prompt into an empty slot.
+  - `SLOTS`, `[B,2,0]`: B rows of slot, token ID. One decode step of B different
+    live slots, in any order. Slots may join and leave between steps.
+  - Each token record gets one `SLOTS` reply `[B,3,1]`: slot, next token ID, and 1 if
+    that ID ends generation, in request order.
+
+  Rows return the IDs the same prompt gets alone at `--slots 1`. This needs an SDK
+  with `strata-q4-batch-exact.patch`; the worker refuses `--slots` without it. There
+  is no drafter, sampling, prefix cache or root support in this mode, and
+  `splice-core` does not send these records yet.
+
 - `WANT_PIECES` (bit 8) requests inline target vocabulary bytes. Only
   `HAS_PIECES` (bit 9) signals success. The u32 `[1,S,18]` payload is
   S contiguous argmax IDs followed by S slots of one u32 byte length and

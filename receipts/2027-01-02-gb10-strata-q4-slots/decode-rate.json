@@ -1,0 +1,9 @@
+{
+ "method": "Bursts of decode steps on one loaded worker, direct LSP1, sent only while no slot of the host's llama-server was busy. A burst counts if none became busy before it ended. 16384 context, fp16 KV, --no-draft. GPU MiB is nvidia-smi used_memory of the worker process.",
+ "published_baseline": {"tok_s": 65.13, "gpu_mib": 13918, "path": "HTTP through splice-door, c=1, llama-server stopped"},
+ "runs": [
+  {"worker": "baseline (main at 3d379595)", "slots": 1, "steps_per_burst": 48, "clean_bursts": 12, "dirty_bursts": 6, "gpu_mib": 14073, "tok_s_median": 65.29, "tok_s": [64.49, 65.38, 66.01, 66.25, 65.2, 65.97, 65.86, 65.83, 63.35, 63.7, 60.18, 63.3]},
+  {"worker": "G67", "slots": 1, "steps_per_burst": 24, "clean_bursts": 25, "dirty_bursts": 0, "gpu_mib": 13999, "tok_s_median": 63.82, "tok_s": [57.46, 63.83, 63.29, 63.57, 62.55, 63.12, 65.18, 63.77, 63.71, 63.14, 63.63, 64.84, 62.33, 63.56, 63.83, 63.82, 63.88, 63.52, 64.02, 64.59, 64.4, 65.6, 65.69, 65.4, 65.48]},
+  {"worker": "G67", "slots": 8, "steps_per_burst": 6, "clean_bursts": 25, "dirty_bursts": 0, "gpu_mib": 17077, "tok_s_median": 86.02, "tok_s": [102.65, 98.3, 95.97, 78.59, 73.41, 82.93, 86.02, 82.87, 82.76, 86.6, 77.58, 86.63, 86.53, 77.37, 75.97, 83.89, 86.12, 88.73, 79.47, 93.17, 84.63, 85.46, 92.65, 87.7, 94.91], "note": "total over 8 slots; another GPU job started near the end of this run, so the rate may read low"}
+ ]
+}
