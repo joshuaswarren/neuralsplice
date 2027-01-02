@@ -67,16 +67,33 @@ def _valid_token_id(value) -> bool:
     return type(value) is int and 0 <= value <= _MAX_TOKEN_ID
 
 
+def _load_hf_tokenizer(tok_json: Path):
+    """Load optional HuggingFace Rust tokenizer across pre-1.0 and >=1.0 APIs.
+
+    tokenizers <1.0 returns an object with .encode()/.decode() directly;
+    tokenizers >=1.0 returns a Tokenizer builder whose .compile() returns
+    CompiledTokenizer exposing .encode()/.decode(). Falls back to None if
+    tokenizers is missing, fails to load/compile, or lacks encode/decode.
+    """
+    try:
+        from tokenizers import Tokenizer  # type: ignore
+
+        hf = Tokenizer.from_file(str(tok_json))
+        if not (callable(getattr(hf, "encode", None)) and callable(getattr(hf, "decode", None))):
+            compile_fn = getattr(hf, "compile", None)
+            if callable(compile_fn):
+                hf = compile_fn()
+        if callable(getattr(hf, "encode", None)) and callable(getattr(hf, "decode", None)):
+            return hf
+    except Exception:
+        pass
+    return None
+
+
 class StrataTokenizer:
     def __init__(self, tok_json: Path):
         self.path = tok_json
-        self._hf = None
-        try:
-            from tokenizers import Tokenizer  # type: ignore
-
-            self._hf = Tokenizer.from_file(str(tok_json))
-        except Exception:
-            self._hf = None
+        self._hf = _load_hf_tokenizer(tok_json)
 
         data = json.loads(tok_json.read_text(encoding="utf-8"))
         model = data.get("model", {})

@@ -133,3 +133,82 @@ def test_tokenize_list_rejects_non_int_non_str_items(server, body):
 )
 def test_detokenize_rejects_non_integer_tokens(server, body):
     assert post(server, "/detokenize", body=body) == 400
+
+
+class _FakeEncoding:
+    def __init__(self, ids):
+        self.ids = ids
+
+
+class _FakeCompiledHF:
+    def __init__(self):
+        self.encode_calls = 0
+        self.decode_calls = 0
+
+    def encode(self, text, add_special_tokens=False):
+        self.encode_calls += 1
+        return _FakeEncoding([0 if ch == "a" else 1 for ch in text])
+
+    def decode(self, tokens, skip_special_tokens=False):
+        self.decode_calls += 1
+        return "".join("a" if t == 0 else "b" for t in tokens)
+
+
+def _install_fake_tokenizers(monkeypatch, factory):
+    import sys
+    import types
+
+    mod = types.ModuleType("tokenizers")
+
+    class Tokenizer:
+        @staticmethod
+        def from_file(path):
+            return factory(path)
+
+    mod.Tokenizer = Tokenizer
+    monkeypatch.setitem(sys.modules, "tokenizers", mod)
+
+
+def test_hf_tokenizers_v1_builder_is_compiled_and_serves_chat(tmp_path, monkeypatch):
+    compiled = _FakeCompiledHF()
+    compile_calls = []
+
+    class _V1Builder:
+        # tokenizers >= 1.0 exposes .compile() and no direct .encode()/.decode().
+        def compile(self):
+            compile_calls.append(True)
+            return compiled
+
+    _install_fake_tokenizers(monkeypatch, lambda _path: _V1Builder())
+    tok = StrataTokenizer(_write_tok(tmp_path, _VALID_DOC))
+    assert compile_calls == [True]
+    assert tok._hf is compiled
+    assert tok.tokenize("ab") == [0, 1]
+    assert tok.detokenize([0, 1]) == "ab"
+    out = tok.encode_chat({"messages": [{"role": "user", "content": "ab"}]})
+    assert out["token_ids"]
+    assert compiled.encode_calls >= 2
+    assert compiled.decode_calls == 1
+
+
+def test_hf_tokenizers_pre_v1_used_directly_without_compile(tmp_path, monkeypatch):
+    pre_v1 = _FakeCompiledHF()
+    _install_fake_tokenizers(monkeypatch, lambda _path: pre_v1)
+    tok = StrataTokenizer(_write_tok(tmp_path, _VALID_DOC))
+    assert tok._hf is pre_v1
+    assert tok.tokenize("ab") == [0, 1]
+    assert tok.detokenize([0, 1]) == "ab"
+
+
+@pytest.mark.parametrize("factory", [
+    lambda _path: object(),  # lacks encode/decode and compile
+    lambda _path: type("_BadCompile", (), {"compile": lambda self: (_ for _ in ()).throw(ValueError("bad"))})(),
+])
+def test_hf_tokenizers_unusable_falls_back_to_builtin_bpe(tmp_path, monkeypatch, factory):
+    _install_fake_tokenizers(monkeypatch, factory)
+    tok = StrataTokenizer(_write_tok(tmp_path, _VALID_DOC))
+    assert tok._hf is None
+    assert tok.tokenize("ab") == [0, 1]
+    assert tok.detokenize([0, 1]) == "ab"
+    out = tok.encode_chat({"messages": [{"role": "user", "content": "ab"}]})
+    assert out["token_ids"]
