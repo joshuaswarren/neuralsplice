@@ -5,7 +5,7 @@ name: Squeal CI share
 # `squeal run python` records each test file's result through the daemon;
 # `squeal export` writes the passing set for `ci select`/`ci proof` and the
 # daemons that import refs/squeal on pull requests.
-# Manual dispatch while Squeal v0.1.812 multi-project pytest exit-3 is resolved upstream;
+# Manual dispatch while the Squeal multi-project pytest exit-3 is resolved upstream;
 # gates.yaml and tier1-smoke.yml run the full Python, Zig, and Lean suites on every push to main.
 on:
   workflow_dispatch:
@@ -18,7 +18,7 @@ permissions:
   contents: write
 
 env:
-  SQUEAL_PIN_SHA256: b9c87af1d8213b2f979b0847839d53dc83cef2353732d99f71b94004b51fe813
+  SQUEAL_PIN_SHA256: 0a1e01b94a2bf4978fc867ca0736fdad4aba8ce7180accca7abe4f115be8696a
 
 jobs:
   publish:

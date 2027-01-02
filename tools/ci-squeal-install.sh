@@ -12,19 +12,19 @@ set -euo pipefail
 : "${GITHUB_RUN_ID:?}"
 
 work="${SQUEAL_CACHE_DIR:-${RUNNER_TEMP:?}/squeal-$GITHUB_RUN_ID}"
-squeal_dir="$work/squeal-squeal-v0.1.812"
+squeal_dir="$work/squeal-squeal-v0.2.0-beta.266"
 cli="$squeal_dir/plugins/claude-code/dist/cli/squeal.mjs"
 
 if [ ! -f "$squeal_dir/.ci-ok" ] || [ ! -f "$cli" ]; then
   mkdir -p "$work"
   curl -fsSL -o "$work/squeal.tar.gz" \
-    "https://github.com/hearsay-tools/squeal/archive/refs/tags/squeal--v0.1.812.tar.gz"
+    "https://github.com/hearsay-tools/squeal/archive/refs/tags/squeal--v0.2.0-beta.266.tar.gz"
   (cd "$work" && printf '%s *%s\n' "$SQUEAL_PIN_SHA256" squeal.tar.gz | sha256sum -c)
   tar -xzf "$work/squeal.tar.gz" -C "$work"
-  node "$cli" --version | grep -Fx "0.1.812"
+  node "$cli" --version | grep -Fx "0.2.0-beta.266"
   touch "$squeal_dir/.ci-ok"
 else
-  node "$cli" --version | grep -Fx "0.1.812"
+  node "$cli" --version | grep -Fx "0.2.0-beta.266"
 fi
 
 echo "SQUEAL_DIR=$squeal_dir" >> "$GITHUB_ENV"
