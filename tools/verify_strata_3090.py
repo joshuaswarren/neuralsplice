@@ -21,9 +21,12 @@ Legs:
                     plain arm (splice-core + ls-worker-strata-q4 --no-draft,
                     no watchdog/intervene -- a clean decode reference):
                     Compare raw IDs on the published 12-prompt panel and
-                    the watchdog probe. Report the first divergent index,
-                    check the 12 strata-q4-lite reference hashes and require
-                    real draft acceptance.
+                    the watchdog probe, require real draft acceptance, and
+                    verify the 12 FP16 strata-q4-lite reference hashes
+                    (`PR198_FNV64`). When `splice up` auto-selects INT8 KV on
+                    the card, plain and managed arms both run INT8 for exact
+                    parity, and the gate then runs an additional `--kv fp16`
+                    managed pass so all 12 FP16 reference hashes stay gated.
   long_cache        240K-token resident-prefix leg on the same managed
                     instance: --hits follow-ups, each requiring the worker's
                     `prefill pos=… reused=…` log to report reused>0 — STRICT:
@@ -403,15 +406,26 @@ def plain_reference(a, prompts):
                 kill_group(p)
 
 
-def compare_panel(managed, plain_ids, *, kv_format="fp16"):
-    """Compare raw IDs and the published 12-prompt FP16 hashes independently.
+def compare_panel(managed, plain_ids, *, kv_format="fp16", reference_hashes=None):
+    """Compare raw IDs and cross-binary reference hashes independently.
 
-    PR198_FNV64 hashes were captured under FP16 KV. Under INT8 KV, rounding
-    differences against FP16 are expected, so when a matched INT8 plain arm is
-    present `pr198_match` is recorded without failing the gate while exact
-    raw-ID parity against `plain_ids` remains strictly gated.
+    PR198_FNV64 hashes were captured under FP16 KV. Under FP16 (or whenever
+    explicit `reference_hashes` are supplied), every prompt p00..p11 must match
+    its reference hash — so identical wrong output on both arms still fails.
+    Under INT8 with no INT8 reference hashes yet, exact raw-ID parity against a
+    matched INT8 plain arm is strictly gated here while `main()` runs a
+    mandatory `--kv fp16` pass against PR198_FNV64 so ground-truth hashes are
+    still checked before the gate can pass.
     """
-    gate_pr198 = not (kv_format == "int8" and plain_ids is not None)
+    if reference_hashes is not None:
+        refs = reference_hashes
+        gate_refs = True
+    elif kv_format == "fp16" or plain_ids is None:
+        refs = PR198_FNV64
+        gate_refs = True
+    else:
+        refs = PR198_FNV64
+        gate_refs = False
     rows, differing = [], []
     for pi, (name, ids) in enumerate(managed.items()):
         row = {"prompt": name, "n": len(ids), "fnv64": fnv64_strata(ids)}
@@ -425,17 +439,18 @@ def compare_panel(managed, plain_ids, *, kv_format="fp16"):
                                   "plain_token": plain[idx] if idx < len(plain) else None,
                                   "managed_token": ids[idx] if idx < len(ids) else None})
         if name != "watchdog-probe":
-            row["pr198_match"] = row["fnv64"] == PR198_FNV64[pi]
-            if not row["pr198_match"] and gate_pr198:
+            row["pr198_match"] = row["fnv64"] == refs[pi]
+            if not row["pr198_match"] and gate_refs:
                 differing.append({"prompt": name, "fnv64": row["fnv64"],
                                   "note": "managed output != strata-q4-lite reference"})
         rows.append(row)
     return rows, differing
 
 
-def leg_short_panel(a, prompts, plain_ids, *, kv_format="fp16"):
+def leg_short_panel(a, prompts, plain_ids, *, kv_format="fp16", reference_hashes=None):
     rows, differing = compare_panel(collect_panel(a.port, a.model_name, prompts),
-                                    plain_ids, kv_format=kv_format)
+                                    plain_ids, kv_format=kv_format,
+                                    reference_hashes=reference_hashes)
     _, stats = http_get_json(a.port, "/v1/splice/stats")
     spec = stats.get("spec", {}) if isinstance(stats, dict) else {}
     if not isinstance(spec, dict):
@@ -448,10 +463,50 @@ def leg_short_panel(a, prompts, plain_ids, *, kv_format="fp16"):
         error = f"invalid draft counts: accepted={accepted}, offered={offered}"
 
     fnv_hits = sum(1 for r in rows[:12] if r.get("pr198_match"))
+    ref_checked = reference_hashes is not None or kv_format == "fp16" or plain_ids is None
     return {"panel": rows, "differing": differing,
             "kv_format": kv_format,
+            "reference_checked": ref_checked,
             "cross_binary_fnv64": f"{fnv_hits}/12",
             "spec_offered": offered, "spec_accepted": accepted, "error": error}
+
+
+def run_fp16_reference(a, prompts):
+    """Run a dedicated `--kv fp16` managed short-panel pass against PR198_FNV64.
+
+    Called after the primary managed worker has stopped when `short_panel` ran
+    under INT8 KV (where FP16 hashes cannot match directly), so the gate never
+    passes without verifying output against known cross-binary ground truth.
+    """
+    fp16_args = argparse.Namespace(**vars(a) | {"kv": "fp16"})
+    fp16_tmp = Path(tempfile.mkdtemp(prefix="splice-gate-fp16-", dir=a.out))
+    procs = []
+    try:
+        procs, _ = start_managed(fp16_args, fp16_tmp, tag="fp16-ref")
+        ready = wait_ready(fp16_args.port, procs)
+        _, health = http_get_json(fp16_args.port, "/health")
+        require(health.get("mode") == "managed-decode"
+                and health.get("engine") == "strata",
+                f"the fp16 reference door is not managed Strata: {health}")
+        _, models = http_get_json(fp16_args.port, "/v1/models")
+        ids = [m.get("id") for m in models.get("data", [])]
+        if not fp16_args.model_name:
+            require(ids, f"no model ids advertised on fp16 reference: {models}")
+            fp16_args.model_name = ids[0]
+        elif fp16_args.model_name not in ids:
+            require(ids, f"--model-name {fp16_args.model_name!r} not served on fp16 reference: {ids}")
+        logs = sorted(fp16_tmp.glob("splice-*/stage0.log"))
+        require(logs, "no worker stage0.log under the fp16 reference TMPDIR")
+        actual_kv = detect_log_kv_format(logs[0], default="fp16")
+        require(actual_kv == "fp16",
+                f"fp16 reference pass expected kv_format=fp16, worker logged kv_format={actual_kv!r}")
+        res = leg_short_panel(fp16_args, prompts, None, kv_format="fp16")
+        res["ready_s"] = round(ready, 2)
+        res["ok"] = not res.get("error")
+        return res
+    finally:
+        for p_ in procs:
+            kill_group(p_)
 
 
 def restart_managed(a, procs):
@@ -678,6 +733,26 @@ def main(argv=None):
             stage0.close()
         for p_ in procs:
             kill_group(p_)
+
+    sp = result["legs"].get("short_panel")
+    if ("short_panel" in live and sp and sp.get("ok")
+            and not sp.get("reference_checked")):
+        try:
+            fp16_ref = run_fp16_reference(a, prompts)
+        except (OSError, ValueError, AssertionError, RuntimeError, TimeoutError,
+                http.client.HTTPException, KeyError) as e:
+            fp16_ref = {"ok": False, "kv_format": "fp16",
+                        "cross_binary_fnv64": "0/12",
+                        "error": str(e) or repr(e)}
+        sp["fp16_reference"] = fp16_ref
+        sp["cross_binary_fnv64"] = fp16_ref.get("cross_binary_fnv64", "0/12")
+        sp["reference_checked"] = bool(fp16_ref.get("ok"))
+        if not fp16_ref.get("ok"):
+            sp["ok"] = False
+            sp["error"] = f"fp16 reference check failed: {fp16_ref.get('error', 'unknown error')}"
+            print(f"[gate] short_panel (fp16 reference): FAIL {sp['error']}", flush=True)
+        else:
+            print(f"[gate] short_panel (fp16 reference): OK {sp['cross_binary_fnv64']}", flush=True)
 
     result["ok"] = bool(result["legs"]) and all(
         v.get("ok") for v in result["legs"].values())

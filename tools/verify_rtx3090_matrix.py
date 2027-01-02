@@ -84,7 +84,7 @@ BENIGN_STARTUP_WARNINGS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"^(?:\d+(?:\.\d+)+ )?W resolve_fused_ops: layer \d+ is assigned to device CPU "
-        r"but fused top-k mask is assigned to device CUDA\d+(?:, .*)?$"
+        r"but fused top-k mask is assigned to device CUDA\d+(?:, disabling fused top-k mask)?$"
     ),
 )
 

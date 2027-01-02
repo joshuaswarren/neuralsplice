@@ -234,6 +234,8 @@ def test_which_log_lines_count_as_warnings(line, is_warning):
     ("0.00.141.755 E srv  server_setup: security: no API key is set and CORS allows all origins", True),
     (("0.04.561.500 E resolve_fused_ops: layer 3 is assigned to device CPU "
       "but fused top-k mask is assigned to device CUDA0"), True),
+    (("0.04.561.500 W resolve_fused_ops: layer 3 is assigned to device CPU "
+      "but fused top-k mask is assigned to device CUDA0, out of memory"), True),
     (FIT, True),
     ("W llama_model_loader: tensor overrides to CPU are used with mmap enabled", True),
 ])
