@@ -23,6 +23,9 @@ STATE_KINDS = ("conv", "delta")
 ENCODINGS = ("f32", "f16", "bf16", "f8e4m3", "q8_0", "mlx_affine")
 SCALE_DTYPES = ("f16", "bf16", "f32")
 MAX_DESCRIPTOR_BYTES = 1 << 20
+MAX_LAYERS = 4096
+MAX_KV_HEADS = 4096  # Each plane needs a receive buffer view per head, even for a single token.
+MAX_TOKENS = 1 << 24
 MAX_EXTRA_KEYS = 64
 MAX_EXTRA_DEPTH = 4
 
@@ -197,6 +200,9 @@ class Descriptor:
         for name in ("n_tokens", "pos0"):
             if type(d.get(name)) is not int or d[name] < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
+        # Bound the layer set and token geometry before expanding either from untrusted JSON.
+        if d["n_layer"] > MAX_LAYERS or d["n_head_kv"] > MAX_KV_HEADS or d["n_tokens"] > MAX_TOKENS:
+            raise ValueError("XKV descriptor exceeds layer, head or token limit")
         if not isinstance(d.get("model_id"), str) or not isinstance(d.get("rope_style"), str):
             raise ValueError("model_id and rope_style must be strings")
         rt = d.get("rope_theta")
@@ -298,26 +304,39 @@ def _validate_tensor_format(raw, head_dim: int) -> TensorFormat:
         raise ValueError(f"unsupported tensor encoding {fmt.encoding!r}")
     if not isinstance(fmt.dim_order, str) or not fmt.dim_order:
         raise ValueError("dim_order must be a non-empty string")
-    if type(fmt.hadamard) is not int or fmt.hadamard < 0:
-        raise ValueError("hadamard must be a non-negative integer")
-    if fmt.hadamard and ((fmt.hadamard & (fmt.hadamard - 1)) != 0 or head_dim % fmt.hadamard != 0):
-        raise ValueError("hadamard must be a power of two dividing head_dim")
-    if type(fmt.group_size) is not int or fmt.group_size < 0:
-        raise ValueError("group_size must be a non-negative integer")
-    if type(fmt.bits) is not int or fmt.bits < 0:
-        raise ValueError("bits must be a non-negative integer")
+    for name in ("hadamard", "group_size", "bits"):
+        value = getattr(fmt, name)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{name} must be a non-negative integer")
     if not isinstance(fmt.scale_dtype, str):
         raise ValueError("scale_dtype must be a string")
-    if fmt.encoding == "mlx_affine":
-        if fmt.group_size < 1 or head_dim % fmt.group_size != 0:
-            raise ValueError("mlx_affine group_size must be a positive integer dividing head_dim")
-        if fmt.bits not in (2, 4, 8) or (head_dim * fmt.bits) % 32 != 0:
-            raise ValueError("mlx_affine bits must be 2, 4, or 8 with head_dim*bits divisible by 32")
-        if fmt.scale_dtype not in SCALE_DTYPES:
-            raise ValueError(f"unsupported mlx_affine scale_dtype {fmt.scale_dtype!r}")
-    elif fmt.encoding == "q8_0" and head_dim % 32 != 0:
-        raise ValueError("q8_0 requires head_dim divisible by 32")
+    _validate_layout(fmt, head_dim)
     return fmt
+
+
+def _validate_layout(fmt: TensorFormat, head_dim: int) -> None:
+    if fmt.hadamard and ((fmt.hadamard & (fmt.hadamard - 1)) != 0 or head_dim % fmt.hadamard != 0):
+        raise ValueError("hadamard must be a power of two dividing head_dim")
+    if fmt.encoding not in ("q8_0", "mlx_affine"):
+        return
+    if fmt.dim_order not in ("hf", "ggml_llama_permuted"):
+        raise ValueError(f"unsupported quantized dim_order {fmt.dim_order!r}")
+    if fmt.encoding == "q8_0":
+        if head_dim % 32 != 0:
+            raise ValueError("q8_0 requires head_dim divisible by 32")
+        if fmt.bits or fmt.group_size or fmt.scale_dtype:
+            raise ValueError("q8_0 cannot carry mlx_affine parameters")
+    else:
+        _validate_affine(fmt, head_dim)
+
+
+def _validate_affine(fmt: TensorFormat, head_dim: int) -> None:
+    if fmt.group_size < 1 or head_dim % fmt.group_size != 0:
+        raise ValueError("mlx_affine group_size must be a positive integer dividing head_dim")
+    if fmt.bits not in (2, 4, 8) or (head_dim * fmt.bits) % 32 != 0:
+        raise ValueError("mlx_affine bits must be 2, 4, or 8 with head_dim*bits divisible by 32")
+    if fmt.scale_dtype not in SCALE_DTYPES:
+        raise ValueError(f"unsupported mlx_affine scale_dtype {fmt.scale_dtype!r}")
 
 
 def _layer_formats(entry: dict | None, head_dim: int, head_dim_v: int) -> LayerFormats:
@@ -326,7 +345,9 @@ def _layer_formats(entry: dict | None, head_dim: int, head_dim_v: int) -> LayerF
     if not isinstance(entry, dict) or entry.keys() - {"k", "v"}:
         raise ValueError("layer_formats entries must name K/V overrides or be null")
     dims = {"k": head_dim, "v": head_dim_v}
-    return LayerFormats(**{key: _validate_tensor_format(fmt, dims[key]) for key, fmt in entry.items() if fmt is not None})
+    return LayerFormats(**{
+        key: _validate_tensor_format(fmt, dims[key]) for key, fmt in entry.items() if fmt is not None
+    })
 
 
 def _main(argv: Sequence[str]) -> int:

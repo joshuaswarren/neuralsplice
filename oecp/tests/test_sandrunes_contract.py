@@ -97,6 +97,53 @@ def test_sandrunes_xkv_in_ocxl_round_trip(upstream_codec, tmp_path):
         producer.close()
 
 
+@pytest.mark.parametrize(("k_bits", "v_bits"), [(0, 0), (0, 4), (8, 4)],
+                         ids=["q8_0", "q8_0-k-int4-v", "int8-k-int4-v"])
+def test_quantized_xkv_both_directions(upstream_codec, k_bits, v_bits):
+    """SandRunes frames opaque tensor bytes; NeuralSplice must decode and repack them exactly."""
+    pytest.importorskip("numpy")
+    sr = upstream_codec
+
+    def fmt(bits):
+        if not bits:
+            return {"encoding": "q8_0"}
+        return {"encoding": "mlx_affine", "bits": bits, "group_size": 32, "scale_dtype": "f16"}
+
+    desc = {"version": 1, "model_id": "fixture", "n_layer": 1, "n_head_kv": 1,
+            "head_dim": 32, "head_dim_v": 32, "n_tokens": 2, "pos0": 0, "rope_style": "split_half",
+            "rope_theta": 1e4, "k": fmt(k_bits), "v": fmt(v_bits)}
+    chunks = []
+    for i in range(2):
+        k = b"\x01" * 32 + struct.pack("<ee", 1, -2 - i) if k_bits else struct.pack("<e32b", 0.5, *[-2 - 2 * i] * 32)
+        v = b"\x21" * 16 + struct.pack("<ee", 2, i) if v_bits else struct.pack("<e32b", 1, *[2 + i] * 32)
+        chunks.extend([(0, 0, i, 1, k), (0, 1, i, 1, v)])
+    stream = sr.encode_xkv1_stream(desc, chunks, tokens=[11, 19])
+    xkv = Path(__file__).resolve().parents[2] / "xkv-bridge"
+    reply = subprocess.run([sys.executable, "-c", """
+import sys
+import numpy as np
+from xkv import wire
+
+seq = wire.read(sys.stdin.buffer.read())
+for i in range(2):
+    np.testing.assert_array_equal(seq.k[0].decode()[0, i], [-1 - i] * 32)
+    row = [2, 4] if seq.desc.v.bits == 4 else [2, 2]
+    np.testing.assert_array_equal(seq.v[0].decode()[0, i], np.tile(row, 16) + i)
+w = wire.Writer(lambda parts: sys.stdout.buffer.write(b''.join(parts)), seq.desc)
+w.tokens(seq.tokens)
+w.layer(0, seq.k[0], seq.v[0], 1)
+w.end()
+"""], env={**os.environ, "PYTHONPATH": str(xkv)}, input=stream, stdout=subprocess.PIPE, check=True, timeout=45).stdout
+    received = sr.decode_xkv1_stream(reply)
+    assert received["tokens"] == [11, 19]
+    assert received["chunks"] == sr.decode_xkv1_stream(stream)["chunks"]
+    assert reply == sr.encode_xkv1_stream(received["descriptor"], chunks, tokens=[11, 19])
+    damaged = bytearray(reply)
+    damaged[-25] ^= 1  # final tensor byte, just before END
+    with pytest.raises(sr.OecpError, match="CRC"):
+        sr.decode_xkv1_stream(damaged, verify_only=True)
+
+
 def test_neuralsplice_xkv_reads_across_sandrunes_ocxl(upstream_codec, tmp_path):
     pytest.importorskip("numpy")
     sr = upstream_codec
