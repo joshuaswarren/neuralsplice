@@ -1,0 +1,456 @@
+{
+  "schema": "neuralsplice/bench-concurrent-agents/v1",
+  "bench": "concurrent agents: shared prefix vs unshared prefixes",
+  "engine": {
+    "url": "http://127.0.0.1:19940",
+    "model": null
+  },
+  "config": {
+    "slot_counts": [
+      1,
+      4,
+      8,
+      16
+    ],
+    "modes": [
+      "shared",
+      "unshared"
+    ],
+    "temperature": 0,
+    "max_tokens": 4,
+    "prefix_tokens": 64,
+    "prefix_repeats": 1,
+    "warmup": 1
+  },
+  "gpu": {
+    "available": false,
+    "sampler": "nvidia-smi",
+    "reason": "nvidia-smi not on PATH; no GPU temperature/power recorded",
+    "peak_temperature_c": null,
+    "peak_power_w": null
+  },
+  "cells": {
+    "1:shared": {
+      "aggregate_tokens_per_s": 12.1033,
+      "p95_ttft_ms": 110.85,
+      "prefix_cache_hit_rate": 0.98913,
+      "decoded_tokens": 4,
+      "prompt_tokens": 92,
+      "cached_tokens": 91,
+      "wall_s": 0.3305,
+      "request_count": 1,
+      "errors": [],
+      "slot_count": 1,
+      "mode": "shared",
+      "peak_gpu_temperature_c": null,
+      "peak_gpu_power_w": null,
+      "outputs": [
+        "GGGG"
+      ]
+    },
+    "1:unshared": {
+      "aggregate_tokens_per_s": 1.0982,
+      "p95_ttft_ms": 2127.75,
+      "prefix_cache_hit_rate": 0.0,
+      "decoded_tokens": 4,
+      "prompt_tokens": 92,
+      "cached_tokens": 0,
+      "wall_s": 3.6424,
+      "request_count": 1,
+      "errors": [],
+      "slot_count": 1,
+      "mode": "unshared",
+      "peak_gpu_temperature_c": null,
+      "peak_gpu_power_w": null,
+      "outputs": [
+        "GGGG"
+      ]
+    },
+    "4:shared": {
+      "aggregate_tokens_per_s": 2.0192,
+      "p95_ttft_ms": 7344.34,
+      "prefix_cache_hit_rate": 0.243968,
+      "decoded_tokens": 16,
+      "prompt_tokens": 373,
+      "cached_tokens": 91,
+      "wall_s": 7.924,
+      "request_count": 4,
+      "errors": [],
+      "slot_count": 4,
+      "mode": "shared",
+      "peak_gpu_temperature_c": null,
+      "peak_gpu_power_w": null,
+      "outputs": [
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG"
+      ]
+    },
+    "4:unshared": {
+      "aggregate_tokens_per_s": 2.1822,
+      "p95_ttft_ms": 6195.31,
+      "prefix_cache_hit_rate": 0.0,
+      "decoded_tokens": 16,
+      "prompt_tokens": 373,
+      "cached_tokens": 0,
+      "wall_s": 7.332,
+      "request_count": 4,
+      "errors": [],
+      "slot_count": 4,
+      "mode": "unshared",
+      "peak_gpu_temperature_c": null,
+      "peak_gpu_power_w": null,
+      "outputs": [
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG"
+      ]
+    },
+    "8:shared": {
+      "aggregate_tokens_per_s": 2.8996,
+      "p95_ttft_ms": 10168.02,
+      "prefix_cache_hit_rate": 0.464619,
+      "decoded_tokens": 32,
+      "prompt_tokens": 749,
+      "cached_tokens": 348,
+      "wall_s": 11.036,
+      "request_count": 8,
+      "errors": [],
+      "slot_count": 8,
+      "mode": "shared",
+      "peak_gpu_temperature_c": null,
+      "peak_gpu_power_w": null,
+      "outputs": [
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG"
+      ]
+    },
+    "8:unshared": {
+      "aggregate_tokens_per_s": 1.8531,
+      "p95_ttft_ms": 14563.66,
+      "prefix_cache_hit_rate": 0.0,
+      "decoded_tokens": 32,
+      "prompt_tokens": 749,
+      "cached_tokens": 0,
+      "wall_s": 17.2679,
+      "request_count": 8,
+      "errors": [],
+      "slot_count": 8,
+      "mode": "unshared",
+      "peak_gpu_temperature_c": null,
+      "peak_gpu_power_w": null,
+      "outputs": [
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG"
+      ]
+    },
+    "16:shared": {
+      "aggregate_tokens_per_s": 4.3199,
+      "p95_ttft_ms": 13632.06,
+      "prefix_cache_hit_rate": 0.483056,
+      "decoded_tokens": 64,
+      "prompt_tokens": 1505,
+      "cached_tokens": 727,
+      "wall_s": 14.815,
+      "request_count": 16,
+      "errors": [],
+      "slot_count": 16,
+      "mode": "shared",
+      "peak_gpu_temperature_c": null,
+      "peak_gpu_power_w": null,
+      "outputs": [
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG"
+      ]
+    },
+    "16:unshared": {
+      "aggregate_tokens_per_s": 1.7326,
+      "p95_ttft_ms": 34026.8,
+      "prefix_cache_hit_rate": 0.0,
+      "decoded_tokens": 64,
+      "prompt_tokens": 1505,
+      "cached_tokens": 0,
+      "wall_s": 36.9395,
+      "request_count": 16,
+      "errors": [],
+      "slot_count": 16,
+      "mode": "unshared",
+      "peak_gpu_temperature_c": null,
+      "peak_gpu_power_w": null,
+      "outputs": [
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG",
+        "GGGG"
+      ]
+    }
+  },
+  "greedy_parity": {
+    "identical": true,
+    "per_cell": [
+      {
+        "slot_count": 1,
+        "agents": [
+          [
+            0,
+            "Agent 0: Summarize the protocol in one sentence."
+          ]
+        ],
+        "shared": [
+          "GGGG"
+        ],
+        "unshared": [
+          "GGGG"
+        ],
+        "identical": true
+      },
+      {
+        "slot_count": 4,
+        "agents": [
+          [
+            0,
+            "Agent 0: Summarize the protocol in one sentence."
+          ],
+          [
+            1,
+            "Agent 1: Name the first three prime numbers greater than ten."
+          ],
+          [
+            2,
+            "Agent 2: What is the sum of seven and nine?"
+          ],
+          [
+            3,
+            "Agent 3: Give a one-word antonym for the word 'concise'."
+          ]
+        ],
+        "shared": [
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG"
+        ],
+        "unshared": [
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG"
+        ],
+        "identical": true
+      },
+      {
+        "slot_count": 8,
+        "agents": [
+          [
+            0,
+            "Agent 0: Summarize the protocol in one sentence."
+          ],
+          [
+            1,
+            "Agent 1: Name the first three prime numbers greater than ten."
+          ],
+          [
+            2,
+            "Agent 2: What is the sum of seven and nine?"
+          ],
+          [
+            3,
+            "Agent 3: Give a one-word antonym for the word 'concise'."
+          ],
+          [
+            4,
+            "Agent 4: List two properties of a good cache eviction policy."
+          ],
+          [
+            5,
+            "Agent 5: Which is larger: two thirds or three fifths?"
+          ],
+          [
+            6,
+            "Agent 6: State the difference between a hit and a miss."
+          ],
+          [
+            7,
+            "Agent 7: Rephrase 'verify before you trust' in four words."
+          ]
+        ],
+        "shared": [
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG"
+        ],
+        "unshared": [
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG"
+        ],
+        "identical": true
+      },
+      {
+        "slot_count": 16,
+        "agents": [
+          [
+            0,
+            "Agent 0: Summarize the protocol in one sentence."
+          ],
+          [
+            1,
+            "Agent 1: Name the first three prime numbers greater than ten."
+          ],
+          [
+            2,
+            "Agent 2: What is the sum of seven and nine?"
+          ],
+          [
+            3,
+            "Agent 3: Give a one-word antonym for the word 'concise'."
+          ],
+          [
+            4,
+            "Agent 4: List two properties of a good cache eviction policy."
+          ],
+          [
+            5,
+            "Agent 5: Which is larger: two thirds or three fifths?"
+          ],
+          [
+            6,
+            "Agent 6: State the difference between a hit and a miss."
+          ],
+          [
+            7,
+            "Agent 7: Rephrase 'verify before you trust' in four words."
+          ],
+          [
+            8,
+            "Agent 8: How many agents share a prefix in run 8?"
+          ],
+          [
+            9,
+            "Agent 9: Finish the sentence: a shared prefix saves ..."
+          ],
+          [
+            10,
+            "Agent 10: What does p95 time to first token measure?"
+          ],
+          [
+            11,
+            "Agent 11: Give the first line of a receipt for slot count 11."
+          ],
+          [
+            12,
+            "Agent 12: Say 'cached' if a token came from the prefix cache."
+          ],
+          [
+            13,
+            "Agent 13: What is the square of the slot count 13?"
+          ],
+          [
+            14,
+            "Agent 14: Define aggregate throughput in one clause."
+          ],
+          [
+            15,
+            "Agent 15: Why must greedy outputs match across cache modes?"
+          ]
+        ],
+        "shared": [
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG"
+        ],
+        "unshared": [
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG",
+          "GGGG"
+        ],
+        "identical": true
+      }
+    ]
+  },
+  "host": "offload-build (x86_64, linux)",
+  "timestamp": "2027-01-01T07:21:54.391709+00:00",
+  "gate": {
+    "all_cells_present": true,
+    "shared_hit_rate_positive": true,
+    "greedy_parity": true,
+    "problems": []
+  },
+  "verdict": "pass"
+}
