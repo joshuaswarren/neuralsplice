@@ -454,3 +454,13 @@ def test_bench_mismatches_enforces_staggered_min_gen_and_catches_shared_prefix_s
         assert q4.mismatches(ReceiptReplayWorker(slots, False), fake_prompts, lone_gpu, gen=q4.MIN_GEN) == []
         caught = q4.mismatches(ReceiptReplayWorker(slots, True), fake_prompts, lone_gpu, gen=q4.MIN_GEN)
         assert caught, f"planted swap not caught on parity.json replay at slots={slots}"
+
+
+def test_failed_worker_launch_leaves_no_shm_files(tmp_path, monkeypatch):
+    """If Popen fails in Worker.__init__, created LSP1 channels and session dir are cleaned up."""
+    shm_dir = tmp_path / "shm"
+    shm_dir.mkdir()
+    monkeypatch.setenv("LSP1_SHM_DIR", str(shm_dir))
+    with pytest.raises(FileNotFoundError):
+        q4.Worker(str(tmp_path / "no-such-worker"), 2, [])
+    assert list(shm_dir.iterdir()) == []

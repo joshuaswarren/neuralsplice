@@ -45,24 +45,33 @@ class Worker:
     def __init__(self, binary: str, slots: int, args: list[str], timeout_s: float = 600.0):
         self.slots = slots
         self.session = f"q4slots-{uuid.uuid4().hex[:12]}"
-        self.tx = mb.ChannelWriter.create(self.session, "in", (1, 65536), "u32")
-        self.out = mb.ChannelWriter.create(self.session, "out", (1, 65536), "u32")
-        self.rx = mb.ChannelReader.open(self.session, "out")
-        self.dir = tempfile.TemporaryDirectory()
-        ready = Path(self.dir.name) / "ready"
-        self.log = (Path(self.dir.name) / "log").open("w+")
-        cmd = [binary, "--session", self.session, "--chan-in", "in", "--chan-out", "out",
-               "--ready-file", str(ready), *args]
-        if slots > 1:
-            cmd += ["--slots", str(slots)]
-        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
-        end = time.monotonic() + timeout_s
-        while not ready.exists():
-            if self.proc.poll() is not None or time.monotonic() > end:
-                tail = self.tail()
-                self.close()
-                raise RuntimeError(f"worker --slots {slots} did not become ready:\n{tail}")
-            time.sleep(0.05)
+        self.tx = None
+        self.out = None
+        self.rx = None
+        self.dir = None
+        self.log = None
+        self.proc = None
+        try:
+            self.tx = mb.ChannelWriter.create(self.session, "in", (1, 65536), "u32")
+            self.out = mb.ChannelWriter.create(self.session, "out", (1, 65536), "u32")
+            self.rx = mb.ChannelReader.open(self.session, "out")
+            self.dir = tempfile.TemporaryDirectory()
+            ready = Path(self.dir.name) / "ready"
+            self.log = (Path(self.dir.name) / "log").open("w+")
+            cmd = [binary, "--session", self.session, "--chan-in", "in", "--chan-out", "out",
+                   "--ready-file", str(ready), *args]
+            if slots > 1:
+                cmd += ["--slots", str(slots)]
+            self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
+            end = time.monotonic() + timeout_s
+            while not ready.exists():
+                if self.proc.poll() is not None or time.monotonic() > end:
+                    tail = self.tail()
+                    raise RuntimeError(f"worker --slots {slots} did not become ready:\n{tail}")
+                time.sleep(0.05)
+        except BaseException:
+            self.close()
+            raise
 
     def tail(self) -> str:
         self.log.flush()
@@ -117,7 +126,7 @@ class Worker:
         return int(apps[str(self.proc.pid)]) if str(self.proc.pid) in apps else None
 
     def close(self) -> None:
-        if self.proc.poll() is None:
+        if self.proc is not None and self.proc.poll() is None:
             self.proc.terminate()
             try:
                 self.proc.wait(30)
@@ -125,10 +134,16 @@ class Worker:
                 self.proc.kill()
                 self.proc.wait()
         for ch in (self.tx, self.out, self.rx):
-            ch.close()
+            if ch is not None:
+                ch.close()
+        self.tx = self.out = self.rx = None
         mb.destroy(self.session)
-        self.log.close()
-        self.dir.cleanup()
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+        if self.dir is not None:
+            self.dir.cleanup()
+            self.dir = None
 
     def __enter__(self) -> Worker:
         return self
