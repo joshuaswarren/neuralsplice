@@ -52,5 +52,6 @@ These files hold requirements, plans and research notes for the people building 
 - [Requirements](SPLICE-REQUIREMENTS.md), [roadmap](ROADMAP.md) and [backlog](BACKLOG.md).
 - [Prior-art survey](prior-art-survey-2026-12-07.md).
 - Engine notes: [MTPLX](mtplx-mtp-note.md), [SoloSpec](solospec-note.md), [YASAKANI](yasakani-note.md), [Merlin](target-engine-merlin.md).
+- Protocol ADRs: [SubFrame KV spill & prefix store → OECP-1.0](standard/ADR-subframe-kv-spill-prefix-oecp.md).
 - Model notes: [GLM-5.4](glm-5.4-note.md).
 - [CloudRift fast stage](cloudrift-fast-stage.md).
