@@ -84,7 +84,16 @@ BENIGN_STARTUP_WARNINGS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"^(?:\d+(?:\.\d+)+ )?W resolve_fused_ops: layer \d+ is assigned to device CPU "
-        r"but fused top-k mask is assigned to device CUDA\d+(?:, disabling fused top-k mask)?$"
+        r"but fused top-k mask is assigned to device CUDA\d+"
+        r"(?: \(usually due to missing support\)|, disabling fused top-k mask)?$"
+    ),
+    re.compile(
+        r"^(?:\d+(?:\.\d+)+ )?W resolve_fused_ops: fused top-k mask not supported, "
+        r"set to disabled$"
+    ),
+    re.compile(
+        r"^(?:\d+(?:\.\d+)+ )?W srv\s+init: chat template supports preserving reasoning, "
+        r"it is enabled by default \(may use more tokens, disable via --no-reasoning-preserve\)$"
     ),
 )
 
