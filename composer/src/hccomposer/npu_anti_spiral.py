@@ -62,8 +62,9 @@ _TAIL_MAX_WORDS = 256
 _MAX_MODEL_SPIRAL_EVENTS = 64
 
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
-_BODY_SCOPE_KEYS = ("user", "session_id", "conversation_id")
-_META_SCOPE_KEYS = ("session_id", "conversation_id", "user_id")
+_BODY_SCOPE_KEYS = ("user", "session", "session_id", "conversation_id")
+_META_SCOPE_KEYS = ("session", "session_id", "conversation_id", "user_id")
+_HEADER_SCOPE_KEYS = ("x-session-id", "x-conversation-id")
 _SYSTEM_ROLES = frozenset({"system", "developer"})
 
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
@@ -153,7 +154,10 @@ def _is_greedy_sampling(body: Mapping[str, Any]) -> bool:
     return False
 
 
-def _extract_caller_scope(body: Mapping[str, Any]) -> dict[str, str]:
+def _extract_caller_scope(
+    body: Mapping[str, Any],
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     scope: dict[str, str] = {}
     for key in _BODY_SCOPE_KEYS:
         val = body.get(key)
@@ -165,6 +169,13 @@ def _extract_caller_scope(body: Mapping[str, Any]) -> dict[str, str]:
             val = meta.get(key)
             if isinstance(val, str) and val.strip():
                 scope[f"metadata.{key}"] = val.strip()
+    if headers:
+        for raw_k, raw_v in headers.items():
+            lk = str(raw_k).strip().lower()
+            if lk in _HEADER_SCOPE_KEYS:
+                val = str(raw_v or "").strip()
+                if val:
+                    scope[f"header.{lk}"] = val
     return scope
 
 
@@ -174,9 +185,12 @@ def _model_key_for(body: Mapping[str, Any], model: str | None = None) -> str:
     return clean or "default"
 
 
-def _session_root_hash(body: Mapping[str, Any]) -> str | None:
-    """Collision-safe session root hash from caller scope + leading system + first user turn."""
-    scope = _extract_caller_scope(body)
+def _session_root_hash(
+    body: Mapping[str, Any],
+    headers: Mapping[str, str] | None = None,
+) -> str | None:
+    """Collision-safe session root hash from caller scope + headers + leading system + first user turn."""
+    scope = _extract_caller_scope(body, headers=headers)
     messages = body.get("messages")
     leading_system: list[list[str]] = []
     first_user: str | None = None
@@ -390,6 +404,7 @@ class NpuAntiSpiralSampler:
         *,
         enabled: bool = True,
         max_sessions: int = DEFAULT_MAX_SESSIONS,
+        max_models: int | None = None,
         ttl_s: float = DEFAULT_TTL_S,
         moderate_threshold: float = DEFAULT_MODERATE_THRESHOLD,
         high_threshold: float = DEFAULT_HIGH_THRESHOLD,
@@ -397,6 +412,9 @@ class NpuAntiSpiralSampler:
     ) -> None:
         if isinstance(max_sessions, bool) or not isinstance(max_sessions, int) or max_sessions < 1:
             raise ValueError(f"max_sessions must be an integer >= 1, got {max_sessions!r}")
+        eff_max_models = max_sessions if max_models is None else max_models
+        if isinstance(eff_max_models, bool) or not isinstance(eff_max_models, int) or eff_max_models < 1:
+            raise ValueError(f"max_models must be an integer >= 1, got {max_models!r}")
         if (
             isinstance(ttl_s, bool)
             or not isinstance(ttl_s, (int, float))
@@ -425,6 +443,7 @@ class NpuAntiSpiralSampler:
 
         self.enabled = bool(enabled)
         self.max_sessions = max_sessions
+        self.max_models = eff_max_models
         self.ttl_s = float(ttl_s)
         self.moderate_threshold = float(moderate_threshold)
         self.high_threshold = float(high_threshold)
@@ -432,7 +451,7 @@ class NpuAntiSpiralSampler:
 
         self._lock = threading.Lock()
         self._sessions: OrderedDict[tuple[str, str], _SessionSpiralState] = OrderedDict()
-        self._model_spirals: dict[str, deque[float]] = {}
+        self._model_spirals: OrderedDict[str, deque[float]] = OrderedDict()
 
         self._requests = 0
         self._nudged = 0
@@ -442,9 +461,20 @@ class NpuAntiSpiralSampler:
         self._session_feedback_events = 0
         self._tier_counts: dict[str, int] = {"none": 0, "moderate": 0, "high": 0}
 
+    @staticmethod
+    def is_greedy(body: Mapping[str, Any]) -> bool:
+        """Absolute greedy-sampling guard (never alter deterministic callers)."""
+        return _is_greedy_sampling(body)
+
     @classmethod
     def _build_from_env(cls, source: Mapping[str, str], *, enabled: bool) -> NpuAntiSpiralSampler:
         max_sessions = _env_int(source, "SPLICE_NPU_ANTI_SPIRAL_MAX_SESSIONS", DEFAULT_MAX_SESSIONS, min_val=1)
+        raw_max_models = str(source.get("SPLICE_NPU_ANTI_SPIRAL_MAX_MODELS", "") or "").strip()
+        max_models = (
+            _env_int(source, "SPLICE_NPU_ANTI_SPIRAL_MAX_MODELS", max_sessions, min_val=1)
+            if raw_max_models
+            else max_sessions
+        )
         ttl_s = _env_float(source, "SPLICE_NPU_ANTI_SPIRAL_TTL_S", DEFAULT_TTL_S, min_val=0.0, strict_min=True)
         mod_t = _env_float(
             source,
@@ -464,6 +494,7 @@ class NpuAntiSpiralSampler:
         return cls(
             enabled=enabled,
             max_sessions=max_sessions,
+            max_models=max_models,
             ttl_s=ttl_s,
             moderate_threshold=mod_t,
             high_threshold=high_t,
@@ -488,25 +519,52 @@ class NpuAntiSpiralSampler:
         expired = [key for key, st in self._sessions.items() if st.last_spiral_at <= cutoff]
         for key in expired:
             del self._sessions[key]
-        empty_models: list[str] = []
-        for mkey, dq in self._model_spirals.items():
-            while dq and dq[0] <= cutoff:
-                dq.popleft()
-            if not dq:
-                empty_models.append(mkey)
-        for mkey in empty_models:
-            del self._model_spirals[mkey]
+        # _model_spirals is maintained in most-recent-write order so front eviction is O(expired).
+        while self._model_spirals:
+            oldest_key, oldest_dq = next(iter(self._model_spirals.items()))
+            if not oldest_dq or oldest_dq[-1] <= cutoff:
+                del self._model_spirals[oldest_key]
+            else:
+                break
 
-    def record_spiral(self, body: Mapping[str, Any], *, model: str | None = None) -> int:
+    def _model_recent_count_locked(self, mkey: str, now: float) -> int:
+        dq = self._model_spirals.get(mkey)
+        if dq is None:
+            return 0
+        cutoff = now - self.ttl_s
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        if not dq:
+            del self._model_spirals[mkey]
+            return 0
+        return len(dq)
+
+    def record_spiral(
+        self,
+        body: Mapping[str, Any],
+        *,
+        model: str | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> int:
         """Record a watchdog-confirmed spiral for this session/model and return new session spiral count."""
         mkey = _model_key_for(body, model)
-        s_hash = _session_root_hash(body)
+        s_hash = _session_root_hash(body, headers=headers)
         now = self._clock()
         with self._lock:
             self._evict_expired_locked(now)
             self._session_feedback_events += 1
-            dq = self._model_spirals.setdefault(mkey, deque(maxlen=_MAX_MODEL_SPIRAL_EVENTS))
+            dq = self._model_spirals.get(mkey)
+            if dq is None:
+                dq = deque(maxlen=_MAX_MODEL_SPIRAL_EVENTS)
+                self._model_spirals[mkey] = dq
+            else:
+                cutoff = now - self.ttl_s
+                while dq and dq[0] <= cutoff:
+                    dq.popleft()
+                self._model_spirals.move_to_end(mkey)
             dq.append(now)
+            while len(self._model_spirals) > self.max_models:
+                self._model_spirals.popitem(last=False)
             if s_hash is None:
                 return 0
             key = (mkey, s_hash)
@@ -533,10 +591,11 @@ class NpuAntiSpiralSampler:
         body: Mapping[str, Any],
         *,
         model: str | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> AntiSpiralDecision:
         """Evaluate session spiral history + structural prompt risk without mutating ``body``."""
         mkey = _model_key_for(body, model)
-        s_hash = _session_root_hash(body)
+        s_hash = _session_root_hash(body, headers=headers)
         now = self._clock()
 
         with self._lock:
@@ -548,7 +607,7 @@ class NpuAntiSpiralSampler:
                 if st is not None:
                     self._sessions.move_to_end(key)
                     session_spirals = st.spiral_count
-            model_recent = len(self._model_spirals.get(mkey, ()))
+            model_recent = self._model_recent_count_locked(mkey, now)
 
         structural_score, indicators = _structural_risk_score(body)
         # Model-wide recent spirals add a small boost only when structural risk is already non-trivial,
@@ -598,6 +657,7 @@ class NpuAntiSpiralSampler:
         *,
         force: bool | None = None,
         model: str | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> tuple[Mapping[str, Any], AntiSpiralDecision]:
         """Score ``body`` and return ``(effective_body, AntiSpiralDecision)`` without mutating ``body``."""
         if force is False or (force is None and not self.enabled):
@@ -616,7 +676,8 @@ class NpuAntiSpiralSampler:
                 model_recent_spirals=0,
             )
 
-        if force is not True and _is_greedy_sampling(body):
+        # Absolute greedy-caller invariant: never alter deterministic sampling even when forced.
+        if _is_greedy_sampling(body):
             with self._lock:
                 self._requests += 1
                 self._bypassed += 1
@@ -633,7 +694,7 @@ class NpuAntiSpiralSampler:
                 model_recent_spirals=0,
             )
 
-        scored = self.score_prompt(body, model=model)
+        scored = self.score_prompt(body, model=model, headers=headers)
         if scored.risk_tier == "none":
             with self._lock:
                 self._requests += 1
@@ -699,8 +760,10 @@ class NpuAntiSpiralSampler:
                 "caller_preserved": self._caller_preserved,
                 "session_feedback_events": self._session_feedback_events,
                 "tracked_sessions": len(self._sessions),
+                "tracked_models": len(self._model_spirals),
                 "tier_counts": dict(self._tier_counts),
                 "max_sessions": self.max_sessions,
+                "max_models": self.max_models,
                 "ttl_s": self.ttl_s,
             }
 

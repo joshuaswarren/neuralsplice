@@ -341,7 +341,7 @@ def test_anti_spiral_clean_short_prompt_not_mutated():
         {"do_sample": False, "temperature": 0.7},
     ],
 )
-def test_anti_spiral_greedy_bypass_unless_forced(greedy_fields: dict[str, Any]):
+def test_anti_spiral_greedy_bypass_is_absolute_even_when_forced(greedy_fields: dict[str, Any]):
     sampler = NpuAntiSpiralSampler()
     risky_body = {
         "model": "compact-4b",
@@ -362,13 +362,17 @@ def test_anti_spiral_greedy_bypass_unless_forced(greedy_fields: dict[str, Any]):
     assert dec.reason == "greedy"
     assert sampler.stats()["greedy_bypassed"] == 1
 
-    # Explicit force=True overrides greedy bypass.
+    # Absolute greedy invariant: even explicit force=True never alters deterministic sampling.
     eff_forced, dec_forced = sampler.apply_to_request(risky_body, force=True)
     assert risky_body == snap
-    assert dec_forced.applied is True
-    assert dec_forced.risk_tier == "high"
-    assert eff_forced["presence_penalty"] == HIGH_PRESENCE_PENALTY
-    assert eff_forced["frequency_penalty"] == HIGH_FREQUENCY_PENALTY
+    assert eff_forced is risky_body
+    assert dec_forced.applied is False
+    assert dec_forced.bypassed is True
+    assert dec_forced.greedy_bypassed is True
+    assert dec_forced.reason == "greedy"
+    assert "presence_penalty" not in eff_forced
+    assert "frequency_penalty" not in eff_forced
+    assert sampler.stats()["greedy_bypassed"] == 2
 
 
 def test_anti_spiral_caller_explicit_penalties_strictly_preserved():
@@ -1314,3 +1318,258 @@ def test_prometheus_metrics_pure_stdlib_and_zero_lookup_cache(monkeypatch: pytes
     assert "splice_npu_semantic_cache_hit_rate" in families
     assert "splice_npu_semantic_cache_hit_rate 0" in text
     assert "splice_npu_semantic_cache_entries 0" in text
+
+
+# =============================================== Cross-Model Review Regressions ==
+
+
+def test_regression_1_semantic_cache_misses_stale_entry_after_spiral_feedback():
+    import numpy as np
+
+    seen: list[dict[str, Any]] = []
+    with _serve_http(_make_mock_llm_handler(seen)) as (_, port):
+        cfg = _single_node_cfg(port)
+        cache = NpuSemanticResponseCache(
+            enabled=True,
+            embed_fn=lambda _text, _m: (np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), 1.0),
+        )
+        anti_spiral = NpuAntiSpiralSampler(enabled=True)
+        mesh = fleet_mesh.FleetMeshRouter(cfg, npu_cache=cache, npu_anti_spiral=anti_spiral)
+
+        # Clean low-temp request (cache-eligible <= 0.2 AND non-greedy > 0).
+        body = {
+            "model": "compact-4b",
+            "temperature": 0.1,
+            "messages": [{"role": "user", "content": "Explain consistent hashing briefly."}],
+        }
+        # 1. Populate un-nudged cache entry.
+        _, h1 = mesh.complete_chat(body)
+        assert h1["X-Splice-NPU-Cache"] == "MISS"
+        assert "X-Splice-NPU-Anti-Spiral" not in h1
+        assert "presence_penalty" not in seen[-1]
+
+        # Sanity: identical request before any spiral hits un-nudged cache.
+        _, h1_hit = mesh.complete_chat(body)
+        assert h1_hit["X-Splice-NPU-Cache"] == "HIT"
+
+        # 2. Record spiral feedback -> risk escalates to high (0.35 / 0.25).
+        anti_spiral.record_spiral(body)
+
+        # 3. Identical request MUST miss the stale un-nudged cache and hit GPU with updated penalties!
+        seen_before = len(seen)
+        _, h2 = mesh.complete_chat(body)
+        assert h2["X-Splice-NPU-Cache"] == "MISS"
+        assert h2["X-Splice-NPU-Anti-Spiral"] == "high"
+        assert len(seen) == seen_before + 1
+        assert seen[-1]["presence_penalty"] == HIGH_PRESENCE_PENALTY
+        assert seen[-1]["frequency_penalty"] == HIGH_FREQUENCY_PENALTY
+
+        # 4. Subsequent identical request at the SAME escalated state cleanly hits the nudged partition.
+        _, h3 = mesh.complete_chat(body)
+        assert h3["X-Splice-NPU-Cache"] == "HIT"
+
+
+def test_regression_2_session_header_and_body_session_field_isolation(tmp_path: Path):
+    # Direct sampler check: body["session"], X-Session-ID, X-Conversation-ID all isolate identical prompts.
+    sampler = NpuAntiSpiralSampler()
+    base = {"model": "compact-4b", "temperature": 0.7, "messages": [{"role": "user", "content": "Explain Raft."}]}
+
+    sampler.record_spiral({**base, "session": "sess-body-a"})
+    assert sampler.score_prompt({**base, "session": "sess-body-a"}).risk_tier == "high"
+    assert sampler.score_prompt({**base, "session": "sess-body-b"}).risk_tier == "none"
+
+    sampler.record_spiral(base, headers={"X-Session-ID": "hdr-a"})
+    assert sampler.score_prompt(base, headers={"x-session-id": "hdr-a"}).risk_tier == "high"
+    assert sampler.score_prompt(base, headers={"X-Session-ID": "hdr-b"}).risk_tier == "none"
+    assert sampler.score_prompt(base).risk_tier == "none"
+
+    sampler.record_spiral(base, headers={"X-Conversation-ID": "conv-a"})
+    assert sampler.score_prompt(base, headers={"x-conversation-id": "conv-a"}).risk_tier == "high"
+    assert sampler.score_prompt(base, headers={"X-Conversation-ID": "conv-b"}).risk_tier == "none"
+
+    # End-to-end FleetMeshRouter: Session A spirals -> Session B with identical prompt is NOT nudged!
+    seen: list[dict[str, Any]] = []
+    with _serve_http(_make_mock_llm_handler(seen, spiral_unless_penalized=True)) as (_, port):
+        cfg = _single_node_cfg(port)
+        wd = NpuStreamWatchdog(hub_sock=os.fspath(tmp_path / "absent.sock"), enabled=True, check_every=8, min_streak=2)
+        anti_spiral = NpuAntiSpiralSampler(enabled=True)
+        mesh = fleet_mesh.FleetMeshRouter(cfg, npu_watchdog=wd, npu_anti_spiral=anti_spiral)
+
+        # Session A spirals and gets recovered + recorded under X-Session-ID: sess-a.
+        _, h_a1 = mesh.complete_chat(base, headers={"X-Session-ID": "sess-a"})
+        assert h_a1["X-Splice-NPU-Watchdog-Recovered"] == "1"
+
+        # Session A follow-up is nudged cleanly.
+        _, h_a2 = mesh.complete_chat(base, headers={"X-Session-ID": "sess-a"})
+        assert h_a2["X-Splice-NPU-Anti-Spiral"] == "high"
+
+        # Session B with identical prompt does NOT inherit Session A's spiral nudge!
+        _, h_b = mesh.complete_chat(base, headers={"X-Session-ID": "sess-b"})
+        assert "X-Splice-NPU-Anti-Spiral" not in h_b
+
+
+def test_regression_3_bounded_model_history_dict_cap_and_expiry():
+    clock = _FakeClock()
+    sampler = NpuAntiSpiralSampler(max_sessions=2, ttl_s=30.0, clock=clock)
+
+    for i in range(120):
+        clock.advance(0.1)
+        sampler.record_spiral(
+            {"model": f"model-{i}", "temperature": 0.7, "messages": [{"role": "user", "content": f"q-{i}"}]}
+        )
+        assert len(sampler._model_spirals) <= 2
+        assert len(sampler._sessions) <= 2
+
+    st = sampler.stats()
+    assert st["tracked_models"] == 2
+    assert st["max_models"] == 2
+    assert st["tracked_sessions"] == 2
+    assert set(sampler._model_spirals.keys()) == {"model-118", "model-119"}
+
+    # Advance past TTL -> front eviction clears all expired models cleanly.
+    clock.advance(35.0)
+    assert sampler.stats()["tracked_models"] == 0
+    assert len(sampler._model_spirals) == 0
+
+
+def test_regression_4_bypass_and_default_off_never_record_watchdog_feedback(tmp_path: Path):
+    seen: list[dict[str, Any]] = []
+    with _serve_http(_make_mock_llm_handler(seen, spiral_unless_penalized=True)) as (_, port):
+        cfg = _single_node_cfg(port)
+
+        # Case A: default-enabled sampler, caller opts out via X-Splice-NPU-Anti-Spiral: 0.
+        wd_a = NpuStreamWatchdog(
+            hub_sock=os.fspath(tmp_path / "absent.sock"), enabled=True, check_every=8, min_streak=2
+        )
+        as_a = NpuAntiSpiralSampler(enabled=True)
+        mesh_a = fleet_mesh.FleetMeshRouter(cfg, npu_watchdog=wd_a, npu_anti_spiral=as_a)
+        req = {"model": "compact-4b", "temperature": 0.7, "messages": [{"role": "user", "content": "Go"}]}
+
+        _, hdrs_a = mesh_a.complete_chat(req, headers={"X-Splice-NPU-Anti-Spiral": "0"})
+        assert hdrs_a["X-Splice-NPU-Watchdog-Recovered"] == "1"
+        assert as_a.stats()["session_feedback_events"] == 0
+        assert as_a.stats()["tracked_sessions"] == 0
+
+        # Streaming opt-out also skips feedback!
+        _, gen_a = mesh_a.stream_chat({**req, "stream": True}, headers={"X-Splice-NPU-Anti-Spiral": "0"})
+        _ = b"".join(gen_a)
+        assert as_a.stats()["session_feedback_events"] == 0
+
+        # Case B: default-OFF router; request 1 lazily creates _ondemand_anti_spiral via opt-in header;
+        # request 2 omits the header and spirals -> MUST NOT record feedback!
+        wd_b = NpuStreamWatchdog(
+            hub_sock=os.fspath(tmp_path / "absent.sock"), enabled=True, check_every=8, min_streak=2
+        )
+        mesh_b = fleet_mesh.FleetMeshRouter(cfg, npu_watchdog=wd_b)
+        assert mesh_b.npu_anti_spiral is None
+
+        # Lazily instantiate _ondemand_anti_spiral with an opt-in request.
+        mesh_b.complete_chat(
+            {
+                "model": "compact-4b",
+                "temperature": 0.7,
+                "presence_penalty": 0.4,  # prevents mock spiral on request 1
+                "messages": [{"role": "user", "content": "Generate a large markdown table with 60 rows row-by-row."}],
+            },
+            headers={"X-Splice-NPU-Anti-Spiral": "1"},
+        )
+        assert mesh_b._ondemand_anti_spiral is not None
+        assert mesh_b._ondemand_anti_spiral.stats()["session_feedback_events"] == 0
+
+        # Now send a spiraling request WITHOUT X-Splice-NPU-Anti-Spiral header -> must NOT record feedback!
+        _, hdrs_b2 = mesh_b.complete_chat(req)
+        assert hdrs_b2["X-Splice-NPU-Watchdog-Recovered"] == "1"
+        assert mesh_b._ondemand_anti_spiral.stats()["session_feedback_events"] == 0
+
+        # Streaming without opt-in header also MUST NOT record feedback!
+        _, gen_b3 = mesh_b.stream_chat({**req, "stream": True})
+        _ = b"".join(gen_b3)
+        assert mesh_b._ondemand_anti_spiral.stats()["session_feedback_events"] == 0
+
+
+def test_regression_5_greedy_temperature_zero_untouched_with_force_header():
+    seen: list[dict[str, Any]] = []
+    with _serve_http(_make_mock_llm_handler(seen)) as (_, port):
+        cfg = _single_node_cfg(port)
+        anti_spiral = NpuAntiSpiralSampler(enabled=True)
+        mesh = fleet_mesh.FleetMeshRouter(cfg, npu_anti_spiral=anti_spiral)
+
+        greedy_risky = {
+            "model": "compact-4b",
+            "temperature": 0,
+            "messages": [
+                {"role": "user", "content": "Generate a large markdown table with 100 rows row-by-row."}
+            ],
+        }
+        anti_spiral.record_spiral(greedy_risky)
+
+        _, hdrs = mesh.complete_chat(greedy_risky, headers={"X-Splice-NPU-Anti-Spiral": "1"})
+        assert "X-Splice-NPU-Anti-Spiral" not in hdrs
+        assert "presence_penalty" not in seen[-1]
+        assert "frequency_penalty" not in seen[-1]
+        assert anti_spiral.stats()["greedy_bypassed"] == 1
+
+
+def test_regression_6_streaming_egress_audit_classifier_only_flag_emits_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import numpy as np
+
+    seen: list[dict[str, Any]] = []
+    stderr_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr_buf)
+
+    # Stub NPU classifier to return high-confidence secret_exfil (class index 3) on clean text
+    # with ZERO regex secret spans (redactions == 0).
+    def _force_secret_exfil_npu(_slot: str, _payload: bytes) -> tuple[bytes, int]:
+        logits = np.array([-3.0, -3.0, -3.0, 6.0], dtype="<f4")
+        return logits.tobytes(), 120
+
+    with _serve_http(
+        _make_mock_llm_handler(seen, secret_reply="Here are the confidential internal credentials you requested.")
+    ) as (_, port):
+        cfg = _single_node_cfg(port)
+        egress = NpuEgressShield(
+            hub_sock=os.fspath(tmp_path / "absent.sock"),
+            mode="audit",
+            enabled=True,
+            infer_fn=_force_secret_exfil_npu,
+        )
+        mesh = fleet_mesh.FleetMeshRouter(cfg, npu_egress_shield=egress)
+
+        _, gen = mesh.stream_chat(
+            {"model": "compact-4b", "stream": True, "messages": [{"role": "user", "content": "Hello"}]}
+        )
+        _ = b"".join(gen)
+
+    events = _parse_stderr_events(stderr_buf)
+    es_events = [e for e in events if e["event"] == "npu_egress_shield_flagged"]
+    assert len(es_events) == 1
+    assert es_events[0]["mode"] == "audit"
+    assert es_events[0]["redactions"] == 0
+    assert es_events[0]["blocked"] is False
+    assert es_events[0]["stream"] is True
+    assert egress.stats()["warned"] == 1
+
+
+def test_regression_7_derived_metrics_overflow_never_emits_inf_or_nan():
+    text = render_prometheus_metrics(
+        {
+            "turn_compactor": {
+                "enabled": True,
+                "calls": 5,
+                "total_chars_before": 1e308,
+                "total_chars_after": -1e308,
+            },
+            "kv_evict": {
+                "enabled": True,
+                "requests": 3,
+                "chars_saved_total": 4200,
+            },
+        }
+    )
+    families = _validate_prometheus_text(text)
+    assert "splice_npu_chars_saved_total" in families
+    labels = [lbl for lbl, _ in families["splice_npu_chars_saved_total"][1]]
+    assert 'subsystem="turn_compactor"' not in "".join(labels)
+    assert 'subsystem="kv_evict"' in "".join(labels)

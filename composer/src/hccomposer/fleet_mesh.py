@@ -2632,14 +2632,32 @@ class FleetMeshRouter:
                 self._ondemand_anti_spiral = NpuAntiSpiralSampler.from_env_ondemand(self._npu_env)
             return self._ondemand_anti_spiral
 
-    def _record_anti_spiral_feedback(self, body: Mapping[str, Any]) -> None:
+    def _anti_spiral_active_for(self, headers: Mapping[str, str] | None) -> tuple[bool, bool | None]:
+        """Return ``(active_for_request, header_flag)`` for NpuAntiSpiralSampler."""
+        flag = _header_flag(headers, "X-Splice-NPU-Anti-Spiral")
+        if flag is False:
+            return False, False
+        if flag is True:
+            return True, True
+        enabled_default = self.npu_anti_spiral is not None and getattr(self.npu_anti_spiral, "enabled", True)
+        return enabled_default, None
+
+    def _record_anti_spiral_feedback(
+        self,
+        body: Mapping[str, Any],
+        *,
+        headers: Mapping[str, str] | None = None,
+        active: bool = True,
+    ) -> None:
+        if not active:
+            return
         sampler = self.npu_anti_spiral or self._ondemand_anti_spiral
         if sampler is None:
             return
         record_fn = getattr(sampler, "record_spiral", None)
         if callable(record_fn):
             with suppress(Exception):
-                record_fn(body)
+                record_fn(body, headers=headers)
 
     def _resolve_egress_shield(self, headers: Mapping[str, str] | None) -> tuple[Any | None, str | None]:
         hdr = _header_value(headers, "X-Splice-NPU-Egress-Shield")
@@ -2827,18 +2845,16 @@ class FleetMeshRouter:
                 extra_headers["X-Splice-NPU-KV-Evicted"] = f"{kv_stats['pages_evicted']}/{kv_stats['pages_total']}"
                 meta["npu_kv_evict"] = kv_stats
 
-        anti_spiral_flag = _header_flag(headers, "X-Splice-NPU-Anti-Spiral")
+        anti_spiral_active, anti_spiral_flag = self._anti_spiral_active_for(headers)
         if anti_spiral_flag is False:
             active_as = self.npu_anti_spiral or self._ondemand_anti_spiral
             if active_as is not None:
                 note_bypass = getattr(active_as, "note_bypass", None)
                 if callable(note_bypass):
                     note_bypass()
-        elif anti_spiral_flag is True or (
-            self.npu_anti_spiral is not None and getattr(self.npu_anti_spiral, "enabled", True)
-        ):
+        elif anti_spiral_active:
             anti_spiral = self._get_anti_spiral()
-            eff_body, as_dec = anti_spiral.apply_to_request(eff_body, force=anti_spiral_flag)
+            eff_body, as_dec = anti_spiral.apply_to_request(eff_body, force=anti_spiral_flag, headers=headers)
             if as_dec.applied:
                 extra_headers.update(as_dec.response_headers())
                 meta["npu_anti_spiral"] = as_dec.to_dict()
@@ -3040,6 +3056,7 @@ class FleetMeshRouter:
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Execute a buffered chat or completion request with pre-first-byte failover."""
         effective_body, npu_headers, npu_meta, tb_decision = self._prepare_npu_pre_cache(body, headers)
+        anti_spiral_active, anti_spiral_flag = self._anti_spiral_active_for(headers)
         egress_shield, egress_mode = self._resolve_egress_shield(headers)
         cache_res: Any = None
         if self.npu_cache is not None and getattr(self.npu_cache, "enabled", True):
@@ -3071,15 +3088,35 @@ class FleetMeshRouter:
                         and getattr(self.npu_turn_compactor, "enabled", True)
                     ):
                         extra_part["turn_compact"] = "auto"
-                anti_spiral_flag = _header_flag(headers, "X-Splice-NPU-Anti-Spiral")
-                if anti_spiral_flag is True:
-                    extra_part["anti_spiral"] = "force"
-                elif (
-                    anti_spiral_flag is None
-                    and self.npu_anti_spiral is not None
-                    and getattr(self.npu_anti_spiral, "enabled", True)
-                ):
-                    extra_part["anti_spiral"] = "auto"
+                if anti_spiral_active:
+                    as_sampler = self._get_anti_spiral()
+                    is_greedy_fn = getattr(as_sampler, "is_greedy", None)
+                    is_greedy_req = bool(callable(is_greedy_fn) and is_greedy_fn(effective_body))
+                    score_fn = getattr(as_sampler, "score_prompt", None)
+                    if not is_greedy_req and callable(score_fn):
+                        preview = score_fn(effective_body, headers=headers)
+                        eff_pres = (
+                            None if effective_body.get("presence_penalty") is not None else preview.presence_penalty
+                        )
+                        eff_freq = (
+                            None if effective_body.get("frequency_penalty") is not None else preview.frequency_penalty
+                        )
+                        eff_applied = preview.risk_tier != "none" and (eff_pres is not None or eff_freq is not None)
+                        extra_part["anti_spiral"] = [
+                            "force" if anti_spiral_flag is True else "auto",
+                            eff_applied,
+                            preview.risk_tier if eff_applied else "none",
+                            eff_pres if eff_applied else None,
+                            eff_freq if eff_applied else None,
+                        ]
+                    else:
+                        extra_part["anti_spiral"] = [
+                            "force" if anti_spiral_flag is True else "auto",
+                            False,
+                            "none",
+                            None,
+                            None,
+                        ]
                 cache_res = (
                     self.npu_cache.lookup(
                         effective_body, endpoint_path=endpoint_path, extra_partition=extra_part
@@ -3192,7 +3229,7 @@ class FleetMeshRouter:
 
                 served_cand, served_link = cand, link
                 if wd_trigger is not None:
-                    self._record_anti_spiral_feedback(effective_body)
+                    self._record_anti_spiral_feedback(effective_body, headers=headers, active=anti_spiral_active)
                     self.health.release_slot(cand.endpoint.id, plan.prompt_tokens)
                     slot_released = True
                     # Bounded recovery runs once outside the candidate-failover loop.
@@ -3331,6 +3368,7 @@ class FleetMeshRouter:
         strictly before the first SSE event is yielded so a client never sees
         spliced half-streams from two engines.
         """
+        anti_spiral_active, _anti_spiral_flag = self._anti_spiral_active_for(headers)
         effective_body, npu_headers, _npu_meta, tb_decision = self._prepare_npu_body(
             body, headers, endpoint_path=endpoint_path
         )
@@ -3412,7 +3450,11 @@ class FleetMeshRouter:
                             return
                         redactions = int(getattr(egress_session, "_redaction_count", 0))
                         was_blocked = bool(blocked or getattr(egress_session, "_blocked", False))
-                        if was_blocked or redactions > 0:
+                        was_flagged = bool(
+                            getattr(egress_session, "flagged", False)
+                            or getattr(egress_session, "npu_flagged", False)
+                        )
+                        if was_blocked or redactions > 0 or was_flagged:
                             egress_logged = True
                             _emit_npu_event(
                                 "npu_egress_shield_flagged",
@@ -3423,6 +3465,8 @@ class FleetMeshRouter:
                             )
 
                     def _egress_abort(model_name: str) -> list[bytes]:
+                        if egress_session is not None:
+                            egress_session.finish(blocked=True)
                         _emit_egress_stream(blocked=True)
                         stop_choice = (
                             {"index": 0, "text": "", "finish_reason": "content_filter"}
@@ -3459,7 +3503,9 @@ class FleetMeshRouter:
                                         chk = monitor.feed(delta_txt)
                                         if chk.triggered:
                                             # Close spiraling upstream immediately and feed back into anti-spiral.
-                                            self._record_anti_spiral_feedback(effective_body)
+                                            self._record_anti_spiral_feedback(
+                                                effective_body, headers=headers, active=anti_spiral_active
+                                            )
                                             self._close_upstream(active_resp)
                                             active_resp = None
                                             self.health.release_slot(active_cand.endpoint.id, plan.prompt_tokens)
@@ -3607,8 +3653,8 @@ class FleetMeshRouter:
                                 yield chunk
                     finally:
                         if egress_session is not None:
-                            _emit_egress_stream(blocked=False)
                             egress_session.finish()
+                            _emit_egress_stream(blocked=False)
                         if active_resp is not None:
                             self._close_upstream(active_resp)
                             self.health.release_slot(active_cand.endpoint.id, plan.prompt_tokens)

@@ -146,11 +146,16 @@ def _append_family(
     help_text: str,
     samples: list[tuple[Mapping[str, str], int | float]],
 ) -> None:
-    if not samples:
+    finite_samples = [
+        (labels, value)
+        for labels, value in samples
+        if _finite_number(value) is not None
+    ]
+    if not finite_samples:
         return
     lines.append(f"# HELP {name} {help_text}")
     lines.append(f"# TYPE {name} {metric_type}")
-    for labels, value in samples:
+    for labels, value in finite_samples:
         lines.append(f"{name}{_format_labels(labels)} {_format_number(value)}")
 
 
@@ -190,7 +195,13 @@ def render_prometheus_metrics(npu_status: Mapping[str, Any]) -> str:
             before = _finite_number(raw_tele.get("total_chars_before"))
             after = _finite_number(raw_tele.get("total_chars_after"))
             if before is not None and after is not None:
-                chars_saved_samples.append(({"subsystem": subsystem}, max(0, before - after)))
+                try:
+                    diff = before - after
+                except OverflowError:
+                    diff = float("inf")
+                derived = _finite_number(max(0, diff))
+                if derived is not None:
+                    chars_saved_samples.append(({"subsystem": subsystem}, derived))
 
         fb_val = _finite_number(raw_tele.get("cpu_fallbacks"))
         if fb_val is not None:
