@@ -126,7 +126,11 @@ def _finite_number(val: Any) -> int | float | None:
     if isinstance(val, bool) or val is None:
         return None
     if isinstance(val, int):
-        return val
+        try:
+            f = float(val)
+        except OverflowError:
+            return None
+        return val if math.isfinite(f) else None
     if isinstance(val, float):
         return val if math.isfinite(val) else None
     return None

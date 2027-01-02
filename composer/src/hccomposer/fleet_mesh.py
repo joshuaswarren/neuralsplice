@@ -2782,6 +2782,31 @@ class FleetMeshRouter:
                 extra_headers["X-Splice-NPU-Thinking-Budget"] = str(recorded_decision.effort)
                 meta["npu_thinking_budget"] = recorded_decision.to_dict()
 
+        # Run Invention #13 (anti-spiral sampler) ONCE before semantic cache lookup so
+        # cache partition keys and upstream penalties are computed atomically without
+        # double-scoring races when concurrent watchdog feedback arrives mid-request.
+        anti_spiral_active, anti_spiral_flag = self._anti_spiral_active_for(headers)
+        if anti_spiral_flag is False:
+            active_as = self.npu_anti_spiral or self._ondemand_anti_spiral
+            if active_as is not None:
+                note_bypass = getattr(active_as, "note_bypass", None)
+                if callable(note_bypass):
+                    note_bypass()
+        elif anti_spiral_active:
+            anti_spiral = self._get_anti_spiral()
+            eff_body, as_dec = anti_spiral.apply_to_request(eff_body, force=anti_spiral_flag, headers=headers)
+            if as_dec.applied:
+                extra_headers.update(as_dec.response_headers())
+                meta["npu_anti_spiral"] = as_dec.to_dict()
+                _emit_npu_event(
+                    "npu_anti_spiral_nudged",
+                    tier=as_dec.risk_tier,
+                    reason=as_dec.reason,
+                    session_spirals=as_dec.session_spirals,
+                    presence_penalty=as_dec.presence_penalty,
+                    frequency_penalty=as_dec.frequency_penalty,
+                )
+
         return eff_body, extra_headers, meta, tb_decision
 
     def _prepare_npu_post_cache(
@@ -2844,28 +2869,6 @@ class FleetMeshRouter:
             if kv_stats.get("evicted"):
                 extra_headers["X-Splice-NPU-KV-Evicted"] = f"{kv_stats['pages_evicted']}/{kv_stats['pages_total']}"
                 meta["npu_kv_evict"] = kv_stats
-
-        anti_spiral_active, anti_spiral_flag = self._anti_spiral_active_for(headers)
-        if anti_spiral_flag is False:
-            active_as = self.npu_anti_spiral or self._ondemand_anti_spiral
-            if active_as is not None:
-                note_bypass = getattr(active_as, "note_bypass", None)
-                if callable(note_bypass):
-                    note_bypass()
-        elif anti_spiral_active:
-            anti_spiral = self._get_anti_spiral()
-            eff_body, as_dec = anti_spiral.apply_to_request(eff_body, force=anti_spiral_flag, headers=headers)
-            if as_dec.applied:
-                extra_headers.update(as_dec.response_headers())
-                meta["npu_anti_spiral"] = as_dec.to_dict()
-                _emit_npu_event(
-                    "npu_anti_spiral_nudged",
-                    tier=as_dec.risk_tier,
-                    reason=as_dec.reason,
-                    session_spirals=as_dec.session_spirals,
-                    presence_penalty=as_dec.presence_penalty,
-                    frequency_penalty=as_dec.frequency_penalty,
-                )
 
         return eff_body, extra_headers, meta
 
@@ -3089,25 +3092,14 @@ class FleetMeshRouter:
                     ):
                         extra_part["turn_compact"] = "auto"
                 if anti_spiral_active:
-                    as_sampler = self._get_anti_spiral()
-                    is_greedy_fn = getattr(as_sampler, "is_greedy", None)
-                    is_greedy_req = bool(callable(is_greedy_fn) and is_greedy_fn(effective_body))
-                    score_fn = getattr(as_sampler, "score_prompt", None)
-                    if not is_greedy_req and callable(score_fn):
-                        preview = score_fn(effective_body, headers=headers)
-                        eff_pres = (
-                            None if effective_body.get("presence_penalty") is not None else preview.presence_penalty
-                        )
-                        eff_freq = (
-                            None if effective_body.get("frequency_penalty") is not None else preview.frequency_penalty
-                        )
-                        eff_applied = preview.risk_tier != "none" and (eff_pres is not None or eff_freq is not None)
+                    as_info = npu_meta.get("npu_anti_spiral")
+                    if isinstance(as_info, Mapping) and as_info.get("applied"):
                         extra_part["anti_spiral"] = [
                             "force" if anti_spiral_flag is True else "auto",
-                            eff_applied,
-                            preview.risk_tier if eff_applied else "none",
-                            eff_pres if eff_applied else None,
-                            eff_freq if eff_applied else None,
+                            True,
+                            str(as_info.get("risk_tier", "none")),
+                            as_info.get("presence_penalty"),
+                            as_info.get("frequency_penalty"),
                         ]
                     else:
                         extra_part["anti_spiral"] = [

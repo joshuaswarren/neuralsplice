@@ -1557,19 +1557,101 @@ def test_regression_7_derived_metrics_overflow_never_emits_inf_or_nan():
         {
             "turn_compactor": {
                 "enabled": True,
-                "calls": 5,
+                "calls": 10**400,
                 "total_chars_before": 1e308,
                 "total_chars_after": -1e308,
             },
             "kv_evict": {
                 "enabled": True,
                 "requests": 3,
-                "chars_saved_total": 4200,
+                "chars_saved_total": 10**400 - 1,
+            },
+            "router": {
+                "enabled": True,
+                "requests": 7,
             },
         }
     )
     families = _validate_prometheus_text(text)
-    assert "splice_npu_chars_saved_total" in families
-    labels = [lbl for lbl, _ in families["splice_npu_chars_saved_total"][1]]
-    assert 'subsystem="turn_compactor"' not in "".join(labels)
-    assert 'subsystem="kv_evict"' in "".join(labels)
+    assert "splice_npu_chars_saved_total" not in families
+    assert "splice_npu_requests_total" in families
+    req_labels = [lbl for lbl, _ in families["splice_npu_requests_total"][1]]
+    assert 'subsystem="turn_compactor"' not in "".join(req_labels)
+    assert 'subsystem="router"' in "".join(req_labels)
+
+
+def test_regression_8_single_eval_prevents_cache_race_when_feedback_arrives_during_lookup():
+    """Feedback arriving during cache lookup must NOT store a nudged response in the clean partition."""
+    sampler = NpuAntiSpiralSampler(enabled=True)
+    seen_bodies: list[dict[str, Any]] = []
+    call_idx = 0
+
+    class _RaceHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            nonlocal call_idx
+            call_idx += 1
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            seen_bodies.append(json.loads(raw.decode("utf-8")))
+            resp = json.dumps(
+                {
+                    "id": f"race-{call_idx}",
+                    "object": "chat.completion",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": f"reply-{call_idx}"}}
+                    ],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    body_a = {
+        "model": "compact-4b",
+        "temperature": 0.2,
+        "messages": [{"role": "user", "content": "Explain binary search briefly."}],
+    }
+    injected = False
+
+    def _racy_embed(text: str, model: str):
+        nonlocal injected
+        if not injected:
+            injected = True
+            # Simulate concurrent watchdog feedback arriving mid-lookup.
+            sampler.record_spiral(body_a, headers={"X-Session-ID": "sess-race-A"})
+        return [1.0, 0.0], 1.0
+
+    cache = NpuSemanticResponseCache(enabled=True, embed_fn=_racy_embed)
+    with _serve_http(_RaceHandler) as (_, port):
+        mesh = fleet_mesh.FleetMeshRouter(_single_node_cfg(port), npu_cache=cache, npu_anti_spiral=sampler)
+        r1, h1 = mesh.complete_chat(body_a, headers={"X-Session-ID": "sess-race-A"})
+        assert r1["choices"][0]["message"]["content"] == "reply-1"
+        # Anti-spiral ran ONCE before lookup -> upstream saw the clean body matching the clean cache partition.
+        assert "presence_penalty" not in seen_bodies[0]
+        assert "X-Splice-NPU-Anti-Spiral" not in h1
+
+        # Next request in sess-race-A sees the feedback -> nudged -> misses clean cache partition!
+        r2, h2 = mesh.complete_chat(body_a, headers={"X-Session-ID": "sess-race-A"})
+        assert r2["choices"][0]["message"]["content"] == "reply-2"
+        assert seen_bodies[1].get("presence_penalty") == 0.35
+        assert h2.get("X-Splice-NPU-Anti-Spiral") == "high"
+
+
+def test_regression_9_model_history_lru_refreshes_recency_on_reads():
+    now = [100.0]
+    sampler = NpuAntiSpiralSampler(max_sessions=2, max_models=2, ttl_s=600.0, clock=lambda: now[0])
+    sampler.record_spiral({"model": "model-A", "messages": [{"role": "user", "content": "q"}]})
+    now[0] += 1.0
+    sampler.record_spiral({"model": "model-B", "messages": [{"role": "user", "content": "q"}]})
+    now[0] += 1.0
+    # Read model-A -> refreshes model-A as most recently used, so model-B becomes LRU.
+    sampler.score_prompt({"model": "model-A", "messages": [{"role": "user", "content": "q"}]})
+    now[0] += 1.0
+    sampler.record_spiral({"model": "model-C", "messages": [{"role": "user", "content": "q"}]})
+    assert "model-a" in sampler._model_spirals
+    assert "model-c" in sampler._model_spirals
+    assert "model-b" not in sampler._model_spirals

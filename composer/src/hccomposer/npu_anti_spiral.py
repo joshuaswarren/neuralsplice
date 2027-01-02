@@ -519,13 +519,9 @@ class NpuAntiSpiralSampler:
         expired = [key for key, st in self._sessions.items() if st.last_spiral_at <= cutoff]
         for key in expired:
             del self._sessions[key]
-        # _model_spirals is maintained in most-recent-write order so front eviction is O(expired).
-        while self._model_spirals:
-            oldest_key, oldest_dq = next(iter(self._model_spirals.items()))
-            if not oldest_dq or oldest_dq[-1] <= cutoff:
-                del self._model_spirals[oldest_key]
-            else:
-                break
+        expired_models = [k for k, dq in self._model_spirals.items() if not dq or dq[-1] <= cutoff]
+        for k in expired_models:
+            del self._model_spirals[k]
 
     def _model_recent_count_locked(self, mkey: str, now: float) -> int:
         dq = self._model_spirals.get(mkey)
@@ -537,6 +533,7 @@ class NpuAntiSpiralSampler:
         if not dq:
             del self._model_spirals[mkey]
             return 0
+        self._model_spirals.move_to_end(mkey)
         return len(dq)
 
     def record_spiral(
