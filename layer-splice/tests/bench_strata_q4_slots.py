@@ -168,11 +168,16 @@ def lone_runs(binary: str, args: list[str], prompts: list[list[int]], gen: int) 
 
 def mismatches(worker: Worker, prompts: list[list[int]], lone: list[list[int]], gen: int) -> list[dict]:
     """Two passes over the slots; the second gives every slot another prompt."""
+    if gen < 2:
+        raise ValueError(f"gen must be at least 2 so decode steps run (got {gen})")
     n = worker.slots
+    stagger = 3 if (n == 1 or gen > (n - 1) * 3 + 1) else 0
     first = list(range(n))
     bad = []
     for name, pick in (("fresh", first), ("reused", [len(prompts) - 1 - i for i in first])):
-        got, _ = generate(worker, [prompts[i] for i in pick], gen, stagger=3)
+        got, full = generate(worker, [prompts[i] for i in pick], gen, stagger=stagger)
+        if not full:
+            raise RuntimeError(f"pass {name!r} at slots={n} ran no full-batch decode step (gen={gen})")
         for slot, i in enumerate(pick):
             if got[slot] != lone[i]:
                 at = next(t for t, (a, b) in enumerate(zip(got[slot], lone[i], strict=True)) if a != b)
@@ -207,6 +212,8 @@ def main() -> int:
     ap.add_argument("--out")
     ap.add_argument("args", nargs="*", help="worker arguments, after --")
     a = ap.parse_args()
+    if a.gen < 2:
+        ap.error("--gen must be at least 2 so batched decode steps are exercised")
     prompts = text_prompts(a.tokenizer, a.text)
     lone = lone_runs(a.worker, a.args, prompts, a.gen)
     report: dict = {"prompt_tokens": [len(p) for p in prompts], "generated": a.gen, "worker_args": a.args,
@@ -216,13 +223,23 @@ def main() -> int:
         with Worker(a.worker, n, a.args) as w:
             bad = mismatches(w, prompts, lone, a.gen)
             rates = []
-            for _ in range(5):
-                rates.append(n / statistics.median(generate(w, prompts[:n], a.gen)[1]))
+            for trial in range(5):
+                got, full = generate(w, prompts[:n], a.gen)
+                if not full:
+                    raise RuntimeError(f"timing run at slots={n} ran no full-batch decode step (gen={a.gen})")
+                for slot in range(n):
+                    if got[slot] != lone[slot]:
+                        at = next(t for t, (x, y) in enumerate(zip(got[slot], lone[slot], strict=True)) if x != y)
+                        bad.append({"pass": f"timed-{trial}", "slot": slot, "prompt": slot,
+                                    "prompt_tokens": len(prompts[slot]), "token": at,
+                                    "got": got[slot][at], "alone": lone[slot][at]})
+                rates.append(n / statistics.median(full))
             row = {"mismatches": bad, "decode_tok_s": [round(r, 2) for r in rates],
                    "decode_tok_s_median": round(statistics.median(rates), 2), "gpu_mib": w.gpu_mib()}
         ok &= not bad
         report["slots"][n] = row
-        print(f"slots={n}: {2 * n - len(bad)}/{2 * n} identical, {row['decode_tok_s_median']} tok/s in all, "
+        checked = 7 * n
+        print(f"slots={n}: {checked - len(bad)}/{checked} identical, {row['decode_tok_s_median']} tok/s in all, "
               f"{row['gpu_mib']} MiB", flush=True)
         for m in bad:
             print(f"  {m}", flush=True)

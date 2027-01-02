@@ -411,11 +411,15 @@ struct Q4LiteSlotAdapter {
         return true;
     }
 
-    // At most kExactRows rows per engine pass: above that the packed GEMVs sum in
-    // another order than lone decode and a near-tie can pick another token.
+    // At most batch_limit() rows per engine pass: above kExactRows the packed GEMVs
+    // sum in another order than lone decode, and the engine also caps forward_batch
+    // at eng.opt.max_tokens.
+    int batch_limit() const { return ls_q4_slot_batch_limit(kExactRows, eng.opt.max_tokens); }
+
     bool slot_step(const int * slots, const int * ids, int rows, int * next, std::string & err) {
-        for (int r = 0; r < rows; r += kExactRows) {
-            const int n = std::min(kExactRows, rows - r);
+        const int cap = batch_limit();
+        for (int r = 0; r < rows; r += cap) {
+            const int n = std::min(cap, rows - r);
             // A lone row takes the single-sequence decode graph of its slot.
             const bool ok = n > 1 ? eng.forward_batch(slots + r, ids + r, n, nullptr, err, next + r)
                                   : select(slots[r], err) && eng.forward(ids + r, 1, 1, nullptr, err, next + r);
@@ -435,7 +439,7 @@ struct Q4LiteSlotAdapter {
                 if (!slot_step(&k, &tok, 1, &cur[static_cast<size_t>(k)], err)) return false;
             }
         }
-        for (int b = 2; b <= std::min(slots(), kExactRows); ++b)
+        for (int b = 2; b <= std::min(slots(), batch_limit()); ++b)
             for (int r = 0; r < 3; ++r) {
                 ids = cur;
                 if (!slot_step(rows.data(), ids.data(), b, cur.data(), err)) return false;

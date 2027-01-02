@@ -351,3 +351,84 @@ def test_parse_slots_rejects_malformed_counts(build, raw, ok, val):
         # Also verify the CLI rejects malformed --slots with nonzero exit.
         res = subprocess.run([build["worker"], "--session", "dummy", "--slots", raw], capture_output=True)
         assert res.returncode == 2
+
+
+def test_slot_batch_limit_respects_max_tokens(build):
+    """Batched passes and warmup must cap at min(kExactRows, eng.opt.max_tokens) with floor 1."""
+    probe_src = build["dir"] / "probe_batch_limit.cpp"
+    probe_bin = build["dir"] / "probe_batch_limit"
+    probe_src.write_text(
+        '#include "ls_q4_slots.h"\n'
+        '#include <cstdio>\n'
+        'int main() {\n'
+        '    const int cases[][2] = {{4, 1024}, {4, 4}, {4, 2}, {4, 1}, {4, 0}, {4, -3}, {1, 1024}};\n'
+        '    for (const auto & c : cases)\n'
+        '        printf("%d,%d=%d\\n", c[0], c[1], ls_q4_slot_batch_limit(c[0], c[1]));\n'
+        '    return 0;\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [build["cxx"], "-O2", "-Wall", "-Wextra", "-Werror", "-std=c++17", "-I", NATIVE,
+         probe_src, build["lsp1_o"], "-lpthread", "-o", probe_bin],
+        check=True,
+    )
+    out = subprocess.run([str(probe_bin)], capture_output=True, text=True, check=True).stdout
+    got = {k: int(v) for k, v in (line.split("=", 1) for line in out.strip().splitlines())}
+    assert got == {"4,1024": 4, "4,4": 4, "4,2": 2, "4,1": 1, "4,0": 1, "4,-3": 1, "1,1024": 1}
+
+    worker_src = (NATIVE / "ls_worker_strata_q4.cpp").read_text(encoding="utf-8")
+    adapter = worker_src.split("struct Q4LiteSlotAdapter", 1)[1].split("static bool parse_opts_and_run", 1)[0]
+    assert "ls_q4_slot_batch_limit(kExactRows, eng.opt.max_tokens)" in adapter
+    assert "const int cap = batch_limit();" in adapter
+    assert "std::min(slots(), batch_limit())" in adapter
+
+
+def test_bench_mismatches_exercises_batch_at_small_gen_and_rejects_gen_1():
+    """gen=1 is refused; gen=2 still runs a full-batch step and catches a worker that
+    corrupts multi-row decode steps."""
+    lone_2 = [_reference_tokens(p, 2) for p in PROMPTS]
+
+    class BrokenBatchWorker:
+        slots = 4
+
+        def __init__(self):
+            self.kv: dict[int, list[int]] = {}
+            self.multi_row_steps = 0
+
+        def reset(self, slot: int) -> None:
+            self.kv[slot] = []
+
+        def prefill(self, slot: int, ids: list[int]) -> int:
+            self.kv[slot] = list(ids)
+            nxt = _reference_tokens(self.kv[slot], 1)[0]
+            self.kv[slot].append(nxt)
+            return nxt
+
+        def step(self, slots: list[int], ids: list[int]) -> list[int]:
+            if len(slots) > 1:
+                self.multi_row_steps += 1
+                return [0 for _ in slots]
+            out = []
+            for s, tok in zip(slots, ids, strict=True):
+                nxt = _reference_tokens(self.kv[s], 1)[0]
+                self.kv[s].append(nxt)
+                out.append(nxt)
+            return out
+
+    bw = BrokenBatchWorker()
+    with pytest.raises(ValueError, match="at least 2"):
+        q4.mismatches(bw, PROMPTS, lone_2, gen=1)
+
+    bad = q4.mismatches(bw, PROMPTS, lone_2, gen=2)
+    assert bw.multi_row_steps >= 2
+    assert len(bad) == 8  # every slot in both passes failed the corrupted batched step
+
+    # CLI also refuses --gen 1 before launching any worker.
+    res = subprocess.run(
+        [sys.executable, str(TESTS / "bench_strata_q4_slots.py"),
+         "--worker", "unused", "--tokenizer", "unused", "--text", "unused", "--gen", "1"],
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 2
+    assert "--gen must be at least 2" in res.stderr

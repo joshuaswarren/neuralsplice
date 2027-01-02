@@ -332,8 +332,10 @@ produce(buf):                        consume():
   Plain resets select the anonymous cache. A hit also requires exact token IDs.
 
 - `SLOTS` (bit 23) is the only record kind `ls-worker-strata-q4 --slots N`
-  (N = 2..16) takes; any other record stops it, and a `--slots 1` worker never
-  takes this one. Each slot is an independent greedy sequence with its own KV.
+  (N = 2..16) takes, besides a bare payload-less `END_OF_SESSION` sentinel
+  (`finish()`) for clean shutdown; any other record stops it, and a `--slots 1`
+  worker never takes this one. Each slot is an independent greedy sequence with
+  its own KV.
   - `SLOTS | COMMIT | RESET`, `[1,2,0]`: `0xffffffff`, slot. Empties the slot. No reply.
   - `SLOTS`, `[1,1+S,0]`: slot, then S token IDs. Reads a prompt into an empty slot.
   - `SLOTS`, `[B,2,0]`: B rows of slot, token ID. One decode step of B different

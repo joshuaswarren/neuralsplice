@@ -32,6 +32,10 @@ static inline bool ls_q4_parse_slots(const char * s, int & out) {
     return true;
 }
 
+static inline int ls_q4_slot_batch_limit(int exact_rows, int max_tokens) {
+    return std::max(1, std::min(exact_rows, max_tokens));
+}
+
 static inline const char * ls_q4_slots_cap(bool has_engine, bool has_batch_exact) {
     if (!has_engine) return "stub";
     return has_batch_exact
