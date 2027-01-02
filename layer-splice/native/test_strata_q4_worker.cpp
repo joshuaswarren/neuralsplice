@@ -650,6 +650,20 @@ struct FakeMultiSlotEngine {
         return static_cast<size_t>(n_slots) * 1024u * 1024u;
     }
     double step_ms() const { return last_step_ms_; }
+    LsQ4GpuMem gpu_mem() const {
+        LsQ4GpuMem m;
+        m.valid = true;
+        m.total_bytes = 128ull * 1024ull * 1024ull * 1024ull;
+        const uint64_t base_bytes = 18ull * 1024ull * 1024ull * 1024ull;
+        const uint64_t slot_kv_bytes = static_cast<uint64_t>(n_slots) * 512ull * 1024ull * 1024ull;
+        size_t kv_toks = 0;
+        for (const SlotState & s : st) kv_toks += s.kv_tokens.size();
+        const uint64_t live_kv_bytes = static_cast<uint64_t>(kv_toks) * 65536ull;
+        m.used_bytes = base_bytes + slot_kv_bytes + live_kv_bytes;
+        m.free_bytes = m.total_bytes > m.used_bytes ? (m.total_bytes - m.used_bytes) : 0;
+        m.integrated = true;
+        return m;
+    }
     bool select_slot(int k) {
         if (k < 0 || k >= n_slots) return false;
         cur_slot = k;
@@ -869,11 +883,276 @@ static void t_slots_helpers_and_multi_slot_parity() {
                                                        LsQ4SlotFault::CorruptNeighborPos);
         CHECK(rc == 3, "planted corrupt-neighbor-pos MUST fail parity with rc=3, got rc=%d", rc);
     }
+
+    // 7. Matched single-level concurrency gate with lockstep TTFT and GPU GiB probe
+    {
+        std::vector<int> parsed_c;
+        CHECK(ls_q4_parse_concurrencies("1,2,4,8", parsed_c) && parsed_c.size() == 4 &&
+              parsed_c[0] == 1 && parsed_c[3] == 8, "parse concurrencies 1,2,4,8");
+        CHECK(!ls_q4_parse_concurrencies("1,1,2", parsed_c), "reject duplicate concurrency");
+        CHECK(!ls_q4_parse_concurrencies("0,1", parsed_c), "reject zero concurrency");
+
+        const auto prompts = make_varied_prompts();
+        for (int c : {1, 2, 4, 8}) {
+            FakeMultiSlotEngine eng_c(c);
+            const std::string rp = "/tmp/test_strata_q4_gate_c" + std::to_string(c) + ".json";
+            LsQ4SelftestOpts opts;
+            opts.fault = LsQ4SlotFault::None;
+            opts.report_json = rp.c_str();
+            opts.active_concurrencies = {c};
+            opts.lockstep_ttft = true;
+            const int rc = ls_q4_run_slots_parity_selftest_ex(eng_c, prompts, 16, LS_Q4_KV_FP16, opts, nullptr);
+            CHECK(rc == 0, "matched gate c=%d rc=%d", c, rc);
+            std::ifstream rf(rp);
+            std::string body((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+            unlink(rp.c_str());
+            CHECK(body.find("\"eo_slots\":" + std::to_string(c)) != std::string::npos, "eo.slots=%d in %s", c, body.c_str());
+            CHECK(body.find("\"mode\":\"concurrency-gate\"") != std::string::npos, "mode in %s", body.c_str());
+            CHECK(body.find("\"ttft_s\":{") != std::string::npos, "ttft_s in %s", body.c_str());
+            CHECK(body.find("\"gpu_gib\":") != std::string::npos && body.find("\"gpu_gib\":null") == std::string::npos,
+                  "gpu_gib in %s", body.c_str());
+        }
+    }
+}
+
+static int matched_concurrency_gate_mode(int argc, char ** argv) {
+    int gen_tokens = 32;
+    int kv_format = LS_Q4_KV_FP16;
+    LsQ4SlotFault fault = LsQ4SlotFault::None;
+    bool lockstep_ttft = true;
+    std::vector<int> levels = {1, 2, 4, 8};
+    std::string prompts_path;
+    std::string report_path;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto need = [&](const char * k) -> const char * {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value for %s\n", k);
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "--concurrency" || a == "--concurrencies") {
+            if (!ls_q4_parse_concurrencies(need(a.c_str()), levels)) {
+                fprintf(stderr, "invalid %s\n", a.c_str());
+                return 2;
+            }
+        } else if (a == "--gen") {
+            gen_tokens = std::atoi(need("--gen"));
+        } else if (a == "--prompts-file") {
+            prompts_path = need("--prompts-file");
+        } else if (a == "--report") {
+            report_path = need("--report");
+        } else if (a == "--kv") {
+            if (!ls_q4_parse_kv_format(need("--kv"), kv_format)) {
+                fprintf(stderr, "invalid --kv\n");
+                return 2;
+            }
+        } else if (a == "--fault-inject") {
+            if (!ls_q4_parse_slot_fault(need("--fault-inject"), fault)) {
+                fprintf(stderr, "invalid --fault-inject\n");
+                return 2;
+            }
+        } else if (a == "--no-lockstep-ttft") {
+            lockstep_ttft = false;
+        }
+    }
+    if (prompts_path.empty() || report_path.empty() || gen_tokens < 2) {
+        fprintf(stderr, "usage: test_strata_q4_worker --matched-concurrency-gate --concurrency 1,2,4,8 --prompts-file F --gen G --report R.json [--kv fp16|int8] [--fault-inject ...]\n");
+        return 2;
+    }
+    std::ifstream pf(prompts_path);
+    if (!pf) {
+        fprintf(stderr, "cannot open --prompts-file %s\n", prompts_path.c_str());
+        return 2;
+    }
+    std::vector<std::vector<int32_t>> prompts;
+    std::string line;
+    while (std::getline(pf, line)) {
+        std::vector<int32_t> row;
+        const char * p = line.c_str();
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r') ++p;
+            if (!*p) break;
+            char * end = nullptr;
+            const long id = std::strtol(p, &end, 10);
+            if (end == p) break;
+            row.push_back(static_cast<int32_t>(id));
+            p = end;
+        }
+        if (!row.empty()) prompts.push_back(std::move(row));
+    }
+
+    int total_same = 0;
+    int total_all = 0;
+    bool multi_slot_mismatch = false;
+    std::ostringstream groups_os;
+    groups_os.imbue(std::locale::classic());
+    groups_os << "[" << std::fixed;
+    bool first_json = true;
+
+    for (size_t ci = 0; ci < levels.size(); ++ci) {
+        const int c = levels[ci];
+        FakeMultiSlotEngine eng(c);
+        LsQ4SelftestOpts opts;
+        opts.fault = fault;
+        opts.report_json = nullptr;
+        opts.active_concurrencies = {c};
+        opts.lockstep_ttft = lockstep_ttft;
+        std::string tmp_rep = report_path + ".c" + std::to_string(c) + ".tmp";
+        opts.report_json = tmp_rep.c_str();
+        const int rc = ls_q4_run_slots_parity_selftest_ex(eng, prompts, gen_tokens, kv_format, opts, nullptr);
+        const bool ok_fault = (fault != LsQ4SlotFault::None) ? (rc == 3 && c >= 2) : (rc == 0);
+        if (!ok_fault && !(fault != LsQ4SlotFault::None && c == 1)) {
+            std::remove(tmp_rep.c_str());
+            return rc == 0 ? 3 : rc;
+        }
+        std::ifstream rf(tmp_rep);
+        if (!rf) {
+            fprintf(stderr, "matched-concurrency-gate: missing temp report %s\n", tmp_rep.c_str());
+            return 1;
+        }
+        std::string body((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+        rf.close();
+        std::remove(tmp_rep.c_str());
+        const size_t gpos = body.find("\"groups\":");
+        if (gpos == std::string::npos) return 1;
+        size_t start = body.find('[', gpos);
+        size_t end = body.rfind(']');
+        if (start == std::string::npos || end == std::string::npos || end <= start) return 1;
+        std::string inner = body.substr(start + 1, end - start - 1);
+        const size_t ident_pos = body.find("\"identical\":");
+        const size_t tot_pos = body.find("\"total\":");
+        if (ident_pos != std::string::npos && tot_pos != std::string::npos) {
+            total_same += std::atoi(body.c_str() + ident_pos + 12);
+            total_all += std::atoi(body.c_str() + tot_pos + 8);
+        }
+        if (!inner.empty()) {
+            if (!first_json) groups_os << ",";
+            first_json = false;
+            groups_os << inner;
+            if (c >= 2 && body.find("\"pass\":false") != std::string::npos) {
+                multi_slot_mismatch = true;
+            }
+        }
+    }
+    groups_os << "]";
+
+    const std::string out_tmp = report_path + ".tmp";
+    FILE * rf = std::fopen(out_tmp.c_str(), "w");
+    if (!rf) {
+        fprintf(stderr, "matched-concurrency-gate: cannot write %s\n", out_tmp.c_str());
+        return 1;
+    }
+    std::fprintf(
+        rf,
+        "{\"slots_max\":%d,\"eo_slots\":%d,\"mode\":\"matched-concurrency-gate\",\"gen\":%d,"
+        "\"kv_format\":\"%s\",\"fault\":\"%s\",\"identical\":%d,\"total\":%d,\"pass\":%s,"
+        "\"groups\":%s}\n",
+        levels.back(), levels.back(), gen_tokens, ls_q4_kv_format_name(kv_format),
+        ls_q4_slot_fault_name(fault), total_same, total_all,
+        (!multi_slot_mismatch && fault == LsQ4SlotFault::None) ? "true" : "false",
+        groups_os.str().c_str());
+    std::fclose(rf);
+    if (std::rename(out_tmp.c_str(), report_path.c_str()) != 0) {
+        std::remove(out_tmp.c_str());
+        return 1;
+    }
+    if (fault != LsQ4SlotFault::None) {
+        return multi_slot_mismatch ? 3 : 0;
+    }
+    return multi_slot_mismatch ? 3 : 0;
+}
+
+static int concurrency_gate_mode(int argc, char ** argv) {
+    int eo_slots = 1;
+    int gen_tokens = 32;
+    int kv_format = LS_Q4_KV_FP16;
+    LsQ4SlotFault fault = LsQ4SlotFault::None;
+    bool lockstep_ttft = true;
+    std::vector<int> active_c = {1};
+    std::string prompts_path;
+    std::string report_path;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto need = [&](const char * k) -> const char * {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value for %s\n", k);
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "--slots" || a == "--parallel") {
+            if (!ls_q4_parse_slots(need("--slots"), eo_slots)) {
+                fprintf(stderr, "invalid --slots\n");
+                return 2;
+            }
+        } else if (a == "--concurrency") {
+            if (!ls_q4_parse_concurrencies(need("--concurrency"), active_c)) {
+                fprintf(stderr, "invalid --concurrency\n");
+                return 2;
+            }
+        } else if (a == "--gen") {
+            gen_tokens = std::atoi(need("--gen"));
+        } else if (a == "--prompts-file") {
+            prompts_path = need("--prompts-file");
+        } else if (a == "--report") {
+            report_path = need("--report");
+        } else if (a == "--kv") {
+            if (!ls_q4_parse_kv_format(need("--kv"), kv_format)) {
+                fprintf(stderr, "invalid --kv\n");
+                return 2;
+            }
+        } else if (a == "--fault-inject") {
+            if (!ls_q4_parse_slot_fault(need("--fault-inject"), fault)) {
+                fprintf(stderr, "invalid --fault-inject\n");
+                return 2;
+            }
+        } else if (a == "--no-lockstep-ttft") {
+            lockstep_ttft = false;
+        }
+    }
+    if (prompts_path.empty() || report_path.empty() || gen_tokens < 2) {
+        fprintf(stderr, "usage: test_strata_q4_worker --concurrency-gate --slots N --concurrency C --prompts-file F --gen G --report R.json [--kv fp16|int8] [--fault-inject none|swap-slots|alias-slot0|corrupt-neighbor-pos]\n");
+        return 2;
+    }
+    std::ifstream pf(prompts_path);
+    if (!pf) {
+        fprintf(stderr, "cannot open --prompts-file %s\n", prompts_path.c_str());
+        return 2;
+    }
+    std::vector<std::vector<int32_t>> prompts;
+    std::string line;
+    while (std::getline(pf, line)) {
+        std::vector<int32_t> row;
+        const char * p = line.c_str();
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r') ++p;
+            if (!*p) break;
+            char * end = nullptr;
+            const long id = std::strtol(p, &end, 10);
+            if (end == p) break;
+            row.push_back(static_cast<int32_t>(id));
+            p = end;
+        }
+        if (!row.empty()) prompts.push_back(std::move(row));
+    }
+    FakeMultiSlotEngine eng(eo_slots);
+    LsQ4SelftestOpts opts;
+    opts.fault = fault;
+    opts.report_json = report_path.c_str();
+    opts.active_concurrencies = active_c;
+    opts.lockstep_ttft = lockstep_ttft;
+    return ls_q4_run_slots_parity_selftest_ex(eng, prompts, gen_tokens, kv_format, opts, nullptr);
 }
 
 int main(int argc, char ** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--serve") == 0)
         return serve_mode(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "--matched-concurrency-gate") == 0)
+        return matched_concurrency_gate_mode(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "--concurrency-gate") == 0)
+        return concurrency_gate_mode(argc, argv);
     t_f16_wire_bits();
     t_f16_underflow();
     t_f16_rows();

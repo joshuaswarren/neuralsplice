@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""G67 CI contract & negative/positive control tests for the DGX Spark Strata Q4 concurrency gate."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import dgx_spark_strata_q4_gate as gate
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github" / "workflows" / "dgx-spark-strata-q4-concurrency.yaml"
+PROMPTS = ROOT / "receipts" / "2026-12-17-gb10-strata-mtp-panel" / "strata-prompts.txt"
+
+
+def test_valid_fixture_passes_verification_and_cli(tmp_path: Path):
+    fixture = gate.valid_fixture()
+    receipt_path = tmp_path / "valid.json"
+    receipt_path.write_text(json.dumps(fixture, indent=2) + "\n", encoding="utf-8")
+
+    passed, checks = gate.verify_receipt_file(receipt_path)
+    assert passed is True
+    assert checks["failures"] == []
+    assert checks["c1_aggregate_tok_s"] >= 60.0
+    assert checks["c8_aggregate_tok_s"] >= 115.0
+    assert checks["parity_ratio"] == 1.0
+    assert checks["missing_concurrencies"] == []
+
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "tools/dgx_spark_strata_q4_gate.py"), "--verify", str(receipt_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "PASS" in proc.stdout
+
+
+def test_negative_control_rejects_recorded_single_slot_58_35_at_c8(tmp_path: Path):
+    fixture = gate.recorded_single_slot_c8_fixture()
+    assert fixture["levels"]["8"]["aggregate_tok_s"] == 58.35
+    assert fixture["levels"]["8"]["eo.slots"] == 1
+
+    receipt_path = tmp_path / "single-slot-5835.json"
+    receipt_path.write_text(json.dumps(fixture, indent=2) + "\n", encoding="utf-8")
+
+    passed, checks = gate.verify_receipt_file(receipt_path)
+    assert passed is False
+    joined = " | ".join(checks["failures"]).lower()
+    assert "58.35" in joined
+    assert "eo.slots" in joined
+
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "tools/dgx_spark_strata_q4_gate.py"), "--verify", str(receipt_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert "FAIL" in proc.stdout
+
+
+def test_negative_control_rejects_c8_58_35_even_when_eo_slots_is_8():
+    fixture = gate.valid_fixture()
+    fixture["levels"]["8"]["eo.slots"] = 8
+    fixture["eo.slots"]["8"] = 8
+    fixture["levels"]["8"]["aggregate_tok_s"] = 58.35
+    fixture["levels"]["8"]["per_request_tok_s"] = round(58.35 / 8.0, 3)
+
+    checks = gate.evaluate_receipt(fixture)
+    assert checks["pass"] is False
+    assert any("58.35" in msg and "115" in msg for msg in checks["failures"])
+
+
+def test_negative_control_rejects_c1_below_60():
+    fixture = gate.valid_fixture()
+    fixture["levels"]["1"]["aggregate_tok_s"] = 59.99
+    fixture["levels"]["1"]["per_request_tok_s"] = 59.99
+
+    checks = gate.evaluate_receipt(fixture)
+    assert checks["pass"] is False
+    assert any("c=1" in msg and "59.99" in msg and "60" in msg for msg in checks["failures"])
+
+
+@pytest.mark.parametrize("missing_c", [1, 2, 4, 8])
+def test_negative_control_rejects_missing_concurrency_level(tmp_path: Path, missing_c: int):
+    fixture = gate.missing_concurrency_fixture(missing_c)
+    receipt_path = tmp_path / f"missing-c{missing_c}.json"
+    receipt_path.write_text(json.dumps(fixture, indent=2) + "\n", encoding="utf-8")
+
+    passed, checks = gate.verify_receipt_file(receipt_path)
+    assert passed is False
+    assert str(missing_c) in checks["missing_concurrencies"]
+    assert any("missing concurrency" in msg and str(missing_c) in msg for msg in checks["failures"])
+
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "tools/dgx_spark_strata_q4_gate.py"), "--verify", str(receipt_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+
+
+@pytest.mark.parametrize("fail_c", [1, 2, 4, 8])
+def test_negative_control_rejects_parity_mismatch(tmp_path: Path, fail_c: int):
+    fixture = gate.parity_mismatch_fixture(fail_c)
+    receipt_path = tmp_path / f"parity-mismatch-c{fail_c}.json"
+    receipt_path.write_text(json.dumps(fixture, indent=2) + "\n", encoding="utf-8")
+
+    passed, checks = gate.verify_receipt_file(receipt_path)
+    assert passed is False
+    assert any(f"c={c}" in msg and "parity mismatch" in msg.lower() for msg in checks["failures"] for c in [fail_c])
+
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "tools/dgx_spark_strata_q4_gate.py"), "--verify", str(receipt_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+
+
+@pytest.mark.parametrize(
+    "mutator, expected_substring",
+    [
+        (lambda d: d.pop("commit"), "commit"),
+        (lambda d: d.__setitem__("commit", "unknown"), "commit"),
+        (lambda d: d.__setitem__("commit", "not-a-sha"), "commit"),
+        (lambda d: d["levels"]["4"].__setitem__("eo.slots", 8), "eo.slots"),
+        (lambda d: d["levels"]["8"].__setitem__("gpu_gib", None), "gpu_gib"),
+        (lambda d: d["levels"]["8"].__setitem__("gpu_gib", 0.0), "gpu_gib"),
+        (lambda d: d["levels"]["8"].__setitem__("gpu_gib", float("nan")), "gpu_gib"),
+        (lambda d: d["levels"]["2"]["ttft_ms"].__setitem__("p50", 0.0), "ttft_ms.p50"),
+        (lambda d: d["levels"]["4"]["ttft_ms"].__setitem__("per_request", [100.0, 110.0]), "ttft_ms.per_request"),
+        (lambda d: d["levels"]["8"].__setitem__("per_request_tok_s", None), "per_request_tok_s"),
+        (lambda d: d["thresholds"].__setitem__("c8_min_aggregate_tok_s", 50.0), "mandatory floor"),
+        (lambda d: d["levels"]["8"]["parity"].__setitem__("ratio", 0.5), "disagrees"),
+    ],
+)
+def test_fail_closed_on_malformed_or_unmatched_receipt(mutator, expected_substring: str):
+    fixture = gate.valid_fixture()
+    mutator(fixture)
+    checks = gate.evaluate_receipt(fixture)
+    assert checks["pass"] is False
+    assert any(expected_substring.lower() in msg.lower() for msg in checks["failures"]), checks["failures"]
+
+
+def test_self_test_cli_passes_all_controls():
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "tools/dgx_spark_strata_q4_gate.py"), "--self-test"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "recorded-single-slot-c8-58.35" in proc.stdout
+    assert "missing-concurrency-c4" in proc.stdout
+    assert "parity-mismatch-c8" in proc.stdout
+    assert "valid-fixture-c1-2-4-8" in proc.stdout
+    assert "G67 controls: PASS (4/4)" in proc.stdout
+
+
+def test_one_command_end_to_end_writes_verifiable_receipt(tmp_path: Path):
+    """Build test_strata_q4_worker if needed, run ONE gate command, and verify its JSON receipt."""
+    native_dir = ROOT / "layer-splice" / "native"
+    worker_bin = native_dir / "test_strata_q4_worker"
+    if not worker_bin.exists():
+        subprocess.run(["make", "-C", str(native_dir), "lsp1.o", "test_strata_q4_worker"], check=True)
+
+    out_receipt = tmp_path / "dgx-spark-gate-receipt.json"
+    commit_sha = "abcdef0123456789abcdef0123456789abcdef01"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "tools/dgx_spark_strata_q4_gate.py"),
+            "--worker",
+            str(worker_bin),
+            "--prompts",
+            str(PROMPTS),
+            "--concurrencies",
+            "1,2,4,8",
+            "--gen",
+            "16",
+            "--commit",
+            commit_sha,
+            "--out",
+            str(out_receipt),
+            "--json-stdout",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert out_receipt.is_file()
+
+    receipt = json.loads(out_receipt.read_text(encoding="utf-8"))
+    assert json.loads(proc.stdout) == receipt
+    assert receipt["schema"] == gate.SCHEMA
+    assert receipt["commit"] == commit_sha
+    assert receipt["concurrencies"] == [1, 2, 4, 8]
+    assert receipt["eo.slots"] == {"1": 1, "2": 2, "4": 4, "8": 8}
+    assert receipt["verdict"] == "pass"
+
+    for c in (1, 2, 4, 8):
+        row = receipt["levels"][str(c)]
+        assert row["concurrency"] == c
+        assert row["eo.slots"] >= c
+        assert row["aggregate_tok_s"] > 0
+        assert row["per_request_tok_s"] > 0
+        assert row["ttft_ms"]["p50"] > 0
+        assert len(row["ttft_ms"]["per_request"]) == c
+        assert row["gpu_gib"] > 0
+        assert row["parity"]["identical"] == c
+        assert row["parity"]["total"] == c
+        assert row["parity"]["ratio"] == 1.0
+        assert row["parity"]["pass"] is True
+
+    # CLI --verify must accept the receipt produced by the one command.
+    ver = subprocess.run(
+        [sys.executable, str(ROOT / "tools/dgx_spark_strata_q4_gate.py"), "--verify", str(out_receipt)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ver.returncode == 0, ver.stdout + ver.stderr
+
+
+def test_parity_test_mode_drives_matched_per_c_subprocesses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Exercise parity-test mode (the DGX Spark ls-worker-strata-q4 path) with a stub worker."""
+    stub_worker = tmp_path / "fake-ls-worker-strata-q4"
+    stub_worker.write_text(
+        f"""#!{sys.executable}
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+def get(flag, default=None):
+    return args[args.index(flag) + 1] if flag in args else default
+c = int(get("--concurrency", "1"))
+slots = int(get("--slots", "1"))
+gen = int(get("--gen", "16"))
+kv = get("--kv", "fp16")
+report = Path(get("--report"))
+fault = get("--fault-inject", "none")
+decode_s = 0.002 * (1.0 + 0.1 * c)
+prefill_s = 0.0005 * c
+ident = c - 1 if fault != "none" else c
+doc = {{
+    "slots_max": slots,
+    "eo_slots": slots,
+    "mode": "concurrency-gate",
+    "gen": gen,
+    "kv_format": kv,
+    "fault": fault,
+    "identical": ident,
+    "total": c,
+    "pass": ident == c,
+    "groups": [{{
+        "concurrency": c,
+        "slots": c,
+        "eo_slots": slots,
+        "identical": ident,
+        "total": c,
+        "prefill_s": prefill_s,
+        "decode_s": decode_s,
+        "c1_wall_tps": round((gen - 1) / decode_s, 2),
+        "c1_gpu_tps": round((gen - 1) / decode_s, 2),
+        "agg_wall_tps": round(c * (gen - 1) / decode_s, 2),
+        "agg_gpu_tps": round(c * (gen - 1) / decode_s, 2),
+        "ttft_s": {{
+            "mean": round(prefill_s / c, 6),
+            "p50": round(prefill_s / c, 6),
+            "p95": round(prefill_s / c, 6),
+            "max": round(prefill_s / c, 6),
+            "per_request": [round(prefill_s / c, 6)] * c,
+        }},
+        "gpu_gib": round(20.0 + 0.5 * c, 3),
+        "state_mib": float(128 * c),
+        "first_diff_prompt": 0 if ident != c else -1,
+        "first_diff_tok": 1 if ident != c else -1,
+        "first_diff_solo": 10 if ident != c else -1,
+        "first_diff_batch": 99 if ident != c else -1,
+    }}],
+}}
+report.write_text(json.dumps(doc))
+sys.exit(0 if ident == c else 3)
+""",
+        encoding="utf-8",
+    )
+    stub_worker.chmod(0o755)
+
+    # Disable nvidia-smi polling in unit tests so the test does not depend on host GPUs.
+    monkeypatch.setattr(gate, "_query_gpu_memory_mib", lambda _gpu: None)
+
+    fake_model = tmp_path / "Qwen4-35B-A3B-Compact.strata"
+    fake_model.write_bytes(b"stub")
+    out_receipt = tmp_path / "matched-receipt.json"
+
+    rc = gate.main(
+        [
+            "--mode",
+            "parity-test",
+            "--worker",
+            str(stub_worker),
+            "--model",
+            str(fake_model),
+            "--prompts",
+            str(PROMPTS),
+            "--concurrencies",
+            "1,2,4,8",
+            "--gen",
+            "32",
+            "--commit",
+            "1234567890abcdef1234567890abcdef12345678",
+            "--out",
+            str(out_receipt),
+        ]
+    )
+    assert rc == 0
+    receipt = json.loads(out_receipt.read_text(encoding="utf-8"))
+    assert receipt["verdict"] == "pass"
+    assert receipt["eo.slots"] == {"1": 1, "2": 2, "4": 4, "8": 8}
+    assert receipt["levels"]["1"]["gpu_gib"] == 20.5
+    assert receipt["levels"]["8"]["gpu_gib"] == 24.0
+    assert receipt["levels"]["8"]["parity"]["identical"] == 8
+
+    # Now force parity failure via FAULT_INJECT inside stub: gate must exit 1 and write verdict=fail.
+    failing_worker = tmp_path / "failing-ls-worker-strata-q4"
+    failing_worker.write_text(
+        stub_worker.read_text(encoding="utf-8").replace(
+            'fault = get("--fault-inject", "none")',
+            'fault = "swap-slots" if c == 8 else "none"',
+        ),
+        encoding="utf-8",
+    )
+    failing_worker.chmod(0o755)
+    fail_receipt = tmp_path / "matched-fail-receipt.json"
+    rc_fail = gate.main(
+        [
+            "--mode",
+            "parity-test",
+            "--worker",
+            str(failing_worker),
+            "--model",
+            str(fake_model),
+            "--prompts",
+            str(PROMPTS),
+            "--concurrencies",
+            "1,2,4,8",
+            "--gen",
+            "32",
+            "--commit",
+            "1234567890abcdef1234567890abcdef12345678",
+            "--out",
+            str(fail_receipt),
+        ]
+    )
+    assert rc_fail == 1
+    fail_doc = json.loads(fail_receipt.read_text(encoding="utf-8"))
+    assert fail_doc["verdict"] == "fail"
+    assert any("c=8" in msg and "parity mismatch" in msg.lower() for msg in fail_doc["checks"]["failures"])
+
+
+def test_ci_workflow_contract():
+    assert WORKFLOW.is_file(), f"missing CI workflow {WORKFLOW}"
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "pull_request" in text
+    assert "branches: [main]" in text
+    assert "tools/dgx_spark_strata_q4_gate.py --self-test" in text
+    assert "tools/test_dgx_spark_strata_q4_gate.py" in text
+    assert "test_strata_q4_worker" in text
+    assert "continue-on-error" not in text
+    assert ": write" not in text
