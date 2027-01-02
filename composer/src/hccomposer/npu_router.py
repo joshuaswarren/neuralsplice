@@ -1043,7 +1043,9 @@ def parse_npu_tier_endpoints(env: Mapping[str, str] | None = None) -> dict[str, 
 
 
 DEFAULT_EMBED_MODEL = "tinyclip"
-SUPPORTED_EMBED_MODELS: frozenset[str] = frozenset({"tinyclip", "siglip2", "siglip2-b-16", "siglip2_text"})
+SUPPORTED_EMBED_MODELS: frozenset[str] = frozenset(
+    {"local-embeddings", "tinyclip", "siglip2", "siglip2-b-16", "siglip2_text"}
+)
 
 
 def normalize_embed_model(value: str | None) -> str:

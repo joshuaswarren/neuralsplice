@@ -228,10 +228,63 @@ def test_from_env_parsing_and_threshold_clamping() -> None:
     assert c_high is not None
     assert c_high.sim_threshold == pytest.approx(1.0)
 
-    for model in ("tinyclip", "siglip2", "siglip2-b-16", "siglip2_text"):
+    for model in ("local-embeddings", "tinyclip", "siglip2", "siglip2-b-16", "siglip2_text"):
         assert normalize_embed_model(model) == model
     with pytest.raises(ValueError):
         normalize_embed_model("unknown-model")
+
+
+def test_local_embeddings_selector_reaches_cache_payload_and_supports_384_dimensions() -> None:
+    def local_embed(text: str, model: str) -> np.ndarray:
+        assert model == "local-embeddings"
+        vec = np.zeros(384, dtype=np.float32)
+        vec[0] = 1.0
+        return vec
+
+    embed_handler, embed_reqs = _make_embed_hub(local_embed)
+    with _serve_http(embed_handler) as (_, p_hub):
+        cache = NpuSemanticResponseCache.from_env(
+            {
+                "SPLICE_NPU_CACHE": "1",
+                "SPLICE_NPU_HUB_URL": f"http://127.0.0.1:{p_hub}",
+                "SPLICE_NPU_EMBED_MODEL": "local-embeddings",
+            }
+        )
+        assert cache is not None
+        assert cache.embed_model == "local-embeddings"
+        body = {"model": "gpu-model", "messages": [{"role": "user", "content": "What is the capital of France?"}]}
+
+        first = cache.lookup(body)
+        assert first.eligible and first.pending is not None
+        assert first.pending.embedding.shape == (384,)
+        assert cache.telemetry()["hub_errors"] == 0
+        assert embed_reqs == [{"model": "local-embeddings", "input": "What is the capital of France?"}]
+        assert cache.store(first.pending, {"choices": [{"message": {"role": "assistant", "content": "Paris"}}]})
+
+        second = cache.lookup(body)
+        assert second.hit and second.response is not None
+        assert second.response["choices"][0]["message"]["content"] == "Paris"
+        assert second.response["splice_mesh"]["npu_cache"]["embed_model"] == "local-embeddings"
+        assert len(cache) == 1
+        assert len(embed_reqs) == 2
+
+
+def test_local_embeddings_selector_reaches_router_payload(tmp_path: Path) -> None:
+    embed_handler, embed_reqs = _make_embed_hub(_topic_embed)
+    with _serve_http(embed_handler) as (_, p_hub):
+        router = NpuFleetRouter.from_env(
+            {
+                "SPLICE_NPU_ROUTER": "1",
+                "SPLICE_HAILO_HUB_SOCK": os.fspath(tmp_path / "absent.sock"),
+                "SPLICE_NPU_HUB_URL": f"http://127.0.0.1:{p_hub}",
+                "SPLICE_NPU_EMBED_MODEL": "local-embeddings",
+            }
+        )
+        assert router is not None and router.embed_model == "local-embeddings"
+        decision = router.route("What is the capital of France?")
+        assert decision.embed_ms > 0.0
+        assert embed_reqs[-1]["model"] == "local-embeddings"
+        assert router.telemetry()["embed_model"] == "local-embeddings"
 
 
 def test_invariant_signature_extracts_numbers_identifiers_and_negations() -> None:
