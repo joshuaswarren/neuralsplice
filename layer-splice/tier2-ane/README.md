@@ -15,6 +15,29 @@ took [24 µs on CPU](../receipts/2026-12-13-conductor-replay.json). A
 weights recorded two vetoes and 192 matching generated tokens. Neither
 measurement establishes faster generation.
 
+## Portable ONNX controller export (opt-in)
+
+Export the seven existing FP32 reference controllers for model-level testing on
+non-Hailo runtimes, such as XDNA on AMD Strix Halo. This uses their public
+exporters and default weights; it does not compile HEFs, install a runtime,
+change controller placement or add GPU decoding support.
+
+From this directory, with Python, NumPy and ONNX available:
+
+```sh
+PYTHONPATH="$PWD/../../composer/src:$PWD/..:$PWD" python3 export_controllers.py /tmp/neuralsplice-controllers
+```
+
+The output path must be new and must not be a symlink. The command validates
+all seven ONNX files and writes `manifest.json` with their basenames, SHA-256
+digests, and input/output names, dtypes and shapes. Hailo calibration artifacts
+remain in temporary staging and are not part of the portable output. Generation
+and validation occur in a private sibling staging directory; validated files are
+then hard-linked into the new output path without overwriting concurrent files,
+so its filesystem must be the same as the output parent. Failure cleanup removes
+private staging and any published files from this invocation, not unrelated
+output files; existing Hailo commands are unchanged.
+
 ## Hailo-10H USB policy tile (experimental)
 
 This is the `NpuConductorBackend` for `conductor.Policy`, **not** the
