@@ -78,8 +78,8 @@ def probe_vram_bytes() -> int | None:
     """The primary GPU's dedicated memory that no other process holds, or None when unknown. A full card is 0.
 
     Order: LS_GPU_VRAM_BYTES (test/operator override), nvidia-smi GPU0,
-    then the roomiest amdgpu/xe sysfs pool. A confirmed Strix Halo APU is
-    excluded: its BIOS VRAM reservation is not its unified-memory pool.
+    then the roomiest amdgpu/xe sysfs pool. A confirmed APU reservation is
+    excluded: it is beside unified memory, not a dedicated card's pool.
 
     Total minus used, not nvidia-smi's memory.free: that also leaves out what
     the driver reserves, and HEADROOM_BYTES was measured against the total.
@@ -123,12 +123,16 @@ def probe_unified_memory(compatible: Path = Path("/proc/device-tree/compatible")
         return None
 
 
-def _strix_halo_apu(device: Path) -> bool:
-    """Only the confirmed Strix Halo iGPU: its small sysfs VRAM pool is a
-    BIOS reservation beside unified memory, not a dedicated card."""
+def _amdgpu_apu_reservation(device: Path) -> bool:
+    """This device's BIOS reservation beside unified memory, or False when unknown."""
     try:
         if (device / "driver").resolve().name != "amdgpu":
             return False
+        uma = device / "uma"
+        # amdgpu_uma_sysfs_init creates this group only for an APU with
+        # firmware support. Old kernels use the confirmed identity below.
+        if (uma / "carveout_options").is_file() and (uma / "carveout").is_file():
+            return True
         if ((device / "vendor").read_text().strip() != "0x1002"
                 or (device / "device").read_text().strip() != "0x1586"):
             return False
@@ -156,7 +160,7 @@ def _sysfs_vram_bytes(root, free: bool = False) -> int | None:
         if key in seen:
             continue
         seen.add(key)
-        if _strix_halo_apu(device):
+        if _amdgpu_apu_reservation(device):
             continue
         try:
             total = int((device / "mem_info_vram_total").read_text().strip())
