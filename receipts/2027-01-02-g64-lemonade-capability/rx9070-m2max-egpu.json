@@ -1,0 +1,190 @@
+{
+  "kind": "lemonade-capability-metadata",
+  "receipt_version": 1,
+  "goal": "G64",
+  "probed_at": "2027-01-02T00:36:06.663251+00:00",
+  "url": "http://127.0.0.1:15305",
+  "host_label": "rx9070-m2max-egpu",
+  "discovery": {
+    "family": "lemonade",
+    "flavor": "modern",
+    "confirmed": true,
+    "markers": {
+      "system_info_schema": true,
+      "models_owned_by": false
+    }
+  },
+  "healthy": true,
+  "capabilities": {
+    "flavor": "modern",
+    "health": {
+      "status": "ok",
+      "version": "2026.52.0",
+      "model_loaded": null,
+      "loaded_models": []
+    },
+    "system": {
+      "os_version": "Linux-7.3.0-2-20261110.1-lab-[redacted] (Arch Linux ARM)",
+      "processor": "Blizzard-M2-Max"
+    },
+    "gpu": {
+      "amd_gpus": [],
+      "nvidia": [
+        {
+          "available": false,
+          "name": "",
+          "error": "No NVIDIA discrete GPU found"
+        }
+      ],
+      "radeon_targets": [],
+      "radeon_backends": {
+        "acestep:rocm": {
+          "state": "unsupported",
+          "version": "v0.1.2",
+          "tier": "experimental"
+        },
+        "acestep:vulkan": {
+          "state": "unsupported",
+          "version": "v0.1.2",
+          "tier": "experimental"
+        },
+        "ds4:rocm": {
+          "state": "unsupported",
+          "version": "rocm-10.0@686650eed951",
+          "tier": "guest"
+        },
+        "gufo:rocm": {
+          "state": "unsupported",
+          "version": "0.40.0@5879bce86eaf",
+          "tier": "guest"
+        },
+        "halogen:rocm": {
+          "state": "unsupported",
+          "version": "0.22.4@c91a93e828ea",
+          "tier": "guest"
+        },
+        "llamacpp:rocm": {
+          "state": "unsupported",
+          "version": "b12973",
+          "tier": "core"
+        },
+        "llamacpp:vulkan": {
+          "state": "installed",
+          "devices": [
+            "cpu"
+          ],
+          "version": "b13171",
+          "tier": "core"
+        },
+        "openmoss:vulkan": {
+          "state": "unsupported",
+          "version": "v0.3.0",
+          "tier": "experimental"
+        },
+        "rocmfpx:rocm": {
+          "state": "unsupported",
+          "version": "rocm-10.0-rocmfpx@4df326e907a4",
+          "tier": "guest"
+        },
+        "sd-cpp:rocm": {
+          "state": "unsupported",
+          "tier": "core"
+        },
+        "sd-cpp:vulkan": {
+          "state": "unsupported",
+          "version": "master-1106-b115a63",
+          "tier": "core"
+        },
+        "strata:rocm": {
+          "state": "unsupported",
+          "tier": "experimental"
+        },
+        "thenoise:rocm": {
+          "state": "unsupported",
+          "version": "thenoise-0.20.1-rocm10.3.0",
+          "tier": "core"
+        },
+        "thinksound:rocm": {
+          "state": "unsupported",
+          "version": "v0.1.2",
+          "tier": "experimental"
+        },
+        "thinksound:vulkan": {
+          "state": "unsupported",
+          "version": "v0.1.2",
+          "tier": "experimental"
+        },
+        "trellis:rocm": {
+          "state": "unsupported",
+          "version": "v0.8.1",
+          "tier": "experimental"
+        },
+        "trellis:vulkan": {
+          "state": "unsupported",
+          "version": "v0.8.1",
+          "tier": "experimental"
+        },
+        "vllm:rocm": {
+          "state": "unsupported",
+          "version": "vllm-portable-rocm-device-all-0.32.1.dev0_g5df63a720.d20261204.rocm102-py314-x64",
+          "tier": "experimental"
+        },
+        "whispercpp:rocm": {
+          "state": "unsupported",
+          "tier": "core"
+        },
+        "whispercpp:vulkan": {
+          "state": "unsupported",
+          "version": "v1.8.4",
+          "tier": "core"
+        }
+      }
+    },
+    "npu": {
+      "available": false,
+      "name": "Avalanche-M2-Max",
+      "family": "",
+      "utilization": 0.0,
+      "error": "No NPU device found with amdxdna driver"
+    },
+    "stats": {
+      "primary_gpu_id": "amd:0001:18:00.0",
+      "gpus": [
+        {
+          "id": "amd:0001:18:00.0",
+          "vendor": "amd",
+          "name": "AMD Radeon RX 9070",
+          "memory_type": "dedicated",
+          "gpu_percent": 100.0,
+          "memory_total_gb": 15.921875,
+          "memory_used_gb": 0.065032958984375
+        }
+      ]
+    },
+    "errors": []
+  },
+  "payload_sha256": {
+    "/v1/health": {
+      "sha256": "a38aabb7756517247d40ed5de7f869ab535bd75a0a07a911ec96793e790611c0",
+      "bytes": 605
+    },
+    "/v1/system-info": {
+      "sha256": "93869022f16010c74c410002196449eac58f855e9f21958a610dcfd921aaf337",
+      "bytes": 55363
+    },
+    "/v1/system-stats": {
+      "sha256": "fe07feba3dbbd383f85b5f5e98adcbe77b20a5f6555b06073f8aa05134ca9b33",
+      "bytes": 340
+    }
+  },
+  "probe": {
+    "endpoints": [
+      "/v1/health",
+      "/v1/system-info",
+      "/v1/system-stats"
+    ],
+    "errors": [],
+    "timeout_s": 5.0
+  },
+  "note_redaction": "kernel id suffix redacted per launch hygiene; raw payload pin unchanged (hash of the true response)"
+}

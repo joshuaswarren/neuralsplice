@@ -32,7 +32,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-from hccomposer import augur, native_draft, tensorfold, yasakani
+from hccomposer import augur, lemonade, native_draft, tensorfold, yasakani
 from hccomposer.engine import OpenAICompletions, bench, cost_from_bench, kv_handoff, post_json
 from hccomposer.hardware import Accelerator, HostInventory, probe_host
 from hccomposer.linkprobe import (
@@ -110,6 +110,13 @@ ENGINE_PORTS: dict[str, tuple[int, ...]] = {
     # Per-URL identity comes from GET /ready, x-augur-* response headers,
     # or augur_telemetry, never the port alone.
     "augur": (augur.DEFAULT_PORT,),
+    # Lemonade Server (lemonade-sdk/lemonade, Apache-2.0): AMD's
+    # OpenAI-compatible server for Ryzen AI NPUs and Radeon GPUs, default
+    # 127.0.0.1:13305 on the 2026.5x series. Per-URL identity comes from
+    # the /v1/system-info device schema (or the /v1/health
+    # status + all_models_loaded shape), never the port alone; legacy
+    # builds answered /api/v1/* on :8000, already probed beside vLLM.
+    "lemonade": (lemonade.DEFAULT_PORT,),
 }
 
 
@@ -294,6 +301,17 @@ def detect_family(url: str, models_reply: Mapping[str, Any], *, get: GetJson = _
     stays "openai" rather than guessed wrong.
     """
     root = url.rstrip("/").removesuffix("/v1")
+    # Lemonade Server: the /v1/system-info device schema (or its /v1/health
+    # status + all_models_loaded shape, or an owned_by stamp) names the
+    # family before the llama.cpp match — Lemonade also serves a
+    # llama.cpp-compatible surface and can answer /props.
+    if lemonade.is_lemonade_models_reply(models_reply):
+        return "lemonade"
+    try:
+        if lemonade.detect_flavor(root, get_json=get, timeout_s=timeout_s):
+            return "lemonade"
+    except (OSError, ValueError, urllib.error.URLError):
+        pass
     try:
         props = get(f"{root}/props", timeout_s)
         # SandRunes retains llama.cpp's default_generation_settings and
@@ -549,9 +567,19 @@ def probe_endpoint(url: str, *, get: GetJson = _get_json,
                 "malformed /v1/models reply: data is not a list")
         models, model_aliases = _model_entries(reply)
         if not models:
+            # Lemonade answers its capability endpoints independently of the
+            # model catalog — a freshly installed backend with no weights
+            # pulled yet is exactly the state whose GPU/NPU metadata the
+            # planner wants to see, so it is probed (fail-open) here too.
+            empty_caps: dict[str, Any] | None = None
+            if family == "lemonade":
+                lm_empty = lemonade.probe_capabilities(
+                    base, get_json=get, timeout_s=min(timeout_s, HEALTH_TIMEOUT_S),
+                )
+                empty_caps = lm_empty.as_dict()
             return DiscoveredEngine(
                 base, family, (), False, latency, now().isoformat(),
-                "/v1/models lists no models")
+                "/v1/models lists no models", capabilities=empty_caps)
         capabilities: dict[str, Any] | None = None
         if family == "tensorfold":
             # get_text rides the same injection seam as get: a caller that
@@ -576,6 +604,16 @@ def probe_endpoint(url: str, *, get: GetJson = _get_json,
                 timeout_s=min(timeout_s, HEALTH_TIMEOUT_S), models_reply=reply,
             )
             capabilities = ag_caps.as_dict()
+        elif family == "lemonade":
+            # G64: GPU (Radeon gfx targets, Vulkan/ROCm backend states) and
+            # NPU (amd_npu, XDNA2 on Ryzen AI) capability metadata straight
+            # from the server's own /v1/system-info, /v1/health and
+            # /v1/system-stats. Everything fails open; a probe that errors
+            # is listed under capabilities["errors"], never raised.
+            lm_caps = lemonade.probe_capabilities(
+                base, get_json=get, timeout_s=min(timeout_s, HEALTH_TIMEOUT_S),
+            )
+            capabilities = lm_caps.as_dict()
         elif family in native_draft.NATIVE_DRAFT_FAMILIES or family == "openai":
             # omarchy-mlx / mlx-serve: an advertisement (never an assumption)
             # decides delegation; a plain OpenAI-shaped engine probes to
