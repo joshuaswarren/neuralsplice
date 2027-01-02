@@ -66,6 +66,12 @@ static void on_stop_signal(int) { g_stop.store(true, std::memory_order_relaxed);
 #  define LS_STRATA_Q4_ENGINE 0
 #endif
 
+#if LS_STRATA_Q4_ENGINE
+// The real SDK declares this inside strata::q4lite; the no-SDK stub declares it
+// globally. One using-declaration covers every call site in this file.
+using strata::q4lite::q4_free_device_bytes;
+#endif
+
 static void die(const char * msg) {
     LS_STRATA_Q4_DIE(msg);
 }
