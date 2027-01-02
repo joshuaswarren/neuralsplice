@@ -367,6 +367,118 @@ def test_sysfs_free_vram_is_the_roomiest_cards_own(tmp_path):
     assert gpu_budget._sysfs_vram_bytes(tmp_path) == 24 << 30
 
 
+def _sysfs_gpu(root, card, *, vendor="0x1002", device="0x1586", gc=(11, 5, 1),
+               total=2 << 30, used=1 << 29, driver="amdgpu", uma=False):
+    dev = root / card / "device"
+    dev.mkdir(parents=True)
+    (dev / "mem_info_vram_total").write_text(str(total))
+    (dev / "mem_info_vram_used").write_text(str(used))
+    for name, value in (("vendor", vendor), ("device", device)):
+        if value is not None:
+            (dev / name).write_text(value)
+    if gc is not None:
+        ip = dev / "ip_discovery" / "die" / "0" / "GC" / "0"
+        ip.mkdir(parents=True)
+        for name, value in zip(("major", "minor", "revision"), gc, strict=True):
+            (ip / name).write_text(str(value))
+    if driver is not None:
+        target = root / "drivers" / driver
+        target.mkdir(parents=True, exist_ok=True)
+        (dev / "driver").symlink_to(target)
+    if uma:
+        (dev / "uma").mkdir()
+        for name in ("carveout_options", "carveout"):
+            (dev / "uma" / name).write_text("")
+    return dev
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sysfs driver symlinks")
+def test_sysfs_ignores_an_apu_with_the_kernel_uma_interface(tmp_path):
+    _sysfs_gpu(tmp_path, "card0", vendor="0x1002", device="0x15d8", gc=None, uma=True)
+    assert gpu_budget._sysfs_vram_bytes(tmp_path) is None
+    assert gpu_budget._sysfs_vram_bytes(tmp_path, free=True) is None
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sysfs driver symlinks")
+def test_sysfs_uma_interface_does_not_apply_to_another_driver(tmp_path):
+    _sysfs_gpu(tmp_path, "card0", device="0x15d8", gc=None, driver="xe", uma=True)
+    assert gpu_budget._sysfs_vram_bytes(tmp_path) == 2 << 30
+    assert gpu_budget._sysfs_vram_bytes(tmp_path, free=True) == (3 << 30) // 2
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sysfs driver symlinks")
+@pytest.mark.parametrize("control", ["carveout_options", "carveout"])
+def test_sysfs_uma_controls_must_be_regular_files(tmp_path, control):
+    dev = _sysfs_gpu(tmp_path, "card0", device="0x15d8", gc=None, uma=True)
+    control = dev / "uma" / control
+    control.unlink()
+    for directory in (False, True):
+        if directory:
+            control.mkdir()
+        assert gpu_budget._sysfs_vram_bytes(tmp_path) == 2 << 30
+        assert gpu_budget._sysfs_vram_bytes(tmp_path, free=True) == (3 << 30) // 2
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sysfs driver symlinks")
+def test_sysfs_old_kernel_keeps_an_unconfirmed_apu_reservation(tmp_path):
+    _sysfs_gpu(tmp_path, "card0", device="0x15d8", gc=None)
+    assert gpu_budget._sysfs_vram_bytes(tmp_path) == 2 << 30
+    assert gpu_budget._sysfs_vram_bytes(tmp_path, free=True) == (3 << 30) // 2
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sysfs driver symlinks")
+def test_sysfs_ignores_only_the_confirmed_strix_halo_reservation(tmp_path):
+    _sysfs_gpu(tmp_path, "card0")
+    assert gpu_budget._sysfs_vram_bytes(tmp_path) is None
+    assert gpu_budget._sysfs_vram_bytes(tmp_path, free=True) is None
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sysfs driver symlinks")
+@pytest.mark.parametrize("apu", [{"uma": True, "device": "0x15d8", "gc": None}, {}])
+def test_sysfs_retains_the_dedicated_card_beside_an_apu(tmp_path, apu):
+    _sysfs_gpu(tmp_path, "card0", total=32 << 30, used=0, **apu)
+    _sysfs_gpu(tmp_path, "card1", device="0x744c", gc=(11, 0, 0),
+               total=16 << 30, used=4 << 30)
+    assert gpu_budget._sysfs_vram_bytes(tmp_path) == 16 << 30
+    assert gpu_budget._sysfs_vram_bytes(tmp_path, free=True) == 12 << 30
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sysfs driver symlinks")
+@pytest.mark.parametrize("changed", [
+    {"driver": None}, {"driver": "xe"},
+    {"vendor": "0x8086"}, {"device": "0x164e"},
+    {"gc": (11, 5, 0)}, {"gc": (11, 0, 1)}, {"gc": (10, 5, 1)},
+])
+def test_sysfs_identity_mismatch_keeps_the_memory_pool(tmp_path, changed):
+    _sysfs_gpu(tmp_path, "card0", **changed)
+    assert gpu_budget._sysfs_vram_bytes(tmp_path) == 2 << 30
+    assert gpu_budget._sysfs_vram_bytes(tmp_path, free=True) == (3 << 30) // 2
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sysfs driver symlinks")
+@pytest.mark.parametrize("missing", ["vendor", "device", "major", "minor", "revision"])
+def test_sysfs_incomplete_strix_halo_identity_keeps_the_memory_pool(tmp_path, missing):
+    dev = _sysfs_gpu(tmp_path, "card0")
+    if missing in ("vendor", "device"):
+        (dev / missing).unlink()
+    else:
+        (dev / "ip_discovery" / "die" / "0" / "GC" / "0" / missing).unlink()
+    assert gpu_budget._sysfs_vram_bytes(tmp_path) == 2 << 30
+    assert gpu_budget._sysfs_vram_bytes(tmp_path, free=True) == (3 << 30) // 2
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sysfs driver symlinks")
+@pytest.mark.parametrize("probe", ["probe_vram_bytes", "probe_free_vram_bytes"])
+def test_strix_halo_does_not_bypass_the_operator_override(tmp_path, monkeypatch, probe):
+    _sysfs_gpu(tmp_path, "card0")
+    original = gpu_budget._sysfs_vram_bytes
+    monkeypatch.setattr(gpu_budget, "_sysfs_vram_bytes",
+                        lambda root, free=False: original(tmp_path, free=free))
+    monkeypatch.setattr(gpu_budget.shutil, "which", lambda name: None)
+    monkeypatch.setenv("LS_GPU_VRAM_BYTES", str(6 << 30))
+    assert getattr(gpu_budget, probe)() == 6 << 30
+
+
 def test_kv_ctx_bytes_latent_budgets_the_first_loop_pass():
     # A looped MLA trunk evicts to loop_window only on LATER passes; the
     # first pass holds every layer at full depth. Sizing the launch on the
