@@ -175,7 +175,7 @@ struct Q4LiteWorkerAdapter {
                         strata::q4lite::Q4Dflash2Runner& r,
                         const std::vector<const strata::q4lite::KvElastic *>& kvs,
                         bool use, int tree, float conf, int dev = 0)
-        : device(dev), eng(e), df2(d), df2_runner(r), kv_els(kvs), use_df2(use), tree_n(tree), eff_draft_conf(conf) {
+        : eng(e), df2(d), df2_runner(r), kv_els(kvs), device(dev), use_df2(use), tree_n(tree), eff_draft_conf(conf) {
         refresh_device_snap_budget();
         refresh_host_snap_budget();
     }
@@ -415,7 +415,7 @@ struct Q4LiteWorkerAdapter {
     }
 };
 
-static bool parse_opts_and_run(int argc, char ** argv) {
+static int parse_opts_and_run(int argc, char ** argv) {
     using namespace strata::q4lite;
 
     std::string model_path, ple_path, draft_path, tok_path;
@@ -447,7 +447,7 @@ static bool parse_opts_and_run(int argc, char ** argv) {
             if (i + 1 >= argc) die(k);
             return argv[++i];
         };
-        if      (a == "--capabilities") { print_capabilities(); return true; }
+        if      (a == "--capabilities") { print_capabilities(); return 0; }
         else if (a == "--model") model_path = need("--model");
         else if (a == "--ple-gguf") ple_path = need("--ple-gguf");
         else if (a == "--draft-model" || a == "--dflash2") draft_path = need("--draft-model");
@@ -758,12 +758,10 @@ static bool parse_opts_and_run(int argc, char ** argv) {
                 std::vector<int> warm_nxt(static_cast<size_t>(slots), 0);
                 for (int k = 0; k < slots; ++k) {
                     warm_slots[static_cast<size_t>(k)] = k;
-                    if (k > 0) {
-                        eng.select_slot(k);
-                        eng.reset();
-                        if (!eng.forward(warm_prompt, 8, 1, nullptr, err, &warm_toks[static_cast<size_t>(k)]))
-                            die(("warmup slot prefill: " + err).c_str());
-                    }
+                    eng.select_slot(k);
+                    eng.reset();
+                    if (!eng.forward(warm_prompt, 8, 1, nullptr, err, &warm_toks[static_cast<size_t>(k)]))
+                        die(("warmup slot prefill: " + err).c_str());
                 }
                 eng.select_slot(0);
                 for (int r = 0; r < 2; ++r) {
@@ -801,8 +799,7 @@ static bool parse_opts_and_run(int argc, char ** argv) {
             }
             if (!row.empty()) prompts.push_back(std::move(row));
         }
-        const uint64_t model_resident = model_file_bytes +
-                                        static_cast<uint64_t>(model.expert_vram_bytes) +
+        const uint64_t model_resident = std::max(model_file_bytes, static_cast<uint64_t>(model.expert_vram_bytes)) +
                                         static_cast<uint64_t>(eng.state_bytes());
         LsQ4SelftestOpts st_opts;
         st_opts.fault = fault;
@@ -816,7 +813,7 @@ static bool parse_opts_and_run(int argc, char ** argv) {
             parity_adapter, prompts, gen_tokens, kv_format, st_opts, nullptr);
         cudaDeviceSynchronize();
         if (has_ple) ple.close();
-        return rc == 0;
+        return rc;
     }
 
     // Attach LSP1 channels created by splice-core
@@ -849,7 +846,7 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     lsp1_channel_close(out);
     cudaDeviceSynchronize();
     if (has_ple) ple.close();
-    return true;
+    return 0;
 }
 #endif
 
@@ -868,10 +865,10 @@ int main(int argc, char ** argv) {
         }
     }
 #if LS_STRATA_Q4_ENGINE
-    const bool ok = parse_opts_and_run(argc, argv);
+    const int rc = parse_opts_and_run(argc, argv);
     // Release the device only after the engine and its CUDA buffers leave scope.
     cudaDeviceReset();
-    return ok ? 0 : 1;
+    return rc;
 #else
     die("built without Strata Q4Lite SDK (set STRATA_SRC and STRATA_Q4_BUILD)");
     return 1;

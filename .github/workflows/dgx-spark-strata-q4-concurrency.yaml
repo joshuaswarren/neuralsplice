@@ -6,8 +6,9 @@ name: DGX Spark Strata Q4 concurrency gate (G67)
 #   1. Compiles and executes layer-splice/native/test_strata_q4_worker (per-slot KV
 #      isolation, batched decode, lockstep TTFT, planted cross-slot KV fault checks).
 #   2. Runs tools/dgx_spark_strata_q4_gate.py --self-test, which proves the verifier:
-#        - rejects the recorded single-slot result (58.35 tok/s at c=8),
-#        - rejects a receipt with a missing concurrency level,
+#        - rejects the recorded single-slot result (58.35 tok/s at c=8) and matched-slot c=8 < 115 tok/s,
+#        - rejects c=1 decode below 60 tok/s,
+#        - rejects a receipt missing any concurrency level in c=1/2/4/8,
 #        - rejects a receipt with a token parity mismatch, and
 #        - accepts one valid c=1/2/4/8 receipt fixture.
 #   3. Runs tools/test_dgx_spark_strata_q4_gate.py (CLI contract, one-command receipt

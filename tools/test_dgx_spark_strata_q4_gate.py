@@ -138,6 +138,11 @@ def test_negative_control_rejects_parity_mismatch(tmp_path: Path, fail_c: int):
         (lambda d: d["levels"]["4"]["ttft_ms"].__setitem__("per_request", [100.0, 110.0]), "ttft_ms.per_request"),
         (lambda d: d["levels"]["8"].__setitem__("per_request_tok_s", None), "per_request_tok_s"),
         (lambda d: d["thresholds"].__setitem__("c8_min_aggregate_tok_s", 50.0), "mandatory floor"),
+        (lambda d: d["thresholds"].__setitem__("c1_min_aggregate_tok_s", float("nan")), "invalid c1 threshold"),
+        (lambda d: d["thresholds"].__setitem__("c8_min_aggregate_tok_s", "bad"), "invalid c8 threshold"),
+        (lambda d: d["thresholds"].__setitem__("require_parity_ratio", 0.5), "require_parity_ratio"),
+        (lambda d: d["eo.slots"].__setitem__("8", 1), "top-level eo.slots"),
+        (lambda d: d["levels"]["1"].__setitem__("per_request_tok_s", 55.0), "c=1 per-request decode tok/s"),
         (lambda d: d["levels"]["8"]["parity"].__setitem__("ratio", 0.5), "disagrees"),
     ],
 )
@@ -149,6 +154,39 @@ def test_fail_closed_on_malformed_or_unmatched_receipt(mutator, expected_substri
     assert any(expected_substring.lower() in msg.lower() for msg in checks["failures"]), checks["failures"]
 
 
+def test_stricter_custom_thresholds_are_enforced():
+    fixture = gate.valid_fixture()
+    checks_c8 = gate.evaluate_receipt(fixture, min_c8_agg_tps=170.0)
+    assert checks_c8["pass"] is False
+    assert checks_c8["c8_min_aggregate_tok_s"] == 170.0
+    assert any("164.20" in msg and "170.00" in msg for msg in checks_c8["failures"])
+
+    checks_c1 = gate.evaluate_receipt(fixture, min_c1_agg_tps=70.0)
+    assert checks_c1["pass"] is False
+    assert checks_c1["c1_min_aggregate_tok_s"] == 70.0
+    assert any("64.50" in msg and "70.00" in msg for msg in checks_c1["failures"])
+
+
+def test_parse_worker_group_fallback_uses_tokens_per_request():
+    row = gate._parse_worker_group(
+        {
+            "concurrency": 8,
+            "eo_slots": 8,
+            "identical": 7,
+            "total": 8,
+            "tokens_per_request": 129,
+            "prefill_s": 0.5,
+            "decode_s": 4.0,
+            "ttft_s": {"mean": 0.1, "p50": 0.1, "p95": 0.1, "max": 0.1, "per_request": [0.1] * 8},
+            "gpu_gib": 24.0,
+        },
+        8,
+    )
+    # 8 requests * (129 - 1) decode tokens / 4.0 s = 256.0 tok/s (not 8 * identical / 4.0)
+    assert row["aggregate_tok_s"] == 256.0
+    assert row["per_request_tok_s"] == 32.0
+
+
 def test_self_test_cli_passes_all_controls():
     proc = subprocess.run(
         [sys.executable, str(ROOT / "tools/dgx_spark_strata_q4_gate.py"), "--self-test"],
@@ -158,10 +196,15 @@ def test_self_test_cli_passes_all_controls():
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "recorded-single-slot-c8-58.35" in proc.stdout
+    assert "c8-below-115-matched-slots" in proc.stdout
+    assert "c1-decode-below-60" in proc.stdout
+    assert "missing-concurrency-c1" in proc.stdout
+    assert "missing-concurrency-c2" in proc.stdout
     assert "missing-concurrency-c4" in proc.stdout
+    assert "missing-concurrency-c8" in proc.stdout
     assert "parity-mismatch-c8" in proc.stdout
     assert "valid-fixture-c1-2-4-8" in proc.stdout
-    assert "G67 controls: PASS (4/4)" in proc.stdout
+    assert "G67 controls: PASS (9/9)" in proc.stdout
 
 
 def test_one_command_end_to_end_writes_verifiable_receipt(tmp_path: Path):

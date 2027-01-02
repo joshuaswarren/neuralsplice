@@ -207,17 +207,25 @@ def _parse_worker_group(raw: Mapping[str, Any], expected_c: int) -> dict[str, An
         raise GateInputError(f"c={expected_c}: decode_s must be finite and >= 0, got {decode_s!r}")
     if not _is_finite_number(prefill_s) or float(prefill_s) < 0.0:
         raise GateInputError(f"c={expected_c}: prefill_s must be finite and >= 0, got {prefill_s!r}")
-    decode_sf = float(decode_s) if float(decode_s) > 0.0 else 1e-9
-    prefill_sf = float(prefill_s) if float(prefill_s) > 0.0 else 1e-9
-    if float(decode_s) == 0.0 and not (_is_finite_number(raw.get("aggregate_tok_s", raw.get("agg_wall_tps")))):
-        raise GateInputError(f"c={expected_c}: decode_s must be > 0 when aggregate_tok_s is absent")
     decode_sf = float(decode_s)
     prefill_sf = float(prefill_s)
+    tokens_per_req_raw = raw.get("tokens_per_request", 0)
+    tokens_per_req = (
+        int(tokens_per_req_raw)
+        if isinstance(tokens_per_req_raw, int) and not isinstance(tokens_per_req_raw, bool) and tokens_per_req_raw > 0
+        else None
+    )
 
     # Aggregate & per-request decode throughput.
     agg_raw = raw.get("aggregate_tok_s", raw.get("agg_wall_tps"))
     if agg_raw is None:
-        aggregate_tok_s = (expected_c * identical) / decode_sf
+        if decode_sf <= 0.0:
+            raise GateInputError(f"c={expected_c}: decode_s must be > 0 when aggregate_tok_s is absent")
+        if tokens_per_req is None or tokens_per_req < 2:
+            raise GateInputError(
+                f"c={expected_c}: tokens_per_request >= 2 required when aggregate_tok_s is absent"
+            )
+        aggregate_tok_s = (expected_c * (tokens_per_req - 1)) / decode_sf
     elif _is_finite_number(agg_raw) and float(agg_raw) > 0.0:
         aggregate_tok_s = float(agg_raw)
     else:
@@ -286,7 +294,7 @@ def _parse_worker_group(raw: Mapping[str, Any], expected_c: int) -> dict[str, An
         "concurrency": expected_c,
         "eo.slots": eo_slots,
         "requests": total,
-        "tokens_per_request": int(raw.get("tokens_per_request", 0)) or None,
+        "tokens_per_request": tokens_per_req,
         "aggregate_tok_s": round(aggregate_tok_s, 3),
         "per_request_tok_s": round(per_request_tok_s, 3),
         "aggregate_gpu_tok_s": round(float(raw["agg_gpu_tps"]), 3) if _is_finite_number(raw.get("agg_gpu_tps")) else None,
@@ -389,21 +397,45 @@ def evaluate_receipt(
     if not _is_nonempty_str(commit) or commit.strip().lower() == "unknown" or any(ch not in _HEX_CHARS for ch in commit.strip()) or len(commit.strip()) < 7:
         failures.append(f"invalid or missing tested commit: {commit!r}")
 
-    thresholds = receipt.get("thresholds") if isinstance(receipt.get("thresholds"), Mapping) else {}
-    c1_floor = (
-        float(min_c1_agg_tps)
+    thresholds_raw = receipt.get("thresholds")
+    thresholds = thresholds_raw if isinstance(thresholds_raw, Mapping) else {}
+    raw_c1_floor = (
+        min_c1_agg_tps
         if min_c1_agg_tps is not None
-        else float(thresholds.get("c1_min_aggregate_tok_s", DEFAULT_MIN_C1_AGG_TPS))
+        else thresholds.get("c1_min_aggregate_tok_s", DEFAULT_MIN_C1_AGG_TPS)
     )
-    c8_floor = (
-        float(min_c8_agg_tps)
+    raw_c8_floor = (
+        min_c8_agg_tps
         if min_c8_agg_tps is not None
-        else float(thresholds.get("c8_min_aggregate_tok_s", DEFAULT_MIN_C8_AGG_TPS))
+        else thresholds.get("c8_min_aggregate_tok_s", DEFAULT_MIN_C8_AGG_TPS)
     )
-    if c1_floor < DEFAULT_MIN_C1_AGG_TPS:
-        failures.append(f"c1 threshold {c1_floor} is below mandatory floor {DEFAULT_MIN_C1_AGG_TPS}")
-    if c8_floor < DEFAULT_MIN_C8_AGG_TPS:
-        failures.append(f"c8 threshold {c8_floor} is below mandatory floor {DEFAULT_MIN_C8_AGG_TPS}")
+    if not _is_finite_number(raw_c1_floor):
+        failures.append(f"invalid c1 threshold: {raw_c1_floor!r}")
+        eff_c1_floor = DEFAULT_MIN_C1_AGG_TPS
+    else:
+        c1_floor = float(raw_c1_floor)
+        if c1_floor < DEFAULT_MIN_C1_AGG_TPS:
+            failures.append(f"c1 threshold {c1_floor} is below mandatory floor {DEFAULT_MIN_C1_AGG_TPS}")
+        eff_c1_floor = max(DEFAULT_MIN_C1_AGG_TPS, c1_floor)
+
+    if not _is_finite_number(raw_c8_floor):
+        failures.append(f"invalid c8 threshold: {raw_c8_floor!r}")
+        eff_c8_floor = DEFAULT_MIN_C8_AGG_TPS
+    else:
+        c8_floor = float(raw_c8_floor)
+        if c8_floor < DEFAULT_MIN_C8_AGG_TPS:
+            failures.append(f"c8 threshold {c8_floor} is below mandatory floor {DEFAULT_MIN_C8_AGG_TPS}")
+        eff_c8_floor = max(DEFAULT_MIN_C8_AGG_TPS, c8_floor)
+
+    if "require_parity_ratio" in thresholds:
+        req_parity = thresholds.get("require_parity_ratio")
+        if not _is_finite_number(req_parity) or float(req_parity) < 1.0:
+            failures.append(f"require_parity_ratio {req_parity!r} is below mandatory 1.0")
+
+    top_eo_slots = receipt.get("eo.slots")
+    if top_eo_slots is not None and not isinstance(top_eo_slots, Mapping):
+        failures.append(f"top-level eo.slots must be a JSON object, got {type(top_eo_slots).__name__}")
+        top_eo_slots = None
 
     levels = receipt.get("levels")
     if not isinstance(levels, Mapping):
@@ -417,6 +449,7 @@ def evaluate_receipt(
         failures.append(f"missing concurrency level(s): {', '.join(missing)}")
 
     c1_agg: float | None = None
+    c1_per_req: float | None = None
     c8_agg: float | None = None
     parity_ratios: list[float] = []
 
@@ -436,6 +469,10 @@ def evaluate_receipt(
         eo_slots = entry.get("eo.slots", entry.get("eo_slots"))
         if isinstance(eo_slots, bool) or not isinstance(eo_slots, int) or eo_slots != c:
             failures.append(f"c={c}: matched eo.slots required (expected {c}, got {eo_slots!r})")
+        if isinstance(top_eo_slots, Mapping) and key in top_eo_slots:
+            top_val = top_eo_slots.get(key)
+            if isinstance(top_val, bool) or not isinstance(top_val, int) or top_val != c:
+                failures.append(f"c={c}: top-level eo.slots mismatch (expected {c}, got {top_val!r})")
 
         reqs = entry.get("requests")
         if isinstance(reqs, bool) or not isinstance(reqs, int) or reqs < c:
@@ -453,6 +490,8 @@ def evaluate_receipt(
 
         if not _is_finite_number(per_req) or float(per_req) <= 0.0:
             failures.append(f"c={c}: per_request_tok_s must be finite > 0, got {per_req!r}")
+        elif c == 1:
+            c1_per_req = float(per_req)
 
         ttft = entry.get("ttft_ms")
         if not isinstance(ttft, Mapping):
@@ -493,17 +532,19 @@ def evaluate_receipt(
                     f"c={c}: token parity mismatch ({ident}/{total}, ratio={computed_ratio:.4f}, pass={parity.get('pass')!r})"
                 )
 
-    if c1_agg is not None and c1_agg < DEFAULT_MIN_C1_AGG_TPS:
-        failures.append(f"c=1 aggregate tok/s {c1_agg:.2f} < {DEFAULT_MIN_C1_AGG_TPS:.2f}")
-    if c8_agg is not None and c8_agg < DEFAULT_MIN_C8_AGG_TPS:
-        failures.append(f"c=8 aggregate tok/s {c8_agg:.2f} < {DEFAULT_MIN_C8_AGG_TPS:.2f}")
+    if c1_agg is not None and c1_agg < eff_c1_floor:
+        failures.append(f"c=1 aggregate tok/s {c1_agg:.2f} < {eff_c1_floor:.2f}")
+    if c1_per_req is not None and c1_per_req < eff_c1_floor:
+        failures.append(f"c=1 per-request decode tok/s {c1_per_req:.2f} < {eff_c1_floor:.2f}")
+    if c8_agg is not None and c8_agg < eff_c8_floor:
+        failures.append(f"c=8 aggregate tok/s {c8_agg:.2f} < {eff_c8_floor:.2f}")
 
     return {
         "pass": len(failures) == 0,
         "c1_aggregate_tok_s": round(c1_agg, 3) if c1_agg is not None else None,
-        "c1_min_aggregate_tok_s": DEFAULT_MIN_C1_AGG_TPS,
+        "c1_min_aggregate_tok_s": eff_c1_floor,
         "c8_aggregate_tok_s": round(c8_agg, 3) if c8_agg is not None else None,
-        "c8_min_aggregate_tok_s": DEFAULT_MIN_C8_AGG_TPS,
+        "c8_min_aggregate_tok_s": eff_c8_floor,
         "parity_ratio": round(min(parity_ratios), 6) if parity_ratios else 0.0,
         "missing_concurrencies": missing,
         "failures": failures,
@@ -891,42 +932,96 @@ def parity_mismatch_fixture(fail_c: int = 8, *, commit: str = "0123456789abcdef0
     return doc
 
 
+def c8_below_115_fixture(
+    tps: float = 114.5, *, commit: str = "0123456789abcdef0123456789abcdef01234567"
+) -> dict[str, Any]:
+    """Negative-control fixture with matched eo.slots=8 but c=8 aggregate below 115 tok/s."""
+    doc = copy.deepcopy(valid_fixture(commit=commit))
+    doc["levels"]["8"]["aggregate_tok_s"] = tps
+    doc["levels"]["8"]["per_request_tok_s"] = round(tps / 8.0, 3)
+    doc["levels"]["8"]["decode_s"] = round((8 * 128) / tps, 6)
+    doc["verdict"] = "fail"
+    return doc
+
+
+def c1_below_60_fixture(
+    tps: float = 59.5, *, commit: str = "0123456789abcdef0123456789abcdef01234567"
+) -> dict[str, Any]:
+    """Negative-control fixture with matched eo.slots=1 but c=1 decode below 60 tok/s."""
+    doc = copy.deepcopy(valid_fixture(commit=commit))
+    doc["levels"]["1"]["aggregate_tok_s"] = tps
+    doc["levels"]["1"]["per_request_tok_s"] = tps
+    doc["levels"]["1"]["decode_s"] = round(128.0 / tps, 6)
+    doc["verdict"] = "fail"
+    return doc
+
+
 def run_negative_controls(*, out=sys.stdout) -> tuple[bool, list[dict[str, Any]]]:
     """Run all required G67 CI negative & positive controls; fail if any control misbehaves."""
     def say(msg: str = "") -> None:
         print(msg, file=out)
 
-    cases: list[tuple[str, bool, dict[str, Any], str | None]] = [
+    cases: list[tuple[str, bool, dict[str, Any], tuple[str, ...]]] = [
         (
             "recorded-single-slot-c8-58.35",
             False,
             recorded_single_slot_c8_fixture(),
-            "58.35",
+            ("58.35", "115.00"),
+        ),
+        (
+            "c8-below-115-matched-slots",
+            False,
+            c8_below_115_fixture(114.5),
+            ("114.50", "115.00"),
+        ),
+        (
+            "c1-decode-below-60",
+            False,
+            c1_below_60_fixture(59.5),
+            ("59.50", "60.00"),
+        ),
+        (
+            "missing-concurrency-c1",
+            False,
+            missing_concurrency_fixture(1),
+            ("missing concurrency", "1"),
+        ),
+        (
+            "missing-concurrency-c2",
+            False,
+            missing_concurrency_fixture(2),
+            ("missing concurrency", "2"),
         ),
         (
             "missing-concurrency-c4",
             False,
             missing_concurrency_fixture(4),
-            "missing concurrency",
+            ("missing concurrency", "4"),
+        ),
+        (
+            "missing-concurrency-c8",
+            False,
+            missing_concurrency_fixture(8),
+            ("missing concurrency", "8"),
         ),
         (
             "parity-mismatch-c8",
             False,
             parity_mismatch_fixture(8),
-            "parity mismatch",
+            ("parity mismatch",),
         ),
         (
             "valid-fixture-c1-2-4-8",
             True,
             valid_fixture(),
-            None,
+            (),
         ),
     ]
 
     results: list[dict[str, Any]] = []
     all_ok = True
     say("G67 Strata Q4 concurrency gate controls:")
-    for name, expect_pass, fixture, expected_reason in cases:
+    for name, expect_pass, fixture, expected_reasons in cases:
         checks = evaluate_receipt(fixture)
         actual_pass = bool(checks["pass"])
         joined = "; ".join(checks["failures"]).lower()
@@ -937,13 +1032,13 @@ def run_negative_controls(*, out=sys.stdout) -> tuple[bool, list[dict[str, Any]]
             if not ok:
                 say(f"         unexpected failures: {checks['failures']}")
         else:
-            reason_ok = True if not expected_reason else (expected_reason.lower() in joined)
+            reason_ok = all(sub.lower() in joined for sub in expected_reasons)
             ok = (not actual_pass) and reason_ok
             status = "PASS" if ok else "FAIL"
             say(f"  [{status}] {name}: expected=reject actual={'reject' if not actual_pass else 'accept'}")
             say(f"         reasons: {checks['failures']}")
             if not ok:
-                say(f"         expected reason substring: {expected_reason!r}")
+                say(f"         expected reason substrings: {expected_reasons!r}")
         if not ok:
             all_ok = False
         results.append(

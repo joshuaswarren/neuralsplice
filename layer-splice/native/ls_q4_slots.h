@@ -568,7 +568,7 @@ inline int ls_q4_run_slots_parity_selftest_ex(Eng & eng, const std::vector<std::
             solo_tokens[i].push_back(cur);
         }
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
-        if (i == 0) solo_c1_decode_s = dt;
+        solo_c1_decode_s += dt;
         eng.reset();
     }
     const double solo_c1_wall_tps = solo_c1_decode_steps > 0 && solo_c1_decode_s > 0.0
