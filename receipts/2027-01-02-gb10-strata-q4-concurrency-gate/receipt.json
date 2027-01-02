@@ -1,0 +1,261 @@
+{
+  "schema": "neuralsplice.dgx-spark-strata-q4-concurrency-gate/v1",
+  "goal": "G67",
+  "created_utc": "2027-01-02T16:37:17Z",
+  "commit": "b76bf733a8c15e95040db3c56aedd9252ddd41af",
+  "host": {
+    "system": "Linux",
+    "machine": "aarch64",
+    "target": "dgx-spark"
+  },
+  "engine": "strata-q4",
+  "model": "/mnt/offload/strata-qwen4/Qwen4-35B-A3B-Compact.strata",
+  "worker": "layer-splice/native/ls-worker-strata-q4",
+  "mode": "parity-test",
+  "kv_format": "fp16",
+  "prompts_file": "receipts/2026-12-17-gb10-strata-mtp-panel/strata-prompts.txt",
+  "gen_tokens": 128,
+  "concurrencies": [
+    1,
+    2,
+    4,
+    8
+  ],
+  "eo.slots": {
+    "1": 1,
+    "2": 2,
+    "4": 4,
+    "8": 8
+  },
+  "thresholds": {
+    "c1_min_aggregate_tok_s": 60.0,
+    "c8_min_aggregate_tok_s": 115.0,
+    "require_parity_ratio": 1.0,
+    "required_concurrencies": [
+      1,
+      2,
+      4,
+      8
+    ]
+  },
+  "levels": {
+    "1": {
+      "concurrency": 1,
+      "eo.slots": 1,
+      "requests": 1,
+      "tokens_per_request": 128,
+      "aggregate_tok_s": 30.17,
+      "per_request_tok_s": 30.17,
+      "aggregate_gpu_tok_s": 30.2,
+      "per_request_gpu_tok_s": 30.2,
+      "ttft_ms": {
+        "mean": 188.974,
+        "p50": 188.974,
+        "p95": 188.974,
+        "max": 188.974,
+        "per_request": [
+          188.974
+        ]
+      },
+      "gpu_gib": 42.625,
+      "state_mib": 5864.67,
+      "prefill_s": 0.189061,
+      "decode_s": 4.209956,
+      "parity": {
+        "identical": 1,
+        "total": 1,
+        "ratio": 1.0,
+        "pass": true,
+        "first_diff": null
+      }
+    },
+    "2": {
+      "concurrency": 2,
+      "eo.slots": 2,
+      "requests": 2,
+      "tokens_per_request": 128,
+      "aggregate_tok_s": 42.07,
+      "per_request_tok_s": 21.03,
+      "aggregate_gpu_tok_s": 42.17,
+      "per_request_gpu_tok_s": 21.08,
+      "ttft_ms": {
+        "mean": 297.653,
+        "p50": 185.86,
+        "p95": 409.446,
+        "max": 409.446,
+        "per_request": [
+          185.86,
+          409.446
+        ]
+      },
+      "gpu_gib": 38.43,
+      "state_mib": 1146.82,
+      "prefill_s": 0.409495,
+      "decode_s": 6.038121,
+      "parity": {
+        "identical": 2,
+        "total": 2,
+        "ratio": 1.0,
+        "pass": true,
+        "first_diff": null
+      }
+    },
+    "4": {
+      "concurrency": 4,
+      "eo.slots": 4,
+      "requests": 4,
+      "tokens_per_request": 128,
+      "aggregate_tok_s": 57.62,
+      "per_request_tok_s": 14.41,
+      "aggregate_gpu_tok_s": 57.74,
+      "per_request_gpu_tok_s": 14.44,
+      "ttft_ms": {
+        "mean": 491.473,
+        "p50": 412.868,
+        "p95": 777.525,
+        "max": 777.525,
+        "per_request": [
+          185.095,
+          412.868,
+          590.406,
+          777.525
+        ]
+      },
+      "gpu_gib": 39.117,
+      "state_mib": 1994.35,
+      "prefill_s": 0.777555,
+      "decode_s": 8.815777,
+      "parity": {
+        "identical": 4,
+        "total": 4,
+        "ratio": 1.0,
+        "pass": true,
+        "first_diff": null
+      }
+    },
+    "8": {
+      "concurrency": 8,
+      "eo.slots": 8,
+      "requests": 8,
+      "tokens_per_request": 128,
+      "aggregate_tok_s": 54.43,
+      "per_request_tok_s": 6.8,
+      "aggregate_gpu_tok_s": 54.48,
+      "per_request_gpu_tok_s": 6.81,
+      "ttft_ms": {
+        "mean": 812.858,
+        "p50": 723.067,
+        "p95": 1479.987,
+        "max": 1479.987,
+        "per_request": [
+          137.556,
+          365.362,
+          544.941,
+          723.067,
+          894.912,
+          1077.163,
+          1279.872,
+          1479.987
+        ]
+      },
+      "gpu_gib": 41.205,
+      "state_mib": 3689.4,
+      "prefill_s": 1.48002,
+      "decode_s": 18.667571,
+      "parity": {
+        "identical": 8,
+        "total": 8,
+        "ratio": 1.0,
+        "pass": true,
+        "first_diff": null
+      }
+    }
+  },
+  "notes": [
+    "host: Acer GN100 DGX Spark GB10 (SM121), driver 580.178.04, shared with a root avatar service (idle SM) and the user's llama-server on port 8095 driven by hccomposer mesh serve",
+    "conditions: loaded - no quiet window in 75m of watching (llama-server SM 68-95%); per-sample utilisation in conditions-samples.log; gate figures are co-tenant-contended and recorded as measured",
+    "gpu_gib is the worker's cudaMemGetInfo used-bytes delta over a pre-init baseline on shared integrated memory; co-tenant allocations inflate it - per-process nvidia-smi samples of the worker recorded in conditions-samples.log",
+    "recorded single-slot c=8 baseline: 58.35 tok/s (RECORDED_SINGLE_SLOT_C8_TPS in the gate)"
+  ],
+  "checks": {
+    "pass": false,
+    "c1_aggregate_tok_s": 30.17,
+    "c1_min_aggregate_tok_s": 60.0,
+    "c8_aggregate_tok_s": 54.43,
+    "c8_min_aggregate_tok_s": 115.0,
+    "parity_ratio": 1.0,
+    "missing_concurrencies": [],
+    "failures": [
+      "c=1 aggregate tok/s 30.17 < 60.00",
+      "c=8 aggregate tok/s 54.43 < 115.00"
+    ]
+  },
+  "verdict": "fail",
+  "single_slot_c8_baseline_tok_s": 58.35,
+  "single_slot_c8_baseline_source": "the recorded single-slot c=8 Strata Q4 result (RECORDED_SINGLE_SLOT_C8_TPS in tools/dgx_spark_strata_q4_gate.py, rejected by the gate's negative control)",
+  "c8_decode_step_breakdown": {
+    "unit": "ms per decode step at c=8",
+    "steps": 47,
+    "attention_kv": 25.7829,
+    "mlp_or_expert": 104.8975,
+    "sampling": 0.4204,
+    "other_gpu": 15.6038,
+    "memops": 0.1383,
+    "scheduler_host": 0.6285,
+    "wall": 147.4714,
+    "gpu_uninstrumented": 146.8429,
+    "largest_stage": "mlp_expert",
+    "method": "- The decode window is the last `steps` (gen - 1) step periods of the trace,\n    ending at the last kernel. Step period = decode_s / steps from the stage\n    worker's own report.\n  - Kernel names are bucketed into attention_kv | mlp_expert | sampling |\n    other_gpu; memcpy/memset rows come from the memsum report.\n  - Shares of GPU busy per step come from the trace window; absolute\n    milliseconds per step are scaled by the UN-INSTRUMENTED gate's c=8\n    gpu_ms_per_step (1000 / per_request_gpu_tok_s), because nsys inflates the\n    scheduler/host side but not kernel durations.\n  - scheduler_host = un-instrumented wall ms/step - un-instrumented GPU ms/step.",
+    "kernel_bucket_map": {
+      "strata::ling32::gpu::<unnamed>::fwht128_kernel(const float *, float *, int)": "mlp_expert",
+      "strata::q4lite::gpu::<unnamed>::moe_merge_kernel(const float *, const float *, const float *, const float *, int, int, float *)": "mlp_expert",
+      "void strata::ling32::gpu::<unnamed>::gemv2_swiglu_kernel<(int)8>(const unsigned char *, const unsigned char *, int, int, const float *, int, float, int, float *, int)": "mlp_expert",
+      "void strata::ling32::gpu::<unnamed>::gemv_f32_kernel<(int)8>(const float *, int, int, const float *, int, float *)": "mlp_expert",
+      "void strata::ling32::gpu::<unnamed>::gemv_sk_kernel<(int)6, (int)8, (bool)0>(const unsigned char *, int, int, const void *, int, float *, int, int)": "mlp_expert",
+      "void strata::ling32::gpu::<unnamed>::gemv_sk_kernel<(int)8, (int)8, (bool)0>(const unsigned char *, int, int, const void *, int, float *, int, int)": "mlp_expert",
+      "void strata::q4lite::gpu::<unnamed>::k_act<(bool)0>(const unsigned char *, const strata::ling32::ExpertDesc *, int, const int *, const float *, int, float, int, void *, const unsigned char *const *)": "mlp_expert",
+      "void strata::q4lite::gpu::<unnamed>::k_tc8<(int)1, (bool)0, (int)2, (int)16, (int)1, (bool)0, (int)0>(const unsigned char *, const strata::ling32::ExpertDesc *, int, const unsigned char *const *, const int *, const int *, const int *, const int *, const int *, const int *, int, int, int, int, const signed char *, const signed char *, const float *, float *, const unsigned int *)": "mlp_expert",
+      "void strata::q4lite::gpu::<unnamed>::k_tc8<(int)1, (bool)1, (int)2, (int)16, (int)1, (bool)0, (int)0>(const unsigned char *, const strata::ling32::ExpertDesc *, int, const unsigned char *const *, const int *, const int *, const int *, const int *, const int *, const int *, int, int, int, int, const signed char *, const signed char *, const float *, float *, const unsigned int *)": "mlp_expert",
+      "void strata::q4lite::gpu::<unnamed>::k_tc8<(int)3, (bool)0, (int)2, (int)16, (int)1, (bool)0, (int)0>(const unsigned char *, const strata::ling32::ExpertDesc *, int, const unsigned char *const *, const int *, const int *, const int *, const int *, const int *, const int *, int, int, int, int, const signed char *, const signed char *, const float *, float *, const unsigned int *)": "mlp_expert",
+      "void strata::q4lite::gpu::<unnamed>::k_tc8<(int)3, (bool)1, (int)2, (int)16, (int)1, (bool)0, (int)0>(const unsigned char *, const strata::ling32::ExpertDesc *, int, const unsigned char *const *, const int *, const int *, const int *, const int *, const int *, const int *, int, int, int, int, const signed char *, const signed char *, const float *, float *, const unsigned int *)": "mlp_expert",
+      "void strata::q4lite::gpu::<unnamed>::k_tc8<(int)4, (bool)0, (int)2, (int)16, (int)1, (bool)0, (int)0>(const unsigned char *, const strata::ling32::ExpertDesc *, int, const unsigned char *const *, const int *, const int *, const int *, const int *, const int *, const int *, int, int, int, int, const signed char *, const signed char *, const float *, float *, const unsigned int *)": "mlp_expert",
+      "void strata::q4lite::gpu::<unnamed>::k_tc8<(int)4, (bool)1, (int)2, (int)16, (int)1, (bool)0, (int)0>(const unsigned char *, const strata::ling32::ExpertDesc *, int, const unsigned char *const *, const int *, const int *, const int *, const int *, const int *, const int *, int, int, int, int, const signed char *, const signed char *, const float *, float *, const unsigned int *)": "mlp_expert",
+      "void strata::q4lite::gpu::<unnamed>::k_tc8<(int)7, (bool)0, (int)2, (int)16, (int)1, (bool)0, (int)0>(const unsigned char *, const strata::ling32::ExpertDesc *, int, const unsigned char *const *, const int *, const int *, const int *, const int *, const int *, const int *, int, int, int, int, const signed char *, const signed char *, const float *, float *, const unsigned int *)": "mlp_expert",
+      "void strata::q4lite::gpu::<unnamed>::k_tc8<(int)7, (bool)1, (int)2, (int)16, (int)1, (bool)0, (int)0>(const unsigned char *, const strata::ling32::ExpertDesc *, int, const unsigned char *const *, const int *, const int *, const int *, const int *, const int *, const int *, int, int, int, int, const signed char *, const signed char *, const float *, float *, const unsigned int *)": "mlp_expert",
+      "strata::kernels::<unnamed>::block_scores_multi_kernel(const float *, const float *, const float *, const int *, int, long, float *, bool, strata::kernels::QsaScoreRows)": "other_gpu",
+      "strata::kernels::<unnamed>::gate(const float *, const float *, float *, int, int)": "other_gpu",
+      "strata::ling32::gpu::<unnamed>::embed_s8k_kernel(const unsigned char *, int, const int *, float *)": "other_gpu",
+      "strata::q4lite::<unnamed>::decode_pos_kernel(int *, int *, int, int, int)": "other_gpu",
+      "strata::q4lite::<unnamed>::gates_kernel(const float *, const float *, const float *, const float *, float *, float *, int, int)": "other_gpu",
+      "strata::q4lite::<unnamed>::split_idx_kernel(const float *, float *, float *, int, int, int)": "other_gpu",
+      "strata::q4lite::gpu::<unnamed>::hc_inject_kernel(float *, const float *, const float *, int, int)": "other_gpu",
+      "strata::q4lite::gpu::<unnamed>::hc_norm_kernel(const float *, const float *, int, int, float, float *)": "other_gpu",
+      "strata::q4lite::gpu::<unnamed>::hc_repeat_kernel(const float *, int, int, float *)": "other_gpu",
+      "strata::q4lite::gpu::<unnamed>::k_hc_norm_rot(const float *, const float *, int, int, float, float *, float *)": "other_gpu",
+      "strata::q4lite::gpu::<unnamed>::k_route(const int *, int, int, int *, int *, int *, int *, int *, int *, int)": "other_gpu",
+      "strata::q4lite::gpu::<unnamed>::ple_conv_kernel(float *, const float *, const float *, const float *, const float *, int, int, int, int)": "other_gpu",
+      "strata::q4lite::gpu::<unnamed>::ple_gate_kernel(const float *, const float *, const float *, int, int, float *)": "other_gpu",
+      "strata::q4lite::gpu::<unnamed>::ple_hist_kernel(const float *, const float *, float *, int, int, int)": "other_gpu",
+      "void strata::q4lite::gpu::<unnamed>::k_hc_trot_n<(int)8>(const float *, float, float *)": "other_gpu",
+      "void strata::q4lite::gpu::<unnamed>::k_hc_up_mix_n_trot<(int)8>(const float *, const signed char *, const float *, const float *, int, int, int, float *)": "other_gpu",
+      "void strata::q4lite::gpu::<unnamed>::k_s8_split2_nt<(int)8, (int)2>(const signed char *, const float *, int, const signed char *, const float *, int, int, const float *, float *, float *)": "other_gpu",
+      "void strata::q4lite::gpu::<unnamed>::k_split_act_i8<(int)2>(const float *, unsigned long, signed char *, signed char *, float *)": "other_gpu",
+      "strata::kernels::<unnamed>::gdn_conv_l2_kernel(float *, const float *, const float *, float *, int, float)": "attention_kv",
+      "strata::kernels::<unnamed>::kv_append_kernel(unsigned short *, unsigned short *, const int *, const int *, const float *, const float *, int, int, int, strata::kernels::KvHostPools)": "attention_kv",
+      "void strata::kernels::<unnamed>::append<(bool)1>(const float *, const int *, int, int, int, const float *, float, float *, float *, float *, int *, int, float, float, float, float, float, float, const int *, strata::kernels::RopeTab)": "attention_kv",
+      "void strata::kernels::<unnamed>::attn_chunk_kernel_pre75<(int)0, (int)2, (bool)0>(const float *, strata::kernels::QsaAttnPools, const int *, const int *, int, int, float, float *, float *, float *, int, int, long long)": "attention_kv",
+      "void strata::kernels::<unnamed>::attn_merge_v2_kernel<(int)16>(const float *, const float *, const float *, int, const int *, float *, long long)": "attention_kv",
+      "void strata::kernels::<unnamed>::gdn_step_norm_kernel<(bool)0>(float *, const float *, const float *, const float *, const float *, const float *, const float *, const float *, float, float *, int, int)": "attention_kv",
+      "void strata::kernels::<unnamed>::norm_rope_kernel<(bool)1>(const float *, int, const float *, float *, int, int, float, float, float, float, float, float, float, const int *, const int *, strata::kernels::RopeTab)": "attention_kv",
+      "strata::kernels::<unnamed>::block_topk_cluster_kernel(const float *, const int *, long, long, int *)": "sampling",
+      "strata::q4lite::gpu::<unnamed>::k_argmax_par(const float *, int, int, int *, int)": "sampling",
+      "strata::q4lite::gpu::<unnamed>::route_topk_kernel(const float *, int, int, int, int *, float *)": "sampling",
+      "[CUDA memcpy Device-to-Device]": "memops",
+      "[CUDA memcpy Device-to-Host]": "memops",
+      "[CUDA memcpy Host-to-Device]": "memops",
+      "[CUDA memset]": "memops"
+    },
+    "conditions": "loaded (llama-server busy since ~14:45Z; no quiet window appeared in 75m of watching; proceeding)"
+  },
+  "next_fix": "largest measured decode stage at c=8: mlp_expert (see c8_decode_step_breakdown); miss: c=1 aggregate 30.17 tok/s < 60.0; c=8 aggregate 54.43 tok/s < 115.0"
+}

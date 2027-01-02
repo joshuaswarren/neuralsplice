@@ -1,0 +1,88 @@
+WARNING: CPU IP/backtrace sampling not supported, disabling.
+Try the 'nsys status --environment' command to learn more.
+
+WARNING: CPU context switch tracing not supported, disabling.
+Try the 'nsys status --environment' command to learn more.
+
+ls-worker-strata-q4: slots=8 max_ctx=16384 kv_format=fp16 state_arena=3689.40 MiB
+ls-worker-strata-q4: experts 10240 VRAM (8.00 GiB), 0 host (0.00 GiB), bw=0 exact=0
+ls-worker-strata-q4: PLE table locked+faulted in RAM (10.73 GiB)
+ls-worker-strata-q4: plain decode mode (no drafter)
+ls-worker-strata-q4: CUDA graphs + warm PLE ready
+slots-parity: c=8 eo.slots=8 identical=8/8 prefill_s=1.574 ttft_p50_ms=789.2 decode_s=6.931 solo_c1_tps=31.17 c1_wall_tps=6.78 c1_gpu_tps=6.79 agg_wall_tps=54.25 agg_gpu_tps=54.30 gpu_gib=41.079 state_mib=3689.40
+slots-parity: SUMMARY identical=8/8 fault=none
+Collecting data...
+Generating '/tmp/nsys-report-3ab8.qdstrm'
+
+[1/1] [0%                          ] g67-c8-stage.nsys-rep
+[1/1] [0%                          ] g67-c8-stage.nsys-rep
+[1/1] [=15%                        ] g67-c8-stage.nsys-rep
+[1/1] [13%                         ] g67-c8-stage.nsys-rep
+[1/1] [11%                         ] g67-c8-stage.nsys-rep
+[1/1] [==21%                       ] g67-c8-stage.nsys-rep
+[1/1] [==19%                       ] g67-c8-stage.nsys-rep
+[1/1] [=17%                        ] g67-c8-stage.nsys-rep
+[1/1] [=15%                        ] g67-c8-stage.nsys-rep
+[1/1] [14%                         ] g67-c8-stage.nsys-rep
+[1/1] [13%                         ] g67-c8-stage.nsys-rep
+[1/1] [12%                         ] g67-c8-stage.nsys-rep
+[1/1] [11%                         ] g67-c8-stage.nsys-rep
+[1/1] [10%                         ] g67-c8-stage.nsys-rep
+[1/1] [9%                          ] g67-c8-stage.nsys-rep
+[1/1] [8%                          ] g67-c8-stage.nsys-rep
+[1/1] [7%                          ] g67-c8-stage.nsys-rep
+[1/1] [6%                          ] g67-c8-stage.nsys-rep
+[1/1] [5%                          ] g67-c8-stage.nsys-rep
+[1/1] [6%                          ] g67-c8-stage.nsys-rep
+[1/1] [8%                          ] g67-c8-stage.nsys-rep
+[1/1] [9%                          ] g67-c8-stage.nsys-rep
+[1/1] [11%                         ] g67-c8-stage.nsys-rep
+[1/1] [12%                         ] g67-c8-stage.nsys-rep
+[1/1] [14%                         ] g67-c8-stage.nsys-rep
+[1/1] [=15%                        ] g67-c8-stage.nsys-rep
+[1/1] [=17%                        ] g67-c8-stage.nsys-rep
+[1/1] [==18%                       ] g67-c8-stage.nsys-rep
+[1/1] [==20%                       ] g67-c8-stage.nsys-rep
+[1/1] [==21%                       ] g67-c8-stage.nsys-rep
+[1/1] [===23%                      ] g67-c8-stage.nsys-rep
+[1/1] [===24%                      ] g67-c8-stage.nsys-rep
+[1/1] [====26%                     ] g67-c8-stage.nsys-rep
+[1/1] [====27%                     ] g67-c8-stage.nsys-rep
+[1/1] [=====29%                    ] g67-c8-stage.nsys-rep
+[1/1] [=====30%                    ] g67-c8-stage.nsys-rep
+[1/1] [=====32%                    ] g67-c8-stage.nsys-rep
+[1/1] [======33%                   ] g67-c8-stage.nsys-rep
+[1/1] [======35%                   ] g67-c8-stage.nsys-rep
+[1/1] [=======36%                  ] g67-c8-stage.nsys-rep
+[1/1] [=======38%                  ] g67-c8-stage.nsys-rep
+[1/1] [========40%                 ] g67-c8-stage.nsys-rep
+[1/1] [========41%                 ] g67-c8-stage.nsys-rep
+[1/1] [=========43%                ] g67-c8-stage.nsys-rep
+[1/1] [=========44%                ] g67-c8-stage.nsys-rep
+[1/1] [=========46%                ] g67-c8-stage.nsys-rep
+[1/1] [==========47%               ] g67-c8-stage.nsys-rep
+[1/1] [==========49%               ] g67-c8-stage.nsys-rep
+[1/1] [===========51%              ] g67-c8-stage.nsys-rep
+[1/1] [===========52%              ] g67-c8-stage.nsys-rep
+[1/1] [============54%             ] g67-c8-stage.nsys-rep
+[1/1] [============55%             ] g67-c8-stage.nsys-rep
+[1/1] [============57%             ] g67-c8-stage.nsys-rep
+[1/1] [=============59%            ] g67-c8-stage.nsys-rep
+[1/1] [=============60%            ] g67-c8-stage.nsys-rep
+[1/1] [==============62%           ] g67-c8-stage.nsys-rep
+[1/1] [==============63%           ] g67-c8-stage.nsys-rep
+[1/1] [===============65%          ] g67-c8-stage.nsys-rep
+[1/1] [===============66%          ] g67-c8-stage.nsys-rep
+[1/1] [================68%         ] g67-c8-stage.nsys-rep
+[1/1] [================70%         ] g67-c8-stage.nsys-rep
+[1/1] [================71%         ] g67-c8-stage.nsys-rep
+[1/1] [=================73%        ] g67-c8-stage.nsys-rep
+[1/1] [=================74%        ] g67-c8-stage.nsys-rep
+[1/1] [==================76%       ] g67-c8-stage.nsys-rep
+[1/1] [==================77%       ] g67-c8-stage.nsys-rep
+[1/1] [===================79%      ] g67-c8-stage.nsys-rep
+[1/1] [===================80%      ] g67-c8-stage.nsys-rep
+[1/1] [========================100%] g67-c8-stage.nsys-rep
+[1/1] [========================100%] g67-c8-stage.nsys-rep
+Generated:
+	/home/joshuawarren/scratch/g67-gate-run/results/g67-c8-stage.nsys-rep
