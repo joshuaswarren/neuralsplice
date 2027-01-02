@@ -92,7 +92,14 @@ def test_smoke_passes_with_no_outbound_attempt(tmp_path):
     assert done.returncode == airgap_smoke.OK, done.stdout + done.stderr
     assert report["outbound_attempts"] == 0
     assert report["hf_hub_offline"] == "1"
+    head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    assert report["commit"] == head
+    assert isinstance(report["modified"], bool)
     assert [row["step"] for row in report["steps"]] == ["init", "router door", "native door"]
+
+
+def test_checkout_returns_none_outside_a_git_repo(tmp_path):
+    assert airgap_smoke._checkout(tmp_path) == {"commit": None, "modified": None}
 
 
 SWALLOWED = "import socket\ntry: {}\nexcept OSError: pass\n"

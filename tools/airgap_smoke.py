@@ -459,6 +459,20 @@ def run_steps(counter: OutboundCounter, steps: Sequence[tuple[str, Callable[[], 
     return code, {"exit": code, "outbound_attempts": total, "steps": rows}
 
 
+def _checkout(repo: Path) -> dict[str, Any]:
+    """The checked-out commit and whether tracked files differ from it; None when git cannot say."""
+    def git(*command: str) -> str | None:
+        try:
+            done = subprocess.run(["git", "-C", str(repo), *command],
+                                  capture_output=True, text=True, timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    changes = git("status", "--porcelain", "--untracked-files=no")
+    return {"commit": git("rev-parse", "HEAD") or None, "modified": None if changes is None else bool(changes)}
+
+
 def inside(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="airgap-smoke-") as directory:
         scratch = Path(directory)
@@ -479,6 +493,7 @@ def inside(args: argparse.Namespace) -> int:
                 frozenset({"native door"} if args.require_native_door else ()))
             engine.shutdown()
     report["hf_hub_offline"] = env.get("HF_HUB_OFFLINE")
+    report.update(_checkout(ROOT))
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n")
     return code
