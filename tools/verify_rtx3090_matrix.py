@@ -47,6 +47,11 @@ from layersplice import gpu_budget, splice_cli
 from verify_strata_int8_kv import card_lock, smi
 
 N_CTX = 262_144
+# A 245,760-token prompt takes ~2,000 s to read on this card; the door's own default is 300 s.
+LONG_PREFILL_BUDGET_S = 3600.0
+# A cold 19 GB IQ4_XS load outlives the 120 s worker-ready default, and the arm then fails as
+# "stage0 never became ready" with the model still loading.
+READY_WAIT_S = 900.0
 LONG, SHORT, STREAMS = 9, 24, 3
 
 
@@ -112,6 +117,12 @@ def flag(argv: list[str], name: str) -> str:
     return argv[argv.index(name) + 1] if name in argv else ""
 
 
+def drafter_magic(path: Path) -> str:
+    """The four magic bytes of a drafter file: b"GGUF" here, b"DF2P" for a Strata pack."""
+    with path.open("rb") as f:
+        return f.read(4).decode("latin-1")
+
+
 def launch(a, name: str, out: Path):
     """(processes, port, GPU layers, ready file) of one arm."""
     env = gate.clean_env() | {"TMPDIR": str(out), "SPLICE_CORE_BIN": str(a.splice_core.resolve())}
@@ -146,12 +157,27 @@ def launch(a, name: str, out: Path):
         # The drafter takes room from the target's layers, and a layer moved to the CPU can change greedy IDs.
         # So both arms are planned for one card size, and the plain one gives up the drafter's share as well.
         fixed = [str(a.gguf), *port, "--n-ctx", str(N_CTX)]
+        # Both DFlash2 arms read 245,760-token prompts through the door, and the door fails a buffered request that
+        # outlives --timeout. Its default 300 s is shorter than that prefill (~2,000 s in the passing Native arms);
+        # the lease only renews on prefill progress reports, so a 300 s budget expires mid-prompt and the arm dies
+        # with HTTP 504 "deadline" and no server-log warning. The Native arms answer the same prompts directly, which
+        # is why they pass at the same default.
+        budget = ["--timeout", str(LONG_PREFILL_BUDGET_S), "--ready-wait", str(READY_WAIT_S)]
         if name == "DFlash2-A1":
             env["LS_GPU_VRAM_BYTES"] = str(a.vram - a.dflash2.stat().st_size)
-            argv = [a.door_bin, "serve", "--model", *fixed, "--metacontroller", "off"]
+            # The door spawns stage0 itself and measures readiness with --respawn-wait, so a cold 19 GB load
+            # outlives its 120 s default here too.
+            argv = [a.door_bin, "serve", "--model", *fixed, "--metacontroller", "off", *budget,
+                    "--respawn-wait", str(READY_WAIT_S)]
         else:
+            # --draft-model reaches ls-worker-llamacpp, which loads it through llama.cpp: GGUF only. The DF2P pack is
+            # the strata-q4 worker's drafter and fails here with "invalid magic characters: 'DF2P'".
+            magic = drafter_magic(a.dflash2)
+            if magic != "GGUF":
+                raise RuntimeError(f"--dflash2 must be a GGUF drafter for this arm; {a.dflash2} starts with {magic!r}")
             env["LS_GPU_VRAM_BYTES"] = str(a.vram)
-            argv = [a.splice_bin, "up", *fixed, "--draft-spec", "draft-dflash2", "--draft-model", str(a.dflash2)]
+            argv = [a.splice_bin, "up", *fixed, *budget,
+                    "--draft-spec", "draft-dflash2", "--draft-model", str(a.dflash2)]
         ngl = flag(plan(env, argv)["plan"]["stages"][0]["argv"], "--n-gpu-layers")
     with log.open("wb") as f:
         proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,

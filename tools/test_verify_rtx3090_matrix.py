@@ -85,8 +85,9 @@ def rig(tmp_path_factory):
     for name in ("splice", "splice-door", "llama-server"):
         script(tmp / name, SERVER, llama=str(tmp / "llama-server"))
     script(tmp / "nvidia-smi", SMI, apps="")
-    for name in ("p.strata", "m.gguf", "d.gguf", "tokenizer.json", "worker", "core"):
+    for name in ("p.strata", "m.gguf", "tokenizer.json", "worker", "core"):
         (tmp / name).touch()
+    (tmp / "d.gguf").write_bytes(b"GGUF" + bytes(96))  # the drafter this path loads is a GGUF, not a DF2P pack
     os.truncate(tmp / "d.gguf", 700 * MIB)
     ports = [matrix.splice_cli.probe_port() for _ in range(3)]
 
@@ -139,7 +140,12 @@ def test_each_arm_is_started_the_way_it_is_served(out):
     assert [log[name].split()[1] for name in ("Q4-B1", "Native-B1", "DFlash2-B1")] == ["up"] * 3
     assert "--spec-type" not in log["Native-A1"] and "--n-gpu-layers 99" in log["Native-A1"]
     assert "--metacontroller off" in log["DFlash2-A1"] and "--draft-spec" not in log["DFlash2-A1"]
-    assert "--draft-spec draft-dflash2" in log["DFlash2-B1"]
+    # The door's own 300 s default is shorter than one 245,760-token prefill on this card.
+    budget = f"--timeout {matrix.LONG_PREFILL_BUDGET_S:g}"
+    assert budget in log["DFlash2-A1"]
+    assert f"--respawn-wait {matrix.READY_WAIT_S:g}" in log["DFlash2-A1"]
+    assert "--draft-spec draft-dflash2" in log["DFlash2-B1"] and budget in log["DFlash2-B1"]
+    assert f"--ready-wait {matrix.READY_WAIT_S:g}" in log["DFlash2-B1"]
     rows = {name: json.loads((out / name / "result.json").read_text()) for name in matrix.ARMS}
     assert [name for name, row in rows.items() if row["direct"]] == ["Native-A1", "Native-B1"]
     # Without the drafter's share taken off, the plain arm would be planned with 24,576.
@@ -285,6 +291,17 @@ def test_run_does_not_start_on_a_card_or_folder_in_use(rig, finished, tmp_path, 
     assert matrix.main([*argv, "--out", str(tmp_path / "o")]) == 3
     assert "pid 77 holds 9000 MiB" in capsys.readouterr().out
     assert not (tmp_path / "o").exists()
+
+
+def test_a_dflash2_pack_is_refused_before_the_model_loads(rig, tmp_path, capsys):
+    """A DF2P Strata pack is the strata-q4 worker's drafter; llama.cpp cannot load it."""
+    tmp, argv = rig
+    pack = tmp / "d.pack"
+    pack.write_bytes(b"DF2P" + bytes(96))
+    assert matrix.main([*argv, "--out", str(tmp_path / "o"), "--arms", "DFlash2-B1", "--dflash2", str(pack)]) == 1
+    said = capsys.readouterr().out
+    assert "must be a GGUF drafter" in said and "'DF2P'" in said
+    assert not list((tmp_path / "o").rglob("server-*.log"))
 
 
 def test_a_context_too_small_for_the_long_prompts_fails_before_the_model_loads(rig, tmp_path, monkeypatch, capsys):

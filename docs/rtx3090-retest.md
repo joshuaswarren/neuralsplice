@@ -34,6 +34,20 @@ python tools/verify_rtx3090_matrix.py check /path/matrix-<date>
 does not start while another process uses the GPU. It writes one folder per arm and
 never overwrites one, so arms can be run in several sessions. `check` needs no GPU.
 
+`--dflash2` names the drafter the **GGUF** arms load: a `GGUF` file, not the `DF2P`
+pack the strata-q4 worker takes. The managed llama.cpp worker loads `--draft-model`
+through llama.cpp, so a pack fails at startup with `invalid magic characters:
+'DF2P', expected 'GGUF'`, and the arm answers nothing. Both managed arms read the
+245,760-token prompts through the door, which fails a buffered request that outlives
+`--timeout` (default 300 s) — shorter than that prefill. `run` therefore passes a
+one-hour budget, and a hand-run `splice up` needs `--timeout 3600` for the same
+prompts.
+
+The same arms wait for a cold 19 GB IQ4_XS load, which outlives the 120 s worker-ready
+default and then fails as `stage0 never became ready` with the model still loading.
+`run` passes `--ready-wait 900` to `splice up`, and `--respawn-wait 900` to the door
+it starts directly, which spawns stage0 itself.
+
 The six arms:
 
 | Arm | What runs | Requirement |
