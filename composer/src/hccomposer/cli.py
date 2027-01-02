@@ -1114,6 +1114,12 @@ def _up_model(argv: Sequence[str]) -> int:
         help="disable default per-box Neural Reflex/Conductor state persistence",
     )
     parser.add_argument(
+        "--timeout",
+        type=float,
+        help="seconds a request may take inside the door; the managed door's own default is 300 s and a "
+        "245,760-token prompt needs more than that to read",
+    )
+    parser.add_argument(
         "--retune",
         action="store_true",
         help="measure every serving arm again instead of replaying the Neural Conductor's recorded decision",
@@ -1204,6 +1210,8 @@ def _up_model(argv: Sequence[str]) -> int:
         cmd.extend(["--cache-type-v", args.cache_type_v])
     if args.n_ctx:
         cmd.extend(["--n-ctx", str(args.n_ctx)])
+    if args.timeout is not None:
+        cmd.extend(["--timeout", f"{args.timeout:g}"])
     if args.no_persist_state:
         cmd.append("--no-persist-state")
     if args.retune:

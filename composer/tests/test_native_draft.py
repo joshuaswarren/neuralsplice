@@ -324,6 +324,25 @@ def test_up_warns_but_keeps_explicit_draft_flags(tmp_path, monkeypatch, capsys):
     assert execs[0][execs[0].index("--draft-spec") :][:2] == ["--draft-spec", "draft-dflash2"]
 
 
+def test_up_forwards_the_door_request_budget(tmp_path, monkeypatch):
+    """The door's own default is 300 s; a 245,760-token prompt needs more to read before it answers."""
+    gguf = tmp_path / "Inkling-2-Mini-4bit.gguf"
+    gguf.write_bytes(b"GGUF" + bytes(96))
+    draft = tmp_path / "draft.gguf"
+    draft.write_bytes(b"GGUF" + bytes(96))
+    execs: list[list[str]] = []
+    _door(tmp_path, monkeypatch, execs)
+    monkeypatch.setattr(cli, "_native_dflash2_running", lambda w: "")
+    monkeypatch.setattr(cli.drafters, "discover", lambda *a, **k: [])
+    assert cli.main(["up", str(gguf), "--draft-spec", "draft-dflash2", "--draft-model", str(draft),
+                     "--timeout", "3600"]) == 0
+    assert execs[0][execs[0].index("--timeout") :][:2] == ["--timeout", "3600"]
+    execs.clear()
+    # Leaving it out keeps the door's own default rather than pinning one here.
+    assert cli.main(["up", str(gguf), "--draft-spec", "draft-dflash2", "--draft-model", str(draft)]) == 0
+    assert "--timeout" not in execs[0]
+
+
 def test_up_probes_only_advertised_engines(tmp_path, monkeypatch):
     """A live engine serving the model with no advertisement keeps discovery on."""
     gguf = tmp_path / "inkling.gguf"
