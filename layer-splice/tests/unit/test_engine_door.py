@@ -3,9 +3,12 @@ import http.client
 import json
 import os
 import socket
+import struct
 import subprocess
+import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -143,10 +146,10 @@ def door_factory(tmp_path):
         def log_message(self, *args):
             pass
 
-    def make(env=None, args=()):
+    def make(env=None, args=(), handler=SlowEngine):
         if not BINARY.exists():
             pytest.skip('build splice-engine-door first')
-        engine = ThreadingHTTPServer(('127.0.0.1', 0), SlowEngine)
+        engine = ThreadingHTTPServer(('127.0.0.1', 0), handler)
         threading.Thread(target=engine.serve_forever, daemon=True).start()
         route = tmp_path / f'route-{len(spawned)}.json'
         route.write_text(json.dumps({'engines': {
@@ -170,7 +173,9 @@ def door_factory(tmp_path):
     yield make
     for proc, engine in spawned:
         proc.terminate()
+        proc.wait(timeout=5)
         engine.shutdown()
+        engine.server_close()
 
 
 def request(door, model: str | None = 'test', prompt='ok', stream=False, headers=None, timeout=3):
@@ -776,3 +781,260 @@ def test_single_flight_prefix_warmup_and_alias_fast_splice(tmp_path):
     finally:
         proc.terminate()
         engine.shutdown()
+
+
+TOOL = Path(__file__).resolve().parents[2] / 'tools/engine_door_keepalive_abba.py'
+
+
+def test_cross_family_parity_stale_engine_closes_streaming_connections():
+    """The ABBA tool's lying keep-alive engine must really close SSE sockets:
+    the stale-recovery evidence is meaningless if streaming replies silently
+    keep the connection alive. This wire-level check needs no door binary."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location('abba_tool', TOOL)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    old_close_after_reply = tool.Handler.close_after_reply
+    tool.Handler.close_after_reply = True
+    engine = tool.Engine(('127.0.0.1', 0), tool.Handler)
+    thread = threading.Thread(target=engine.serve_forever, daemon=True)
+    thread.start()
+    try:
+        body = json.dumps({'stream': True}).encode()
+        request = (
+            b'POST /v1/chat/completions HTTP/1.1\r\n'
+            b'Host: 127.0.0.1\r\n'
+            b'Content-Type: application/json\r\n'
+            b'Content-Length: ' + str(len(body)).encode() + b'\r\n'
+            b'Connection: keep-alive\r\n\r\n' + body
+        )
+        with socket.create_connection(engine.server_address, timeout=2) as sock:
+            sock.settimeout(2)
+            sock.sendall(request)
+            pieces = []
+            while True:
+                try:
+                    piece = sock.recv(4096)
+                except TimeoutError as err:
+                    raise AssertionError('stale streaming engine kept the socket open') from err
+                if not piece:
+                    break
+                pieces.append(piece)
+        wire = b''.join(pieces)
+        assert wire.startswith(b'HTTP/1.1 200')
+        assert b'data: [DONE]\n\n' in wire
+    finally:
+        tool.Handler.close_after_reply = old_close_after_reply
+        engine.shutdown()
+        engine.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='the idle socket probe is POSIX-only')
+def test_cross_family_parity_pool_drain_limit_never_sends_on_an_unchecked_socket(door_factory):
+    # Force nine distinct idle sockets, one more than MAX_POOL_DRAIN_PASSES.
+    warm = threading.Barrier(9, timeout=10)
+    parked = []
+
+    class Engine(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def handle(self):
+            # Discarding an idle socket with unread bytes resets the peer.
+            with suppress(ConnectionResetError):
+                super().handle()
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if body['prompt'] == 'warm':
+                parked.append(self.connection)
+                warm.wait()
+            self.send_response(200)
+            self.send_header('Content-Length', '2')
+            self.end_headers()
+            self.wfile.write(b'{}')
+
+        def log_message(self, *args):
+            pass
+
+    door = (door_factory(handler=Engine),)
+    with ThreadPoolExecutor(max_workers=9) as pool:
+        replies = [pool.submit(request, door, prompt='warm', timeout=15) for _ in range(9)]
+        assert all(reply.result() == (200, b'{}') for reply in replies)
+    # An unsolicited timeout is not the response to the next POST. Even
+    # after the bounded drain, the door must use a clean connection.
+    for sock in parked:
+        sock.sendall(b'HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n')
+    assert request(door) == (200, b'{}')
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('reset', [False, True])
+def test_cross_family_parity_pooled_drop_after_delivery_does_not_repost(tmp_path, stream, reset):
+    """An engine that reads the whole POST off a reused keep-alive connection
+    and then drops it (FIN or RST) must see that POST exactly once."""
+    if not BINARY.exists():
+        pytest.skip('build splice-engine-door first')
+    received = []
+
+    class Engine(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def reply(self, body, content_type='application/json'):
+            self.send_response(200)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.reply(b'{}')
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            received.append((body['prompt'], self.client_address[1]))
+            if body['prompt'] == 'drop':
+                if reset:
+                    self.connection.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                self.close_connection = True
+            elif stream:
+                self.reply(b'data: [DONE]\n\n', 'text/event-stream')
+            else:
+                self.reply(b'{"choices":[]}')
+
+        def log_message(self, *args):
+            pass
+
+    class Server(ThreadingHTTPServer):
+        def shutdown_request(self, request):
+            # Plain close: the default shutdown(SHUT_WR) would send a FIN
+            # ahead of the RST that SO_LINGER asks for.
+            self.close_request(request)
+
+    engine = Server(('127.0.0.1', 0), Engine)
+    threading.Thread(target=engine.serve_forever, daemon=True).start()
+    route = tmp_path / 'route.json'
+    route.write_text(json.dumps({'engines': {
+        'm5v': {'url': f'http://127.0.0.1:{engine.server_port}', 'model': 'fake-35b'}}}))
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    proc = subprocess.Popen([BINARY, str(route), '127.0.0.1', str(port)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def post(prompt):
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        try:
+            conn.request('POST', '/v1/completions',
+                         json.dumps({'model': 'fake-35b', 'prompt': prompt, 'stream': stream}),
+                         {'Content-Type': 'application/json'})
+            response = conn.getresponse()
+            response.read()
+            return response.status
+        finally:
+            conn.close()
+
+    try:
+        for _ in range(200):
+            try:
+                socket.create_connection(('127.0.0.1', port), timeout=1).close()
+                break
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        # The client can see the end of a reply before the door parks the
+        # connection, so repeat until a dropped POST really rides a reused one;
+        # otherwise this would only re-test the fresh-dial path.
+        for _ in range(20):
+            received.clear()
+            assert post('warm') == 200
+            time.sleep(0.1)
+            assert post('drop') == 502
+            assert [prompt for prompt, _ in received] == ['warm', 'drop']
+            if received[0][1] == received[1][1]:
+                break
+        else:
+            pytest.fail('no dropped POST rode a pooled connection')
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+        engine.shutdown()
+        engine.server_close()
+
+
+def test_cross_family_parity_stale_engine_stream_recovers(tmp_path):
+    """--stream --stale-engine parity: with the tool's lying keep-alive engine
+    (drops every accepted conn after one request, streaming included), the
+    door must spot each dead pooled conn before writing and dial afresh.
+
+    The pause lets the engine's FIN land first. A close that races the write
+    is a 502 by design: the door cannot tell it from a delivered POST."""
+    if not BINARY.exists():
+        pytest.skip('build splice-engine-door first')
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('abba_tool', TOOL)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+
+    old_close_after_reply = tool.Handler.close_after_reply
+    tool.Handler.close_after_reply = True
+    tool.Engine.accepts = 0
+    engine = tool.Engine(('127.0.0.1', 0), tool.Handler)
+    threading.Thread(target=engine.serve_forever, daemon=True).start()
+    route = tmp_path / 'route.json'
+    route.write_text(json.dumps({'engines': {
+        'm5v': {'url': f'http://127.0.0.1:{engine.server_address[1]}',
+                'model': 'fake-35b'}}}))
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    proc = subprocess.Popen([BINARY, str(route), '127.0.0.1', str(port)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        tool.wait_port(port, proc)
+        for _ in range(6):
+            result = tool.fire(port, 1, stream=True)
+            assert result['fails'] == [], \
+                f'stale-conn recovery failed under --stream: {result["fails"]}'
+            time.sleep(0.1)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+        engine.shutdown()
+        engine.server_close()
+        tool.Handler.close_after_reply = old_close_after_reply
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='TCP_QUICKACK is Linux-only')
+@pytest.mark.parametrize('stream', [False, True])
+def test_reused_engine_connection_has_no_delayed_ack_stall(tmp_path, stream):
+    """An engine with Nagle on sends the body only after the head is ACKed. On a reused
+    connection a delayed ACK added about 40 ms to every request."""
+    if not BINARY.exists():
+        pytest.skip('build splice-engine-door first')
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('abba_tool', TOOL)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    engine = tool.Engine(('127.0.0.1', 0), tool.Handler)
+    threading.Thread(target=engine.serve_forever, daemon=True).start()
+    route = tmp_path / 'route.json'
+    route.write_text(json.dumps({'engines': {
+        'm5v': {'url': f'http://127.0.0.1:{engine.server_address[1]}', 'model': 'fake-35b'}}}))
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    proc = subprocess.Popen([BINARY, str(route), '127.0.0.1', str(port)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        tool.wait_port(port, proc)
+        result = tool.fire(port, 40, stream=stream)
+        assert result['fails'] == []
+        assert tool.Engine.accepts < 40, 'no request reused an engine connection'
+        assert tool.p50(result['lat']) < 30_000, 'us; the stall is 40 ms'
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+        engine.shutdown()
+        engine.server_close()
