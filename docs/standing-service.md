@@ -176,6 +176,7 @@ git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-sm86-win-exact.patch"
 git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-prefix-int8.patch"
 git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-greedy-plain-step.patch"
 git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-qualia-gdn.patch"
+git -C "$STRATA" apply "$PWD/layer-splice/native/strata-q4-batch-exact.patch"
 cmake -S "$STRATA/engine/src/q4lite" -B "$STRATA/build" -DCMAKE_BUILD_TYPE=Release -DQ4LITE_BW_Q4=ON -DQ4LITE_CUDA_ARCH=86
 cmake --build "$STRATA/build" --target q4lite_gpu q4lite_core strata_zstd_dec -j8
 make -B -C layer-splice/native ls-worker-strata-q4 STRATA_SRC="$STRATA/engine" STRATA_Q4_BUILD="$STRATA/build"
