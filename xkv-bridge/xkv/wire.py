@@ -11,7 +11,17 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from . import codecs
-from .desc import FRAME, MAX_DESCRIPTOR_BYTES, STATE_HEAD, STATE_KINDS, Descriptor, LayerFormats, TensorFormat
+from .desc import (
+    FRAME,
+    MAX_DESCRIPTOR_BYTES,
+    PER_TOKEN_HEAD,
+    STATE_HEAD,
+    STATE_KINDS,
+    Descriptor,
+    TensorFormat,
+    token_head_bytes,
+)
+from .desc import LayerFormats as LayerFormats
 from .tensor import BF16, F8E4M3, F16, F32, MLX_AFFINE, Q8_0, EncodedTensor
 
 MAGIC = b"XKV1"
@@ -30,6 +40,8 @@ def payload_bytes(fmt: TensorFormat, h: int, t: int, d: int) -> int:
     n = h * t * d
     if fmt.encoding in _ELEM_BYTES:
         return n * _ELEM_BYTES[fmt.encoding] + (4 * h if fmt.encoding == F8E4M3 else 0)
+    if fmt.encoding in PER_TOKEN_HEAD:
+        return h * t * token_head_bytes(fmt.encoding, d)
     if fmt.encoding == Q8_0:
         return n // codecs.QK8_0 * codecs.Q8_0_BLOCK_BYTES
     if fmt.encoding == MLX_AFFINE:
@@ -68,6 +80,8 @@ def _tensor_parts(t: EncodedTensor) -> list:
     if e in _ELEM_DTYPE:
         x = _rows(t.data["x"], _ELEM_DTYPE[e])
         return [np.ascontiguousarray(t.data["scale"], dtype="<f4"), *x] if e == F8E4M3 else x
+    if e in PER_TOKEN_HEAD:
+        return _rows(t.token_head_rows())
     if e == Q8_0:
         return _q8_0_parts(t.data["d"], t.data["qs"])
     if e == MLX_AFFINE:
@@ -85,6 +99,9 @@ def _parts_fn(t: EncodedTensor):
             scale = np.ascontiguousarray(t.data["scale"], dtype="<f4")
             return lambda a, b: [scale, *_rows(x[:, a:b], dt)]
         return lambda a, b: _rows(x[:, a:b], dt)
+    if e in PER_TOKEN_HEAD:
+        rows = t.token_head_rows()
+        return lambda a, b: _rows(rows[:, a:b])
     if e == Q8_0:
         d, qs = t.data["d"], t.data["qs"]
         span = codecs.q8_0_record_span(d, qs)
@@ -122,6 +139,9 @@ def _slot(fmt: TensorFormat, h: int, n: int, d: int, alloc=np.empty) -> _Slot:
     if e in _ELEM_DTYPE:
         out.data["x"] = alloc((h, n, d), _ELEM_DTYPE[e])
         return _Slot(out, [out.data["x"]])
+    if e in PER_TOKEN_HEAD:
+        out.data["rows"] = alloc((h, n, token_head_bytes(e, d)), "u1")
+        return _Slot(out, [out.data["rows"]])
     if e == Q8_0:
         rec = alloc((h, n, d // codecs.QK8_0), codecs.Q8_0_BLOCK)
         out.data["d"], out.data["qs"] = rec["d"], rec["qs"]
@@ -226,12 +246,17 @@ class Writer:
             raise ValueError(f"state {kind} {list(x.shape)} of layer {layer} is not in the descriptor")
         self._frame(STATE, STATE_HEAD.pack(layer, STATE_KINDS.index(kind)), np.ascontiguousarray(x, "<f4"))
 
+    def _check_tensor(self, layer: int, which: int, t: EncodedTensor, count: int) -> None:
+        fmt, h, d = _plane(self.desc, layer, which)
+        if format_of(t) != fmt:
+            raise ValueError(f"tensor format {format_of(t)} does not match the descriptor {fmt}")
+        if t.encoding in PER_TOKEN_HEAD and t.shape != (h, count, d):
+            raise ValueError(f"tensor shape {t.shape} does not match the descriptor {(h, count, d)}")
+
     def chunk(self, layer: int, which: int, token_start: int, t: EncodedTensor) -> None:
         if which not in _planes(self.desc, layer):
             raise ValueError(f"KV layer {layer} has no tensor {which} in the descriptor")
-        fmt, _, _ = _plane(self.desc, layer, which)
-        if format_of(t) != fmt:
-            raise ValueError(f"tensor format {format_of(t)} does not match the descriptor {fmt}")
+        self._check_tensor(layer, which, t, t.shape[1])
         head = CHUNK.pack(layer, which, 0, 0, token_start, t.shape[1])
         self._frame(CHUNK_FRAME, head, *_tensor_parts(t))
 
@@ -245,10 +270,8 @@ class Writer:
                 (self.desc.loop or self.desc.index) and any(t.shape[1] != self.desc.n_tokens - first for t in tensors)):
             raise ValueError(f"KV layer {layer} does not hold the tensors and tokens the descriptor names")
         emit = []
-        for which, t in zip(planes, tensors):
-            fmt, _, _ = _plane(self.desc, layer, which)
-            if format_of(t) != fmt:
-                raise ValueError(f"tensor format {format_of(t)} does not match the descriptor {fmt}")
+        for which, t in zip(planes, tensors, strict=True):
+            self._check_tensor(layer, which, t, self.desc.n_tokens - first)
             emit.append(_parts_fn(t))
         for a in range(self.desc.wire_start, k.shape[1], tokens_per_chunk):
             b = min(a + tokens_per_chunk, k.shape[1])

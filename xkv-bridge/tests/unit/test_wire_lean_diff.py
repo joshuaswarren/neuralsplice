@@ -1,6 +1,6 @@
 """Differential verification suite between Python xkv/wire.py and Lean 4 NeuralSplice.XkvWire.recognize.
 
-Always runs all 34 golden valid + adversarial smuggling vectors against Python xkv.wire.read.
+Always runs all golden valid + adversarial smuggling vectors against Python xkv.wire.read.
 When the Lean 4 oracle binary (formal/lean/.lake/build/bin/xkv-wire-oracle) or `lake` is present,
 runs the exact same raw byte streams through the compiled Lean 4 recognizer and asserts 100%
 decision parity (valid/reject agreement and exact WireErr classification).
@@ -13,7 +13,7 @@ import os
 import shutil
 import subprocess
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -204,6 +204,14 @@ def _build_corpus() -> list[DiffVector]:
     d_q8 = _make_desc(wire.TensorFormat(Q8_0), n_layer=1, head_dim=32, n_tokens=4)
     q8_frames, _, _, _ = _build_valid_stream(d_q8, chunk=2)
     vectors.append(DiffVector("valid_q8_0", d_q8, b"".join(q8_frames), True))
+
+    k8 = _make_desc(wire.TensorFormat("int8_per_token_head"), n_layer=1, head_dim=16, n_tokens=5)
+    k8v4 = replace(k8, v=wire.TensorFormat("int4_per_token_head"), head_dim_v=8)
+    frames, _, _, _ = _build_valid_stream(k8v4, chunk=2)
+    vectors.append(DiffVector("valid_k8v4", k8v4, b"".join(frames), True))
+    # A correct CRC cannot compensate for a missing V scale word.
+    frames[5] = _raw_frame(wire.CHUNK_FRAME, 5, frames[5][wire.FRAME.size:-4])
+    vectors.append(DiffVector("short_int4_row", k8v4, b"".join(frames), False, "badChunkLen"))
 
     d_mlx = _make_desc(
         wire.TensorFormat("mlx_affine", group_size=32, bits=8, scale_dtype="f16"),

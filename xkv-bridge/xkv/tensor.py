@@ -14,8 +14,10 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import codecs, rope
+from .desc import PER_TOKEN_HEAD, token_head_bytes
 
 F32, F16, BF16, F8E4M3, Q8_0, MLX_AFFINE = "f32", "f16", "bf16", "f8e4m3", "q8_0", "mlx_affine"
+INT8_PER_TOKEN_HEAD, INT4_PER_TOKEN_HEAD = PER_TOKEN_HEAD
 
 
 def walsh_hadamard(n: int) -> np.ndarray:
@@ -65,6 +67,14 @@ class EncodedTensor:
     data: dict[str, np.ndarray] = field(default_factory=dict)
     params: dict = field(default_factory=dict)  # mlx_affine: group_size, bits; f8: scale per head
 
+    def token_head_rows(self) -> np.ndarray:
+        """Raw cache rows, including the per-token scale word. Never requantize for transport."""
+        h, n, d = self.shape
+        rows = self.data.get("rows")
+        if rows is None or rows.dtype != np.uint8 or rows.shape != (h, n, token_head_bytes(self.encoding, d)):
+            raise ValueError(f"invalid {self.encoding} rows for {self.shape}")
+        return rows
+
     def decode(self) -> np.ndarray:
         """Exact float32 value of the stored bytes, in HF head-dim order, rotation removed."""
         e = self.encoding
@@ -74,6 +84,8 @@ class EncodedTensor:
             x = codecs.bf16_bits_to_f32(self.data["x"])
         elif e == F8E4M3:
             x = codecs.f8e4m3_decode(self.data["x"]) * self.data["scale"][:, None, None]
+        elif e in PER_TOKEN_HEAD:
+            x = codecs.token_head_dequantize(self.token_head_rows(), e)
         elif e == Q8_0:
             x = codecs.q8_0_dequantize(self.data["d"], self.data["qs"])
         elif e == MLX_AFFINE:
@@ -107,6 +119,10 @@ def encode(x: np.ndarray, encoding: str, dim_order: str = rope.HF, hadamard: int
         scale = np.asarray(params.get("scale", np.ones(x.shape[0])), dtype=np.float32)
         t.data["scale"] = scale
         t.data["x"] = codecs.f8e4m3_encode(x / scale[:, None, None])
+    elif encoding in PER_TOKEN_HEAD:
+        if dim_order != rope.HF or hadamard or params:
+            raise ValueError(f"{encoding} requires HF order and no extra format parameters")
+        t.data["rows"] = codecs.token_head_quantize(x, encoding)
     elif encoding == Q8_0:
         t.data["d"], t.data["qs"] = codecs.q8_0_quantize(x)
     elif encoding == MLX_AFFINE:

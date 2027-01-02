@@ -75,6 +75,32 @@ def upstream_codec(source, monkeypatch):
     return sr
 
 
+def test_sandrunes_mixed_token_head_frames(upstream_codec):
+    """SandRunes frames opaque CHUNKs; NeuralSplice interprets and re-emits their rows."""
+    pytest.importorskip("numpy")
+    desc = {"version": 1, "model_id": "mixed", "n_layer": 1, "n_head_kv": 2,
+            "head_dim": 4, "head_dim_v": 8, "n_tokens": 2, "pos0": 0, "rope_style": "split_half",
+            "rope_theta": 1e4, "k": {"encoding": "int8_per_token_head"}, "v": {"encoding": "int4_per_token_head"}}
+    k = b"".join(struct.pack("<4bf", -128, -1, i, 127, i + 1) for i in range(4))
+    v = b"".join(struct.pack("<II", 0xFE765410, 0x3F800000 + i) for i in range(4))
+    stream = upstream_codec.encode_xkv1_stream(desc, [(0, 0, 0, 2, k), (0, 1, 0, 2, v)], tokens=[11, 19])
+    xkv = Path(__file__).resolve().parents[2] / "xkv-bridge"
+    result = subprocess.run([sys.executable, "-c", """
+import sys
+from xkv import wire
+
+seq = wire.read(sys.stdin.buffer.read())
+assert seq.k[0].decode()[1, 1, 0] == -512 and seq.v[0].decode()[1, 1, 1] == -2
+w = wire.Writer(lambda parts: sys.stdout.buffer.write(b"".join(parts)), seq.desc)
+w.tokens(seq.tokens)
+w.layer(0, seq.k[0], seq.v[0], 2)
+w.end()
+"""], env={**os.environ, "PYTHONPATH": str(xkv)}, input=stream, stdout=subprocess.PIPE, check=True, timeout=10)
+    received = upstream_codec.decode_xkv1_stream(result.stdout)
+    assert received["tokens"] == [11, 19]
+    assert received["chunks"] == {(0, 0): [(0, 2, k)], (0, 1): [(0, 2, v)]}
+
+
 def test_sandrunes_xkv_in_ocxl_round_trip(upstream_codec, tmp_path):
     sr = upstream_codec
     desc = {"version": 1, "model_id": "fixture", "n_layer": 1, "n_head_kv": 1,

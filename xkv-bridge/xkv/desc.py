@@ -20,11 +20,23 @@ VERSION = 1
 FRAME = struct.Struct("<4sBBHIIQ")  # magic, type, flags, reserved, seq, crc32, payload_len
 STATE_HEAD = struct.Struct("<II")  # model layer, kind (index in STATE_KINDS)
 STATE_KINDS = ("conv", "delta")
-ENCODINGS = ("f32", "f16", "bf16", "f8e4m3", "q8_0", "mlx_affine")
+INT8_PER_TOKEN_HEAD = "int8_per_token_head"
+INT4_PER_TOKEN_HEAD = "int4_per_token_head"
+PER_TOKEN_HEAD = (INT8_PER_TOKEN_HEAD, INT4_PER_TOKEN_HEAD)
+ENCODINGS = ("f32", "f16", "bf16", "f8e4m3", "q8_0", "mlx_affine", *PER_TOKEN_HEAD)
 SCALE_DTYPES = ("f16", "bf16", "f32")
 MAX_DESCRIPTOR_BYTES = 1 << 20
 MAX_EXTRA_KEYS = 64
 MAX_EXTRA_DEPTH = 4
+
+
+def token_head_bytes(encoding: str, d: int) -> int:
+    """Codes followed by one inline little-endian scale word, without padding."""
+    if encoding == INT8_PER_TOKEN_HEAD:
+        return d + 4
+    if encoding != INT4_PER_TOKEN_HEAD or d % 2:
+        raise ValueError("int4_per_token_head requires an even head dimension")
+    return d // 2 + 4
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
@@ -308,7 +320,11 @@ def _validate_tensor_format(raw, head_dim: int) -> TensorFormat:
         raise ValueError("bits must be a non-negative integer")
     if not isinstance(fmt.scale_dtype, str):
         raise ValueError("scale_dtype must be a string")
-    if fmt.encoding == "mlx_affine":
+    if fmt.encoding in PER_TOKEN_HEAD:
+        token_head_bytes(fmt.encoding, head_dim)
+        if fmt != TensorFormat(fmt.encoding):
+            raise ValueError(f"{fmt.encoding} requires HF order and no extra format parameters")
+    elif fmt.encoding == "mlx_affine":
         if fmt.group_size < 1 or head_dim % fmt.group_size != 0:
             raise ValueError("mlx_affine group_size must be a positive integer dividing head_dim")
         if fmt.bits not in (2, 4, 8) or (head_dim * fmt.bits) % 32 != 0:
