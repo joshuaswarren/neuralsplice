@@ -93,3 +93,34 @@ jobs:
           name: coreglass-spec-report
           path: ${{ runner.temp }}/coreglass-spec-report.json
           if-no-files-found: ignore
+
+  # Numerics and rounding spec receipts pin the reviewed Coreglass numerics/rounding pack
+  # (specs/numerics.json), COREGLASS_PIN_SHA, refresh date (90-day window), and watched
+  # rounding sources (ls_strata_q4_loop.h, tools/coreglass_q4_f16.cpp). Removing or staling
+  # the receipt fails this job on every PR.
+  coreglass-numerics-spec-receipts:
+    runs-on: [self-hosted]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: fetch the pinned coreglass (numerics spec pack)
+        run: |
+          set -euo pipefail
+          coreglass="${RUNNER_TEMP:?}/coreglass"
+          rm -rf "$coreglass"
+          git init -q "$coreglass"
+          git -C "$coreglass" fetch -q --depth 1 https://github.com/joshuaswarren/coreglass.git "$COREGLASS_PIN_SHA"
+          git -C "$coreglass" checkout -q --detach FETCH_HEAD
+
+      - name: Coreglass numerics and rounding spec receipt (missing or stale fails)
+        run: |
+          set -euo pipefail
+          python3 tools/ci_coreglass_numerics_receipt.py \
+            --coreglass "${RUNNER_TEMP:?}/coreglass"
