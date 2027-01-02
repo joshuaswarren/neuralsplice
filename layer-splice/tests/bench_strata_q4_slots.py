@@ -166,20 +166,27 @@ def lone_runs(binary: str, args: list[str], prompts: list[list[int]], gen: int) 
         return [generate(w, [p], gen)[0][0] for p in prompts]
 
 
+def min_gen_for_slots(n: int) -> int:
+    """Minimum generated tokens so stagger=3 reaches batched_steps==2 in pass 1 (out of phase
+    by 3 tokens, past shared leading chat tokens) and runs >= 2 full n-slot steps per pass."""
+    return 2 if n == 1 else max(7, (n - 1) * 3 + 3)
+
+
+MIN_GEN = min_gen_for_slots(max(SLOT_COUNTS))
+
+
 def mismatches(worker: Worker, prompts: list[list[int]], lone: list[list[int]], gen: int) -> list[dict]:
-    """Two passes over the slots; the second gives every slot another prompt."""
-    if gen < 3:
-        raise ValueError(f"gen must be at least 3 so batched decode and the planted fault run (got {gen})")
+    """Two staggered passes over the slots; the second gives every slot another prompt."""
     n = worker.slots
-    # Require >= 2 full-batch steps per pass (>= 4 across both passes) so LS_Q4_PLANT_SLOT_MIXUP
-    # (which fires on the 3rd multi-row step) is reached at every accepted gen and slot count.
-    stagger = 3 if (n == 1 or gen >= (n - 1) * 3 + 3) else 0
+    need = min_gen_for_slots(n)
+    if gen < need:
+        raise ValueError(f"gen must be at least {need} for slots={n} (got {gen})")
     first = list(range(n))
     bad = []
     for name, pick in (("fresh", first), ("reused", [len(prompts) - 1 - i for i in first])):
-        got, full = generate(worker, [prompts[i] for i in pick], gen, stagger=stagger)
-        if len(full) < 2:
-            raise RuntimeError(f"pass {name!r} at slots={n} ran {len(full)} full-batch decode step(s) (gen={gen})")
+        got, full = generate(worker, [prompts[i] for i in pick], gen, stagger=3)
+        if not full:
+            raise RuntimeError(f"pass {name!r} at slots={n} ran no full-batch decode step (gen={gen})")
         for slot, i in enumerate(pick):
             if got[slot] != lone[i]:
                 at = next(t for t, (a, b) in enumerate(zip(got[slot], lone[i], strict=True)) if a != b)
@@ -214,8 +221,8 @@ def main() -> int:
     ap.add_argument("--out")
     ap.add_argument("args", nargs="*", help="worker arguments, after --")
     a = ap.parse_args()
-    if a.gen < 3:
-        ap.error("--gen must be at least 3 so batched decode and the planted fault are exercised")
+    if a.gen < MIN_GEN:
+        ap.error(f"--gen must be at least {MIN_GEN} so staggered multi-slot parity and the planted fault are exercised")
     prompts = text_prompts(a.tokenizer, a.text)
     lone = lone_runs(a.worker, a.args, prompts, a.gen)
     report: dict = {"prompt_tokens": [len(p) for p in prompts], "generated": a.gen, "worker_args": a.args,

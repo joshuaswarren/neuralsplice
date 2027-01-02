@@ -384,60 +384,73 @@ def test_slot_batch_limit_respects_max_tokens(build):
     assert "std::min(slots(), batch_limit())" in adapter
 
 
-def test_bench_mismatches_exercises_batch_at_small_gen_and_rejects_under_3(build):
-    """gen < 3 is refused; small accepted gen values exercise full-batch steps and catch
-    both a broken multi-row worker and the real LS_Q4_PLANT_SLOT_MIXUP build."""
-    lone_3 = [_reference_tokens(p, 3) for p in PROMPTS]
+def test_bench_mismatches_enforces_staggered_min_gen_and_catches_shared_prefix_swap(build):
+    """gen below min_gen_for_slots(n) / MIN_GEN is refused; at MIN_GEN, staggered parity
+    catches both a corrupted multi-row worker and the one-shot planted swap on the
+    committed GB10 parity.json workload (whose prompts share leading <think> IDs)."""
+    import json
 
-    class BrokenBatchWorker:
-        slots = 4
-
-        def __init__(self):
-            self.kv: dict[int, list[int]] = {}
-            self.multi_row_steps = 0
-
-        def reset(self, slot: int) -> None:
-            self.kv[slot] = []
-
-        def prefill(self, slot: int, ids: list[int]) -> int:
-            self.kv[slot] = list(ids)
-            nxt = _reference_tokens(self.kv[slot], 1)[0]
-            self.kv[slot].append(nxt)
-            return nxt
-
-        def step(self, slots: list[int], ids: list[int]) -> list[int]:
-            if len(slots) > 1:
-                self.multi_row_steps += 1
-                return [0 for _ in slots]
-            out = []
-            for s, tok in zip(slots, ids, strict=True):
-                nxt = _reference_tokens(self.kv[s], 1)[0]
-                self.kv[s].append(nxt)
-                out.append(nxt)
-            return out
-
-    bw = BrokenBatchWorker()
-    for bad_gen in (1, 2):
-        with pytest.raises(ValueError, match="at least 3"):
-            q4.mismatches(bw, PROMPTS, lone_3, gen=bad_gen)
+    for bad_gen in (1, 2, 6, q4.MIN_GEN - 1):
         res = subprocess.run(
             [sys.executable, str(TESTS / "bench_strata_q4_slots.py"),
              "--worker", "unused", "--tokenizer", "unused", "--text", "unused", "--gen", str(bad_gen)],
             capture_output=True, text=True,
         )
         assert res.returncode == 2
-        assert "--gen must be at least 3" in res.stderr
+        assert f"--gen must be at least {q4.MIN_GEN}" in res.stderr
 
-    bad = q4.mismatches(bw, PROMPTS, lone_3, gen=3)
-    assert bw.multi_row_steps >= 4
-    assert len(bad) == 8  # every slot in both passes failed the corrupted batched step
+    # Per-slot minimum boundary: gen < min_gen_for_slots(n) raises ValueError;
+    # gen == min_gen_for_slots(n) passes on the normal worker and catches the real planted build.
+    for slots in q4.SLOT_COUNTS[1:]:
+        need = q4.min_gen_for_slots(slots)
+        ref_need = [_reference_tokens(p, need) for p in PROMPTS]
+        with q4.Worker(build["worker"], slots, []) as w:
+            with pytest.raises(ValueError, match=f"at least {need}"):
+                q4.mismatches(w, PROMPTS, ref_need, gen=need - 1)
+            assert q4.mismatches(w, PROMPTS, ref_need, gen=need) == []
+        with q4.Worker(build["planted"], slots, []) as w:
+            assert q4.mismatches(w, PROMPTS, ref_need, gen=need)
 
-    # Real planted build must be caught at both small-gen boundaries: gen=3 across
-    # slots=2/4/8 and the slots=2 stagger boundary at gen=5 (unstaggered) and gen=6 (staggered).
-    for gen, slot_list in ((3, q4.SLOT_COUNTS[1:]), (5, (2,)), (6, (2,))):
-        ref = [_reference_tokens(p, gen) for p in PROMPTS]
-        for slots in slot_list:
-            with q4.Worker(build["worker"], slots, []) as w:
-                assert q4.mismatches(w, PROMPTS, ref, gen) == []
-            with q4.Worker(build["planted"], slots, []) as w:
-                assert q4.mismatches(w, PROMPTS, ref, gen)
+    # Replay the committed GB10 parity.json sequences (shared leading tokens 248068/248069
+    # and 248068/760/1156) with the exact one-shot swap at batched_steps == 2.
+    parity_path = TESTS.parents[1] / "receipts/2027-01-02-gb10-strata-q4-slots/parity.json"
+    parity = json.loads(parity_path.read_text(encoding="utf-8"))
+    lone_gpu = [seq[: q4.MIN_GEN] for seq in parity["lone_ids"]]
+    fake_prompts = [[1000 + i] for i in range(len(lone_gpu))]
+
+    class ReceiptReplayWorker:
+        def __init__(self, slots: int, plant_swap: bool):
+            self.slots = slots
+            self.plant_swap = plant_swap
+            self.state: dict[int, tuple[int, int, bool]] = {}  # slot -> (prompt_idx, pos, poisoned)
+            self.batched_steps = 0
+
+        def reset(self, slot: int) -> None:
+            self.state.pop(slot, None)
+
+        def prefill(self, slot: int, ids: list[int]) -> int:
+            idx = ids[0] - 1000
+            self.state[slot] = (idx, 1, False)
+            return lone_gpu[idx][0]
+
+        def step(self, slots: list[int], ids: list[int]) -> list[int]:
+            targets = list(slots)
+            if self.plant_swap and len(slots) > 1 and self.batched_steps == 2:
+                targets[0], targets[1] = targets[1], targets[0]
+            out = []
+            for target_slot, tok in zip(targets, ids, strict=True):
+                idx, pos, poisoned = self.state[target_slot]
+                expected_in = lone_gpu[idx][pos - 1]
+                if tok != expected_in:
+                    poisoned = True
+                nxt = (lone_gpu[idx][pos] ^ 1) if poisoned else lone_gpu[idx][pos]
+                self.state[target_slot] = (idx, pos + 1, poisoned)
+                out.append(nxt)
+            if len(slots) > 1:
+                self.batched_steps += 1
+            return out
+
+    for slots in q4.SLOT_COUNTS[1:]:
+        assert q4.mismatches(ReceiptReplayWorker(slots, False), fake_prompts, lone_gpu, gen=q4.MIN_GEN) == []
+        caught = q4.mismatches(ReceiptReplayWorker(slots, True), fake_prompts, lone_gpu, gen=q4.MIN_GEN)
+        assert caught, f"planted swap not caught on parity.json replay at slots={slots}"
