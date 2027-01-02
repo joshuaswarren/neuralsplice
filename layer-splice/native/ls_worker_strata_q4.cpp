@@ -75,6 +75,11 @@ static void print_capabilities() {
 #else
     const bool eng = false;
 #endif
+#ifdef Q4LITE_BATCH_EXACT_ROWS
+    const bool batch_exact = true;
+#else
+    const bool batch_exact = false;
+#endif
     printf("engine=strata\n");
     printf("abi=lsp1.1\n");
     printf("family=qwen4exp\n");
@@ -89,7 +94,7 @@ static void print_capabilities() {
     printf("cap=commit_trim %s\n",        eng ? "commit boundary + RESET only (mid-sequence trims refused)" : "stub");
     printf("cap=root %s\n",               eng ? "supported (worker-local prefix LRU)" : "stub");
     printf("cap=kv_precision %s\n",       eng ? "supported (fp16, int8)" : "stub");
-    printf("cap=slots %s\n",              eng ? "supported (--slots 2..16: greedy, no drafter, no prefix cache)" : "stub");
+    printf("cap=slots %s\n",              ls_q4_slots_cap(eng, batch_exact));
     printf("cap=pieces %s\n",             "supported (inline LSP1_HAS_PIECES with --tokenizer)");
     printf("wire=tokens [1,S] u32; argmax [1,1] u32 (+[1,1,V] fp16 on SEND_LOGITS); managed [1,emit,1] u32 + stats [1,6,1] u32\n");
 }

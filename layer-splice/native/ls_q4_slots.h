@@ -19,6 +19,13 @@
 // The engine's logits buffer holds 16 rows, one per slot of a batched step.
 #define LS_Q4_MAX_SLOTS 16
 
+static inline const char * ls_q4_slots_cap(bool has_engine, bool has_batch_exact) {
+    if (!has_engine) return "stub";
+    return has_batch_exact
+        ? "supported (--slots 2..16: greedy, no drafter, no prefix cache)"
+        : "requires-strata-q4-batch-exact.patch";
+}
+
 struct LsQ4SlotTable {
     struct Slot {
         bool live = false;

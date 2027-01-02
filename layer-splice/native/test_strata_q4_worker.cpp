@@ -425,6 +425,23 @@ static void t_refusals() {
         th.join();
         CHECK(died.find("cannot rewind committed KV") != std::string::npos, "commit trim refusal: %s", died.c_str());
     }
+    // LSP1_SLOTS records (reset or token) must be refused on the --slots 1 loop.
+    for (const uint32_t fl : { LSP1_SLOTS | LSP1_COMMIT | LSP1_RESET, LSP1_SLOTS }) {
+        Pipe pipe(fl == LSP1_SLOTS ? "slots-tok" : "slots-rst");
+        FakeQ4Engine eng;
+        PieceTable pt;
+        std::string died;
+        std::thread th([&] {
+            try { ls_strata_q4_serve(eng, pipe.r_in, pipe.w_out, pt, {}); }
+            catch (const LsQ4Refusal & r) { died = r.msg; }
+        });
+        uint32_t words[2] = { fl == LSP1_SLOTS ? 0u : UINT32_MAX, 1u };
+        uint32_t sh[3] = { 1, 2, 0 };
+        lsp1_produce(pipe.w_in, words, sizeof(words), sh, fl, false);
+        th.join();
+        CHECK(died.find("LSP1_SLOTS requires --slots > 1") != std::string::npos,
+              "slots refusal (flags=0x%x): %s", fl, died.c_str());
+    }
 }
 
 static int serve_mode(int argc, char ** argv) {

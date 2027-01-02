@@ -443,6 +443,9 @@ static LsStrataQ4Stats ls_strata_q4_serve(Eng & eng, lsp1_channel * in, lsp1_cha
         if (stop && *stop) return st;
         const bool pending_end = (flags & LSP1_END_OF_SESSION) != 0;
 
+        if (flags & LSP1_SLOTS)
+            LS_STRATA_Q4_DIE("LSP1_SLOTS requires --slots > 1");
+
         if (flags & LSP1_COMMIT) {
             const uint32_t n_trim = *reinterpret_cast<const uint32_t *>(buf.data());
             if ((flags & LSP1_RESET) || n_trim == UINT32_MAX) {
