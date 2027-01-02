@@ -10,13 +10,14 @@ import shlex
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from verify import cli, client, gates_core, kl_eval
+from verify import cli, client, gates_core, gates_served, kl_eval
 from verify.mock_server import FAULTS, Mock
 
 
@@ -255,6 +256,18 @@ class ThirteenGateHarnessTests(unittest.TestCase):
             with cli.stand_in(given, fault="hashes") as bad, contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(["gate", "--url", bad.url, "--hashes", str(p), "--only", "hashes"]), 1)
 
+    def test_nondeterminism_fails_closed_when_load_overlap_is_unreported(self):
+        table = gates_core.sample_table()
+        replies = [client.Reply(200, sha256="a" * 64, tokens=4, text="same") for _ in range(16)]
+
+        class _FakeClient:
+            def together(self, *_args, **_kwargs):
+                return replies, None
+
+        res = gates_core.nondeterminism(_FakeClient(), table, n=8)
+        self.assertFalse(res.passed)
+        self.assertIn("load", res.line.lower())
+
     def test_parity_gates_fail_closed_without_cache_or_prompt_evidence(self):
         class _FakeClient:
             def __init__(self, replies):
@@ -285,6 +298,33 @@ class ThirteenGateHarnessTests(unittest.TestCase):
         with Mock(name="stale-img", supports_vision=True, ignore_image_content=True, delay=0.002, chunk_delay=0.0002, prefill_tps=4000.0) as m:
             res = cli.gates(given, m.url, ["image_prefix_cache"], echo=False)[0]
             self.assertFalse(res.passed, "stale image KV reuse must fail closed")
+
+    def test_image_prefix_cache_fails_when_text_baseline_turn_fails(self):
+        def row(ok=True, **kw):
+            base = {
+                "ok": ok,
+                "status": 200 if ok else 500,
+                "content": "Ack.",
+                "error": "boom" if not ok else None,
+                "ttft_s": 0.01,
+                "prompt_tokens": 100,
+                "cached_tokens": 80,
+            }
+            base.update(kw)
+            return base
+
+        replies = [
+            row(ttft_s=0.10, prompt_tokens=100, cached_tokens=0),
+            row(ok=False),
+            row(ttft_s=0.01, prompt_tokens=120, cached_tokens=80, content="Red."),
+            row(prompt_tokens=150, cached_tokens=120),
+            row(prompt_tokens=120, cached_tokens=60),
+            row(prompt_tokens=150, cached_tokens=100),
+        ]
+        with mock.patch.object(gates_served, "chat_request", side_effect=replies):
+            res = gates_served.image_prefix_cache_gate("http://127.0.0.1:1", "mock", mock=True)
+        self.assertFalse(res.passed)
+        self.assertIn("turn2", res.line)
 
     def test_ci_workflow_runs_on_every_pr_without_path_filters(self):
         workflow = (REPO_ROOT / ".github" / "workflows" / "verify-harness.yaml").read_text(encoding="utf-8")

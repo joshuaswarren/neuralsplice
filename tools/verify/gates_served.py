@@ -333,7 +333,9 @@ def image_prefix_cache_gate(url: str, model: str | None = None, mock: bool = Fal
     t3_msgs = [*base_msgs, asst1, mm_a]
     t3 = chat_request(url, m, {"messages": t3_msgs, "temperature": 0.0, "max_tokens": 32}, 180.0, stream=True)
     t1_ttft, t1_pt, t2_c = float(t1.get("ttft_s") or 0.0), int(t1.get("prompt_tokens") or 0), t2.get("cached_tokens")
-    if t2.get("ok") and t2_c is not None and t1_pt > 0 and t2_c < max(1, int(t1_pt * 0.5)):
+    if not t2.get("ok"):
+        failures.append(f"turn2 baseline failed: {t2.get('error')}")
+    elif t2_c is not None and t1_pt > 0 and t2_c < max(1, int(t1_pt * 0.5)):
         failures.append(f"turn2 baseline cached_tokens={t2_c} < {max(1, int(t1_pt * 0.5))}")
     if t3.get("ok"):
         mode = "vision"
