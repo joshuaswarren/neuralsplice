@@ -77,6 +77,7 @@ PR198_FNV64 = [
 ]
 
 PREFILL = re.compile(r"prefill pos=(\d+) reused=(\d+) ms=([\d.]+)")
+KV_FORMAT_LINE = re.compile(r"\bkv_format=(fp16|int8)\b")
 OPT_IN_VARS = ("STRATA_Q4_PANEL_HASH", "LS_MANAGED_REFLEX", "STRATA_SELECT_TC_V2",
                "STRATA_NV8211", "STRATA_SM86_PERF")
 
@@ -193,17 +194,52 @@ def kill_group(p):
             pass
 
 
+def managed_env(a, tmp):
+    env = dict(clean_env(), TMPDIR=str(tmp))
+    for key, path in (("SPLICE_CORE_BIN", getattr(a, "splice_core", None)),
+                      ("LS_STRATA_Q4_BIN", getattr(a, "worker_bin", None)),
+                      ("LS_STRATA_TOKENIZER", getattr(a, "tokenizer", None))):
+        if path:
+            env[key] = str(Path(path).resolve())
+    return env
+
+
+def resolve_kv_format(a, tmp) -> str:
+    """Return 'fp16' or 'int8' so plain and managed arms share identical KV precision."""
+    explicit = getattr(a, "kv", None)
+    if explicit in ("fp16", "int8"):
+        return explicit
+    splice_bin = getattr(a, "splice_bin", None)
+    if not splice_bin:
+        return "fp16"
+    done = subprocess.run(
+        [str(splice_bin), "up", str(a.model), "--dry-run"],
+        env=managed_env(a, tmp), capture_output=True, text=True, check=False, timeout=600)
+    if done.returncode or "{" not in done.stdout:
+        raise RuntimeError(f"{splice_bin} up --dry-run exited {done.returncode}: {done.stderr[-400:]}")
+    plan = json.loads(done.stdout[done.stdout.index("{"):])
+    return "int8" if plan.get("kv_cache", {}).get("k") == "int8" else "fp16"
+
+
+def detect_log_kv_format(log_path: Path, default: str = "fp16") -> str:
+    """Read `kv_format=fp16|int8` from a worker startup log, falling back to `default`."""
+    try:
+        m = KV_FORMAT_LINE.search(log_path.read_text(errors="replace"))
+    except OSError:
+        return default
+    return m.group(1) if m else default
+
+
 def start_managed(a, tmp, tag="warm"):
     """Run `splice up` with the same explicit artifacts as the plain reference."""
-    env = dict(clean_env(), TMPDIR=str(tmp))
-    for key, path in (("SPLICE_CORE_BIN", a.splice_core), ("LS_STRATA_Q4_BIN", a.worker_bin),
-                      ("LS_STRATA_TOKENIZER", a.tokenizer)):
-        if path:
-            env[key] = str(path.resolve())
+    env = managed_env(a, tmp)
+    argv = [str(a.splice_bin), "up", str(a.model), "--port", str(a.port)]
+    if getattr(a, "kv", "auto") in ("fp16", "int8"):
+        argv.extend(["--kv", a.kv])
     srv_log = Path(a.out) / f"server-{tag}.log"
     with srv_log.open("wb") as f:
         p = subprocess.Popen(
-            [str(a.splice_bin), "up", str(a.model), "--port", str(a.port)],
+            argv,
             env=env,
             stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
     return [p], srv_log
@@ -252,6 +288,8 @@ def start_plain(a, tmp):
                    "--parts", "all", "--first", "--last", "--no-draft",
                    "--n-ctx", str(STRATA_CONTEXT), "--vram-reserve-mib", "4000",
                    "--ready-file", str(ready_file), "--tokenizer", str(a.tokenizer)]
+    if resolve_kv_format(a, tmp) == "int8":
+        worker_argv.append("--kv-int8")
     p_worker = subprocess.Popen(worker_argv, env=clean_env(),
                               stdout=(Path(a.out) / "worker-plain.log").open("wb"),
                               stderr=subprocess.STDOUT, start_new_session=True)
@@ -365,8 +403,15 @@ def plain_reference(a, prompts):
                 kill_group(p)
 
 
-def compare_panel(managed, plain_ids):
-    """Compare raw IDs and the published 12-prompt hashes independently."""
+def compare_panel(managed, plain_ids, *, kv_format="fp16"):
+    """Compare raw IDs and the published 12-prompt FP16 hashes independently.
+
+    PR198_FNV64 hashes were captured under FP16 KV. Under INT8 KV, rounding
+    differences against FP16 are expected, so when a matched INT8 plain arm is
+    present `pr198_match` is recorded without failing the gate while exact
+    raw-ID parity against `plain_ids` remains strictly gated.
+    """
+    gate_pr198 = not (kv_format == "int8" and plain_ids is not None)
     rows, differing = [], []
     for pi, (name, ids) in enumerate(managed.items()):
         row = {"prompt": name, "n": len(ids), "fnv64": fnv64_strata(ids)}
@@ -381,15 +426,16 @@ def compare_panel(managed, plain_ids):
                                   "managed_token": ids[idx] if idx < len(ids) else None})
         if name != "watchdog-probe":
             row["pr198_match"] = row["fnv64"] == PR198_FNV64[pi]
-            if not row["pr198_match"]:
+            if not row["pr198_match"] and gate_pr198:
                 differing.append({"prompt": name, "fnv64": row["fnv64"],
                                   "note": "managed output != strata-q4-lite reference"})
         rows.append(row)
     return rows, differing
 
 
-def leg_short_panel(a, prompts, plain_ids):
-    rows, differing = compare_panel(collect_panel(a.port, a.model_name, prompts), plain_ids)
+def leg_short_panel(a, prompts, plain_ids, *, kv_format="fp16"):
+    rows, differing = compare_panel(collect_panel(a.port, a.model_name, prompts),
+                                    plain_ids, kv_format=kv_format)
     _, stats = http_get_json(a.port, "/v1/splice/stats")
     spec = stats.get("spec", {}) if isinstance(stats, dict) else {}
     if not isinstance(spec, dict):
@@ -403,6 +449,7 @@ def leg_short_panel(a, prompts, plain_ids):
 
     fnv_hits = sum(1 for r in rows[:12] if r.get("pr198_match"))
     return {"panel": rows, "differing": differing,
+            "kv_format": kv_format,
             "cross_binary_fnv64": f"{fnv_hits}/12",
             "spec_offered": offered, "spec_accepted": accepted, "error": error}
 
@@ -526,6 +573,9 @@ def main(argv=None):
     p.add_argument("--plain-port", type=int, default=18292)
     p.add_argument("--plain", action=argparse.BooleanOptionalAction, default=True,
                    help="run the plain-door arm for per-position divergence")
+    p.add_argument("--kv", choices=("auto", "fp16", "int8"), default="auto",
+                   help="KV cache precision for both plain and managed arms "
+                        "(default: auto, matching `splice up --dry-run`)")
     p.add_argument("--hits", type=int, default=8,
                    help="expected long-cache hits at 240K (Wiktor's run: 44)")
     p.add_argument("--legs", default=",".join(LEGS))
@@ -557,6 +607,7 @@ def main(argv=None):
 
     procs = []
     stage0 = None
+    managed_kv = a.kv if a.kv in ("fp16", "int8") else "fp16"
 
     def run_leg(name):
         try:
@@ -571,7 +622,7 @@ def main(argv=None):
     runners = {
         "identity_alias": lambda: leg_identity_alias(a),
         "chat_transport": lambda: leg_chat_transport(a),
-        "short_panel": lambda: leg_short_panel(a, prompts, plain_ids),
+        "short_panel": lambda: leg_short_panel(a, prompts, plain_ids, kv_format=managed_kv),
         "long_cache": lambda: leg_long_cache(a, stage0, procs),
     }
     # Door-independent legs first: a managed-launch failure still records them.
@@ -609,6 +660,9 @@ def main(argv=None):
                                  "models": ids}
             logs = sorted(managed_tmp.glob("splice-*/stage0.log"))
             require(logs, "no worker stage0.log under the managed TMPDIR")
+            if a.kv == "auto":
+                managed_kv = detect_log_kv_format(logs[0], default="fp16")
+            result["managed"]["kv_format"] = managed_kv
             stage0 = logs[0].open()
         for name in selected:
             if name in live:

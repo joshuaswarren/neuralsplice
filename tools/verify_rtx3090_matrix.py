@@ -71,6 +71,23 @@ WARNING = re.compile(
     r"|^\[splice\] (?:skipping native candidate|.* token parity unavailable|.* exited; respawning"
     r"|launch or worker recovery failed|Neural Conductor: (?:not recorded|rolled back))")
 
+# Unconditional benign startup W lines emitted by pinned llama.cpp (fb8774a7)
+# on local loopback partial-offload runs with embedded NextN/MTP tensors (blk.40.*).
+BENIGN_STARTUP_WARNINGS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:\d+(?:\.\d+)+ )?W srv\s+server_setup: security: "
+        r"no API key is set and CORS allows all origins(?:\s+\(see https://\S+\))?$"
+    ),
+    re.compile(
+        r"^(?:\d+(?:\.\d+)+ )?W model has unused tensor blk\.40\.\S+ "
+        r"(?:\(size = \d+ bytes\) )?-- ignoring$"
+    ),
+    re.compile(
+        r"^(?:\d+(?:\.\d+)+ )?W resolve_fused_ops: layer \d+ is assigned to device CPU "
+        r"but fused top-k mask is assigned to device CUDA\d+(?:, .*)?$"
+    ),
+)
+
 
 # ---------------------------------------------------------------- run ------
 
@@ -95,6 +112,7 @@ def launch(a, name: str, out: Path):
                                             "venv_python": Path(sys.executable)})
         if name == "Q4-B1":
             return gate.start_managed(b, out, tag=name)[0], a.port, "", None
+        b.kv = "fp16"  # matrix wraps worker_bin with --kv-int8 directly below
         env["LS_STRATA_Q4_BIN"] = str(a.worker_bin.resolve())
         if plan(env, [a.splice_bin, "up", str(a.strata)])["kv_cache"]["k"] == "int8":
             b.worker_bin = out / "worker-int8"
@@ -291,13 +309,22 @@ def run(a) -> int:
 
 # -------------------------------------------------------------- check ------
 
+def is_warning(line: str, allow: list[str] | tuple[str, ...] = ()) -> bool:
+    """True when a log line is a non-benign warning not covered by --allow-warning."""
+    if not WARNING.search(line):
+        return False
+    if any(p.search(line) for p in BENIGN_STARTUP_WARNINGS):
+        return False
+    return not any(re.search(p, line) for p in allow)
+
+
 def warnings(folder: Path, allow: list[str]) -> tuple[int, list[str]]:
-    """(log lines read, warnings among them that no --allow-warning pattern covers)."""
+    """(log lines read, warnings among them that no benign or --allow-warning pattern covers)."""
     read, found = 0, []
     for log in sorted(folder.rglob("*.log")):
         for line in log.read_text(errors="replace").splitlines():
             read += 1
-            if WARNING.search(line) and not any(re.search(p, line) for p in allow):
+            if is_warning(line, allow):
                 found.append(f"{log.name}: {line[:200]}")
     return read, found
 

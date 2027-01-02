@@ -114,6 +114,84 @@ def test_plain_matches_managed_context_and_vram_reserve(tmp_path, monkeypatch):
     assert "drv2a:u32:1x262144;" in door[door.index("--chans") + 1]
     assert worker[worker.index("--vram-reserve-mib") + 1] == "4000"
     assert "--no-draft" in worker
+    assert "--kv-int8" not in worker
+
+
+def test_plain_matches_managed_int8_kv_from_dry_run_and_explicit_flag(tmp_path, monkeypatch):
+    def fake_run(argv, **kw):
+        assert argv == ["splice", "up", "m", "--dry-run"]
+        return argparse.Namespace(returncode=0, stdout='[splice] plan\n{"kv_cache": {"k": "int8", "v": "int8"}}\n', stderr="")
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(gate.subprocess, "Popen", lambda argv, **kwargs: argv)
+    monkeypatch.setattr(gate, "http_get_json", lambda *a, **kw: (200, {}))
+    monkeypatch.setattr(gate.time, "sleep", lambda _: None)
+
+    args = _ns(plain_port=28292, tok_port=28193, tokenizer="tok", repo=tmp_path,
+               venv_python="python", splice_core="core", worker_bin="worker",
+               splice_bin="splice", kv="auto", out=tmp_path)
+    (worker, _, _), _ = gate.start_plain(args, tmp_path)
+    assert "--kv-int8" in worker
+
+    # Explicit --kv fp16 skips dry-run and omits --kv-int8 on plain while forwarding --kv fp16 to managed.
+    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected dry-run")))
+    args_fp16 = _ns(plain_port=28292, tok_port=28193, tokenizer="tok", repo=tmp_path,
+                    venv_python="python", splice_core="core", worker_bin="worker",
+                    splice_bin="splice", kv="fp16", out=tmp_path)
+    (worker_fp16, _, _), _ = gate.start_plain(args_fp16, tmp_path)
+    assert "--kv-int8" not in worker_fp16
+    (managed_fp16,), _ = gate.start_managed(args_fp16, tmp_path)
+    assert managed_fp16[-2:] == ["--kv", "fp16"]
+
+    # Explicit --kv int8 passes --kv-int8 to plain and --kv int8 to managed.
+    args_int8 = _ns(plain_port=28292, tok_port=28193, tokenizer="tok", repo=tmp_path,
+                    venv_python="python", splice_core="core", worker_bin="worker",
+                    splice_bin="splice", kv="int8", out=tmp_path)
+    (worker_int8, _, _), _ = gate.start_plain(args_int8, tmp_path)
+    assert "--kv-int8" in worker_int8
+    (managed_int8,), _ = gate.start_managed(args_int8, tmp_path)
+    assert managed_int8[-2:] == ["--kv", "int8"]
+
+
+def test_compare_panel_int8_gates_matched_plain_parity_without_false_fp16_pr198_fail():
+    # Under matched INT8 KV, identical managed & plain tokens pass even though hashes differ from FP16 PR198_FNV64.
+    int8_ids = {f"p{i:02d}": [100 + i, 200 + i] for i in range(12)}
+    int8_ids["watchdog-probe"] = [1, 2, 3]
+    rows, differing = gate.compare_panel(int8_ids, int8_ids, kv_format="int8")
+    assert differing == []
+    assert all(row["first_divergence"] is None for row in rows)
+    assert all(row["pr198_match"] is False for row in rows[:12])
+
+    # Any real divergence between INT8 managed and INT8 plain still fails strictly.
+    bad_managed = dict(int8_ids, p03=[103, 999])
+    _, differing_bad = gate.compare_panel(bad_managed, int8_ids, kv_format="int8")
+    assert differing_bad == [{"prompt": "p03", "first_divergence": 1, "plain_token": 203, "managed_token": 999}]
+
+    # Under FP16 (or without a plain reference), PR198_FNV64 still gates strictly.
+    _, differing_fp16 = gate.compare_panel(int8_ids, int8_ids, kv_format="fp16")
+    assert len(differing_fp16) == 12
+    _, differing_no_plain = gate.compare_panel(int8_ids, None, kv_format="int8")
+    assert len(differing_no_plain) == 12
+
+
+def test_detect_log_kv_format_and_main_int8_short_panel(tmp_path, monkeypatch):
+    log = tmp_path / "stage0.log"
+    log.write_text("strata-q4: kv_format=int8 elastic_kv_full=2.6 GiB\n")
+    assert gate.detect_log_kv_format(log) == "int8"
+    assert gate.detect_log_kv_format(tmp_path / "missing.log") == "fp16"
+
+    prompts = tmp_path / "prompts.txt"
+    prompts.write_text("\n".join(f"{i + 1},{i + 2}" for i in range(12)) + "\n")
+    _fake_launch(monkeypatch, row="strata-q4: kv_format=int8 elastic_kv_full=2.6 GiB\n")
+    plain = object()
+    monkeypatch.setattr(gate, "start_plain", lambda args, tmp: ([plain], tmp / "plain.ready"))
+    monkeypatch.setattr(gate, "kill_group", lambda proc: None)
+    monkeypatch.setattr(gate, "http_post_json", lambda port, path, payload, **kw: (
+        {"choices": [{"token_ids": [77, 88, 99]}]}, 0.0))
+    legs = _run_panel(tmp_path, monkeypatch, prompts, "short_panel", 0)
+    assert legs["short_panel"]["ok"] is True
+    assert legs["short_panel"]["kv_format"] == "int8"
+    assert legs["short_panel"]["differing"] == []
 
 
 def test_watchdog_probe_is_text():
