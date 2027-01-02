@@ -115,6 +115,32 @@ def test_boundary_rounding_cannot_promote_subthreshold_measurements():
     assert c_checks["pass"] is False
     assert any("disagrees with derived" in m for m in c_checks["failures"])
 
+    # Sub-threshold worker-reported rate (114.50) must NOT be promoted even if decode_s implies 115.01.
+    promoted = gate.valid_fixture()
+    promoted["levels"]["8"] = gate._parse_worker_group(
+        {
+            "concurrency": 8,
+            "eo_slots": 8,
+            "slots": 8,
+            "active_slots": 8,
+            "identical": 8,
+            "total": 8,
+            "tokens_per_request": 128,
+            "prefill_s": 1.0,
+            "decode_s": (8 * 127) / 115.01,
+            "c1_wall_tps": 114.50 / 8.0,
+            "agg_wall_tps": 114.50,
+            "ttft_s": {"mean": 0.2, "p50": 0.2, "p95": 0.2, "max": 0.2, "per_request": [0.2] * 8},
+            "gpu_gib": 24.0,
+            "gpu_mem_source": "cuda-delta",
+        },
+        8,
+        require_hardware_metrics=True,
+    )
+    p_checks = gate.evaluate_receipt(promoted)
+    assert p_checks["pass"] is False
+    assert any("114.50" in m and "115.00" in m for m in p_checks["failures"])
+
     # Exact-at-floor and immediately-above-floor measurements must pass.
     at_floor = gate.valid_fixture()
     at_floor["levels"]["1"]["aggregate_tok_s"] = 60.0
@@ -152,6 +178,96 @@ def test_contradictory_parity_evidence_and_coverage_rejected():
     ratio_checks = gate.evaluate_receipt(ratio_doc)
     assert ratio_checks["pass"] is False
     assert any("parity.ratio" in m for m in ratio_checks["failures"])
+
+    # Failure in an extra requested concurrency level (e.g. c=3 in 1,2,3,4,8) must fail the gate.
+    extra_c = gate.valid_fixture()
+    extra_c["concurrencies"] = [1, 2, 3, 4, 8]
+    extra_c["eo.slots"]["3"] = 3
+    extra_c["levels"]["3"] = {
+        "concurrency": 3,
+        "eo.slots": 3,
+        "requests": 3,
+        "tokens_per_request": 128,
+        "aggregate_tok_s": 120.0,
+        "per_request_tok_s": 40.0,
+        "ttft_ms": {"mean": 250.0, "p50": 250.0, "p95": 250.0, "max": 250.0, "per_request": [250.0] * 3},
+        "gpu_gib": 22.8,
+        "gpu_mem_source": "cuda-delta",
+        "prefill_s": 0.75,
+        "decode_s": round((3 * 127) / 120.0, 9),
+        "parity": {
+            "identical": 2,
+            "total": 3,
+            "ratio": round(2 / 3, 6),
+            "pass": False,
+            "first_diff": {"prompt": 2, "token_index": 5, "solo_token": 11, "batch_token": 22},
+        },
+    }
+    extra_checks = gate.evaluate_receipt(extra_c)
+    assert extra_checks["pass"] is False
+    assert any("c=3" in m and "parity mismatch" in m.lower() for m in extra_checks["failures"])
+
+    # Contradictory worker slot fields (slots=1 / active_slots=1 for c=8) must be refused.
+    for bad_field in ("slots", "active_slots"):
+        with pytest.raises(gate.GateInputError, match=bad_field):
+            gate._parse_worker_group(
+                {
+                    "concurrency": 8,
+                    bad_field: 1,
+                    "eo_slots": 8,
+                    "identical": 8,
+                    "total": 8,
+                    "tokens_per_request": 128,
+                    "prefill_s": 1.0,
+                    "decode_s": 5.0,
+                    "ttft_s": {"mean": 0.2, "p50": 0.2, "p95": 0.2, "max": 0.2, "per_request": [0.2] * 8},
+                    "gpu_gib": 24.0,
+                    "gpu_mem_source": "cuda-delta",
+                },
+                8,
+                require_hardware_metrics=True,
+            )
+
+    # Hardware mode must reject missing per-request TTFT and unavailable GPU memory.
+    with pytest.raises(gate.GateInputError, match="ttft_s"):
+        gate._parse_worker_group(
+            {
+                "concurrency": 8,
+                "eo_slots": 8,
+                "identical": 8,
+                "total": 8,
+                "tokens_per_request": 128,
+                "prefill_s": 0.2,
+                "decode_s": 5.0,
+                "gpu_gib": 24.0,
+                "gpu_mem_source": "cuda-delta",
+            },
+            8,
+            require_hardware_metrics=True,
+        )
+    with pytest.raises(gate.GateInputError, match="attributable GPU memory"):
+        gate._parse_worker_group(
+            {
+                "concurrency": 8,
+                "eo_slots": 8,
+                "identical": 8,
+                "total": 8,
+                "tokens_per_request": 128,
+                "prefill_s": 0.2,
+                "decode_s": 5.0,
+                "ttft_s": {"mean": 0.2, "p50": 0.2, "p95": 0.2, "max": 0.2, "per_request": [0.2] * 8},
+                "gpu_gib": 8.0,
+                "gpu_mem_source": "unavailable",
+            },
+            8,
+            require_hardware_metrics=True,
+        )
+
+    # Unchanged nvidia-smi baseline must return None (not fabricate total baseline as delta).
+    sampler = gate.GpuMemorySampler(0)
+    sampler.baseline_mib = 8192.0
+    sampler.peak_mib = 8192.0
+    assert sampler.stop() is None
 
 
 def test_synthetic_and_invalid_provenance_rejected_by_default(tmp_path: Path):
@@ -468,6 +584,7 @@ doc = {{
             "per_request": [round(prefill_s / c, 6)] * c,
         }},
         "gpu_gib": round(20.0 + 0.5 * c, 3),
+        "gpu_mem_source": "cuda-delta",
         "state_mib": float(128 * c),
         "first_diff_prompt": 0 if ident != c else -1,
         "first_diff_tok": 1 if ident != c else -1,
@@ -487,6 +604,42 @@ sys.exit(0 if ident == c else 3)
 
     fake_model = tmp_path / "Qwen4-35B-A3B-Compact.strata"
     fake_model.write_bytes(b"stub")
+
+    # 1. On a non-DGX Spark host (e.g. x86_64 with no GB10 GPU), parity-test MUST fail closed
+    #    rather than fabricating host.target='dgx-spark'.
+    monkeypatch.setattr(gate, "_query_gpu_name", lambda _gpu: None)
+    monkeypatch.setattr(gate.platform, "machine", lambda: "x86_64")
+    x86_receipt = tmp_path / "x86-stub-receipt.json"
+    rc_x86 = gate.main(
+        [
+            "--mode",
+            "parity-test",
+            "--worker",
+            str(stub_worker),
+            "--model",
+            str(fake_model),
+            "--prompts",
+            str(PROMPTS),
+            "--concurrencies",
+            "1,2,4,8",
+            "--gen",
+            "32",
+            "--commit",
+            "1234567890abcdef1234567890abcdef12345678",
+            "--out",
+            str(x86_receipt),
+        ]
+    )
+    assert rc_x86 == 1
+    x86_doc = json.loads(x86_receipt.read_text(encoding="utf-8"))
+    assert x86_doc["verdict"] == "fail"
+    assert x86_doc["host"]["target"] != "dgx-spark"
+    assert any("aarch64" in m or "gb10" in m.lower() for m in x86_doc["checks"]["failures"])
+
+    # 2. On a DGX Spark host (Linux aarch64 + NVIDIA GB10), matched parity-test passes.
+    monkeypatch.setattr(gate.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(gate.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(gate, "_query_gpu_name", lambda _gpu: "NVIDIA GB10")
     out_receipt = tmp_path / "matched-receipt.json"
 
     rc = gate.main(
@@ -512,10 +665,39 @@ sys.exit(0 if ident == c else 3)
     assert rc == 0
     receipt = json.loads(out_receipt.read_text(encoding="utf-8"))
     assert receipt["verdict"] == "pass"
+    assert receipt["host"]["target"] == "dgx-spark"
+    assert receipt["host"]["gpu"] == "NVIDIA GB10"
     assert receipt["eo.slots"] == {"1": 1, "2": 2, "4": 4, "8": 8}
     assert receipt["levels"]["1"]["gpu_gib"] == 20.5
     assert receipt["levels"]["8"]["gpu_gib"] == 24.0
     assert receipt["levels"]["8"]["parity"]["identical"] == 8
+
+    # 3. Worker reporting contradictory top-level eo_slots=1 or total=16 must fail closed (exit 2).
+    bad_top_worker = tmp_path / "bad-top-ls-worker-strata-q4"
+    bad_top_worker.write_text(
+        stub_worker.read_text(encoding="utf-8").replace('"eo_slots": slots,', '"eo_slots": 1,', 1),
+        encoding="utf-8",
+    )
+    bad_top_worker.chmod(0o755)
+    rc_bad_top = gate.main(
+        [
+            "--mode",
+            "parity-test",
+            "--worker",
+            str(bad_top_worker),
+            "--model",
+            str(fake_model),
+            "--prompts",
+            str(PROMPTS),
+            "--concurrencies",
+            "1,2,4,8",
+            "--gen",
+            "32",
+            "--commit",
+            "1234567890abcdef1234567890abcdef12345678",
+        ]
+    )
+    assert rc_bad_top == 2
 
     # Now force parity failure via FAULT_INJECT inside stub: gate must exit 1 and write verdict=fail.
     failing_worker = tmp_path / "failing-ls-worker-strata-q4"

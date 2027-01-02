@@ -117,6 +117,58 @@ def _git_commit(cwd: Path = REPO_ROOT) -> str:
     return "unknown"
 
 
+def _query_gpu_name(gpu: int) -> str | None:
+    """Query nvidia-smi for the selected GPU's product name, or None if unavailable."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        done = subprocess.run(
+            [
+                smi,
+                "-i",
+                str(gpu),
+                "--query-gpu=name",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    for line in done.stdout.splitlines():
+        text = line.strip()
+        if text:
+            return text
+    return None
+
+
+def _is_dgx_spark_gpu_name(name: str | None) -> bool:
+    if not _is_nonempty_str(name):
+        return False
+    low = str(name).lower()
+    return "gb10" in low or "dgx spark" in low
+
+
+def _detect_hardware_host(gpu: int) -> dict[str, Any]:
+    """Inspect real host OS, ISA, and NVIDIA GPU identity rather than asserting dgx-spark."""
+    system = platform.system()
+    machine = platform.machine()
+    gpu_name = _query_gpu_name(gpu)
+    is_spark = system == "Linux" and machine in ("aarch64", "arm64") and _is_dgx_spark_gpu_name(gpu_name)
+    target = "dgx-spark" if is_spark else f"{system.lower()}-{machine.lower()}"
+    return {
+        "system": system,
+        "machine": machine,
+        "gpu": gpu_name,
+        "target": target,
+    }
+
+
 def _query_gpu_memory_mib(gpu: int) -> float | None:
     """Query nvidia-smi for current GPU memory usage in MiB, or None if unavailable."""
     smi = shutil.which("nvidia-smi")
@@ -185,11 +237,12 @@ class GpuMemorySampler:
         final_mib = _query_gpu_memory_mib(self.gpu)
         if final_mib is not None:
             self.peak_mib = final_mib if self.peak_mib is None else max(self.peak_mib, final_mib)
-        if self.peak_mib is None:
+        if self.peak_mib is None or self.baseline_mib is None:
             return None
-        if self.baseline_mib is not None and self.peak_mib > self.baseline_mib:
-            return round((self.peak_mib - self.baseline_mib) / 1024.0, 3)
-        return round(self.peak_mib / 1024.0, 3)
+        # Only a positive delta above the pre-launch baseline is attributable to this run.
+        if self.peak_mib <= self.baseline_mib:
+            return None
+        return round((self.peak_mib - self.baseline_mib) / 1024.0, 3)
 
 
 def _parse_worker_group(
@@ -197,11 +250,18 @@ def _parse_worker_group(
     expected_c: int,
     *,
     worker_failed: bool = False,
+    require_hardware_metrics: bool = False,
 ) -> dict[str, Any]:
     """Convert one worker parity/selftest group record into the canonical receipt level schema."""
     c = raw.get("concurrency", raw.get("slots"))
     if isinstance(c, bool) or not isinstance(c, int) or c != expected_c:
         raise GateInputError(f"worker group concurrency {c!r} != expected {expected_c}")
+
+    for slot_field in ("slots", "active_slots"):
+        if slot_field in raw:
+            sv = raw.get(slot_field)
+            if isinstance(sv, bool) or not isinstance(sv, int) or sv != expected_c:
+                raise GateInputError(f"c={expected_c}: worker group {slot_field} {sv!r} != expected {expected_c}")
 
     eo_slots = raw.get("eo_slots", raw.get("eo.slots"))
     if isinstance(eo_slots, bool) or not isinstance(eo_slots, int) or eo_slots < 1:
@@ -234,7 +294,8 @@ def _parse_worker_group(
     tokens_per_req = int(tokens_per_req_raw)
 
     # Derive canonical decode rates directly from raw measurements (gen - 1) / decode_s
-    # so rounding in native text serialization can never push a sub-threshold run across a floor.
+    # and conservatively take the minimum of derived and reported rates so neither
+    # rounding up nor a slightly lower reported rate can cross a mandatory floor.
     decoded_tokens = tokens_per_req - 1
     derived_per_req = float(decoded_tokens) / decode_sf
     derived_agg = float(expected_c) * derived_per_req
@@ -243,26 +304,32 @@ def _parse_worker_group(
     if agg_raw is not None:
         if not _is_finite_number(agg_raw) or float(agg_raw) <= 0.0:
             raise GateInputError(f"c={expected_c}: invalid aggregate_tok_s {agg_raw!r}")
-        if not _rates_consistent(float(agg_raw), derived_agg):
+        agg_raw_f = float(agg_raw)
+        if not _rates_consistent(agg_raw_f, derived_agg):
             raise GateInputError(
-                f"c={expected_c}: reported aggregate_tok_s {float(agg_raw):.6f} disagrees with "
+                f"c={expected_c}: reported aggregate_tok_s {agg_raw_f:.6f} disagrees with "
                 f"derived {derived_agg:.6f} ({expected_c}*{decoded_tokens}/{decode_sf:.9f})"
             )
-    aggregate_tok_s = derived_agg
+        aggregate_tok_s = min(derived_agg, agg_raw_f)
+    else:
+        aggregate_tok_s = derived_agg
 
     per_req_raw = raw.get("per_request_tok_s", raw.get("c1_wall_tps"))
     if per_req_raw is not None:
         if not _is_finite_number(per_req_raw) or float(per_req_raw) <= 0.0:
             raise GateInputError(f"c={expected_c}: invalid per_request_tok_s {per_req_raw!r}")
-        if not _rates_consistent(float(per_req_raw), derived_per_req):
+        per_req_raw_f = float(per_req_raw)
+        if not _rates_consistent(per_req_raw_f, derived_per_req):
             raise GateInputError(
-                f"c={expected_c}: reported per_request_tok_s {float(per_req_raw):.6f} disagrees with "
+                f"c={expected_c}: reported per_request_tok_s {per_req_raw_f:.6f} disagrees with "
                 f"derived {derived_per_req:.6f} ({decoded_tokens}/{decode_sf:.9f})"
             )
-    per_request_tok_s = derived_per_req
+        per_request_tok_s = min(derived_per_req, per_req_raw_f)
+    else:
+        per_request_tok_s = derived_per_req
 
-    # TTFT: prefer explicit ttft_s object with per_request array (or legacy ttft_ms);
-    # fall back to prefill_s with a minimum positive floor for sub-microsecond stub clocks.
+    # TTFT: hardware receipts require genuine per-request ttft_s measurements;
+    # synthetic offline tests may accept legacy prefill_s fallback.
     ttft_obj = raw.get("ttft_s")
     if isinstance(ttft_obj, Mapping):
         per_req_raw_ttft = ttft_obj.get("per_request")
@@ -270,6 +337,8 @@ def _parse_worker_group(
             raw_vals = [float(v) for v in per_req_raw_ttft if _is_finite_number(v)]
             if len(raw_vals) != expected_c or any(v < 0.0 for v in raw_vals):
                 raise GateInputError(f"c={expected_c}: negative or invalid ttft_s.per_request")
+            if require_hardware_metrics and any(v <= 0.0 for v in raw_vals):
+                raise GateInputError(f"c={expected_c}: hardware ttft_s.per_request must be strictly > 0")
             # Sub-microsecond stub clocks can report exact 0.0; floor to 1 ns
             # while still rejecting negative, NaN, Inf, or non-numeric values.
             per_req_s = [v if v > 0.0 else 1e-9 for v in raw_vals]
@@ -279,6 +348,8 @@ def _parse_worker_group(
         p50_s = float(ttft_obj["p50"]) if _is_finite_number(ttft_obj.get("p50")) and float(ttft_obj["p50"]) > 0.0 else _percentile(per_req_s, 0.50)
         p95_s = float(ttft_obj["p95"]) if _is_finite_number(ttft_obj.get("p95")) and float(ttft_obj["p95"]) > 0.0 else _percentile(per_req_s, 0.95)
         max_s = float(ttft_obj["max"]) if _is_finite_number(ttft_obj.get("max")) and float(ttft_obj["max"]) > 0.0 else max(per_req_s)
+    elif require_hardware_metrics:
+        raise GateInputError(f"c={expected_c}: hardware receipt requires explicit per-request ttft_s measurements")
     elif _is_finite_number(raw.get("ttft_ms")) and float(raw["ttft_ms"]) >= 0.0:
         mean_s = float(raw["ttft_ms"]) / 1000.0
         p50_s = mean_s
@@ -286,7 +357,7 @@ def _parse_worker_group(
         max_s = mean_s
         per_req_s = [round(mean_s, 6)] * expected_c
     else:
-        # Fallback for legacy workers that report prefill_s without per-request ttft_s.
+        # Fallback for legacy synthetic workers that report prefill_s without per-request ttft_s.
         mean_s = prefill_sf / float(expected_c) if expected_c > 1 else prefill_sf
         if mean_s <= 0.0:
             raise GateInputError(f"c={expected_c}: could not derive positive TTFT")
@@ -305,12 +376,20 @@ def _parse_worker_group(
     }
 
     gpu_gib = raw.get("gpu_gib")
+    gpu_mem_source = raw.get("gpu_mem_source")
     if gpu_gib is not None:
         if not _is_finite_number(gpu_gib) or float(gpu_gib) <= 0.0:
             raise GateInputError(f"c={expected_c}: invalid gpu_gib {gpu_gib!r}")
         gpu_gib_val: float | None = round(float(gpu_gib), 3)
     else:
         gpu_gib_val = None
+    if require_hardware_metrics and (
+        gpu_gib_val is None or gpu_mem_source in (None, "", "unavailable")
+    ):
+        raise GateInputError(
+            f"c={expected_c}: hardware receipt requires attributable GPU memory measurement "
+            f"(got gpu_gib={gpu_gib_val!r}, gpu_mem_source={gpu_mem_source!r})"
+        )
 
     first_diff_prompt = raw.get("first_diff_prompt", -1)
     first_diff_obj = (
@@ -368,7 +447,7 @@ def _combine_matched_levels(
     gen_tokens: int,
     mode: str,
     measurement_kind: str = "hardware",
-    host_target: str = "dgx-spark",
+    host: Mapping[str, Any] | None = None,
     min_c1_agg_tps: float = DEFAULT_MIN_C1_AGG_TPS,
     min_c8_agg_tps: float = DEFAULT_MIN_C8_AGG_TPS,
     notes: Sequence[str] = (),
@@ -380,17 +459,24 @@ def _combine_matched_levels(
             raise GateInputError(f"duplicate concurrency level c={c}")
         levels[str(c)] = dict(row)
 
+    host_block = (
+        dict(host)
+        if host is not None
+        else {
+            "system": platform.system(),
+            "machine": platform.machine(),
+            "gpu": None,
+            "target": "synthetic-cpu" if measurement_kind == "synthetic" else f"{platform.system().lower()}-{platform.machine().lower()}",
+        }
+    )
+
     receipt: dict[str, Any] = {
         "schema": SCHEMA,
         "goal": GOAL,
         "measurement_kind": measurement_kind,
         "created_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "commit": commit,
-        "host": {
-            "system": platform.system(),
-            "machine": platform.machine(),
-            "target": host_target,
-        },
+        "host": host_block,
         "engine": "strata-q4",
         "model": model,
         "worker": worker,
@@ -475,6 +561,16 @@ def evaluate_receipt(
     if measurement_kind == "hardware":
         if mode != "parity-test":
             failures.append(f"hardware receipt must use mode='parity-test', got {mode!r}")
+        if host.get("system") != "Linux":
+            failures.append(f"hardware receipt host.system must be 'Linux', got {host.get('system')!r}")
+        if host.get("machine") not in ("aarch64", "arm64"):
+            failures.append(
+                f"hardware receipt host.machine must be 'aarch64' (DGX Spark), got {host.get('machine')!r}"
+            )
+        if not _is_dgx_spark_gpu_name(host.get("gpu")):
+            failures.append(
+                f"hardware receipt host.gpu must identify DGX Spark / GB10 GPU, got {host.get('gpu')!r}"
+            )
         if host.get("target") != "dgx-spark":
             failures.append(f"hardware receipt host.target must be 'dgx-spark', got {host.get('target')!r}")
         if _is_nonempty_str(worker) and Path(str(worker)).name in _SYNTHETIC_WORKERS:
@@ -551,10 +647,20 @@ def evaluate_receipt(
     c8_derived: float | None = None
     parity_ratios: list[float] = []
 
-    for c in DEFAULT_CONCURRENCIES:
-        key = str(c)
-        if key not in levels:
+    level_concurrencies: list[int] = []
+    for raw_key in levels:
+        try:
+            c_int = int(raw_key)
+        except (TypeError, ValueError):
+            failures.append(f"invalid concurrency level key: {raw_key!r}")
             continue
+        if str(c_int) != str(raw_key) or c_int < 1 or c_int > 64:
+            failures.append(f"invalid concurrency level key: {raw_key!r}")
+            continue
+        level_concurrencies.append(c_int)
+
+    for c in sorted(set(level_concurrencies)):
+        key = str(c)
         entry = levels[key]
         if not isinstance(entry, Mapping):
             failures.append(f"c={c}: level entry must be a JSON object")
@@ -641,6 +747,13 @@ def evaluate_receipt(
         gpu_gib = entry.get("gpu_gib")
         if not _is_finite_number(gpu_gib) or float(gpu_gib) <= 0.0:
             failures.append(f"c={c}: gpu_gib must be finite > 0, got {gpu_gib!r}")
+        if measurement_kind == "hardware":
+            mem_src = entry.get("gpu_mem_source")
+            if mem_src not in ("cuda-delta", "nvidia-smi-delta", "model-resident-estimate"):
+                failures.append(
+                    f"c={c}: hardware receipt requires valid gpu_mem_source "
+                    f"(cuda-delta|nvidia-smi-delta|model-resident-estimate), got {mem_src!r}"
+                )
 
         parity = entry.get("parity")
         if not isinstance(parity, Mapping):
@@ -730,7 +843,6 @@ def _run_worker_level_parity_test(
     kv_format: str,
     max_ctx: int | None,
     gpu: int,
-    allow_draft_c1: bool,
     no_warmup: bool,
     timeout_s: float,
     out_dir: Path,
@@ -761,8 +873,6 @@ def _run_worker_level_parity_test(
         cmd.extend(["--ple-gguf", ple])
     if max_ctx is not None:
         cmd.extend(["--max-ctx", str(max_ctx)])
-    if concurrency == 1 and allow_draft_c1:
-        cmd.append("--allow-draft")
     if no_warmup:
         cmd.append("--no-warmup")
 
@@ -799,15 +909,42 @@ def _run_worker_level_parity_test(
             f"worker report at c={concurrency} must contain exactly 1 group, got {len(groups) if isinstance(groups, list) else type(groups).__name__}"
         )
     raw_group = dict(groups[0])
+    # Cross-check top-level worker report fields against group-level fields before normalization.
+    for top_slot_key in ("eo_slots", "slots_max"):
+        if top_slot_key in worker_doc:
+            top_v = worker_doc.get(top_slot_key)
+            if isinstance(top_v, bool) or not isinstance(top_v, int) or top_v != concurrency:
+                raise GateInputError(
+                    f"c={concurrency}: worker report {top_slot_key}={top_v!r} != expected {concurrency}"
+                )
+    if "total" in worker_doc:
+        top_total = worker_doc.get("total")
+        if isinstance(top_total, bool) or not isinstance(top_total, int) or top_total != raw_group.get("total") or top_total != concurrency:
+            raise GateInputError(
+                f"c={concurrency}: worker report total={top_total!r} disagrees with group total={raw_group.get('total')!r} (expected {concurrency})"
+            )
+    if "identical" in worker_doc:
+        top_ident = worker_doc.get("identical")
+        if isinstance(top_ident, bool) or not isinstance(top_ident, int) or top_ident != raw_group.get("identical"):
+            raise GateInputError(
+                f"c={concurrency}: worker report identical={top_ident!r} disagrees with group identical={raw_group.get('identical')!r}"
+            )
+
     raw_group["tokens_per_request"] = int(worker_doc.get("gen", gen_tokens))
     if raw_group.get("gpu_gib") is None and smi_peak_gib is not None:
         raw_group["gpu_gib"] = smi_peak_gib
+        raw_group["gpu_mem_source"] = "nvidia-smi-delta"
     worker_failed = (
         done.returncode != 0
         or worker_doc.get("pass") is not True
         or worker_doc.get("identical") != worker_doc.get("total")
     )
-    return _parse_worker_group(raw_group, concurrency, worker_failed=worker_failed)
+    return _parse_worker_group(
+        raw_group,
+        concurrency,
+        worker_failed=worker_failed,
+        require_hardware_metrics=True,
+    )
 
 
 def _run_worker_sweep_parity_test(
@@ -898,7 +1035,12 @@ def run_gate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "--mode sweep runs the synthetic offline worker and cannot be attributed to a real --model"
             )
         measurement_kind = "synthetic"
-        host_target = "synthetic-cpu"
+        host_info = {
+            "system": platform.system(),
+            "machine": platform.machine(),
+            "gpu": None,
+            "target": "synthetic-cpu",
+        }
         model_label = "synthetic-fake-multislot-q4"
     else:
         if worker_path.name in _SYNTHETIC_WORKERS:
@@ -909,7 +1051,7 @@ def run_gate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         if not model_path.is_file():
             raise GateInputError(f"model file not found: {model_path}")
         measurement_kind = "hardware"
-        host_target = "dgx-spark"
+        host_info = _detect_hardware_host(args.gpu)
         model_label = str(model_path)
 
     commit = args.commit.strip() if args.commit else _git_commit()
@@ -930,7 +1072,6 @@ def run_gate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     kv_format=kv_format,
                     max_ctx=args.max_ctx,
                     gpu=args.gpu,
-                    allow_draft_c1=args.allow_draft_c1,
                     no_warmup=args.no_warmup,
                     timeout_s=args.timeout,
                     out_dir=out_dir,
@@ -957,7 +1098,7 @@ def run_gate(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         gen_tokens=args.gen,
         mode=args.mode,
         measurement_kind=measurement_kind,
-        host_target=host_target,
+        host=host_info,
         min_c1_agg_tps=args.min_c1_tps,
         min_c8_agg_tps=args.min_c8_tps,
         notes=args.note,
@@ -1070,7 +1211,7 @@ def valid_fixture(*, commit: str = "0123456789abcdef0123456789abcdef01234567") -
         "measurement_kind": "hardware",
         "created_utc": "2027-01-02T00:00:00Z",
         "commit": commit,
-        "host": {"system": "Linux", "machine": "aarch64", "target": "dgx-spark"},
+        "host": {"system": "Linux", "machine": "aarch64", "gpu": "NVIDIA GB10", "target": "dgx-spark"},
         "engine": "strata-q4",
         "model": "Qwen4-35B-A3B-Compact.strata",
         "worker": "layer-splice/native/ls-worker-strata-q4",
@@ -1317,7 +1458,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kv", choices=("fp16", "int8"), default="fp16", help="KV cache format (default: fp16)")
     p.add_argument("--max-ctx", type=int, default=None, help="optional explicit max context override")
     p.add_argument("--gpu", type=int, default=0, help="CUDA device index (default: 0)")
-    p.add_argument("--allow-draft-c1", action="store_true", help="allow DFlash2 drafter at c=1 if sibling drafter exists")
     p.add_argument("--no-warmup", action="store_true", help="skip worker graph warmup")
     p.add_argument("--timeout", type=float, default=600.0, help="per-level subprocess timeout seconds")
     p.add_argument("--commit", default="", help="override tested commit SHA (default: git rev-parse HEAD)")

@@ -434,7 +434,6 @@ static int parse_opts_and_run(int argc, char ** argv) {
     bool no_warmup = false;
     bool slots_parity_test = false;
     bool lockstep_ttft = false;
-    bool allow_draft = false;
     std::string prompts_path;
     std::vector<int> active_concurrencies;
     int gen_tokens = 64;
@@ -468,7 +467,7 @@ static int parse_opts_and_run(int argc, char ** argv) {
         }
         else if (a == "--slots-parity-test") slots_parity_test = true;
         else if (a == "--lockstep-ttft") lockstep_ttft = true;
-        else if (a == "--allow-draft") allow_draft = true;
+        else if (a == "--allow-draft") die("--allow-draft is not supported with --slots-parity-test (parity gate measures plain greedy decode)");
         else if (a == "--concurrency") {
             if (!ls_q4_parse_concurrencies(need("--concurrency"), active_concurrencies))
                 die("--concurrency must be comma-separated integers in 1..64 (e.g. 1,2,4,8)");
@@ -508,9 +507,9 @@ static int parse_opts_and_run(int argc, char ** argv) {
     }
 
     if (slots_parity_test) {
-        if (!allow_draft || slots > 1) no_draft = true;
+        no_draft = true;
         if (model_path.empty())
-            die("usage: ls-worker-strata-q4 --slots-parity-test --slots N --model PACK.strata --prompts-file F [--concurrency 1,2,4,8] [--lockstep-ttft] [--allow-draft] [--ple-gguf PLE] [--gen G] [--max-ctx C] [--kv fp16|int8] [--fault-inject none|swap-slots|alias-slot0|corrupt-neighbor-pos] [--report R.json]");
+            die("usage: ls-worker-strata-q4 --slots-parity-test --slots N --model PACK.strata --prompts-file F [--concurrency 1,2,4,8] [--lockstep-ttft] [--ple-gguf PLE] [--gen G] [--max-ctx C] [--kv fp16|int8] [--fault-inject none|swap-slots|alias-slot0|corrupt-neighbor-pos] [--report R.json]");
         if (prompts_path.empty()) die("--slots-parity-test requires --prompts-file");
         if (gen_tokens < 2) die("--gen must be >= 2");
         if (active_concurrencies.empty()) {
@@ -580,8 +579,7 @@ static int parse_opts_and_run(int argc, char ** argv) {
         baseline_used_bytes = static_cast<uint64_t>(base_cuda_total - base_cuda_free);
     }
 
-    const bool want_df2 = !no_draft && !draft_path.empty() && (slots == 1) &&
-                          (!slots_parity_test || (allow_draft && active_concurrencies.size() == 1 && active_concurrencies[0] == 1));
+    const bool want_df2 = !no_draft && !draft_path.empty() && (slots == 1) && !slots_parity_test;
     if (!vram_reserve_set) {
         vram_reserve_mb = want_df2 ? 4000 : 2048;
     }
