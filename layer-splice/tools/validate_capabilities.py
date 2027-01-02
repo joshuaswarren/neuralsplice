@@ -514,6 +514,15 @@ def adapters(root: str) -> list:
         (21, "yasakani",
          "external HTTP engine (composer discovery 'yasakani')",
          none_probe),
+        # lemonade is AMD's Lemonade Server reached via composer discovery
+        # (hccomposer 'lemonade' family, :13305); its capability metadata
+        # (devices.amd_gpu gfx targets, devices.amd_npu XDNA2, per-recipe
+        # vulkan/rocm backend states) is verified live under
+        # receipts/2027-01-02-g64-lemonade-capability/, but no in-tree lsp1
+        # adapter or manifest exists, so the probe reports none.
+        (22, "lemonade",
+         "external HTTP engine (composer discovery 'lemonade')",
+         none_probe),
         ("—", "lsp1-conformance-stub", "native/ls_engine_stub.c", stub_probe),
     ]
 

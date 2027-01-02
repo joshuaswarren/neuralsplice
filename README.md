@@ -4,7 +4,7 @@
 
 NeuralSplice 1.0 (Apache-2.0) is an open-source inference compositor and control plane that sits **above** 20+ unmodified local AI engines behind one OpenAI-compatible port (`:18092`). Instead of locking you into one runtime on one GPU, it runs a tiny neural controller inside the inference loop to steer your big model, shares live KV caches across different engines, puts idle Apple Neural Engines to work off the GPU bus, and guarantees exact target-verifier outputs with Lean 4 and TLA+ rollback proofs.
 
-- **Works today with zero engine changes:** Run `llama.cpp`, `Strata`, `omarchy-mlx`, `mlx-serve`, `TensorFold`, `vLLM`, `SGLang`, `Ollama`, `Sushi`, `YASAKANI`, and 10+ other engines completely unmodified.
+- **Works today with zero engine changes:** Run `llama.cpp`, `Strata`, `omarchy-mlx`, `mlx-serve`, `TensorFold`, `vLLM`, `SGLang`, `Ollama`, `Sushi`, `YASAKANI`, `Lemonade`, and 10+ other engines completely unmodified.
 - **Faster on every chip:** 0.4 us CPU **Neural Reflex** on NVIDIA/AMD/Intel/Apple, off-GPU-bus Apple Neural Engine **Neural Conductor** (`260.3 tok/s` on M6), and cross-engine live KV splicing via **`xkv-bridge`** (`7.16x` faster 64K handoff).
 - **Open standard (`OECP-1`):** Engine authors can optionally implement `OECP-1` (`docs/standard/SPEC.md`) for deeper live KV splicing, split-layer routing, and tighter speculative acceleration.
 

@@ -42,6 +42,7 @@ NeuralSplice works with an engine in one of two ways. Any engine with an OpenAI-
 | sushi | macOS | Open | Experimental | Capability manifest |
 | MTPLX | macOS Apple Silicon | Open | Experimental | Discovery only. Speculation stays inside the engine |
 | SoloSpec | NVIDIA GB200-class | Open | Experimental | Discovery only |
+| Lemonade | Linux/Windows on Radeon Vulkan/ROCm GPUs + Ryzen AI NPU (XDNA2) | Open | Experimental | Discovery + live capability metadata: `/v1/system-info` gfx targets, NPU family and per-recipe Vulkan/ROCm backend states, health-checked and receipted (G64). No split adapter; speculation path unknown |
 
 ## Three things the matrix does not say
 
