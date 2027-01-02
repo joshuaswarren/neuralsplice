@@ -196,6 +196,14 @@ def test_boundary_rounding_cannot_promote_subthreshold_measurements():
     alias_slots["levels"]["8"]["eo_slots"] = 1
     assert gate.evaluate_receipt(alias_slots)["pass"] is False
 
+    alias_agg = gate.valid_fixture()
+    alias_agg["levels"]["8"]["agg_wall_tps"] = 114.5
+    assert gate.evaluate_receipt(alias_agg)["pass"] is False
+
+    alias_pr = gate.valid_fixture()
+    alias_pr["levels"]["1"]["c1_wall_tps"] = 59.5
+    assert gate.evaluate_receipt(alias_pr)["pass"] is False
+
     # Non-GB10 Blackwell SKUs (GB100 / GB102) must NOT match GB10 / DGX Spark.
     for fake_gpu in ("NVIDIA GB100", "NVIDIA GB102"):
         bad_gpu = gate.valid_fixture()

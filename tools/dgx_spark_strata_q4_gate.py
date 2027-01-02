@@ -687,6 +687,11 @@ def evaluate_receipt(
         conc = entry.get("concurrency")
         if isinstance(conc, bool) or conc != c:
             failures.append(f"c={c}: concurrency field mismatch ({conc!r})")
+        for slot_alias in ("slots", "active_slots"):
+            if slot_alias in entry:
+                sv = entry.get(slot_alias)
+                if isinstance(sv, bool) or not isinstance(sv, int) or sv != c:
+                    failures.append(f"c={c}: contradictory {slot_alias} ({sv!r}) != concurrency {c}")
 
         if "eo.slots" in entry and "eo_slots" in entry and entry["eo.slots"] != entry["eo_slots"]:
             failures.append(
@@ -728,6 +733,22 @@ def evaluate_receipt(
 
         agg = entry.get("aggregate_tok_s")
         per_req = entry.get("per_request_tok_s")
+        if "agg_wall_tps" in entry and entry["agg_wall_tps"] is not None:
+            alias_agg = entry["agg_wall_tps"]
+            if not _is_finite_number(alias_agg) or (
+                _is_finite_number(agg) and float(alias_agg) != float(agg)
+            ):
+                failures.append(
+                    f"c={c}: contradictory agg_wall_tps ({alias_agg!r}) vs aggregate_tok_s ({agg!r})"
+                )
+        if "c1_wall_tps" in entry and entry["c1_wall_tps"] is not None:
+            alias_pr = entry["c1_wall_tps"]
+            if not _is_finite_number(alias_pr) or (
+                _is_finite_number(per_req) and float(alias_pr) != float(per_req)
+            ):
+                failures.append(
+                    f"c={c}: contradictory c1_wall_tps ({alias_pr!r}) vs per_request_tok_s ({per_req!r})"
+                )
         if not _is_finite_number(agg) or float(agg) <= 0.0:
             failures.append(f"c={c}: aggregate_tok_s must be finite > 0, got {agg!r}")
         else:
