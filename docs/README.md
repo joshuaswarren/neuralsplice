@@ -11,6 +11,7 @@ Read them in order the first time. Each page links to the next.
 | [Quickstart](quickstart.md) | Install, put NeuralSplice in front of an engine, repoint a client, and confirm it is working |
 | [Architecture and three-tier control](architecture.md) | The front door, Neural Reflex and Neural Conductor, and how draft, verify and rollback keep output exact |
 | [Engine compatibility matrix](engine-compatibility.md) | Which engines have adapters, which are covered by live CI, and what each has been verified to do |
+| [SandRunes](sandrunes.md) | Native layer and OECP-1.0 integration, XKV1 state exchange, and the v0.10.3 HTTP fallback |
 | [xkv-bridge long context](xkv-bridge-long-context.md) | Prefill on one engine and decode on another: the 16K, 48K and 64K results and how to run the bridge |
 | [Neural Conductor](neural-conductor.md) | The optional NPU-side advisor: what it measures, what it advises, and how to turn it on |
 | [Benchmarking and parity](benchmarking-and-parity.md) | How results are measured, the current numbers with their receipts, and the Lean 4 and TLA+ proofs |

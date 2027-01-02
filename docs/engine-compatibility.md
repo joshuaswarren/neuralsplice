@@ -17,6 +17,9 @@ NeuralSplice works with an engine in one of two ways. Any engine with an OpenAI-
 - **Tier 1.** Covered by the live smoke workflow. llama.cpp and omarchy-mlx are required to pass. mlx-serve, vLLM and SGLang must pass when configured.
 - **Experimental.** A one-off receipt on named hardware. The adapter exists; that is the whole claim.
 
+See the [SandRunes guide](sandrunes.md) for the HTTP fallback and the native worker.
+The experimental split receipt covers the patched CPU build, not the native worker.
+
 ## The matrix
 
 | Engine | Platforms | Status | Tier | Verified |

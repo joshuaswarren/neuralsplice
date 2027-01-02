@@ -408,6 +408,40 @@ a zero-regret or composition speedup result:
   three consecutive hits reduced those counts to 2 and 3. This is a
   replay result, not the shipped sidecar or a generation speedup.
 
+## SandRunes 32K–240K same-worker prefix cache
+
+Use the [SandRunes backend](sandrunes.md) directly, not through the NeuralSplice
+front door. Start with an **existing** isolated SandRunes server, one slot
+(`--parallel 1`), and a 262,144-token context (`--ctx-size 262144`) on a model
+and device that can handle it. Disable context shifting and native speculation.
+Do not share this server with other requests during measurement.
+
+Supply `tokens.json`, a JSON array of at least 245,792 valid token IDs from the
+served model's tokenizer. For example, send your own long text corpus as
+`{"content":"...","add_special":false}` to SandRunes `/tokenize` and save the
+response's `tokens` array. Run from the NeuralSplice checkout root:
+
+```sh
+python3 layer-splice/tests/bench_sandrunes_prefix_cache.py \
+  http://127.0.0.1:8080 tokens.json > sandrunes-prefix-cache.jsonl
+```
+
+The five prefix lengths are 32,768, 65,536, 131,072, 196,608, and 245,760
+tokens. Each measured prompt appends a 32-token suffix and generates 16 greedy
+tokens. At each length the run measures cold/warm/warm/cold, reseeding slot 0
+with a different suffix before each warm leg. It rejects truncation, incomplete
+output, incorrect prompt accounting, nonzero cold reuse, warm reuse outside
+95–100% of the shared prefix, or any change in generated token IDs. It reports
+server prefill and client request wall times, not time to first token. If the
+command exits nonzero, discard the partial JSONL as a benchmark receipt.
+
+Record the engine commit/build, GGUF and corpus hashes, backend, device,
+context, cache dtype, and launch flags with the JSONL. Run the release fallback
+and native-capable server separately if comparing versions. This measures
+resident prefix reuse, not XKV1 import, OECP session latency, or managed decode.
+The Python tests exercise the request/response contract, not model performance;
+no SandRunes 32K–240K hardware result is claimed here.
+
 ## Lanes
 
 Each top-level directory with a `pyproject.toml` is an independent package

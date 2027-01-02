@@ -173,6 +173,8 @@ All CLI entrypoints (`splice`, `neuralsplice`, `hc-composer`) share the exact sa
 - **Tier-1 live-tested:** `llama.cpp`, `omarchy-mlx`, `mlx-serve`, `vLLM`, `SGLang`
 - **Additional & capability-delegated adapters:** `Strata`, `TensorFold` (v1.4.7+ auto-delegates via `/v1/myelin/status` and `/metrics` with zero double-speculation), `Ollama`, `ik_llama.cpp`, `Betelgeuse`, `Phosphene`, `sandrune`, `splash`, `emmy`, `Sushi`, `YASAKANI`, `oMLX`, `omarchy-ane`
 
+For [SandRunes](docs/sandrunes.md), use HTTP with `v0.10.3` or build the native worker against a compatible OECP ABI.
+
 **For Engine Authors - Support `OECP-1`:**
 
 You get day-one compatibility with zero code changes. Adding **`OECP-1`** (Open Engine Compositor Protocol v1, Apache-2.0, see [`docs/standard/SPEC.md`](docs/standard/SPEC.md)) lets your engine plug in deeper:

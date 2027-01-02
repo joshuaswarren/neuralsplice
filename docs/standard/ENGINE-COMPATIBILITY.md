@@ -260,5 +260,6 @@ NeuralSplice currently maintains two large patches (`llama-ls-partial.patch` acr
 | **nanoattention** (Zig/Metal/CUDA) | L0 + L1 + L2 + L3 | `forwardPartial`, transactional rewind, dense BF16 KV export | Already implements exact pre-verify checkpoint rewind and explicit dtype refusal. |
 | **splash** (C++/Metal/Vulkan) | L0 + L1 + L3 | `LsPartial` step-runner, Qwen3.8 GDN split parity | Expose L0 + L1 `managed_round`/`verify_batch`; advertise `state_export: absent` honestly. |
 | **omarchy-ane** (C/Linux ANE) | L0 + L1 (`draft`) + L3 (`prefill_projection_offload` / `mlp`) | `ane-session` v2 `LOADIDX`/`LINK`/`CALL` | Natural L1 drafter and L3 projection-offload peer for Apple Silicon Linux GPUs. |
-| **ik_llama.cpp / Ollama / sandrune** | Inherit `llama.cpp` L0–L2 | `llama.cpp` C API derivatives | Adopting OECP-1 in upstream `llama.cpp` brings every downstream fork along automatically. |
+| **[SandRunes](../sandrunes.md)** | L0 HTTP; L0–L1 native ABI; separate XKV1 tooling | `llama_ls_*`, `llama_oecp_*`, XKV1/`cxl_shm` | Discover the running transport first: HTTP discovery does not grant binary sessions, and native L1 does not expose state import/export. |
+| **ik_llama.cpp / Ollama** | Inherit `llama.cpp` L0–L2 | `llama.cpp` C API derivatives | These forks can reuse the same integration seams. |
 | **MTPLX / SoloSpec** | L0 + L1 (`managed_round`) | In-engine MTP / LoRA-LiteTree self-speculation | Zero foreign-cache trim needed; ~150 LOC gives external Reflex/Conductor full steering + telemetry. |
