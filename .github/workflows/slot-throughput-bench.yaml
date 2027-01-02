@@ -1,20 +1,20 @@
 name: slot-throughput-bench
 
-# G29: baseline concurrent agent-slot throughput at a cool thermal state.
+# G29: baseline concurrent agent-slot throughput and sustained SandRunes thermal gate.
 #
-# Two jobs. `contract` runs the tool's unit and loopback tests on every change
-# and needs nothing but a Python interpreter. `sweep` runs the 4/8/16 slot
-# measurement against a live door on a self-hosted runner, and only when that
-# runner has one configured: a machine with no engine cannot measure an
-# engine's slots, and a green job that swept nothing would be worse than a
-# skipped one. The report is uploaded either way, so a skipped sweep leaves an
-# artifact that says so.
+# Three jobs. `contract` runs the tools' unit and loopback tests on every change
+# and needs nothing but a Python interpreter. `sweep` runs the cool-state 4/8/16
+# slot burst measurement against a live door on a self-hosted runner.
+# `sandrunes-thermal` runs 4/8/16 concurrent SandRunes slots for 300 s per width
+# in `sustained-gate` mode, records peak CPU/GPU temperature per slot, and fails
+# if any slot exceeds the device thermal throttle level or drops below 90% of its
+# baseline throughput at the lowest temperature reading. Both live jobs skip
+# explicitly with a summary artifact when the runner has no door configured.
 #
-# The point of the run is the thermal condition, not the hardware: the tool
-# refuses to start on a host the OS already reports as throttled, so a figure
-# from this job is a cool-state figure or no figure at all. See
-# tools/bench_slot_throughput.py for the sources it reads and what it reports
-# when a host has no temperature sensor.
+# The point of the run is the thermal condition, not the hardware: both tools
+# refuse to start on a host already thermally throttled. See
+# tools/bench_slot_throughput.py and tools/bench_sandrunes_thermal.py for the
+# sensor sources they read and what they report when a sensor is absent.
 on:
   workflow_dispatch:
     inputs:
@@ -23,6 +23,11 @@ on:
         required: false
         type: string
         default: "4,8,16"
+      seconds:
+        description: "sustained duration in seconds per slot count for SandRunes thermal gate"
+        required: false
+        type: string
+        default: "300"
   pull_request:
     paths:
       - tools/bench_slot_throughput.py
@@ -117,5 +122,56 @@ jobs:
         if: always()
         with:
           name: slot-throughput-report
+          path: bench/
+          if-no-files-found: warn
+
+  sandrunes-thermal:
+    # Sustained 4/8/16 SandRunes slot thermal gate (300 s per width).
+    # Runs on a self-hosted runner configured with an idle SandRunes door and
+    # explicit model id; fails non-zero if any slot exceeds the device thermal
+    # throttle level or drops below 90% of its lowest-temperature baseline rate.
+    if: github.event_name != 'pull_request'
+    runs-on: [self-hosted]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: sustained 4/8/16 SandRunes slot thermal gate (300s per width)
+        env:
+          SANDRUNES_THERMAL_DOOR: ${{ vars.SANDRUNES_THERMAL_DOOR || vars.SLOT_BENCH_DOOR }}
+          SANDRUNES_THERMAL_MODEL: ${{ vars.SANDRUNES_THERMAL_MODEL || vars.SLOT_BENCH_MODEL }}
+          SLOTS: ${{ github.event.inputs.slots || '4,8,16' }}
+          DURATION_S: ${{ github.event.inputs.seconds || '300' }}
+        run: |
+          set -o pipefail
+          mkdir -p bench
+          if [ -z "${SANDRUNES_THERMAL_DOOR:-}" ] || [ -z "${SANDRUNES_THERMAL_MODEL:-}" ]; then
+            echo "**SandRunes sustained thermal gate: not measured.** Set \`SANDRUNES_THERMAL_DOOR\` (or \`SLOT_BENCH_DOOR\`) and \`SANDRUNES_THERMAL_MODEL\` (or \`SLOT_BENCH_MODEL\`) on this runner." \
+              | tee bench/SANDRUNES_THERMAL_SKIPPED.md | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          status=0
+          python3 tools/bench_sandrunes_thermal.py \
+            --mode sustained-gate \
+            --door "$SANDRUNES_THERMAL_DOOR" \
+            --model "$SANDRUNES_THERMAL_MODEL" \
+            --slots "$SLOTS" \
+            --seconds "$DURATION_S" \
+            --out bench/sandrunes-thermal.json > bench/sandrunes-thermal.log || status=$?
+          if [ -f bench/sandrunes-thermal.json ]; then
+            python3 tools/bench_sandrunes_thermal.py --render bench/sandrunes-thermal.json \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sandrunes-thermal-report
           path: bench/
           if-no-files-found: warn
