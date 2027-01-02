@@ -1,0 +1,31 @@
+diff --git a/engine/src/q4lite/q4_engine.cu b/engine/src/q4lite/q4_engine.cu
+index 68135c9..a0a17fa 100644
+--- a/engine/src/q4lite/q4_engine.cu
++++ b/engine/src/q4lite/q4_engine.cu
+@@ -1452,10 +1452,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>*
+                 xr_q8_ready = true;
+                 gpu::gemv2_swiglu_s8_q8_halo(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.moe.q8x, N, I.sh_a, c.I_shared, st);
+             } else if (N > 1 && e.sh_gate.qp && e.sh_gate.ep && e.sh_up.qp && e.sh_up.ep &&
+-                       !(I.win_mode && bw::exact_mode(opt.device) && e.sh_gate.p && e.sh_up.p)) {
++                       !(((I.win_mode && bw::exact_mode(opt.device)) || (I.batch && !I.seg)) && e.sh_gate.p && e.sh_up.p)) {
+                 gpu::gemv2_swiglu_s8_split(e.sh_gate.qp, e.sh_gate.ep, e.sh_up.qp, e.sh_up.ep, c.I_shared, D, I.xr, N, I.sh_a, c.I_shared, s2);
+             } else {
+-                // Exact windows need the same one-warp reduction as single-token decode.
++                // Exact windows and batched slots need the same one-warp reduction as single-token decode.
+                 L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
+             }
+             L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
+diff --git a/engine/src/q4lite/q4_engine.hpp b/engine/src/q4lite/q4_engine.hpp
+index 7c4c3d7..03df356 100644
+--- a/engine/src/q4lite/q4_engine.hpp
++++ b/engine/src/q4lite/q4_engine.hpp
+@@ -25,6 +25,9 @@ using PrefixVisit = std::function<bool(void*, size_t)>;
+ class KvElastic;   // q4_kv_elastic.hpp
+ namespace gpu { struct BwTree16Dev; }   // q4_tree_bw.hpp
+ 
++// forward_batch rows are bit-identical to lone decode up to this many rows per call; the packed GEMVs change their reduction order above it.
++#define Q4LITE_BATCH_EXACT_ROWS 4
++
+ struct EngineOptions {
+     int max_tokens = 256;        // tokens per forward() call
+     int max_ctx = 8192;          // KV rows per attention layer

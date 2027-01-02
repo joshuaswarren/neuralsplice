@@ -20,6 +20,7 @@
 // LS_STRATA_Q4_ENGINE=1.
 
 #include "ls_q4_kv.h"
+#include "ls_q4_slots.h"
 #include "ls_strata_q4_loop.h"
 
 #include <csignal>
@@ -50,6 +51,7 @@ static void on_stop_signal(int) { g_stop.store(true, std::memory_order_relaxed);
 #    include "strata/platform/memory.hpp"
 #    include "strata/q4lite/q4_file.hpp"
 #    include "strata/spec/suffix_drafter.hpp"
+#    include "q4_batch.hpp"
 #    include "q4_bw.hpp"
 #    include "q4_dflash2_bw.hpp"
 #    include "q4_elastic.hpp"
@@ -62,6 +64,12 @@ static void on_stop_signal(int) { g_stop.store(true, std::memory_order_relaxed);
 #endif
 #ifndef LS_STRATA_Q4_ENGINE
 #  define LS_STRATA_Q4_ENGINE 0
+#endif
+
+#if LS_STRATA_Q4_ENGINE
+// The real SDK declares this inside strata::q4lite; the no-SDK stub declares it
+// globally. One using-declaration covers every call site in this file.
+using strata::q4lite::q4_free_device_bytes;
 #endif
 
 static void die(const char * msg) {
@@ -88,6 +96,7 @@ static void print_capabilities() {
     printf("cap=commit_trim %s\n",        eng ? "commit boundary + RESET only (mid-sequence trims refused)" : "stub");
     printf("cap=root %s\n",               eng ? "supported (worker-local prefix LRU)" : "stub");
     printf("cap=kv_precision %s\n",       eng ? "supported (fp16, int8)" : "stub");
+    printf("cap=slots %s\n",              eng ? "supported (--slots 2..16 serve batching (no drafter); --slots/--parallel N 1..64 parity sweep)" : "stub");
     printf("cap=pieces %s\n",             "supported (inline LSP1_HAS_PIECES with --tokenizer)");
     printf("wire=tokens [1,S] u32; argmax [1,1] u32 (+[1,1,V] fp16 on SEND_LOGITS); managed [1,emit,1] u32 + stats [1,6,1] u32\n");
 }
@@ -152,7 +161,8 @@ struct Q4LiteWorkerAdapter {
     strata::q4lite::Q4Engine & eng;
     strata::q4lite::Q4Dflash2 & df2;
     strata::q4lite::Q4Dflash2Runner & df2_runner;
-    const strata::q4lite::KvElastic * kv_el;
+    const std::vector<const strata::q4lite::KvElastic *> & kv_els;
+    int device = 0;
     bool use_df2;
     int tree_n;
     float eff_draft_conf;
@@ -168,18 +178,60 @@ struct Q4LiteWorkerAdapter {
     }
 
     Q4LiteWorkerAdapter(strata::q4lite::Q4Engine& e, strata::q4lite::Q4Dflash2& d,
-                        strata::q4lite::Q4Dflash2Runner& r, const strata::q4lite::KvElastic* kv,
-                        bool use, int tree, float conf)
-        : eng(e), df2(d), df2_runner(r), kv_el(kv), use_df2(use), tree_n(tree), eff_draft_conf(conf) {
+                        strata::q4lite::Q4Dflash2Runner& r,
+                        const std::vector<const strata::q4lite::KvElastic *>& kvs,
+                        bool use, int tree, float conf, int dev = 0)
+        : device(dev), eng(e), df2(d), df2_runner(r), kv_els(kvs), use_df2(use), tree_n(tree), eff_draft_conf(conf) {
         refresh_device_snap_budget();
         refresh_host_snap_budget();
     }
 
     size_t kv_unmapped_bytes() const {
-        if (!kv_el) return 0;
-        const uint64_t full = kv_el->full_bytes_total();
-        const uint64_t mapped = kv_el->mapped_bytes();
-        return full > mapped ? static_cast<size_t>(full - mapped) : 0;
+        size_t total = 0;
+        for (const strata::q4lite::KvElastic * kv : kv_els) {
+            if (!kv) continue;
+            const uint64_t full = kv->full_bytes_total();
+            const uint64_t mapped = kv->mapped_bytes();
+            if (full > mapped) total += static_cast<size_t>(full - mapped);
+        }
+        return total;
+    }
+
+    int slots() const { return eng.slots(); }
+    int slot() const { return eng.slot(); }
+    bool select_slot(int k) { return eng.select_slot(k); }
+    int slot_pos(int k) const { return eng.slot_pos(k); }
+    size_t state_bytes() const { return eng.state_bytes(); }
+    double step_ms() const { return eng.last_forward_ms; }
+
+    LsQ4GpuMem gpu_mem() const {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || total_b == 0) {
+            return LsQ4GpuMem{};
+        }
+        LsQ4GpuMem m;
+        m.valid = true;
+        m.free_bytes = static_cast<uint64_t>(free_b);
+        m.total_bytes = static_cast<uint64_t>(total_b);
+        m.used_bytes = m.total_bytes > m.free_bytes ? (m.total_bytes - m.free_bytes) : 0;
+        uint64_t ignored_total = 0;
+        bool unified = false;
+        (void)q4_free_device_bytes(device, &ignored_total, &unified);
+        m.integrated = unified;
+        return m;
+    }
+
+    bool forward(const int32_t * ids, int N, int n_logits, std::vector<float> * logits,
+                 std::string & err, int * argmax_out) {
+        return eng.forward(ids, N, n_logits, logits, err, argmax_out);
+    }
+
+    bool forward_batch(const int * slots_arr, const int * ids, int B,
+                       std::vector<float> * logits, std::string & err, int * argmax_out) {
+        if (slots_arr && B >= 1) {
+            refresh_device_snap_budget();
+        }
+        return eng.forward_batch(slots_arr, ids, B, logits, err, argmax_out);
     }
 
     void refresh_device_snap_budget() {
@@ -315,7 +367,9 @@ struct Q4LiteWorkerAdapter {
     }
 
     bool prefill(const int32_t * ids, int S, std::vector<float> * logits, int & next_tok, std::string & err) {
-        if (kv_el && static_cast<int64_t>(eng.pos()) + S > kv_el->cells_mapped()) {
+        const int cur_slot = eng.slot();
+        if (cur_slot >= 0 && static_cast<size_t>(cur_slot) < kv_els.size() && kv_els[static_cast<size_t>(cur_slot)] &&
+            static_cast<int64_t>(eng.pos()) + S > kv_els[static_cast<size_t>(cur_slot)]->cells_mapped()) {
             refresh_host_snap_budget();
             refresh_device_snap_budget();
         }
@@ -367,6 +421,78 @@ struct Q4LiteWorkerAdapter {
     }
 };
 
+// --slots N > 1: the engine's batch slots behind ls_strata_q4_serve_slots.
+struct Q4LiteSlotAdapter {
+#ifdef Q4LITE_BATCH_EXACT_ROWS
+    static constexpr int kExactRows = Q4LITE_BATCH_EXACT_ROWS;
+#else
+    static constexpr int kExactRows = 1;  // never served: --slots refuses this SDK
+#endif
+    strata::q4lite::Q4Engine & eng;
+
+    int slots() const { return eng.slots(); }
+    int slot_pos(int k) const { return eng.slot_pos(k); }
+
+    bool select(int k, std::string & err) {
+        if (eng.select_slot(k)) return true;
+        err = "cannot select slot " + std::to_string(k);
+        return false;
+    }
+
+    bool slot_reset(int k, std::string & err) {
+        if (!select(k, err)) return false;
+        eng.reset();
+        return true;
+    }
+
+    // Same chunk cuts as a cold --slots 1 prompt: batch shape can change low bits.
+    bool slot_prefill(int k, const int32_t * ids, int n, int & next, std::string & err) {
+        if (!select(k, err)) return false;
+        const int chunk = std::max(1, eng.opt.max_tokens);
+        for (int off = 0; off < n; off += chunk) {
+            const int nb = std::min(chunk, n - off);
+            const bool last = off + nb == n;
+            if (!last) eng.hint_next(ids + off + nb, std::min(chunk, n - (off + nb)));
+            if (!eng.forward(ids + off, nb, last ? 1 : 0, nullptr, err, last ? &next : nullptr)) return false;
+        }
+        return true;
+    }
+
+    // At most kExactRows rows per engine pass: above that the packed GEMVs sum in
+    // another order than lone decode and a near-tie can pick another token.
+    bool slot_step(const int * slots, const int * ids, int rows, int * next, std::string & err) {
+        for (int r = 0; r < rows; r += kExactRows) {
+            const int n = std::min(kExactRows, rows - r);
+            // A lone row takes the single-sequence decode graph of its slot.
+            const bool ok = n > 1 ? eng.forward_batch(slots + r, ids + r, n, nullptr, err, next + r)
+                                  : select(slots[r], err) && eng.forward(ids + r, 1, 1, nullptr, err, next + r);
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    // Build every slot's decode graph and run every row count of a batched pass.
+    bool warm(const int * prompt, int n, std::string & err) {
+        std::vector<int> ids, rows, cur(static_cast<size_t>(slots()), -1);
+        for (int k = 0; k < slots(); ++k) {
+            if (!slot_reset(k, err) || !slot_prefill(k, prompt, n, cur[static_cast<size_t>(k)], err)) return false;
+            rows.push_back(k);
+            for (int r = 0; r < 3; ++r) {
+                const int tok = cur[static_cast<size_t>(k)];
+                if (!slot_step(&k, &tok, 1, &cur[static_cast<size_t>(k)], err)) return false;
+            }
+        }
+        for (int b = 2; b <= std::min(slots(), kExactRows); ++b)
+            for (int r = 0; r < 3; ++r) {
+                ids = cur;
+                if (!slot_step(rows.data(), ids.data(), b, cur.data(), err)) return false;
+            }
+        for (int k = slots() - 1; k >= 0; --k)
+            if (!slot_reset(k, err)) return false;
+        return true;
+    }
+};
+
 static bool parse_opts_and_run(int argc, char ** argv) {
     using namespace strata::q4lite;
 
@@ -375,8 +501,9 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     std::string ple_io = "ram";
     std::string eog_csv = "248044,248046";
     int device = 0;
-    int max_ctx = 262144;
+    int max_ctx = -1;
     int max_tokens = 0;
+    int slots = 1;
     int tree_n = 8;
     float draft_conf = -1.0f;
     int kv_format = LS_Q4_KV_FP16;
@@ -384,6 +511,13 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     bool vram_reserve_set = false;
     bool no_draft = false;
     bool no_warmup = false;
+    bool slots_parity_test = false;
+    bool lockstep_ttft = false;
+    bool allow_draft = false;
+    std::string prompts_path;
+    std::vector<int> active_concurrencies;
+    int gen_tokens = 64;
+    LsQ4SlotFault fault = LsQ4SlotFault::None;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -408,6 +542,22 @@ static bool parse_opts_and_run(int argc, char ** argv) {
         else if (a == "--gpu" || a == "--device") device = std::atoi(need(a.c_str()));
         else if (a == "--max-ctx" || a == "--max-context" || a == "--n-ctx") max_ctx = std::atoi(need(a.c_str()));
         else if (a == "--max-tokens") max_tokens = std::atoi(need("--max-tokens"));
+        else if (a == "--slots" || a == "--parallel") {
+            if (!ls_q4_parse_slots(need(a.c_str()), slots)) die("--slots/--parallel must be 1..64");
+        }
+        else if (a == "--slots-parity-test") slots_parity_test = true;
+        else if (a == "--lockstep-ttft") lockstep_ttft = true;
+        else if (a == "--allow-draft") allow_draft = true;
+        else if (a == "--concurrency") {
+            if (!ls_q4_parse_concurrencies(need("--concurrency"), active_concurrencies))
+                die("--concurrency must be comma-separated integers in 1..64 (e.g. 1,2,4,8)");
+        }
+        else if (a == "--prompts-file") prompts_path = need("--prompts-file");
+        else if (a == "--gen") gen_tokens = std::atoi(need("--gen"));
+        else if (a == "--fault-inject") {
+            if (!ls_q4_parse_slot_fault(need("--fault-inject"), fault))
+                die("--fault-inject must be none|swap-slots|alias-slot0|corrupt-neighbor-pos");
+        }
         else if (a == "--tree") tree_n = std::max(2, std::min(16, std::atoi(need("--tree"))));
         else if (a == "--draft-conf") draft_conf = static_cast<float>(std::atof(need("--draft-conf")));
         else if (a == "--vram-reserve" || a == "--vram-reserve-mib") {
@@ -436,8 +586,30 @@ static bool parse_opts_and_run(int argc, char ** argv) {
         }
     }
 
-    if (model_path.empty() || session.empty() || chan_in.empty() || chan_out.empty())
-        die("usage: ls-worker-strata-q4 --model PACK.strata --session S --chan-in IN --chan-out OUT [--ple-gguf PLE] [--draft-model DF2] [--tokenizer TOK.json] [--no-draft] [--ready-file F]");
+    if (slots_parity_test) {
+        if (!allow_draft || slots > 1) no_draft = true;
+        if (model_path.empty())
+            die("usage: ls-worker-strata-q4 --slots-parity-test --slots N --model PACK.strata --prompts-file F [--concurrency 1,2,4,8] [--lockstep-ttft] [--allow-draft] [--ple-gguf PLE] [--gen G] [--max-ctx C] [--kv fp16|int8] [--fault-inject none|swap-slots|alias-slot0|corrupt-neighbor-pos] [--report R.json]");
+        if (prompts_path.empty()) die("--slots-parity-test requires --prompts-file");
+        if (gen_tokens < 2) die("--gen must be >= 2");
+        if (active_concurrencies.empty()) {
+            active_concurrencies = {1, 2, 4, 8};
+        }
+        if (slots <= 0) slots = 1;
+        for (int c : active_concurrencies) {
+            if (c > slots) slots = c;
+        }
+    } else if (model_path.empty() || session.empty() || chan_in.empty() || chan_out.empty()) {
+        die("usage: ls-worker-strata-q4 --model PACK.strata --session S --chan-in IN --chan-out OUT [--slots N|--parallel N] [--ple-gguf PLE] [--draft-model DF2] [--tokenizer TOK.json] [--no-draft] [--ready-file F]");
+    }
+    if (slots > 1 && !slots_parity_test && slots > LS_Q4_MAX_SLOTS)
+        die("--slots serve batching supports 2..16 (the parity sweep allows up to 64)");
+#ifndef Q4LITE_BATCH_EXACT_ROWS
+    if (slots > 1)
+        die("--slots needs an SDK built with strata-q4-batch-exact.patch: batched rows are not bit-exact without it");
+#endif
+
+    max_ctx = ls_q4_effective_max_ctx(max_ctx, slots, kv_format);
 
     // Auto-discover sibling PLE and DFlash2 assets when not explicitly supplied.
     if (ple_path.empty()) {
@@ -454,7 +626,7 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     }
 
     PieceTable pt;
-    if (!tok_path.empty()) {
+    if (!slots_parity_test && !tok_path.empty()) {
         if (pt.load_tokenizer_json(tok_path)) {
             fprintf(stderr, "ls-worker-strata-q4: loaded %zu inline pieces from %s\n",
                     pt.pieces.size(), tok_path.c_str());
@@ -479,14 +651,21 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     Q4File f;
     if (!f.open(model_path, err)) die(("open model: " + err).c_str());
 
-    const bool want_df2 = !no_draft && !draft_path.empty();
+    uint64_t total0 = 0;
+    bool integrated = false;
+    const uint64_t baseline_free_bytes = q4_free_device_bytes(device, &total0, &integrated);
+    const uint64_t baseline_used_bytes =
+        (total0 > baseline_free_bytes) ? (total0 - baseline_free_bytes) : 0;
+
+    const bool want_df2 = !no_draft && !draft_path.empty() && (slots == 1) &&
+                          (!slots_parity_test || (allow_draft && active_concurrencies.size() == 1 && active_concurrencies[0] == 1));
+    if (slots > 1 && !slots_parity_test) {
+        no_draft = true;
+        fprintf(stderr, "ls-worker-strata-q4: slots=%d using batched decode path (DFlash2 drafter disabled)\n", slots);
+    }
     if (!vram_reserve_set) {
         vram_reserve_mb = want_df2 ? 4000 : 2048;
     }
-
-    uint64_t total0 = 0;
-    bool integrated = false;
-    (void)q4_free_device_bytes(device, &total0, &integrated);
     const int el_mode = (!integrated && strata::core::vmm_available()) ? 1 : 0;
 
     GpuModel model;
@@ -504,36 +683,63 @@ static bool parse_opts_and_run(int argc, char ** argv) {
         if (!ple.open(ple_path, err, pio)) die(("ple open: " + err).c_str());
     }
 
+    std::error_code fs_ec;
+    const auto raw_file_bytes = std::filesystem::file_size(model_path, fs_ec);
+    const uint64_t model_file_bytes = fs_ec ? 0 : static_cast<uint64_t>(raw_file_bytes);
     EngineOptions eo;
     eo.max_tokens = max_tokens;
     eo.max_ctx = max_ctx;
     eo.kv_format = kv_format;
     eo.device = device;
     eo.warm_df2_windows = want_df2;
-    eo.logits_rows = 16;
-    eo.slots = 1;
+    eo.logits_rows = ls_q4_effective_logits_rows(16, slots);
+    eo.slots = slots;
+    if (el_mode && slots > 1) eo.kv_init_cells = std::min(max_ctx, 1024);
     KvElastic kv_el;
-    if (el_mode) eo.kv_elastic = &kv_el;
+    std::vector<std::unique_ptr<KvElastic>> kv_el_more;
+    std::vector<const KvElastic *> kv_el_all;
+    if (el_mode) {
+        eo.kv_elastic = &kv_el;
+        kv_el_all.push_back(&kv_el);
+        if (slots > 1) {
+            kv_el_more.reserve(static_cast<size_t>(slots - 1));
+            for (int k = 1; k < slots; ++k) {
+                kv_el_more.emplace_back(new KvElastic());
+                eo.kv_elastic_more.push_back(kv_el_more.back().get());
+                kv_el_all.push_back(kv_el_more.back().get());
+            }
+        }
+    }
 
     Q4Engine eng;
     if (!eng.init(model, eo, has_ple ? &ple : nullptr, err)) die(("engine init: " + err).c_str());
+    if (eng.slots() != slots) die("engine did not allocate the requested slots");
+    fprintf(stderr, "ls-worker-strata-q4: slots=%d max_ctx=%d kv_format=%s state_arena=%.2f MiB\n",
+            eng.slots(), max_ctx, ls_q4_kv_format_name(kv_format),
+            eng.state_bytes() / 1048576.0);
 
     ElasticExperts el_experts;
     if (el_mode == 1) {
+        uint64_t kv_full_total = 0;
+        uint64_t kv_mapped_total = 0;
+        for (const KvElastic * kv : kv_el_all) {
+            kv_full_total += kv->full_bytes_total();
+            kv_mapped_total += kv->mapped_bytes();
+        }
         ElasticOptions eopt;
         eopt.floor_bytes = vram_reserve_mb * (1ull << 20);
         eopt.path = model_path;
         eopt.swaps_per_round = 0;
-        eopt.kv_reserve_bytes = ls_q4_kv_elastic_reserve_bytes(
-                                    kv_el.full_bytes_total(), kv_el.mapped_bytes());
-        fprintf(stderr, "ls-worker-strata-q4: kv_format=%s elastic_kv_full=%.2f GiB reserve=%.2f GiB\n",
+        eopt.kv_reserve_bytes = ls_q4_kv_elastic_reserve_bytes(kv_full_total, kv_mapped_total);
+        fprintf(stderr, "ls-worker-strata-q4: kv_format=%s elastic_kv_full=%.2f GiB reserve=%.2f GiB slots=%d\n",
                 ls_q4_kv_format_name(kv_format),
-                kv_el.full_bytes_total() / 1073741824.0,
-                eopt.kv_reserve_bytes / 1073741824.0);
+                kv_full_total / 1073741824.0,
+                eopt.kv_reserve_bytes / 1073741824.0, slots);
         const uint64_t phys = strata::platform::total_physical_memory();
         eopt.ram_budget_bytes = phys > (10ull << 30) ? phys - (10ull << 30) : 0;
         if (!el_experts.init(f, model, eopt, err)) die(("elastic experts: " + err).c_str());
         kv_el.set_source(&el_experts);
+        for (std::unique_ptr<KvElastic> & kv_extra : kv_el_more) kv_extra->set_source(&el_experts);
         if (!model.build_packed_s8(eopt.floor_bytes, err)) die(("pack s8: " + err).c_str());
         if (!model.build_bw_vhead(eopt.floor_bytes, err)) die(("bw vhead: " + err).c_str());
     } else {
@@ -620,7 +826,12 @@ static bool parse_opts_and_run(int argc, char ** argv) {
             df2_runner.reset_suffix(eng.stream());
             df2_runner.reset_greedy();
             cudaStreamSynchronize(eng.stream());
+        } else if (!slots_parity_test && slots > 1) {
+            if (!Q4LiteSlotAdapter{ eng }.warm(warm_prompt, 8, err))
+                die(("warmup slots: " + err).c_str());
+            cudaStreamSynchronize(eng.stream());
         } else {
+            eng.select_slot(0);
             eng.reset();
             int tok = 0;
             if (!eng.forward(warm_prompt, 8, 1, nullptr, err, &tok))
@@ -630,9 +841,71 @@ static bool parse_opts_and_run(int argc, char ** argv) {
                     die(("warmup plain decode: " + err).c_str());
             }
             eng.reset();
+            if (slots > 1) {
+                std::vector<int> warm_slots(static_cast<size_t>(slots));
+                std::vector<int> warm_toks(static_cast<size_t>(slots), tok);
+                std::vector<int> warm_nxt(static_cast<size_t>(slots), 0);
+                for (int k = 0; k < slots; ++k) {
+                    warm_slots[static_cast<size_t>(k)] = k;
+                    if (k > 0) {
+                        eng.select_slot(k);
+                        eng.reset();
+                        if (!eng.forward(warm_prompt, 8, 1, nullptr, err, &warm_toks[static_cast<size_t>(k)]))
+                            die(("warmup slot prefill: " + err).c_str());
+                    }
+                }
+                eng.select_slot(0);
+                for (int r = 0; r < 2; ++r) {
+                    if (!eng.forward_batch(warm_slots.data(), warm_toks.data(), slots, nullptr, err, warm_nxt.data()))
+                        die(("warmup batch decode: " + err).c_str());
+                    warm_toks = warm_nxt;
+                }
+                for (int k = 0; k < slots; ++k) {
+                    eng.select_slot(k);
+                    eng.reset();
+                }
+                eng.select_slot(0);
+            }
             cudaStreamSynchronize(eng.stream());
         }
         fprintf(stderr, "ls-worker-strata-q4: CUDA graphs + warm PLE ready\n");
+    }
+
+    if (slots_parity_test) {
+        std::ifstream pf(prompts_path);
+        if (!pf) die("cannot open --prompts-file");
+        std::vector<std::vector<int32_t>> prompts;
+        std::string line;
+        while (std::getline(pf, line)) {
+            std::vector<int32_t> row;
+            const char * p = line.c_str();
+            while (*p) {
+                while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r') ++p;
+                if (!*p) break;
+                char * end = nullptr;
+                const long id = std::strtol(p, &end, 10);
+                if (end == p) break;
+                row.push_back(static_cast<int32_t>(id));
+                p = end;
+            }
+            if (!row.empty()) prompts.push_back(std::move(row));
+        }
+        const uint64_t model_resident = model_file_bytes +
+                                        static_cast<uint64_t>(model.expert_vram_bytes) +
+                                        static_cast<uint64_t>(eng.state_bytes());
+        LsQ4SelftestOpts st_opts;
+        st_opts.fault = fault;
+        st_opts.report_json = report_path.empty() ? nullptr : report_path.c_str();
+        st_opts.active_concurrencies = active_concurrencies;
+        st_opts.lockstep_ttft = lockstep_ttft;
+        st_opts.baseline_used_bytes = baseline_used_bytes;
+        st_opts.model_resident_bytes = model_resident;
+        Q4LiteWorkerAdapter parity_adapter{ eng, df2, df2_runner, kv_el_all, want_df2, tree_n, eff_draft_conf, device };
+        const int rc = ls_q4_run_slots_parity_selftest_ex(
+            parity_adapter, prompts, gen_tokens, kv_format, st_opts, nullptr);
+        cudaDeviceSynchronize();
+        if (has_ple) ple.close();
+        return rc == 0;
     }
 
     // Attach LSP1 channels created by splice-core
@@ -648,14 +921,20 @@ static bool parse_opts_and_run(int argc, char ** argv) {
     fprintf(stderr, "ls-worker-strata-q4: serving session=%s in=%s out=%s\n",
             session.c_str(), chan_in.c_str(), chan_out.c_str());
 
-    Q4LiteWorkerAdapter adapter{ eng, df2, df2_runner, el_mode ? &kv_el : nullptr, use_df2, tree_n, eff_draft_conf };
-    const LsStrataQ4Stats st = ls_strata_q4_serve(adapter, in, out, pt, eog_ids, &g_stop);
+    LsStrataQ4Stats st;
+    if (slots > 1) {
+        Q4LiteSlotAdapter slot_adapter{ eng };
+        st = ls_strata_q4_serve_slots(slot_adapter, in, out, eog_ids, &g_stop);
+    } else {
+        Q4LiteWorkerAdapter adapter{ eng, df2, df2_runner, kv_el_all, use_df2, tree_n, eff_draft_conf, device };
+        st = ls_strata_q4_serve(adapter, in, out, pt, eog_ids, &g_stop);
+    }
 
     if (!report_path.empty()) {
         FILE * rf = fopen(report_path.c_str(), "w");
         if (rf) {
-            fprintf(rf, "{\"engine\":\"strata-q4\",\"kv_format\":\"%s\",\"requests\":%llu,\"rounds\":%llu,\"offered\":%llu,\"accepted\":%llu}\n",
-                    ls_q4_kv_format_name(kv_format),
+            fprintf(rf, "{\"engine\":\"strata-q4\",\"kv_format\":\"%s\",\"slots\":%d,\"requests\":%llu,\"rounds\":%llu,\"offered\":%llu,\"accepted\":%llu}\n",
+                    ls_q4_kv_format_name(kv_format), eng.slots(),
                     (unsigned long long) st.total_reqs, (unsigned long long) st.total_rounds,
                     (unsigned long long) st.total_offered, (unsigned long long) st.total_accepted);
             fclose(rf);

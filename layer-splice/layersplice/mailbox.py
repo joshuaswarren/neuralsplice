@@ -63,6 +63,7 @@ FLAG_DRAFT = 32
 FLAG_DRAFT_PAIR = 1 << 15
 FLAG_MANAGED = 1 << 20  # request {anchor, K}: the worker drafts, verifies and commits
 FLAG_MANAGED_DONE = FLAG_DRAFT | FLAG_VERIFY | FLAG_COMMIT  # reply ack; a u32 stats record follows
+FLAG_SLOTS = 1 << 23  # strata-q4 --slots N: rows of {slot, token IDs}
 FLAG_VERIFY_PREFIX = 1 << 29
 FLAG_VERIFY_STABLE = 1 << 30
 FLAG_DRAFT_ADAPTIVE = 1 << 31
