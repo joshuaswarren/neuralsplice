@@ -243,7 +243,12 @@ def _add_kfd(gpus: list[Accelerator], root: Path) -> None:
             if _pci_address(gpu.bus) == address:
                 # 120001 is gfx1201 and 90010 is gfx90a: the minor and the stepping are one hex digit each.
                 target = f"gfx{version // 10000}{version // 100 % 100:x}{version % 100:x}"
-                gpus[index] = replace(gpu, gfx_target=target)
+                # Strix Halo has no separate VRAM pool. Keep amdgpu's own memory counter: it reports the BIOS
+                # reservation, not the capacity of the unified pool, and GTT is not a capacity either.
+                strix_halo = gpu.driver == "amdgpu" and gpu.pci_id == "1002:1586" and target == "gfx1151"
+                gpus[index] = replace(
+                    gpu, gfx_target=target, unified_memory=True if strix_halo else gpu.unified_memory
+                )
 
 
 def card_name(name: str) -> str:
@@ -333,6 +338,10 @@ def _sysfs_npus(root: Path) -> list[Accelerator]:
             # table lags by design, and an unlisted ane* driver is still Apple's.
             known = _ANE
         vendor, name, unified = known or ("unknown", driver, None)
+        # amdxdna is the one driver here with a `vbnv` label, and this is the one label the inventory
+        # can vouch for; the read stays behind the driver so no other NPU touches the path.
+        if driver == "amdxdna" and _read(device / "vbnv") == "NPU Strix Halo":
+            name = "NPU Strix Halo"
         npus.append(
             Accelerator(
                 kind="npu",
