@@ -218,6 +218,51 @@ def test_which_log_lines_count_as_warnings(line, is_warning):
     assert bool(matrix.WARNING.search(line)) == is_warning
 
 
+@pytest.mark.parametrize("line, expected", [
+    # Three unconditional benign llama.cpp fb8774a7 startup W lines (with and without timestamps/suffixes).
+    (("0.00.141.755 W srv  server_setup: security: no API key is set and CORS allows all origins "
+      "(see https://github.com/ggml-org/llama.cpp/pull/25655)"), False),
+    ("W srv server_setup: security: no API key is set and CORS allows all origins", False),
+    ("0.02.479.211 W model has unused tensor blk.40.hc_attn_norm.weight (size = 32768 bytes) -- ignoring", False),
+    ("W model has unused tensor blk.40.nextn.eh_proj.weight -- ignoring", False),
+    (("0.04.561.500 W resolve_fused_ops: layer 3 is assigned to device CPU "
+      "but fused top-k mask is assigned to device CUDA0"), False),
+    (("W resolve_fused_ops: layer 12 is assigned to device CPU "
+      "but fused top-k mask is assigned to device CUDA0, disabling fused top-k mask"), False),
+    # Real warnings and errors must remain strictly flagged.
+    ("0.02.479.211 W model has unused tensor blk.0.attn_q.weight (size = 32768 bytes) -- ignoring", True),
+    ("0.00.141.755 E srv  server_setup: security: no API key is set and CORS allows all origins", True),
+    (("0.04.561.500 E resolve_fused_ops: layer 3 is assigned to device CPU "
+      "but fused top-k mask is assigned to device CUDA0"), True),
+    (("0.04.561.500 W resolve_fused_ops: layer 3 is assigned to device CPU "
+      "but fused top-k mask is assigned to device CUDA0, out of memory"), True),
+    (FIT, True),
+    ("W llama_model_loader: tensor overrides to CPU are used with mmap enabled", True),
+])
+def test_benign_llamacpp_startup_warnings_filtered_while_real_warnings_stay_strict(line, expected):
+    assert matrix.is_warning(line) is expected
+
+
+def test_matrix_check_passes_with_benign_fb8774a7_startup_warnings(out, capsys):
+    log = out / "Native-A1/server-Native-A1.log"
+    benign = [
+        ("0.00.141.755 W srv  server_setup: security: no API key is set and CORS allows all origins "
+         "(see https://github.com/ggml-org/llama.cpp/pull/25655)"),
+        *(f"0.02.479.{i:03d} W model has unused tensor blk.40.t{i}.weight (size = 1024 bytes) -- ignoring"
+          for i in range(32)),
+        ("0.04.561.500 W resolve_fused_ops: layer 3 is assigned to device CPU "
+         "but fused top-k mask is assigned to device CUDA0"),
+    ]
+    log.write_text(log.read_text() + "\n".join(benign) + "\n")
+    assert matrix.main(["check", str(out)]) == 0
+    assert "passed: 0 warnings" in capsys.readouterr().out
+
+    # Adding a non-benign warning on top still fails strictly.
+    log.write_text(log.read_text() + f"{FIT}\n")
+    assert matrix.main(["check", str(out)]) == 1
+    assert "common_fit_params" in capsys.readouterr().out
+
+
 def test_run_does_not_start_on_a_card_or_folder_in_use(rig, finished, tmp_path, monkeypatch, capsys):
     tmp, argv = rig
     assert matrix.main([*argv, "--out", str(finished), "--arms", "Q4-A1"]) == 3

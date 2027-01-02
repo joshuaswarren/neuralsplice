@@ -86,16 +86,29 @@ Concretely, all of the following hold:
    three streamed long prompts match their own buffered text, managed arms show real
    draft acceptance (`mode=managed-decode`, `0 < accepted <= offered`), and the
    reference arms drafted 0 tokens.
-3. **Zero warnings.** The server logs were read and no warning line was found. A
-   clean pass uses no `--allow-warning` patterns; if one is unavoidable, the
-   receipt names the pattern and why, and the pass is not called clean.
+3. **Zero warnings.** The server logs were read and no warning line was found,
+   except the three unconditional benign startup `W` lines emitted by pinned
+   `llama.cpp` (`fb8774a7`) on local loopback partial-offload runs that
+   `verify_rtx3090_matrix.py check` filters itself (`W srv server_setup:
+   security: no API key is set and CORS allows all origins`, `W model has
+   unused tensor blk.40.* -- ignoring`, and `W resolve_fused_ops: layer N is
+   assigned to device CPU but fused top-k mask is assigned to device
+   CUDA<n>[, disabling fused top-k mask]`). Every other `W` or `E` line,
+   `"warning"`, or `[splice]` fallback fails the check. A clean pass uses no
+   `--allow-warning` patterns; if one is unavoidable, the receipt names the
+   pattern and why, and the pass is not called clean.
 4. **The gate exits 0** (when run). All four legs `ok`: `identity_alias` detects the
    Strata family and aliases resolve; `chat_transport` scores `tests>0, skipped==0,
    failures==0, errors==0` from junitxml — a stale binary that makes the file skip
-   is a miss, not a pass; `short_panel` matches the 12 strata-q4-lite reference
-   hashes and shows real draft acceptance; `long_cache` reports `reused>0` on every
-   expected cache hit plus fresh-request token parity (`reused==0` on an expected
-   hit is the exact miss Wiktor's launch-blocking report hit 44 times).
+   is a miss, not a pass; `short_panel` verifies exact plain-vs-managed raw-ID
+   parity and real draft acceptance under the matched KV precision, **and**
+   matches all 12 **FP16 KV** `strata-q4-lite` reference hashes (`PR198_FNV64`) —
+   in a single pass when running `--kv fp16` (or when `splice up` selects FP16),
+   or via an automatic `--kv fp16` managed reference pass after the default INT8
+   KV run (as on RTX 3090 24 GB at 262,144 context); `long_cache` reports
+   `reused>0` on every expected cache hit plus fresh-request token parity
+   (`reused==0` on an expected hit is the exact miss Wiktor's launch-blocking
+   report hit 44 times).
 5. **Exit codes are read literally.** `0` passed, `1` failed, `3` not started.
    Exit 3 and a partial `--arms` run are bisecting states: they are reported, never
    counted as a run, and never close anything.
