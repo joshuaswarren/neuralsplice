@@ -985,8 +985,14 @@ def destroy(session: str, name: str | None = None) -> None:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(channel_path(session, name))
         return
-    if not os.path.isdir(d):
+    try:
+        os.rmdir(d)
         return
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
     for f in os.listdir(d):
         os.unlink(os.path.join(d, f))
     os.rmdir(d)

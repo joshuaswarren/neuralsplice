@@ -493,3 +493,40 @@ def test_failed_worker_launch_leaves_no_shm_files(private_shm, tmp_path, monkeyp
         q4.Worker(str(tmp_path / "unused"), 2, [])
     assert opened and set(opened).issubset(set(closed))
     assert list(tmp_path.glob("layersplice-*")) == []
+
+    # 3. Real RLIMIT_NOFILE exhaustion (0 and 1 free fd slots) in a child process:
+    #    the original EMFILE propagates unmasked and no layersplice-* dir remains.
+    if sys.platform.startswith("linux"):
+        script = (
+            "import errno, os, resource, sys\n"
+            f"sys.path.insert(0, {str(TESTS)!r})\n"
+            "import bench_strata_q4_slots as q4\n"
+            "free = int(sys.argv[1])\n"
+            "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+            "max_fd = max(int(n) for n in os.listdir('/proc/self/fd'))\n"
+            "target = max_fd + 1 + free\n"
+            "held = []\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))\n"
+            "while True:\n"
+            "    try:\n"
+            "        held.append(os.open('/dev/null', os.O_RDONLY))\n"
+            "    except OSError:\n"
+            "        break\n"
+            "for _ in range(free):\n"
+            "    os.close(held.pop())\n"
+            "try:\n"
+            "    q4.Worker('/nonexistent/worker', 2, [])\n"
+            "except OSError as exc:\n"
+            "    assert exc.errno == errno.EMFILE, repr(exc)\n"
+            "else:\n"
+            "    raise SystemExit('expected EMFILE')\n"
+            "finally:\n"
+            "    for fd in held:\n"
+            "        os.close(fd)\n"
+            "    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))\n"
+        )
+        for free_fds in (0, 1):
+            env = dict(os.environ, LSP1_SHM_DIR=str(tmp_path), PYTHONPATH=str(TESTS.parent))
+            res = subprocess.run([sys.executable, "-c", script, str(free_fds)], env=env, capture_output=True, text=True)
+            assert res.returncode == 0, f"free_fds={free_fds}: {res.stdout}\n{res.stderr}"
+            assert list(tmp_path.glob("layersplice-*")) == []

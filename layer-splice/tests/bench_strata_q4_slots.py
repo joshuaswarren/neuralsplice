@@ -137,12 +137,24 @@ class Worker:
             if ch is not None:
                 ch.close()
         self.tx = self.out = self.rx = None
-        mb.destroy(self.session)
         if self.log is not None:
             self.log.close()
             self.log = None
+        for name in ("in", "out"):
+            mb.destroy(self.session, name)
+        mb.destroy(self.session)
         if self.dir is not None:
-            self.dir.cleanup()
+            root = Path(self.dir.name)
+            for fname in ("log", "ready"):
+                try:
+                    (root / fname).unlink()
+                except FileNotFoundError:
+                    pass
+            try:
+                root.rmdir()
+                self.dir._finalizer.detach()
+            except OSError:
+                self.dir.cleanup()
             self.dir = None
 
     def __enter__(self) -> Worker:
