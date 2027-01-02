@@ -1,0 +1,87 @@
+name: DGX Spark Strata Q4 concurrency gate (G67)
+
+# G67: Matched c=1/2/4/8 Strata Q4 concurrency gate & negative/positive CI controls.
+#
+# Runs on every pull request and push to main (no path filter, no GPU required):
+#   1. Compiles and executes layer-splice/native/test_strata_q4_worker (per-slot KV
+#      isolation, batched decode, lockstep TTFT, planted cross-slot KV fault checks).
+#   2. Runs tools/dgx_spark_strata_q4_gate.py --self-test, which proves the verifier:
+#        - rejects the recorded single-slot result (58.35 tok/s at c=8) and matched-slot c=8 < 115 tok/s,
+#        - rejects c=1 decode below 60 tok/s,
+#        - rejects a receipt missing any concurrency level in c=1/2/4/8,
+#        - rejects a receipt with a token parity mismatch, and
+#        - accepts one valid c=1/2/4/8 receipt fixture.
+#   3. Runs tools/test_dgx_spark_strata_q4_gate.py (CLI contract, one-command receipt
+#      generation + verification, and workflow checks).
+#   4. Writes a verifiable CI gate receipt from the one-command path and verifies it
+#      with --verify, uploading it as an artifact.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  strata-q4-concurrency-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install 'pytest>=8,<9'
+
+      - name: Build and run Strata Q4 multi-slot worker tests
+        working-directory: layer-splice/native
+        run: |
+          set -euo pipefail
+          make lsp1.o test_strata_q4_worker ls-worker-strata-q4
+          ./test_strata_q4_worker
+
+      - name: Run G67 negative and positive gate controls
+        run: |
+          set -euo pipefail
+          python3 tools/dgx_spark_strata_q4_gate.py --self-test
+
+      - name: Run G67 gate pytest suite
+        run: |
+          set -euo pipefail
+          python3 -m pytest -q tools/test_dgx_spark_strata_q4_gate.py
+
+      - name: Exercise synthetic CI receipt write and verify (must fail without --allow-synthetic)
+        run: |
+          set -euo pipefail
+          python3 tools/dgx_spark_strata_q4_gate.py \
+            --mode sweep \
+            --worker layer-splice/native/test_strata_q4_worker \
+            --prompts receipts/2026-12-17-gb10-strata-mtp-panel/strata-prompts.txt \
+            --concurrencies 1,2,4,8 \
+            --gen 32 \
+            --out "$RUNNER_TEMP/g67-strata-q4-synthetic-ci-receipt.json"
+          if python3 tools/dgx_spark_strata_q4_gate.py \
+            --verify "$RUNNER_TEMP/g67-strata-q4-synthetic-ci-receipt.json"; then
+            echo "ERROR: plain --verify must reject synthetic CI receipt" >&2
+            exit 1
+          fi
+          python3 tools/dgx_spark_strata_q4_gate.py \
+            --verify "$RUNNER_TEMP/g67-strata-q4-synthetic-ci-receipt.json" \
+            --allow-synthetic
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: g67-strata-q4-synthetic-ci-receipt
+          path: ${{ runner.temp }}/g67-strata-q4-synthetic-ci-receipt.json
+          if-no-files-found: error

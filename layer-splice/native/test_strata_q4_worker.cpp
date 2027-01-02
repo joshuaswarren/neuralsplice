@@ -25,6 +25,7 @@ struct LsQ4Refusal : std::exception {
 
 #define LS_STRATA_Q4_DIE(msg) throw LsQ4Refusal(msg)
 #include "ls_q4_kv.h"
+#include "ls_q4_slots.h"
 #include "ls_q4_tiered_images.h"
 #include "ls_strata_q4_loop.h"
 
@@ -613,9 +614,561 @@ static void t_stop_flag_unwinds_the_idle_loop() {
     CHECK(st.total_reqs == 0, "no frames consumed on stop");
 }
 
+// Deterministic stateful multi-slot Q4Lite engine model for offline CI testing
+// of ls_q4_slots.h (per-slot KV/GDN state + batched decode + cross-slot fault
+// injection). Every slot owns an independent KV state vector, position, and
+// rolling PLE context; each decode step computes the next token as a function
+// of (current token, slot position, and full slot KV state).
+struct FakeMultiSlotEngine {
+    struct SlotState {
+        int pos = 0;
+        uint64_t kv_hash = 0;
+        int32_t ple_ctx[2] = {0, 0};
+        std::vector<int32_t> kv_tokens;
+        int resets = 0;
+    };
+
+    int n_slots = 1;
+    int cur_slot = 0;
+    int padded_vocab = 32;
+    int active_vocab = 16;
+    double last_step_ms_ = 0.25;
+    std::vector<SlotState> st;
+    int single_steps = 0;
+    int batch_steps = 0;
+    std::vector<int> last_batch_widths;
+
+    explicit FakeMultiSlotEngine(int slots_in = 1)
+        : n_slots(std::max(1, slots_in)), st(static_cast<size_t>(std::max(1, slots_in))) {}
+
+    int slots() const { return n_slots; }
+    int slot() const { return cur_slot; }
+    int slot_pos(int k) const {
+        return (k >= 0 && k < n_slots) ? st[static_cast<size_t>(k)].pos : 0;
+    }
+    size_t state_bytes() const {
+        return static_cast<size_t>(n_slots) * 1024u * 1024u;
+    }
+    double step_ms() const { return last_step_ms_; }
+    LsQ4GpuMem gpu_mem() const {
+        LsQ4GpuMem m;
+        m.valid = true;
+        m.total_bytes = 128ull * 1024ull * 1024ull * 1024ull;
+        const uint64_t base_bytes = 18ull * 1024ull * 1024ull * 1024ull;
+        const uint64_t slot_kv_bytes = static_cast<uint64_t>(n_slots) * 512ull * 1024ull * 1024ull;
+        size_t kv_toks = 0;
+        for (const SlotState & s : st) kv_toks += s.kv_tokens.size();
+        const uint64_t live_kv_bytes = static_cast<uint64_t>(kv_toks) * 65536ull;
+        m.used_bytes = base_bytes + slot_kv_bytes + live_kv_bytes;
+        m.free_bytes = m.total_bytes > m.used_bytes ? (m.total_bytes - m.used_bytes) : 0;
+        m.integrated = true;
+        return m;
+    }
+    bool select_slot(int k) {
+        if (k < 0 || k >= n_slots) return false;
+        cur_slot = k;
+        return true;
+    }
+    void reset() {
+        SlotState & s = st[static_cast<size_t>(cur_slot)];
+        s.pos = 0;
+        s.kv_hash = 0;
+        s.ple_ctx[0] = 0;
+        s.ple_ctx[1] = 0;
+        s.kv_tokens.clear();
+        s.resets += 1;
+    }
+
+    static int32_t step_token(const SlotState & s, int32_t tok) {
+        uint64_t h = static_cast<uint64_t>(s.kv_hash);
+        const uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(tok)) + 1u;
+        h = (h * 11400714819323198485ull) ^ (x * 0x9e3779b97f4a7c15ull);
+        const uint64_t pos_mix = static_cast<uint64_t>(s.pos + 1) * 0xbf58476d1ce4e5b9ull;
+        h ^= (h >> 27) ^ pos_mix;
+        h *= 0x94d049bb133111ebull;
+        h ^= (h >> 31);
+        return static_cast<int32_t>((h + static_cast<uint64_t>(tok) * 7u +
+                                     static_cast<uint64_t>(s.ple_ctx[1]) * 3u) %
+                                    static_cast<uint64_t>(s.pos >= 0 ? 16 : 16));
+    }
+
+    void ingest(SlotState & s, const int32_t * ids, int n) {
+        for (int i = 0; i < n; ++i) {
+            s.kv_tokens.push_back(ids[i]);
+            s.kv_hash = (s.kv_hash * 1315423911ull) ^
+                        (static_cast<uint64_t>(static_cast<uint32_t>(ids[i])) + 17u) ^
+                        (static_cast<uint64_t>(s.pos + i + 1) << 7);
+        }
+        s.pos += n;
+    }
+
+    bool forward(const int32_t * ids, int N, int n_logits, std::vector<float> * logits,
+                 std::string & err, int * argmax_out) {
+        if (!ids || N <= 0 || n_logits < 0 || n_logits > N) { err = "invalid forward args"; return false; }
+        ++single_steps;
+        SlotState & s = st[static_cast<size_t>(cur_slot)];
+        if (logits) logits->resize(static_cast<size_t>(n_logits) * padded_vocab);
+        int last_am = 0;
+        for (int i = 0; i < N; ++i) {
+            ingest(s, ids + i, 1);
+            const int32_t am = step_token(s, ids[i]);
+            s.ple_ctx[0] = s.ple_ctx[1];
+            s.ple_ctx[1] = ids[i];
+            last_am = am;
+            const int row_idx = i - (N - n_logits);
+            if (row_idx >= 0 && row_idx < n_logits) {
+                if (argmax_out) argmax_out[row_idx] = am;
+                if (logits) {
+                    float * row = logits->data() + static_cast<size_t>(row_idx) * padded_vocab;
+                    std::fill(row, row + padded_vocab, -4.0f);
+                    row[static_cast<size_t>(am)] = 4.0f;
+                }
+            }
+        }
+        (void)last_am;
+        last_step_ms_ = (N > 1) ? 0.5 : 0.25;
+        return true;
+    }
+
+    bool forward_batch(const int * slots_arr, const int * ids, int B,
+                       std::vector<float> * logits, std::string & err, int * argmax_out) {
+        if (n_slots < 2) { err = "forward_batch requires slots > 1"; return false; }
+        if (!slots_arr || !ids || B < 1 || B > n_slots) { err = "invalid B"; return false; }
+        for (int i = 0; i < B; ++i) {
+            if (slots_arr[i] < 0 || slots_arr[i] >= n_slots) { err = "slot out of range"; return false; }
+            for (int j = 0; j < i; ++j) if (slots_arr[i] == slots_arr[j]) { err = "duplicate slot"; return false; }
+        }
+        ++batch_steps;
+        last_batch_widths.push_back(B);
+        if (logits) logits->resize(static_cast<size_t>(B) * padded_vocab);
+        for (int r = 0; r < B; ++r) {
+            const int k = slots_arr[r];
+            SlotState & s = st[static_cast<size_t>(k)];
+            const int32_t tok = ids[r];
+            ingest(s, &tok, 1);
+            const int32_t am = step_token(s, tok);
+            s.ple_ctx[0] = s.ple_ctx[1];
+            s.ple_ctx[1] = tok;
+            if (argmax_out) argmax_out[r] = am;
+            if (logits) {
+                float * row = logits->data() + static_cast<size_t>(r) * padded_vocab;
+                std::fill(row, row + padded_vocab, -4.0f);
+                row[static_cast<size_t>(am)] = 4.0f;
+            }
+        }
+        last_step_ms_ = 0.30 + 0.02 * static_cast<double>(B);
+        return true;
+    }
+};
+
+static std::vector<std::vector<int32_t>> make_varied_prompts() {
+    // 8 distinct prompts of different lengths (6, 19, 37, 51, 74, 93, 118, 145)
+    const int lens[8] = {6, 19, 37, 51, 74, 93, 118, 145};
+    std::vector<std::vector<int32_t>> prompts;
+    prompts.reserve(8);
+    for (int p = 0; p < 8; ++p) {
+        std::vector<int32_t> row;
+        row.reserve(static_cast<size_t>(lens[p]));
+        for (int i = 0; i < lens[p]; ++i) {
+            row.push_back(static_cast<int32_t>((p * 37 + i * 13 + 5) % 1000 + 1));
+        }
+        prompts.push_back(std::move(row));
+    }
+    return prompts;
+}
+
+static void t_slots_helpers_and_multi_slot_parity() {
+    // 1. Option parsing and config helpers
+    {
+        int s = 0;
+        CHECK(ls_q4_parse_slots("1", s) && s == 1, "parse slots=1");
+        CHECK(ls_q4_parse_slots("8", s) && s == 8, "parse slots=8");
+        CHECK(ls_q4_parse_slots("64", s) && s == 64, "parse slots=64");
+        CHECK(!ls_q4_parse_slots("0", s), "reject slots=0");
+        CHECK(!ls_q4_parse_slots("-2", s), "reject slots=-2");
+        CHECK(!ls_q4_parse_slots("65", s), "reject slots=65");
+        CHECK(!ls_q4_parse_slots("abc", s), "reject slots=abc");
+        CHECK(!ls_q4_parse_slots("8x", s), "reject slots=8x");
+
+        CHECK(ls_q4_effective_max_ctx(-1, 1, LS_Q4_KV_FP16) == 262144, "default max_ctx slots=1");
+        CHECK(ls_q4_effective_max_ctx(-1, 8, LS_Q4_KV_FP16) == 16384, "default max_ctx slots=8 fp16");
+        CHECK(ls_q4_effective_max_ctx(-1, 8, LS_Q4_KV_INT8) == 262144, "default max_ctx slots=8 int8");
+        CHECK(ls_q4_effective_max_ctx(8192, 8, LS_Q4_KV_FP16) == 8192, "explicit max_ctx preserved");
+        CHECK(ls_q4_effective_logits_rows(16, 1) == 16, "logits_rows slots=1 unchanged");
+        CHECK(ls_q4_effective_logits_rows(16, 8) == 16, "logits_rows slots=8");
+        CHECK(ls_q4_effective_logits_rows(8, 32) == 32, "logits_rows slots=32 raised");
+        CHECK(ls_q4_kv_multi_slot_pool_bytes(10, 2, 256, 16384, 8, LS_Q4_KV_FP16) ==
+              8u * ls_q4_kv_pool_bytes(10, 2, 256, 16384, LS_Q4_KV_FP16),
+              "multi-slot kv bytes scales by slots");
+
+        LsQ4SlotFault f = LsQ4SlotFault::None;
+        CHECK(ls_q4_parse_slot_fault("none", f) && f == LsQ4SlotFault::None, "fault none");
+        CHECK(ls_q4_parse_slot_fault("swap-slots", f) && f == LsQ4SlotFault::SwapKvSlots, "fault swap");
+        CHECK(ls_q4_parse_slot_fault("alias-slot0", f) && f == LsQ4SlotFault::AliasKvSlots, "fault alias");
+        CHECK(ls_q4_parse_slot_fault("corrupt-neighbor-pos", f) && f == LsQ4SlotFault::CorruptNeighborPos, "fault pos");
+        CHECK(!ls_q4_parse_slot_fault("bogus", f), "reject bogus fault");
+
+        // Consistent GPU memory delta vs model-resident fallback accounting
+        LsQ4GpuMem sample;
+        sample.valid = true;
+        sample.total_bytes = 128ull << 30;
+        sample.used_bytes = 54ull << 30;
+        sample.free_bytes = 74ull << 30;
+        sample.integrated = true;
+        const LsQ4GpuMem delta = ls_q4_gpu_mem_delta(sample, 44ull << 30, 20ull << 30);
+        CHECK(delta.valid && !delta.estimated && delta.used_bytes == (10ull << 30),
+              "cuda-delta accounting uses same-source baseline");
+        CHECK(std::strcmp(ls_q4_gpu_mem_source(delta), "cuda-delta") == 0, "cuda-delta source");
+        const LsQ4GpuMem est = ls_q4_gpu_mem_delta(sample, 60ull << 30, 20ull << 30);
+        CHECK(est.valid && est.estimated && est.used_bytes == (20ull << 30),
+              "model-resident fallback marked estimated");
+        CHECK(std::strcmp(ls_q4_gpu_mem_source(est), "model-resident-estimate") == 0, "estimate source");
+    }
+
+    // 2. slots=1 path stays unchanged (single-slot prefill + decode_plain, zero forward_batch calls)
+    {
+        const auto prompts = make_varied_prompts();
+        FakeMultiSlotEngine eng1(1);
+        const int rc = ls_q4_run_slots_parity_selftest(eng1, prompts, 32, LS_Q4_KV_FP16);
+        CHECK(rc == 0, "slots=1 parity rc=%d", rc);
+        CHECK(eng1.batch_steps == 0 && eng1.single_steps > 0,
+              "slots=1 uses single-slot path only (batch=%d single=%d)",
+              eng1.batch_steps, eng1.single_steps);
+    }
+
+    // 3. slots=8 with varied-length prompts (1, 2, 4, 8 tested): 100% greedy token parity
+    //    and real batched decode (forward_batch called with B=2, 4, 8)
+    {
+        const auto prompts = make_varied_prompts();
+        FakeMultiSlotEngine eng8(8);
+        const std::string report_path = "/tmp/test_strata_q4_slots_parity_clean.json";
+        const int rc = ls_q4_run_slots_parity_selftest(eng8, prompts, 32, LS_Q4_KV_FP16,
+                                                       LsQ4SlotFault::None, report_path.c_str());
+        CHECK(rc == 0, "slots=8 parity rc=%d", rc);
+        // B=1 uses single-slot path; B=2, 4, 8 use batched decode -> 3 * 31 = 93 batch_steps
+        CHECK(eng8.batch_steps == 3 * 31, "slots=8 batch_steps=%d expected %d",
+              eng8.batch_steps, 3 * 31);
+        CHECK(!eng8.last_batch_widths.empty() && eng8.last_batch_widths.back() == 8,
+              "last batch width=%d expected 8",
+              eng8.last_batch_widths.empty() ? -1 : eng8.last_batch_widths.back());
+        // Verify report JSON reports pass:true and identical == total == 1+2+4+8 = 15
+        std::ifstream rf(report_path);
+        std::string body((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+        unlink(report_path.c_str());
+        CHECK(body.find("\"identical\":15,\"total\":15,\"pass\":true") != std::string::npos,
+              "clean report mismatch: %s", body.c_str());
+    }
+
+    // 4. Planted cross-slot KV mix-up #1 (swap-slots): MUST FAIL parity!
+    {
+        const auto prompts = make_varied_prompts();
+        FakeMultiSlotEngine eng8(8);
+        const std::string report_path = "/tmp/test_strata_q4_slots_parity_swap.json";
+        const int rc = ls_q4_run_slots_parity_selftest(eng8, prompts, 32, LS_Q4_KV_FP16,
+                                                       LsQ4SlotFault::SwapKvSlots, report_path.c_str());
+        CHECK(rc == 3, "planted swap-slots mix-up MUST fail parity with rc=3, got rc=%d", rc);
+        std::ifstream rf(report_path);
+        std::string body((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+        unlink(report_path.c_str());
+        CHECK(body.find("\"fault\":\"swap-slots\"") != std::string::npos &&
+              body.find("\"pass\":false") != std::string::npos,
+              "swap-slots report must record pass:false: %s", body.c_str());
+    }
+
+    // 5. Planted cross-slot KV mix-up #2 (alias-slot0): MUST FAIL parity!
+    {
+        const auto prompts = make_varied_prompts();
+        FakeMultiSlotEngine eng8(8);
+        const std::string report_path = "/tmp/test_strata_q4_slots_parity_alias.json";
+        const int rc = ls_q4_run_slots_parity_selftest(eng8, prompts, 32, LS_Q4_KV_FP16,
+                                                       LsQ4SlotFault::AliasKvSlots, report_path.c_str());
+        CHECK(rc == 3, "planted alias-slot0 mix-up MUST fail parity with rc=3, got rc=%d", rc);
+        std::ifstream rf(report_path);
+        std::string body((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+        unlink(report_path.c_str());
+        CHECK(body.find("\"fault\":\"alias-slot0\"") != std::string::npos &&
+              body.find("\"pass\":false") != std::string::npos,
+              "alias-slot0 report must record pass:false: %s", body.c_str());
+    }
+
+    // 6. Planted position corruption (corrupt-neighbor-pos): MUST FAIL parity!
+    {
+        const auto prompts = make_varied_prompts();
+        FakeMultiSlotEngine eng8(8);
+        const int rc = ls_q4_run_slots_parity_selftest(eng8, prompts, 32, LS_Q4_KV_FP16,
+                                                       LsQ4SlotFault::CorruptNeighborPos);
+        CHECK(rc == 3, "planted corrupt-neighbor-pos MUST fail parity with rc=3, got rc=%d", rc);
+    }
+
+    // 7. Matched single-level concurrency gate with lockstep TTFT and GPU GiB probe
+    {
+        std::vector<int> parsed_c;
+        CHECK(ls_q4_parse_concurrencies("1,2,4,8", parsed_c) && parsed_c.size() == 4 &&
+              parsed_c[0] == 1 && parsed_c[3] == 8, "parse concurrencies 1,2,4,8");
+        CHECK(!ls_q4_parse_concurrencies("1,1,2", parsed_c), "reject duplicate concurrency");
+        CHECK(!ls_q4_parse_concurrencies("0,1", parsed_c), "reject zero concurrency");
+
+        const auto prompts = make_varied_prompts();
+        for (int c : {1, 2, 4, 8}) {
+            FakeMultiSlotEngine eng_c(c);
+            const std::string rp = "/tmp/test_strata_q4_gate_c" + std::to_string(c) + ".json";
+            LsQ4SelftestOpts opts;
+            opts.fault = LsQ4SlotFault::None;
+            opts.report_json = rp.c_str();
+            opts.active_concurrencies = {c};
+            opts.lockstep_ttft = true;
+            const int rc = ls_q4_run_slots_parity_selftest_ex(eng_c, prompts, 16, LS_Q4_KV_FP16, opts, nullptr);
+            CHECK(rc == 0, "matched gate c=%d rc=%d", c, rc);
+            std::ifstream rf(rp);
+            std::string body((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+            unlink(rp.c_str());
+            CHECK(body.find("\"eo_slots\":" + std::to_string(c)) != std::string::npos, "eo.slots=%d in %s", c, body.c_str());
+            CHECK(body.find("\"mode\":\"concurrency-gate\"") != std::string::npos, "mode in %s", body.c_str());
+            CHECK(body.find("\"ttft_s\":{") != std::string::npos, "ttft_s in %s", body.c_str());
+            CHECK(body.find("\"gpu_gib\":") != std::string::npos && body.find("\"gpu_gib\":null") == std::string::npos,
+                  "gpu_gib in %s", body.c_str());
+        }
+    }
+}
+
+static int matched_concurrency_gate_mode(int argc, char ** argv) {
+    int gen_tokens = 32;
+    int kv_format = LS_Q4_KV_FP16;
+    LsQ4SlotFault fault = LsQ4SlotFault::None;
+    bool lockstep_ttft = true;
+    std::vector<int> levels = {1, 2, 4, 8};
+    std::string prompts_path;
+    std::string report_path;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto need = [&](const char * k) -> const char * {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value for %s\n", k);
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "--concurrency" || a == "--concurrencies") {
+            if (!ls_q4_parse_concurrencies(need(a.c_str()), levels)) {
+                fprintf(stderr, "invalid %s\n", a.c_str());
+                return 2;
+            }
+        } else if (a == "--gen") {
+            gen_tokens = std::atoi(need("--gen"));
+        } else if (a == "--prompts-file") {
+            prompts_path = need("--prompts-file");
+        } else if (a == "--report") {
+            report_path = need("--report");
+        } else if (a == "--kv") {
+            if (!ls_q4_parse_kv_format(need("--kv"), kv_format)) {
+                fprintf(stderr, "invalid --kv\n");
+                return 2;
+            }
+        } else if (a == "--fault-inject") {
+            if (!ls_q4_parse_slot_fault(need("--fault-inject"), fault)) {
+                fprintf(stderr, "invalid --fault-inject\n");
+                return 2;
+            }
+        } else if (a == "--no-lockstep-ttft") {
+            lockstep_ttft = false;
+        }
+    }
+    if (prompts_path.empty() || report_path.empty() || gen_tokens < 2) {
+        fprintf(stderr, "usage: test_strata_q4_worker --matched-concurrency-gate --concurrency 1,2,4,8 --prompts-file F --gen G --report R.json [--kv fp16|int8] [--fault-inject ...]\n");
+        return 2;
+    }
+    std::ifstream pf(prompts_path);
+    if (!pf) {
+        fprintf(stderr, "cannot open --prompts-file %s\n", prompts_path.c_str());
+        return 2;
+    }
+    std::vector<std::vector<int32_t>> prompts;
+    std::string line;
+    while (std::getline(pf, line)) {
+        std::vector<int32_t> row;
+        const char * p = line.c_str();
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r') ++p;
+            if (!*p) break;
+            char * end = nullptr;
+            const long id = std::strtol(p, &end, 10);
+            if (end == p) break;
+            row.push_back(static_cast<int32_t>(id));
+            p = end;
+        }
+        if (!row.empty()) prompts.push_back(std::move(row));
+    }
+
+    int total_same = 0;
+    int total_all = 0;
+    bool multi_slot_mismatch = false;
+    std::ostringstream groups_os;
+    groups_os.imbue(std::locale::classic());
+    groups_os << "[" << std::fixed;
+    bool first_json = true;
+
+    for (size_t ci = 0; ci < levels.size(); ++ci) {
+        const int c = levels[ci];
+        FakeMultiSlotEngine eng(c);
+        LsQ4SelftestOpts opts;
+        opts.fault = fault;
+        opts.report_json = nullptr;
+        opts.active_concurrencies = {c};
+        opts.lockstep_ttft = lockstep_ttft;
+        std::string tmp_rep = report_path + ".c" + std::to_string(c) + ".tmp";
+        opts.report_json = tmp_rep.c_str();
+        const int rc = ls_q4_run_slots_parity_selftest_ex(eng, prompts, gen_tokens, kv_format, opts, nullptr);
+        const bool ok_fault = (fault != LsQ4SlotFault::None) ? (rc == 3 && c >= 2) : (rc == 0);
+        if (!ok_fault && !(fault != LsQ4SlotFault::None && c == 1)) {
+            std::remove(tmp_rep.c_str());
+            return rc == 0 ? 3 : rc;
+        }
+        std::ifstream rf(tmp_rep);
+        if (!rf) {
+            fprintf(stderr, "matched-concurrency-gate: missing temp report %s\n", tmp_rep.c_str());
+            return 1;
+        }
+        std::string body((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+        rf.close();
+        std::remove(tmp_rep.c_str());
+        const size_t gpos = body.find("\"groups\":");
+        if (gpos == std::string::npos) return 1;
+        size_t start = body.find('[', gpos);
+        size_t end = body.rfind(']');
+        if (start == std::string::npos || end == std::string::npos || end <= start) return 1;
+        std::string inner = body.substr(start + 1, end - start - 1);
+        const size_t ident_pos = body.find("\"identical\":");
+        const size_t tot_pos = body.find("\"total\":");
+        if (ident_pos != std::string::npos && tot_pos != std::string::npos) {
+            total_same += std::atoi(body.c_str() + ident_pos + 12);
+            total_all += std::atoi(body.c_str() + tot_pos + 8);
+        }
+        if (!inner.empty()) {
+            if (!first_json) groups_os << ",";
+            first_json = false;
+            groups_os << inner;
+            if (c >= 2 && body.find("\"pass\":false") != std::string::npos) {
+                multi_slot_mismatch = true;
+            }
+        }
+    }
+    groups_os << "]";
+
+    const std::string out_tmp = report_path + ".tmp";
+    FILE * rf = std::fopen(out_tmp.c_str(), "w");
+    if (!rf) {
+        fprintf(stderr, "matched-concurrency-gate: cannot write %s\n", out_tmp.c_str());
+        return 1;
+    }
+    std::fprintf(
+        rf,
+        "{\"slots_max\":%d,\"eo_slots\":%d,\"mode\":\"matched-concurrency-gate\",\"gen\":%d,"
+        "\"kv_format\":\"%s\",\"fault\":\"%s\",\"identical\":%d,\"total\":%d,\"pass\":%s,"
+        "\"groups\":%s}\n",
+        levels.back(), levels.back(), gen_tokens, ls_q4_kv_format_name(kv_format),
+        ls_q4_slot_fault_name(fault), total_same, total_all,
+        (!multi_slot_mismatch && fault == LsQ4SlotFault::None) ? "true" : "false",
+        groups_os.str().c_str());
+    std::fclose(rf);
+    if (std::rename(out_tmp.c_str(), report_path.c_str()) != 0) {
+        std::remove(out_tmp.c_str());
+        return 1;
+    }
+    if (fault != LsQ4SlotFault::None) {
+        return multi_slot_mismatch ? 3 : 0;
+    }
+    return multi_slot_mismatch ? 3 : 0;
+}
+
+static int concurrency_gate_mode(int argc, char ** argv) {
+    int eo_slots = 1;
+    int gen_tokens = 32;
+    int kv_format = LS_Q4_KV_FP16;
+    LsQ4SlotFault fault = LsQ4SlotFault::None;
+    bool lockstep_ttft = true;
+    std::vector<int> active_c = {1};
+    std::string prompts_path;
+    std::string report_path;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        auto need = [&](const char * k) -> const char * {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value for %s\n", k);
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "--slots" || a == "--parallel") {
+            if (!ls_q4_parse_slots(need("--slots"), eo_slots)) {
+                fprintf(stderr, "invalid --slots\n");
+                return 2;
+            }
+        } else if (a == "--concurrency") {
+            if (!ls_q4_parse_concurrencies(need("--concurrency"), active_c)) {
+                fprintf(stderr, "invalid --concurrency\n");
+                return 2;
+            }
+        } else if (a == "--gen") {
+            gen_tokens = std::atoi(need("--gen"));
+        } else if (a == "--prompts-file") {
+            prompts_path = need("--prompts-file");
+        } else if (a == "--report") {
+            report_path = need("--report");
+        } else if (a == "--kv") {
+            if (!ls_q4_parse_kv_format(need("--kv"), kv_format)) {
+                fprintf(stderr, "invalid --kv\n");
+                return 2;
+            }
+        } else if (a == "--fault-inject") {
+            if (!ls_q4_parse_slot_fault(need("--fault-inject"), fault)) {
+                fprintf(stderr, "invalid --fault-inject\n");
+                return 2;
+            }
+        } else if (a == "--no-lockstep-ttft") {
+            lockstep_ttft = false;
+        }
+    }
+    if (prompts_path.empty() || report_path.empty() || gen_tokens < 2) {
+        fprintf(stderr, "usage: test_strata_q4_worker --concurrency-gate --slots N --concurrency C --prompts-file F --gen G --report R.json [--kv fp16|int8] [--fault-inject none|swap-slots|alias-slot0|corrupt-neighbor-pos]\n");
+        return 2;
+    }
+    std::ifstream pf(prompts_path);
+    if (!pf) {
+        fprintf(stderr, "cannot open --prompts-file %s\n", prompts_path.c_str());
+        return 2;
+    }
+    std::vector<std::vector<int32_t>> prompts;
+    std::string line;
+    while (std::getline(pf, line)) {
+        std::vector<int32_t> row;
+        const char * p = line.c_str();
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\r') ++p;
+            if (!*p) break;
+            char * end = nullptr;
+            const long id = std::strtol(p, &end, 10);
+            if (end == p) break;
+            row.push_back(static_cast<int32_t>(id));
+            p = end;
+        }
+        if (!row.empty()) prompts.push_back(std::move(row));
+    }
+    FakeMultiSlotEngine eng(eo_slots);
+    LsQ4SelftestOpts opts;
+    opts.fault = fault;
+    opts.report_json = report_path.c_str();
+    opts.active_concurrencies = active_c;
+    opts.lockstep_ttft = lockstep_ttft;
+    return ls_q4_run_slots_parity_selftest_ex(eng, prompts, gen_tokens, kv_format, opts, nullptr);
+}
+
 int main(int argc, char ** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--serve") == 0)
         return serve_mode(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "--matched-concurrency-gate") == 0)
+        return matched_concurrency_gate_mode(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "--concurrency-gate") == 0)
+        return concurrency_gate_mode(argc, argv);
     t_f16_wire_bits();
     t_f16_underflow();
     t_f16_rows();
@@ -635,6 +1188,7 @@ int main(int argc, char ** argv) {
     t_stop_flag_unwinds_the_idle_loop();
     t_stop_interrupts_output_wait_without_ack();
     t_pending_input_not_dispatched_on_stop();
+    t_slots_helpers_and_multi_slot_parity();
     if (failures) {
         fprintf(stderr, "test_strata_q4_worker: %d failure(s)\n", failures);
         return 1;
