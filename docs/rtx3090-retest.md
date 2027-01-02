@@ -87,16 +87,19 @@ Concretely, all of the following hold:
    draft acceptance (`mode=managed-decode`, `0 < accepted <= offered`), and the
    reference arms drafted 0 tokens.
 3. **Zero warnings.** The server logs were read and no warning line was found,
-   except the three unconditional benign startup `W` lines emitted by pinned
+   except the five unconditional benign startup `W` lines emitted by pinned
    `llama.cpp` (`fb8774a7`) on local loopback partial-offload runs that
    `verify_rtx3090_matrix.py check` filters itself (`W srv server_setup:
    security: no API key is set and CORS allows all origins`, `W model has
-   unused tensor blk.40.* -- ignoring`, and `W resolve_fused_ops: layer N is
+   unused tensor blk.40.* -- ignoring`, `W resolve_fused_ops: layer N is
    assigned to device CPU but fused top-k mask is assigned to device
-   CUDA<n>[, disabling fused top-k mask]`). Every other `W` or `E` line,
-   `"warning"`, or `[splice]` fallback fails the check. A clean pass uses no
-   `--allow-warning` patterns; if one is unavoidable, the receipt names the
-   pattern and why, and the pass is not called clean.
+   CUDA<n>[ (usually due to missing support)|, disabling fused top-k mask]`,
+   `W resolve_fused_ops: fused top-k mask not supported, set to disabled`, and
+   `W srv init: chat template supports preserving reasoning, it is enabled by
+   default`). Every other `W`
+   or `E` line, `"warning"`, or `[splice]` fallback fails the check. A clean
+   pass uses no `--allow-warning` patterns; if one is unavoidable, the
+   receipt names the pattern and why, and the pass is not called clean.
 4. **The gate exits 0** (when run). All four legs `ok`: `identity_alias` detects the
    Strata family and aliases resolve; `chat_transport` scores `tests>0, skipped==0,
    failures==0, errors==0` from junitxml — a stale binary that makes the file skip

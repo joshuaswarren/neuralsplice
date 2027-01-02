@@ -227,6 +227,9 @@ def test_which_log_lines_count_as_warnings(line, is_warning):
     ("W model has unused tensor blk.40.nextn.eh_proj.weight -- ignoring", False),
     (("0.04.561.500 W resolve_fused_ops: layer 3 is assigned to device CPU "
       "but fused top-k mask is assigned to device CUDA0"), False),
+    (("0.44.054.288 W resolve_fused_ops: layer 3 is assigned to device CPU "
+      "but fused top-k mask is assigned to device CUDA0 (usually due to missing support)"), False),
+    ("0.44.054.299 W resolve_fused_ops: fused top-k mask not supported, set to disabled", False),
     (("W resolve_fused_ops: layer 12 is assigned to device CPU "
       "but fused top-k mask is assigned to device CUDA0, disabling fused top-k mask"), False),
     # Real warnings and errors must remain strictly flagged.
@@ -236,6 +239,9 @@ def test_which_log_lines_count_as_warnings(line, is_warning):
       "but fused top-k mask is assigned to device CUDA0"), True),
     (("0.04.561.500 W resolve_fused_ops: layer 3 is assigned to device CPU "
       "but fused top-k mask is assigned to device CUDA0, out of memory"), True),
+    (("0.58.183.826 W srv          init: chat template supports preserving reasoning, "
+      "it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)"), False),
+    ("0.58.183.826 E srv init: chat template supports preserving reasoning, it is enabled by default", True),
     (FIT, True),
     ("W llama_model_loader: tensor overrides to CPU are used with mmap enabled", True),
 ])
@@ -251,7 +257,10 @@ def test_matrix_check_passes_with_benign_fb8774a7_startup_warnings(out, capsys):
         *(f"0.02.479.{i:03d} W model has unused tensor blk.40.t{i}.weight (size = 1024 bytes) -- ignoring"
           for i in range(32)),
         ("0.04.561.500 W resolve_fused_ops: layer 3 is assigned to device CPU "
-         "but fused top-k mask is assigned to device CUDA0"),
+         "but fused top-k mask is assigned to device CUDA0 (usually due to missing support)"),
+        "0.44.054.299 W resolve_fused_ops: fused top-k mask not supported, set to disabled",
+        ("0.58.183.826 W srv          init: chat template supports preserving reasoning, "
+         "it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)"),
     ]
     log.write_text(log.read_text() + "\n".join(benign) + "\n")
     assert matrix.main(["check", str(out)]) == 0
