@@ -33,14 +33,15 @@ HOST = HostInventory(
 
 def _server(models=("test-model",), props: dict | None = None, down: bool = False,
             owned_by: str | None = None, telemetry: dict | None = None,
-            health: dict | None = None, alias_of: dict | None = None):
+            health: dict | None = None, alias_of: dict | None = None,
+            system_info: dict | None = None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             reply: Any = None
             if down:
                 self.send_error(500)
                 return
-            if self.path == "/v1/models":
+            if self.path in ("/v1/models", "/api/v1/models"):
                 entries = [{"id": m} for m in models]
                 if owned_by is not None:
                     for e in entries:
@@ -51,12 +52,12 @@ def _server(models=("test-model",), props: dict | None = None, down: bool = Fals
                 reply = {"data": entries}
             elif self.path == "/props" and props is not None:
                 reply = props
-            elif self.path == "/health" and health is not None:
+            elif self.path in ("/health", "/v1/health", "/api/v1/health") and health is not None:
                 reply = health
             elif self.path == "/betelgeuse/telemetry" and telemetry is not None:
                 reply = telemetry
-            elif self.path == "/health" and health is not None:
-                reply = health
+            elif self.path in ("/v1/system-info", "/api/v1/system-info") and system_info is not None:
+                reply = system_info
             else:
                 self.send_error(404)
                 return
@@ -302,6 +303,53 @@ def test_detect_family_yasakani(yasakani):
 def test_yasakani_port_watched():
     assert discovery.ENGINE_PORTS["yasakani"] == (8765,)
     assert "http://127.0.0.1:8765" in discovery.default_endpoint_urls()
+
+
+@pytest.fixture
+def lemonade():
+    yield from _server(
+        models=("Llama-3.2-1B-Instruct-Hybrid",),
+        owned_by="lemonade",
+        health={"status": "ok", "version": "2026.52.0",
+                "model_loaded": "Llama-3.2-1B-Instruct-Hybrid",
+                "all_models_loaded": ["Llama-3.2-1B-Instruct-Hybrid"]},
+        system_info={
+            "OS Version": "Windows-10-10.0.26100-SP0",
+            "Processor": "AMD Ryzen AI 9 HX 375 w/ Radeon 890M",
+            "Physical Memory": "32.0 GB",
+            "devices": {
+                "cpu": {"name": "AMD Ryzen AI 9 HX 375", "cores": 12,
+                        "threads": 24, "available": True},
+                "amd_gpu": [{"name": "AMD Radeon(TM) 890M Graphics", "vram_gb": 0.5,
+                             "family": "gfx1150", "available": True}],
+                "amd_npu": {"name": "AMD Ryzen AI NPU", "family": "XDNA2",
+                            "power_mode": "Default", "available": True},
+            },
+            "recipes": {"oga": {"default_backend": "hybrid", "backends": {}}},
+        },
+    )
+
+
+def test_detect_family_lemonade(lemonade):
+    """Lemonade's owned_by model stamp is the primary fingerprint; the real
+    /system-info inventory supplies GPU/NPU capability metadata."""
+    engine = discovery.probe_endpoint(lemonade, clock=__import__("time").perf_counter, now=NOW)
+    assert engine.family == "lemonade"
+    assert engine.healthy and engine.models == ("Llama-3.2-1B-Instruct-Hybrid",)
+    # the probe stores the declared GPU/NPU metadata + the conservative policy
+    assert engine.capabilities["version"] == "2026.52.0"
+    assert engine.capabilities["gpu"]["present"] is True
+    assert engine.capabilities["npu"]["present"] is True
+    assert engine.capabilities["npu"]["devices"][0]["type"] == "npu"
+    assert engine.capabilities["npu"]["devices"][0]["metadata"]["family"] == "XDNA2"
+    assert engine.capabilities["delegation"]["delegate_speculation"] is False
+
+
+def test_lemonade_port_watched():
+    assert discovery.ENGINE_PORTS["lemonade"] == (8000, 13305)
+    urls = discovery.default_endpoint_urls()
+    assert "http://127.0.0.1:8000" in urls
+    assert "http://127.0.0.1:13305" in urls
 
 
 def test_default_endpoints_cover_bus():
