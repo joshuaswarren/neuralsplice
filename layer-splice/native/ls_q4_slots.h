@@ -475,149 +475,29 @@ inline bool ls_q4_batch_greedy_decode_ex(Eng & eng, const std::vector<std::vecto
     std::vector<double> ttft_s(static_cast<size_t>(B), 0.0);
     LsQ4GpuMem peak_mem = ls_q4_probe_gpu_mem(eng, mem_probe, baseline_used_bytes, model_resident_bytes);
 
-    if (lockstep_ttft && B > 1 && fault != LsQ4SlotFault::CorruptNeighborPos) {
-        // Interleave chunked prefill across all active slots up to min_len - 1,
-        // then finish remaining prompts in length-sorted waves so concurrent
-        // prefills emit their first token via forward_batch (matching decode
-        // batch numerics and measuring concurrent TTFT without distortion).
-        std::vector<size_t> off(static_cast<size_t>(B), 0);
-        std::vector<bool> first_done(static_cast<size_t>(B), false);
-        const size_t chunk = 64;
-        for (int p = 0; p < B; ++p) {
-            if (!eng.select_slot(p)) {
-                err = "select_slot failed for slot " + std::to_string(p);
-                return false;
-            }
-            eng.reset();
+    // Prefill is sequential single-call per slot on every mode: a 64-token
+    // interleave or a batched first-token wave changes the prefill shapes
+    // against the single-call solo reference, and the low-bit differences flip
+    // near-tied tokens mid-decode on real hardware (measured: c=8 parity 6/8
+    // with the wave, 8/8 without). --lockstep-ttft therefore only changes what
+    // TTFT measures: from the start of the request batch (what a concurrent
+    // arrival experiences with this worker's serialized prefills), not from
+    // each request's own prefill start.
+    for (int p = 0; p < B; ++p) {
+        logical_slots[static_cast<size_t>(p)] = p;
+        const auto t_req0 = lockstep_ttft ? t_pf0 : std::chrono::steady_clock::now();
+        if (!ls_q4_slot_prefill(eng, p, prompts[static_cast<size_t>(p)].data(),
+                                static_cast<int>(prompts[static_cast<size_t>(p)].size()),
+                                nullptr, cur[static_cast<size_t>(p)], err)) {
+            return false;
         }
-        size_t min_len = prompts[0].size();
-        for (int p = 1; p < B; ++p) {
-            min_len = std::min(min_len, prompts[static_cast<size_t>(p)].size());
-        }
-        const size_t phase1_target = (min_len > 1) ? (min_len - 1) : 0;
-        while (off[0] < phase1_target) {
-            const size_t nb = std::min(chunk, phase1_target - off[0]);
-            for (int p = 0; p < B; ++p) {
-                const auto & prompt = prompts[static_cast<size_t>(p)];
-                const size_t pos = off[static_cast<size_t>(p)];
-                if (!eng.select_slot(p)) {
-                    err = "select_slot failed for slot " + std::to_string(p);
-                    return false;
-                }
-                int tok = -1;
-                if (!ls_q4_engine_prefill(eng, prompt.data() + pos, static_cast<int>(nb),
-                                          nullptr, tok, err)) {
-                    return false;
-                }
-                off[static_cast<size_t>(p)] = pos + nb;
-                peak_mem = ls_q4_peak_gpu_mem(
-                    peak_mem,
-                    ls_q4_probe_gpu_mem(eng, mem_probe, baseline_used_bytes, model_resident_bytes));
-            }
-        }
-        std::vector<int> order(static_cast<size_t>(B));
-        for (int p = 0; p < B; ++p) order[static_cast<size_t>(p)] = p;
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-            return prompts[static_cast<size_t>(a)].size() < prompts[static_cast<size_t>(b)].size();
-        });
-        // Partition remaining slots into two length-ordered waves so shorter prompts
-        // do not wait for the longest prompt's full prefill while still batching
-        // every multi-slot first-token step through forward_batch.
-        std::vector<std::vector<int>> waves;
-        if (B >= 2 && prompts[static_cast<size_t>(order[0])].size() <
-                          prompts[static_cast<size_t>(order[B - 1])].size()) {
-            const size_t split = static_cast<size_t>(B / 2);
-            waves.emplace_back(order.begin(), order.begin() + static_cast<ptrdiff_t>(split));
-            waves.emplace_back(order.begin() + static_cast<ptrdiff_t>(split), order.end());
-        } else {
-            waves.push_back(order);
-        }
-        for (const std::vector<int> & wave : waves) {
-            std::vector<int> wave_logical;
-            std::vector<int32_t> wave_ids;
-            std::vector<int> wave_indices;
-            for (int q : wave) {
-                if (first_done[static_cast<size_t>(q)]) continue;
-                const auto & prompt = prompts[static_cast<size_t>(q)];
-                size_t pos = off[static_cast<size_t>(q)];
-                const size_t target = prompt.size() > 1 ? (prompt.size() - 1) : 0;
-                if (pos < target) {
-                    if (!eng.select_slot(q)) {
-                        err = "select_slot failed for slot " + std::to_string(q);
-                        return false;
-                    }
-                    int tok = -1;
-                    if (!ls_q4_engine_prefill(eng, prompt.data() + pos, static_cast<int>(target - pos),
-                                              nullptr, tok, err)) {
-                        return false;
-                    }
-                    off[static_cast<size_t>(q)] = target;
-                    peak_mem = ls_q4_peak_gpu_mem(
-                        peak_mem,
-                        ls_q4_probe_gpu_mem(eng, mem_probe, baseline_used_bytes, model_resident_bytes));
-                }
-                wave_logical.push_back(q);
-                wave_ids.push_back(prompt.back());
-                wave_indices.push_back(q);
-                first_done[static_cast<size_t>(q)] = true;
-            }
-            if (wave_indices.empty()) continue;
-            if (wave_indices.size() == 1 && fault == LsQ4SlotFault::None) {
-                const int p = wave_indices[0];
-                int tok = -1;
-                if (!eng.select_slot(p) ||
-                    !ls_q4_engine_prefill(eng, &wave_ids[0], 1, nullptr, tok, err)) {
-                    return false;
-                }
-                cur[static_cast<size_t>(p)] = tok;
-                out_tokens[static_cast<size_t>(p)].push_back(tok);
-                ttft_s[static_cast<size_t>(p)] =
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
-            } else {
-                if (!eng.select_slot(0)) {
-                    err = "select_slot(0) failed before first-token batch";
-                    return false;
-                }
-                std::vector<int> routed;
-                if (!ls_q4_route_batch_slots(wave_logical.data(), static_cast<int>(wave_logical.size()),
-                                             eng.slots(), fault, routed, err)) {
-                    return false;
-                }
-                std::vector<int32_t> wave_nxt(wave_indices.size(), -1);
-                if (!ls_q4_forward_batch_rows(eng, routed.data(), wave_ids.data(),
-                                              static_cast<int>(wave_indices.size()),
-                                              logits_ptr, wave_nxt.data(), nullptr, err)) {
-                    return false;
-                }
-                peak_mem = ls_q4_peak_gpu_mem(
-                    peak_mem, ls_q4_probe_gpu_mem(eng, mem_probe, baseline_used_bytes, model_resident_bytes));
-                const double elapsed =
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
-                for (size_t i = 0; i < wave_indices.size(); ++i) {
-                    const int p = wave_indices[i];
-                    cur[static_cast<size_t>(p)] = wave_nxt[i];
-                    out_tokens[static_cast<size_t>(p)].push_back(wave_nxt[i]);
-                    ttft_s[static_cast<size_t>(p)] = elapsed;
-                }
-            }
-        }
-    } else {
-        for (int p = 0; p < B; ++p) {
-            logical_slots[static_cast<size_t>(p)] = p;
-            const auto t_req0 = std::chrono::steady_clock::now();
-            if (!ls_q4_slot_prefill(eng, p, prompts[static_cast<size_t>(p)].data(),
-                                    static_cast<int>(prompts[static_cast<size_t>(p)].size()),
-                                    nullptr, cur[static_cast<size_t>(p)], err)) {
-                return false;
-            }
-            out_tokens[static_cast<size_t>(p)].push_back(cur[static_cast<size_t>(p)]);
-            double req_ttft = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_req0).count();
-            if (req_ttft <= 0.0) req_ttft = 1e-6;
-            ttft_s[static_cast<size_t>(p)] = req_ttft;
-            peak_mem = ls_q4_peak_gpu_mem(
-                peak_mem,
-                ls_q4_probe_gpu_mem(eng, mem_probe, baseline_used_bytes, model_resident_bytes));
-        }
+        out_tokens[static_cast<size_t>(p)].push_back(cur[static_cast<size_t>(p)]);
+        double req_ttft = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_req0).count();
+        if (req_ttft <= 0.0) req_ttft = 1e-6;
+        ttft_s[static_cast<size_t>(p)] = req_ttft;
+        peak_mem = ls_q4_peak_gpu_mem(
+            peak_mem,
+            ls_q4_probe_gpu_mem(eng, mem_probe, baseline_used_bytes, model_resident_bytes));
     }
 
     if (fault == LsQ4SlotFault::CorruptNeighborPos && B >= 2) {
