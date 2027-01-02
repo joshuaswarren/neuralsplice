@@ -30,6 +30,8 @@ from typing import Any
 
 DEFAULT_HUB_URL = "http://127.0.0.1:8895"
 ENV_HUB_URL = "SPLICE_NPU_MULTIMODAL_HUB"
+ENV_SCENE = "SPLICE_NPU_MULTIMODAL_SCENE"
+ENV_DEVICE = "SPLICE_NPU_MULTIMODAL_DEVICE"
 MAX_BASE64_BYTES = 32 * 1024 * 1024  # 32 MB ceiling before base64 decoding
 
 _ALLOWED_AUDIO_FORMATS = frozenset({"wav", "f32", "auto"})
@@ -140,15 +142,28 @@ def imagenet_label(class_id: Any) -> str:
     return f"class_{class_id}"
 
 
-def format_audio_context(text: str) -> str:
+def _device_label(device: str | None) -> str:
+    if device is None:
+        return "Hailo-10H"
+    normalized = device.strip().lower()
+    if normalized == "xdna2":
+        return "AMD XDNA 2"
+    if normalized in ("", "hailo", "hailo10h", "hailo-10h"):
+        return "Hailo-10H"
+    raise ValueError("SPLICE_NPU_MULTIMODAL_DEVICE must be xdna2 or hailo-10h")
+
+
+def format_audio_context(text: str, *, device: str = "Hailo-10H") -> str:
     clean = " ".join(text.split())
-    return f"[Audio transcript (Hailo-10H Whisper): {clean}]"
+    return f"[Audio transcript ({device} Whisper): {clean}]"
 
 
 def format_image_context(
     classify_resp: Mapping[str, Any],
     detect_resp: Mapping[str, Any],
     embed_resp: Mapping[str, Any] | None = None,
+    *,
+    device: str = "Hailo-10H",
 ) -> str:
     preds = classify_resp.get("predictions")
     scene = "unknown (0.00)"
@@ -171,8 +186,8 @@ def format_image_context(
     objects = ", ".join(f"{lbl} x{cnt}" for lbl, cnt in counts.items()) if counts else "none"
 
     if isinstance(embed_resp, Mapping) and isinstance(embed_resp.get("dim"), int):
-        return f"[Image analysis (Hailo-10H): scene={scene}; objects={objects}; embed_dim={embed_resp['dim']}]"
-    return f"[Image analysis (Hailo-10H): scene={scene}; objects={objects}]"
+        return f"[Image analysis ({device}): scene={scene}; objects={objects}; embed_dim={embed_resp['dim']}]"
+    return f"[Image analysis ({device}): scene={scene}; objects={objects}]"
 
 
 @dataclass(frozen=True)
@@ -205,6 +220,8 @@ class NpuMultimodalPreSplice:
         max_base64_bytes: int = MAX_BASE64_BYTES,
         probe_health: bool = False,
         health_ttl_s: float = 30.0,
+        scene: bool = False,
+        device: str | None = None,
     ) -> None:
         cleaned = hub_url.strip().rstrip("/")
         if not cleaned.startswith(("http://", "https://")):
@@ -216,6 +233,8 @@ class NpuMultimodalPreSplice:
         self._max_base64_bytes = int(max_base64_bytes)
         self._probe_health = bool(probe_health)
         self._health_ttl_s = float(health_ttl_s)
+        self.scene = bool(scene)
+        self._device_label = _device_label(device)
         self._lock = threading.Lock()
         self._health_cache: tuple[float, bool] | None = None
         self._prespliced_requests = 0
@@ -235,11 +254,16 @@ class NpuMultimodalPreSplice:
         """
         source = os.environ if env is None else env
         raw = str(source.get(ENV_HUB_URL, "") or "").strip()
+        device_raw = str(source.get(ENV_DEVICE, "") or "").strip()
+        device = device_raw or None
+        scene = bool(raw) and raw.lower() not in _DISABLED_VALUES and str(
+            source.get(ENV_SCENE, "") or ""
+        ).strip().lower() in ("1", "true", "on", "yes")
         if not raw:
-            return cls(hub_url=DEFAULT_HUB_URL, enabled=True, probe_health=True)
+            return cls(hub_url=DEFAULT_HUB_URL, enabled=True, probe_health=True, device=device)
         if raw.lower() in _DISABLED_VALUES:
-            return cls(hub_url=DEFAULT_HUB_URL, enabled=False)
-        return cls(hub_url=raw, enabled=True, probe_health=False)
+            return cls(hub_url=DEFAULT_HUB_URL, enabled=False, device=device)
+        return cls(hub_url=raw, enabled=True, probe_health=False, scene=scene, device=device)
 
     def telemetry(self) -> dict[str, Any]:
         with self._lock:
@@ -317,12 +341,52 @@ class NpuMultimodalPreSplice:
             text = resp.get("text")
             if not isinstance(text, str):
                 raise ValueError("hailo-hub audio transcription missing text")
-            return format_audio_context(text)
+            return format_audio_context(text, device=self._device_label)
+
+        if self.scene:
+            try:
+                scene_resp = self._post_hub(
+                    "/v1/vision/scene",
+                    {
+                        "image_b64": item.b64,
+                        "top_k": 5,
+                        "include_embedding": item.include_embed,
+                    },
+                )
+            except urllib.error.HTTPError as err:
+                if err.code not in (404, 405):
+                    raise
+                err.close()
+            else:
+                detections = scene_resp.get("detections")
+                classifications = scene_resp.get("classifications")
+                if not isinstance(detections, list) or not isinstance(classifications, list):
+                    raise ValueError("hailo-hub scene response missing detections or classifications")
+                if not all(isinstance(entry, Mapping) for entry in detections + classifications):
+                    raise ValueError("hailo-hub scene response contains malformed evidence")
+                if scene_resp.get("slot_errors") is not None:
+                    raise ValueError("hailo-hub scene response contains slot errors")
+                embed_resp = None
+                if item.include_embed:
+                    embed_dim = scene_resp.get("embedding_dim")
+                    if (
+                        not isinstance(embed_dim, int)
+                        or isinstance(embed_dim, bool)
+                        or embed_dim <= 0
+                    ):
+                        raise ValueError("hailo-hub scene response missing valid embedding_dim")
+                    embed_resp = {"dim": embed_dim}
+                return format_image_context(
+                    {"predictions": classifications},
+                    {"detections": detections},
+                    embed_resp,
+                    device=self._device_label,
+                )
 
         detect_resp = self._post_hub("/v1/vision/detect", {"image_b64": item.b64})
         classify_resp = self._post_hub("/v1/vision/classify", {"image_b64": item.b64, "top_k": 5})
         embed_resp = self._post_hub("/v1/vision/embed", {"image_b64": item.b64}) if item.include_embed else None
-        return format_image_context(classify_resp, detect_resp, embed_resp)
+        return format_image_context(classify_resp, detect_resp, embed_resp, device=self._device_label)
 
     def _rewrite_messages(
         self, messages: list[Any], replacements: Mapping[tuple[int, int], str]
