@@ -46,6 +46,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -150,8 +151,7 @@ def _query_gpu_name(gpu: int) -> str | None:
 def _is_dgx_spark_gpu_name(name: str | None) -> bool:
     if not _is_nonempty_str(name):
         return False
-    low = str(name).lower()
-    return "gb10" in low or "dgx spark" in low
+    return bool(re.search(r"\b(?:gb10|dgx\s+spark)\b", str(name).lower()))
 
 
 def _detect_hardware_host(gpu: int) -> dict[str, Any]:
@@ -263,6 +263,10 @@ def _parse_worker_group(
             if isinstance(sv, bool) or not isinstance(sv, int) or sv != expected_c:
                 raise GateInputError(f"c={expected_c}: worker group {slot_field} {sv!r} != expected {expected_c}")
 
+    if "eo_slots" in raw and "eo.slots" in raw and raw["eo_slots"] != raw["eo.slots"]:
+        raise GateInputError(
+            f"c={expected_c}: contradictory eo.slots ({raw['eo.slots']!r}) vs eo_slots ({raw['eo_slots']!r})"
+        )
     eo_slots = raw.get("eo_slots", raw.get("eo.slots"))
     if isinstance(eo_slots, bool) or not isinstance(eo_slots, int) or eo_slots < 1:
         raise GateInputError(f"c={expected_c}: invalid eo.slots {eo_slots!r}")
@@ -300,33 +304,47 @@ def _parse_worker_group(
     derived_per_req = float(decoded_tokens) / decode_sf
     derived_agg = float(expected_c) * derived_per_req
 
-    agg_raw = raw.get("aggregate_tok_s", raw.get("agg_wall_tps"))
-    if agg_raw is not None:
-        if not _is_finite_number(agg_raw) or float(agg_raw) <= 0.0:
-            raise GateInputError(f"c={expected_c}: invalid aggregate_tok_s {agg_raw!r}")
-        agg_raw_f = float(agg_raw)
-        if not _rates_consistent(agg_raw_f, derived_agg):
+    agg_candidates = [raw[k] for k in ("aggregate_tok_s", "agg_wall_tps") if k in raw and raw[k] is not None]
+    aggregate_tok_s = derived_agg
+    if agg_candidates:
+        agg_vals: list[float] = []
+        for agg_raw in agg_candidates:
+            if not _is_finite_number(agg_raw) or float(agg_raw) <= 0.0:
+                raise GateInputError(f"c={expected_c}: invalid aggregate_tok_s {agg_raw!r}")
+            agg_raw_f = float(agg_raw)
+            if not _rates_consistent(agg_raw_f, derived_agg):
+                raise GateInputError(
+                    f"c={expected_c}: reported aggregate_tok_s {agg_raw_f:.6f} disagrees with "
+                    f"derived {derived_agg:.6f} ({expected_c}*{decoded_tokens}/{decode_sf:.9f})"
+                )
+            agg_vals.append(agg_raw_f)
+        if len(agg_vals) > 1 and max(agg_vals) != min(agg_vals):
             raise GateInputError(
-                f"c={expected_c}: reported aggregate_tok_s {agg_raw_f:.6f} disagrees with "
-                f"derived {derived_agg:.6f} ({expected_c}*{decoded_tokens}/{decode_sf:.9f})"
+                f"c={expected_c}: contradictory aggregate_tok_s ({raw.get('aggregate_tok_s')!r}) "
+                f"vs agg_wall_tps ({raw.get('agg_wall_tps')!r})"
             )
-        aggregate_tok_s = min(derived_agg, agg_raw_f)
-    else:
-        aggregate_tok_s = derived_agg
+        aggregate_tok_s = min(derived_agg, *agg_vals)
 
-    per_req_raw = raw.get("per_request_tok_s", raw.get("c1_wall_tps"))
-    if per_req_raw is not None:
-        if not _is_finite_number(per_req_raw) or float(per_req_raw) <= 0.0:
-            raise GateInputError(f"c={expected_c}: invalid per_request_tok_s {per_req_raw!r}")
-        per_req_raw_f = float(per_req_raw)
-        if not _rates_consistent(per_req_raw_f, derived_per_req):
+    per_req_candidates = [raw[k] for k in ("per_request_tok_s", "c1_wall_tps") if k in raw and raw[k] is not None]
+    per_request_tok_s = derived_per_req
+    if per_req_candidates:
+        per_req_vals: list[float] = []
+        for per_req_raw in per_req_candidates:
+            if not _is_finite_number(per_req_raw) or float(per_req_raw) <= 0.0:
+                raise GateInputError(f"c={expected_c}: invalid per_request_tok_s {per_req_raw!r}")
+            per_req_raw_f = float(per_req_raw)
+            if not _rates_consistent(per_req_raw_f, derived_per_req):
+                raise GateInputError(
+                    f"c={expected_c}: reported per_request_tok_s {per_req_raw_f:.6f} disagrees with "
+                    f"derived {derived_per_req:.6f} ({decoded_tokens}/{decode_sf:.9f})"
+                )
+            per_req_vals.append(per_req_raw_f)
+        if len(per_req_vals) > 1 and max(per_req_vals) != min(per_req_vals):
             raise GateInputError(
-                f"c={expected_c}: reported per_request_tok_s {per_req_raw_f:.6f} disagrees with "
-                f"derived {derived_per_req:.6f} ({decoded_tokens}/{decode_sf:.9f})"
+                f"c={expected_c}: contradictory per_request_tok_s ({raw.get('per_request_tok_s')!r}) "
+                f"vs c1_wall_tps ({raw.get('c1_wall_tps')!r})"
             )
-        per_request_tok_s = min(derived_per_req, per_req_raw_f)
-    else:
-        per_request_tok_s = derived_per_req
+        per_request_tok_s = min(derived_per_req, *per_req_vals)
 
     # TTFT: hardware receipts require genuine per-request ttft_s measurements;
     # synthetic offline tests may accept legacy prefill_s fallback.
@@ -416,10 +434,10 @@ def _parse_worker_group(
         "eo.slots": eo_slots,
         "requests": total,
         "tokens_per_request": tokens_per_req,
-        "aggregate_tok_s": round(aggregate_tok_s, 6),
-        "per_request_tok_s": round(per_request_tok_s, 6),
-        "aggregate_gpu_tok_s": round(float(raw["agg_gpu_tps"]), 6) if _is_finite_number(raw.get("agg_gpu_tps")) else None,
-        "per_request_gpu_tok_s": round(float(raw["c1_gpu_tps"]), 6) if _is_finite_number(raw.get("c1_gpu_tps")) else None,
+        "aggregate_tok_s": float(aggregate_tok_s),
+        "per_request_tok_s": float(per_request_tok_s),
+        "aggregate_gpu_tok_s": float(raw["agg_gpu_tps"]) if _is_finite_number(raw.get("agg_gpu_tps")) else None,
+        "per_request_gpu_tok_s": float(raw["c1_gpu_tps"]) if _is_finite_number(raw.get("c1_gpu_tps")) else None,
         "ttft_ms": ttft_ms_block,
         "gpu_gib": gpu_gib_val,
         "gpu_mem_source": raw.get("gpu_mem_source"),
@@ -670,6 +688,10 @@ def evaluate_receipt(
         if isinstance(conc, bool) or conc != c:
             failures.append(f"c={c}: concurrency field mismatch ({conc!r})")
 
+        if "eo.slots" in entry and "eo_slots" in entry and entry["eo.slots"] != entry["eo_slots"]:
+            failures.append(
+                f"c={c}: contradictory eo.slots ({entry['eo.slots']!r}) vs eo_slots ({entry['eo_slots']!r})"
+            )
         eo_slots = entry.get("eo.slots", entry.get("eo_slots"))
         if isinstance(eo_slots, bool) or not isinstance(eo_slots, int) or eo_slots != c:
             failures.append(f"c={c}: matched eo.slots required (expected {c}, got {eo_slots!r})")

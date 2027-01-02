@@ -141,6 +141,69 @@ def test_boundary_rounding_cannot_promote_subthreshold_measurements():
     assert p_checks["pass"] is False
     assert any("114.50" in m and "115.00" in m for m in p_checks["failures"])
 
+    # High-precision sub-threshold rates (59.9999996 / 114.9999996) must NOT round up to floors.
+    hi_prec = gate.valid_fixture()
+    for c, rate in [(1, 59.9999996), (8, 114.9999996)]:
+        hi_prec["levels"][str(c)] = gate._parse_worker_group(
+            {
+                "concurrency": c,
+                "eo_slots": c,
+                "slots": c,
+                "active_slots": c,
+                "identical": c,
+                "total": c,
+                "tokens_per_request": 128,
+                "prefill_s": 1.0,
+                "decode_s": (c * 127) / rate,
+                "c1_wall_tps": rate / c,
+                "agg_wall_tps": rate,
+                "ttft_s": {"mean": 0.2, "p50": 0.2, "p95": 0.2, "max": 0.2, "per_request": [0.2] * c},
+                "gpu_gib": 24.0,
+                "gpu_mem_source": "cuda-delta",
+            },
+            c,
+            require_hardware_metrics=True,
+        )
+    hp_checks = gate.evaluate_receipt(hi_prec)
+    assert hp_checks["pass"] is False
+    hp_joined = " | ".join(hp_checks["failures"])
+    assert "c=1" in hp_joined and "60.00" in hp_joined
+    assert "c=8" in hp_joined and "115.00" in hp_joined
+
+    # Contradictory alias fields must be rejected (aggregate_tok_s vs agg_wall_tps; eo.slots vs eo_slots).
+    with pytest.raises(gate.GateInputError, match="contradictory aggregate_tok_s"):
+        gate._parse_worker_group(
+            {
+                "concurrency": 8,
+                "eo_slots": 8,
+                "slots": 8,
+                "active_slots": 8,
+                "identical": 8,
+                "total": 8,
+                "tokens_per_request": 128,
+                "prefill_s": 1.0,
+                "decode_s": (8 * 127) / 115.01,
+                "aggregate_tok_s": 115.01,
+                "agg_wall_tps": 114.50,
+                "ttft_s": {"mean": 0.2, "p50": 0.2, "p95": 0.2, "max": 0.2, "per_request": [0.2] * 8},
+                "gpu_gib": 24.0,
+                "gpu_mem_source": "cuda-delta",
+            },
+            8,
+            require_hardware_metrics=True,
+        )
+    alias_slots = gate.valid_fixture()
+    alias_slots["levels"]["8"]["eo_slots"] = 1
+    assert gate.evaluate_receipt(alias_slots)["pass"] is False
+
+    # Non-GB10 Blackwell SKUs (GB100 / GB102) must NOT match GB10 / DGX Spark.
+    for fake_gpu in ("NVIDIA GB100", "NVIDIA GB102"):
+        bad_gpu = gate.valid_fixture()
+        bad_gpu["host"]["gpu"] = fake_gpu
+        g_checks = gate.evaluate_receipt(bad_gpu)
+        assert g_checks["pass"] is False
+        assert any("host.gpu" in m for m in g_checks["failures"])
+
     # Exact-at-floor and immediately-above-floor measurements must pass.
     at_floor = gate.valid_fixture()
     at_floor["levels"]["1"]["aggregate_tok_s"] = 60.0
