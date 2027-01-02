@@ -122,62 +122,171 @@ def test_phosphene_gemma3_four_norm_vs_llama_two_norm():
     assert np.allclose(l2, [18.0])
 
 
-def test_sglang_multi_token_extend_preserves_prefix_indices_and_frees_old_row(monkeypatch):
-    """#693: post-prefill n_tok > 1 extend must forward prefix_indices and free the old pool row."""
-    captured = {"prefix_indices": [], "freed": [], "extend_starts": []}
+def test_sglang_multi_token_extend_reuses_held_req_and_preserves_prefix_in_place(monkeypatch):
+    """#693: post-prefill n_tok > 1 extend must reuse the held Req with req.prefix_len = pos
+    matching SGLang's Req.kv.req_pool_idx / Req.prefix_len / ReqToTokenPool.alloc contract
+    (strict __slots__ stand-ins refuse unknown attributes like req.req_pool_idx or req.prefix_indices)."""
 
-    class _FakeSlots(list):
-        def clone(self):
-            return list(self)
+    class _StrictReqKv:
+        __slots__ = ("kv_allocated_len", "kv_committed_len", "req_pool_idx")
 
-    class _FakePool:
         def __init__(self):
-            self.table = {0: [10, 11, 12, 13, 0, 0]}
-
-        class _Indexer:
-            def __init__(self, table):
-                self._table = table
-
-            def __getitem__(self, key):
-                row, sl = key
-                return _FakeSlots(self._table[row][sl])
+            self.req_pool_idx = None
+            self.kv_allocated_len = 0
+            self.kv_committed_len = 0
 
         @property
-        def req_to_token(self):
-            return self._Indexer(self.table)
+        def holds_kv(self):
+            return self.req_pool_idx is not None
 
-        def free(self, row):
-            captured["freed"].append(row)
+        def set_row_len(self, end):
+            self.kv_allocated_len = end
+            self.kv_committed_len = end
 
-    # Stub minimal sglang forward_batch_info module so _forward_batch runs offline without GPU.
-    fake_fb_mod = types.ModuleType("sglang.srt.model_executor.forward_batch_info")
-    fake_fb_mod.ForwardBatch = SimpleNamespace(init_new=lambda batch, runner, **kw: SimpleNamespace(batch=batch))
-    monkeypatch.setitem(sys.modules, "sglang", types.ModuleType("sglang"))
-    monkeypatch.setitem(sys.modules, "sglang.srt", types.ModuleType("sglang.srt"))
-    monkeypatch.setitem(sys.modules, "sglang.srt.model_executor", types.ModuleType("sglang.srt.model_executor"))
-    monkeypatch.setitem(sys.modules, "sglang.srt.model_executor.forward_batch_info", fake_fb_mod)
+    class _StrictReq:
+        __slots__ = (
+            "extend_end",
+            "extend_start_loc",
+            "full_untruncated_fill_ids",
+            "kv",
+            "logprob_start_len",
+            "origin_input_ids",
+            "origin_input_text",
+            "prefix_len",
+            "rid",
+            "sampling_params",
+        )
 
+        def __init__(self, rid, origin_input_text, origin_input_ids, sampling_params):
+            self.rid = rid
+            self.origin_input_text = origin_input_text
+            self.origin_input_ids = origin_input_ids
+            self.sampling_params = sampling_params
+            self.full_untruncated_fill_ids = origin_input_ids
+            self.logprob_start_len = -1
+            self.prefix_len = 0
+            self.extend_start_loc = 0
+            self.extend_end = len(origin_input_ids)
+            self.kv = _StrictReqKv()
+
+        @property
+        def extend_len(self):
+            return self.extend_end - self.prefix_len
+
+    class _StrictReqToTokenPool:
+        def __init__(self, size=4, width=32):
+            self.free_slots = list(range(size))
+            self.req_to_token = [[0] * width for _ in range(size)]
+            self._next_kv = 10
+
+        def alloc(self, reqs):
+            reusing = [i for i, r in enumerate(reqs) if r.kv.holds_kv]
+            assert all(reqs[i].kv.kv_allocated_len > 0 for i in reusing)
+            needed = len(reqs) - len(reusing)
+            assert len(self.free_slots) >= needed
+            out = []
+            for r in reqs:
+                if not r.kv.holds_kv:
+                    r.kv.req_pool_idx = self.free_slots.pop(0)
+                out.append(r.kv.req_pool_idx)
+            return out
+
+        def free(self, req):
+            assert isinstance(req, _StrictReq), "free() takes a Req object, not an int"
+            assert req.kv.holds_kv
+            self.free_slots.append(req.kv.req_pool_idx)
+            req.kv.req_pool_idx = None
+
+    class _StrictScheduleBatch:
+        def __init__(self, reqs, pool):
+            self.reqs = reqs
+            self.req_to_token_pool = pool
+            self.input_ids = [0]
+            self.prefill_input_ids_cpu = None
+            self.prefix_lens = []
+            self.extend_lens = []
+            self.seq_lens = []
+
+        @classmethod
+        def init_new(cls, *, reqs, req_to_token_pool, **_kw):
+            return cls(reqs, req_to_token_pool)
+
+        def prepare_for_extend(self):
+            rows = self.req_to_token_pool.alloc(self.reqs)
+            for req, row in zip(self.reqs, rows, strict=True):
+                prefix_len = req.prefix_len
+                extend_len = req.extend_len
+                assert extend_len > 0
+                # Mirrors SGLang _prefix_kv_indices + write_cache_indices:
+                # held row keeps [0, prefix_len) in place and writes new slots at [prefix_len, extend_end).
+                for pos in range(prefix_len, req.extend_end):
+                    self.req_to_token_pool.req_to_token[row][pos] = self.req_to_token_pool._next_kv
+                    self.req_to_token_pool._next_kv += 1
+                req.kv.set_row_len(req.extend_end)
+                self.prefix_lens.append(prefix_len)
+                self.extend_lens.append(extend_len)
+                self.seq_lens.append(req.extend_end)
+
+    sb_mod = types.ModuleType("sglang.srt.managers.schedule_batch")
+    sb_mod.Req = _StrictReq
+    sb_mod.ScheduleBatch = _StrictScheduleBatch
+    rc_mod = types.ModuleType("sglang.srt.runtime_context")
+    rc_mod.get_schedule = lambda: SimpleNamespace(page_size=1)
+    sp_mod = types.ModuleType("sglang.srt.sampling.sampling_params")
+    sp_mod.SamplingParams = lambda **kw: SimpleNamespace(**kw)
+    spec_mod = types.ModuleType("sglang.srt.speculative.spec_info")
+    spec_mod.SpeculativeAlgorithm = SimpleNamespace(NONE="NONE")
+    fb_mod = types.ModuleType("sglang.srt.model_executor.forward_batch_info")
+    fb_mod.ForwardBatch = SimpleNamespace(init_new=lambda batch, runner, **kw: SimpleNamespace(batch=batch))
+
+    for name, mod in (
+        ("sglang", types.ModuleType("sglang")),
+        ("sglang.srt", types.ModuleType("sglang.srt")),
+        ("sglang.srt.managers", types.ModuleType("sglang.srt.managers")),
+        ("sglang.srt.managers.schedule_batch", sb_mod),
+        ("sglang.srt.runtime_context", rc_mod),
+        ("sglang.srt.sampling", types.ModuleType("sglang.srt.sampling")),
+        ("sglang.srt.sampling.sampling_params", sp_mod),
+        ("sglang.srt.speculative", types.ModuleType("sglang.srt.speculative")),
+        ("sglang.srt.speculative.spec_info", spec_mod),
+        ("sglang.srt.model_executor", types.ModuleType("sglang.srt.model_executor")),
+        ("sglang.srt.model_executor.forward_batch_info", fb_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    pool = _StrictReqToTokenPool(size=4, width=32)
     backend = object.__new__(_Stage)
     backend._torch = SimpleNamespace()
     backend.device = "cpu"
+    backend.n_ctx = 32
     backend.parts = "mlp"
-    backend.pos = 4
-    backend._req = SimpleNamespace(req_pool_idx=0)
-    backend._batch = SimpleNamespace()
+    backend.pos = 0
+    backend._req = None
+    backend._batch = None
     backend.runner = SimpleNamespace(
-        req_to_token_pool=_FakePool(),
+        device="cpu",
+        model_config=SimpleNamespace(),
+        req_to_token_pool=pool,
+        token_to_kv_pool_allocator=SimpleNamespace(),
         _prepare_eager_forward_batch=lambda fb: None,
     )
 
-    def fake_new_batch(n_tok, extend_start=0, prefix_indices=None):
-        captured["extend_starts"].append((n_tok, extend_start))
-        captured["prefix_indices"].append(prefix_indices)
-        backend._req = SimpleNamespace(req_pool_idx=1)
-        return SimpleNamespace(req=backend._req)
+    # 1. Initial prefill of 4 tokens allocates row 0 with slots [10, 11, 12, 13].
+    backend._forward_batch(4)
+    backend.pos = 4
+    first_req = backend._req
+    row0 = first_req.kv.req_pool_idx
+    assert row0 == 0
+    assert pool.req_to_token[row0][:4] == [10, 11, 12, 13]
+    free_after_prefill = list(pool.free_slots)
 
-    backend._new_batch = fake_new_batch
+    # 2. Post-prefill multi-token extend (3 tokens) must reuse the exact same Req & row,
+    #    set prefix_len=4, preserve [10, 11, 12, 13] in place, append [14, 15, 16], and leak 0 rows.
     backend._forward_batch(3)
-
-    assert captured["extend_starts"] == [(7, 4)]
-    assert captured["prefix_indices"] == [[10, 11, 12, 13]]
-    assert captured["freed"] == [0]
+    assert backend._req is first_req
+    assert backend._req.kv.req_pool_idx == row0
+    assert backend._batch.prefix_lens == [4]
+    assert backend._batch.extend_lens == [3]
+    assert backend._batch.seq_lens == [7]
+    assert pool.req_to_token[row0][:7] == [10, 11, 12, 13, 14, 15, 16]
+    assert pool.free_slots == free_after_prefill
